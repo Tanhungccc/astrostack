@@ -17,7 +17,15 @@ try:
     print("✓ Native module imported successfully")
 except ImportError as e:
     print(f"✗ Failed to import native module: {e}")
-    sys.exit(1)
+    try:
+        import pytest
+        pytest.skip("native extension is not built", allow_module_level=True)
+    except ImportError:
+        sys.exit(1)
+
+if not hasattr(astrostack_native, "has_cuda"):
+    import pytest
+    pytest.skip("imported native module does not expose CUDA bindings", allow_module_level=True)
 
 # Test 1: Check CUDA availability
 has_cuda = astrostack_native.has_cuda()
@@ -25,7 +33,8 @@ print(f"✓ CUDA available: {has_cuda}")
 
 if not has_cuda:
     print("CUDA not available, skipping GPU tests")
-    sys.exit(0)
+    import pytest
+    pytest.skip("native CUDA runtime is unavailable", allow_module_level=True)
 
 # Test 2: Query GPU memory
 try:

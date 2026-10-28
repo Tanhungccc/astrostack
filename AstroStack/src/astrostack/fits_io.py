@@ -74,11 +74,26 @@ def integer_saturation_limit(path: Path) -> float:
     return saturation_limit
 
 
-def detect_cfa_pattern(header: fits.Header) -> str | None:
+def detect_cfa_pattern(
+    header: fits.Header,
+    override: str | None = None,
+) -> str | None:
     """Detect Bayer CFA pattern from FITS header.
 
-    Returns: 'RGGB', 'GRBG', 'BGGR', 'GBRG', or None if monochrome.
+    An explicit ``override`` is intended for cameras/files whose headers do
+    not preserve CFA metadata.  Without metadata or an override, return
+    ``None`` rather than guessing from the camera name.
     """
+    valid_patterns = {"RGGB", "GRBG", "BGGR", "GBRG"}
+    if override is not None:
+        pattern = str(override).strip().upper()
+        if pattern not in valid_patterns:
+            raise StackError(
+                f"Invalid CFA override {override!r}; expected one of "
+                f"{', '.join(sorted(valid_patterns))}."
+            )
+        return pattern
+
     # Check common keywords
     raw_bayer = header.get('BAYERPAT', header.get('COLORTYP', ''))
     bayerpat = '' if raw_bayer is None else str(raw_bayer).strip().upper()
@@ -99,12 +114,6 @@ def detect_cfa_pattern(header: fits.Header) -> str | None:
             return 'BGGR'
         elif (xbayroff, ybayroff) == (1, 1):
             return 'GBRG'
-
-    # Check for OSC camera model in INSTRUME
-    instrume = header.get('INSTRUME', '').upper()
-    if 'MC' in instrume or 'COLOR' in instrume:
-        logger.warning(f"OSC camera detected ({instrume}) but no Bayer pattern in header, assuming RGGB")
-        return 'RGGB'
 
     return None
 

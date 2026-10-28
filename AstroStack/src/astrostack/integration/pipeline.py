@@ -59,6 +59,11 @@ class ProcessingConfig:
     sigma_threshold: float = 4.0
     quality_threshold: float = 0.0  # Minimum quality score (0-100); 0.0 = accept all
     use_drizzle: bool = False
+    drizzle_pixfrac: float = 0.9
+    drizzle_scale: float = 2.0
+    cfa_pattern_override: Optional[str] = None
+    export_format: str = "jpg"
+    export_saturation_boost: float = 1.15
     use_cuda: bool = True
     max_threads: int = -1  # -1 = auto
 
@@ -74,6 +79,7 @@ class ImageMetadata:
     background_level: float
     star_count: int
     registration_shift: Tuple[float, float]  # (dx, dy)
+    registration_matrix: Optional[np.ndarray] = None
     is_valid: bool = True
     rejection_reason: Optional[str] = None
 
@@ -108,7 +114,10 @@ def _load_image(path: Path) -> np.ndarray:
         return np.asarray(data, dtype=np.float32)
 
 
-def _load_image_with_cfa(path: Path) -> tuple[np.ndarray, str | None]:
+def _load_image_with_cfa(
+    path: Path,
+    cfa_pattern_override: str | None = None,
+) -> tuple[np.ndarray, str | None]:
     """Load FITS with CFA pattern detection."""
     from astropy.io import fits
     from astrostack.fits_io import detect_cfa_pattern
@@ -124,7 +133,7 @@ def _load_image_with_cfa(path: Path) -> tuple[np.ndarray, str | None]:
                 break
         if data is None:
             raise ValueError(f"No image data in {path}")
-        pattern = detect_cfa_pattern(header)
+        pattern = detect_cfa_pattern(header, override=cfa_pattern_override)
         return np.asarray(data, dtype=np.float32), pattern
 
 
@@ -353,7 +362,9 @@ class IntegratedPipeline:
         return masters
 
     def _load_calibrated(self, path: Path, masters: Dict[str, np.ndarray]) -> np.ndarray:
-        image, cfa_pattern = _load_image_with_cfa(path)
+        image, cfa_pattern = _load_image_with_cfa(
+            path, self.config.cfa_pattern_override
+        )
         if "bias" in masters:
             image = image - masters["bias"]
         if "dark" in masters:
@@ -369,29 +380,69 @@ class IntegratedPipeline:
 
     def _load_warped(self, meta: ImageMetadata, masters: Dict[str, np.ndarray]) -> np.ndarray:
         image = self._load_calibrated(meta.path, masters)
-        dx, dy = meta.registration_shift
-        if dx or dy:
-            from astrostack.gpu.registration_gpu import translate_image
-            # translate_image handles both 2D (H,W) and 3D (H,W,C)
-            image = translate_image(image, dx, dy)
+        if meta.registration_matrix is not None:
+            from astrostack.registration.pipeline import _apply_affine
+
+            image = _apply_affine(image, meta.registration_matrix)
+        else:
+            dx, dy = meta.registration_shift
+            if dx or dy:
+                from astrostack.gpu.registration_gpu import translate_image
+                # translate_image handles both 2D (H,W) and 3D (H,W,C)
+                image = translate_image(image, dx, dy)
         return image
 
-    def _estimate_shift(self, ref: np.ndarray, mov: np.ndarray, use_gpu: bool) -> Tuple[float, float]:
+    def _estimate_shift(
+        self,
+        ref: np.ndarray,
+        mov: np.ndarray,
+        use_gpu: bool,
+    ) -> tuple[Tuple[float, float], Optional[np.ndarray]]:
         try:
-            if self.config.registration_method == RegistrationMethod.STAR_BASED:
+            if self.config.registration_method in (
+                RegistrationMethod.STAR_BASED,
+                RegistrationMethod.AUTO,
+            ):
                 from astrostack.registration import register_images
 
-                result = register_images(ref, mov, method="star", downscale_for_estimation=4)
+                result = register_images(
+                    ref,
+                    mov,
+                    method="star",
+                    downscale_for_estimation=4,
+                    return_matrix=True,
+                )
+                if (
+                    self.config.registration_method in (
+                        RegistrationMethod.STAR_BASED,
+                        RegistrationMethod.AUTO,
+                    )
+                    and result.method != RegistrationMethod.STAR_BASED
+                ):
+                    raise ValueError(
+                        "Star/RANSAC registration did not produce a reliable match"
+                    )
                 dx, dy = result.translation
-                return (float(dx), float(dy))
+                return (float(dx), float(dy)), result.transform_matrix
             from astrostack.registration.dft_correlation import compute_dft_shift
 
             result = compute_dft_shift(ref, mov, use_gpu=use_gpu)
             # Return the correction to apply (opposite of the measured shift)
-            return (-float(result.subpixel_dx), -float(result.subpixel_dy))
+            dx = -float(result.subpixel_dx)
+            dy = -float(result.subpixel_dy)
+            matrix = np.array(
+                [[1.0, 0.0, dx], [0.0, 1.0, dy], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            return (dx, dy), matrix
         except Exception as exc:
             self.logger.warning("Registration failed: %s", exc)
-            return (0.0, 0.0)
+            if self.config.registration_method in (
+                RegistrationMethod.STAR_BASED,
+                RegistrationMethod.AUTO,
+            ):
+                raise
+            return (0.0, 0.0), None
 
     def _select_frames(self, metadata: List[ImageMetadata]) -> Tuple[List[int], List[int]]:
         selected = []
@@ -446,7 +497,9 @@ class IntegratedPipeline:
         for i, path in enumerate(input_files):
             report(f"Quality {i + 1}/{n}", 0.02 + 0.50 * (i / n))
             try:
-                image_raw, cfa_pattern = _load_image_with_cfa(path)
+                image_raw, cfa_pattern = _load_image_with_cfa(
+                    path, self.config.cfa_pattern_override
+                )
                 # Debayer on GPU if available (10-20x faster than CPU)
                 if cfa_pattern and use_gpu:
                     from astrostack.gpu.debayer_gpu import debayer_gpu
@@ -481,11 +534,29 @@ class IntegratedPipeline:
             if reference is None:
                 reference = image
                 shift = (0.0, 0.0)
+                matrix = None
             else:
                 # For RGB, use green channel for registration (most sensitive)
                 ref_gray = reference[..., 1] if reference.ndim == 3 else reference
                 img_gray = image[..., 1] if image.ndim == 3 else image
-                shift = self._estimate_shift(ref_gray, img_gray, use_gpu)
+                try:
+                    shift, matrix = self._estimate_shift(ref_gray, img_gray, use_gpu)
+                except Exception as exc:
+                    self.logger.warning("Rejecting %s: %s", path, exc)
+                    metas.append(ImageMetadata(
+                        path=path,
+                        quality_score=float(q["score"]),
+                        fwhm=float(q["fwhm"]),
+                        snr=float(q["snr"]),
+                        saturation_level=float(q["saturation"]),
+                        background_level=float(q["background"]),
+                        star_count=int(q["star_count"]),
+                        registration_shift=(0.0, 0.0),
+                        registration_matrix=None,
+                        is_valid=False,
+                        rejection_reason=f"Registration failed: {exc}",
+                    ))
+                    continue
             del image
 
             metas.append(ImageMetadata(
@@ -497,6 +568,7 @@ class IntegratedPipeline:
                 background_level=float(q["background"]),
                 star_count=int(q["star_count"]),
                 registration_shift=shift,
+                registration_matrix=matrix,
             ))
 
         if reference is None:
@@ -538,14 +610,6 @@ class IntegratedPipeline:
         if output_path:
             report("Saving", 0.99)
             self._save_result(stacked, Path(output_path), metas, use_gpu)
-            # Also save JPG preview (like Siril/ASIFitsView)
-            jpg_path = output_path.with_suffix('.jpg')
-            try:
-                from astrostack.export import save_jpg_preview
-                save_jpg_preview(stacked, jpg_path)
-                logger.info("Saved JPG preview: %s", jpg_path)
-            except Exception as exc:
-                logger.warning("Failed to save JPG preview: %s", exc)
 
         processing_time = _time.time() - start_time
         result = ProcessingResult(
@@ -557,6 +621,9 @@ class IntegratedPipeline:
                 "sigma_threshold": self.config.sigma_threshold,
                 "quality_threshold": self.config.quality_threshold,
                 "gpu": use_gpu,
+                "cfa_pattern_override": self.config.cfa_pattern_override,
+                "export_format": self.config.export_format,
+                "drizzle_scale": self.config.drizzle_scale,
                 "per_frame": [
                     {
                         "path": str(m.path),
@@ -564,6 +631,10 @@ class IntegratedPipeline:
                         "fwhm": m.fwhm,
                         "snr": m.snr,
                         "shift": m.registration_shift,
+                        "registration_matrix": (
+                            m.registration_matrix.tolist()
+                            if m.registration_matrix is not None else None
+                        ),
                         "rejected": not m.is_valid,
                         "rejection_reason": m.rejection_reason,
                     }
@@ -656,7 +727,7 @@ class IntegratedPipeline:
                 np.asarray(frames, dtype=np.float32),
                 offsets,
                 pixfrac=0.9,
-                scale=2.0,
+                scale=self.config.drizzle_scale,
                 weights=np.ones(len(frames), dtype=np.float32),
             )
             return result.drizzled_image
@@ -740,6 +811,8 @@ class IntegratedPipeline:
             "QTHRESH": self.config.quality_threshold,
             "SIGTHR": self.config.sigma_threshold,
             "GPUUSED": use_gpu,
+            "CFAOVR": self.config.cfa_pattern_override or "AUTO",
+            "OUTTYPE": "FLOAT32",
         }
         if use_gpu:
             from astrostack.gpu import get_device_info
@@ -751,6 +824,23 @@ class IntegratedPipeline:
             header["QMAX"] = float(np.max(valid_scores))
 
         _save_image(image, output_path, header)
+        export_format = self.config.export_format.lower()
+        if export_format in {"jpg", "both"}:
+            from astrostack.export import save_jpg_preview
+
+            save_jpg_preview(
+                image,
+                output_path.with_suffix(".jpg"),
+                saturation_boost=self.config.export_saturation_boost,
+            )
+        if export_format in {"png", "both"}:
+            from astrostack.export import save_png_preview
+
+            save_png_preview(
+                image,
+                output_path.with_suffix(".png"),
+                saturation_boost=self.config.export_saturation_boost,
+            )
         self.logger.info("Saved result to %s", output_path)
 
 

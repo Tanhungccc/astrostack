@@ -75,6 +75,29 @@ class DrizzleResampler:
             DrizzleResult with drizzled image and weight/coverage maps
         """
         frames = np.asarray(frames, dtype=np.float32)
+
+        if frames.ndim == 4 and frames.shape[-1] in (1, 3):
+            channel_results = [
+                self.drizzle(
+                    frames[..., channel],
+                    shifts,
+                    output_shape=output_shape,
+                    weights=weights,
+                )
+                for channel in range(frames.shape[-1])
+            ]
+            return DrizzleResult(
+                drizzled_image=np.stack(
+                    [result.drizzled_image for result in channel_results],
+                    axis=-1,
+                ).astype(np.float32, copy=False),
+                weight_map=channel_results[0].weight_map,
+                coverage_map=channel_results[0].coverage_map,
+                statistics={
+                    **channel_results[0].statistics,
+                    "channels": int(frames.shape[-1]),
+                },
+            )
         
         if frames.ndim != 3:
             raise ValueError(f"Expected 3D array, got {frames.ndim}D")

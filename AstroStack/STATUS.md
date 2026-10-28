@@ -155,6 +155,18 @@ python -m astrostack.algorithms.statistics  # Benchmark
 - Native CUDA performance/parity remains unverified until the CMake/MSVC/CUDA
   toolchain and extension are built successfully. Historical speedup numbers
   in this document remain targets, not measurements.
+- CFA detection now trusts `BAYERPAT`/offset metadata and returns no pattern
+  when metadata is absent; `RGGB`, `GRBG`, `BGGR`, or `GBRG` can be supplied
+  explicitly through CLI, GUI, or `ProcessingConfig`.
+- Star/auto registration in the integrated pipeline preserves the RANSAC
+  affine transform and rejects frames when star matching falls back or fails.
+  DFT is an explicit choice for that workflow.
+- Integrated RGB Drizzle supports channels-last frames at the default 2x
+  scale, while all FITS outputs remain float32. JPG, PNG, both, or no preview
+  export can be selected.
+- Siril review is based on the vendored files
+  `src/registration/matching/match.c`, `src/registration/3stars.c`, and
+  `src/stacking/sum.c`; exact parity with absent Siril files is not claimed.
 
 ### **Priority Tasks**
 

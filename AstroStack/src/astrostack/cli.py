@@ -59,7 +59,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     stack_parser.add_argument(
         "--register-grbg", action="store_true",
-        help="debayer GRBG lights to RGB and register them before stacking",
+        help="debayer CFA lights to RGB and register them before stacking",
+    )
+    stack_parser.add_argument(
+        "--cfa-pattern",
+        choices=("RGGB", "GRBG", "BGGR", "GBRG"),
+        help="explicit CFA override when FITS metadata is absent or wrong",
     )
     stack_parser.add_argument(
         "--registration-model",
@@ -272,6 +277,7 @@ def main(argv: list[str] | None = None) -> int:
                 flat_path=args.flat,
                 dark_bias_subtracted=args.dark_bias_subtracted,
                 register_grbg=args.register_grbg,
+                cfa_pattern=args.cfa_pattern,
                 registration_model=args.registration_model,
                 combine=args.combine,
                 sigma_low=args.sigma_low,

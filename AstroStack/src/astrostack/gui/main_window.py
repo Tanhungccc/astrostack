@@ -128,7 +128,14 @@ def _fits_to_display_array(
     return np.rint(normalized * 255.0).astype(np.uint8)
 
 
-def _load_fits_preview(path: Path, max_dim: int = 2048, stretch: str = "linear", asinh_q: float = 8.0, mtf_midtones: float = 0.12) -> np.ndarray:
+def _load_fits_preview(
+    path: Path,
+    max_dim: int = 2048,
+    stretch: str = "linear",
+    asinh_q: float = 8.0,
+    mtf_midtones: float = 0.12,
+    cfa_pattern_override: str | None = None,
+) -> np.ndarray:
     """Load FITS and return a uint8 display array (H, W) or (H, W, 3)."""
     from astrostack.fits_io import detect_cfa_pattern
     from astrostack.cfa import debayer_any_pattern
@@ -145,7 +152,10 @@ def _load_fits_preview(path: Path, max_dim: int = 2048, stretch: str = "linear",
             raise ValueError("No image data in FITS file")
 
         # Detect CFA pattern and debayer if needed
-        pattern = detect_cfa_pattern(header) if header is not None else None
+        pattern = (
+            detect_cfa_pattern(header, override=cfa_pattern_override)
+            if header is not None else None
+        )
         if pattern and np.asarray(data).ndim == 2:
             try:
                 logger.info(f"Debayering {pattern} pattern")
@@ -339,6 +349,9 @@ class ProcessWorker(QThread):
         quality_threshold: float,
         stacking_method: str,
         registration_method: str,
+        cfa_pattern: Optional[str] = None,
+        export_format: str = "jpg",
+        use_drizzle: bool = False,
         use_gpu: bool = True,
         parent=None,
     ):
@@ -349,6 +362,9 @@ class ProcessWorker(QThread):
         self._quality_threshold = quality_threshold
         self._stacking_method = stacking_method
         self._registration_method = registration_method
+        self._cfa_pattern = cfa_pattern
+        self._export_format = export_format
+        self._use_drizzle = use_drizzle
         self._use_gpu = use_gpu
 
     def run(self):
@@ -380,6 +396,9 @@ class ProcessWorker(QThread):
                 stacking_method=stack_map.get(self._stacking_method, StackingMethod.SIGMA_CLIP),
                 registration_method=reg_map.get(self._registration_method, RegistrationMethod.AUTO),
                 quality_threshold=self._quality_threshold,
+                cfa_pattern_override=self._cfa_pattern,
+                export_format=self._export_format,
+                use_drizzle=self._use_drizzle,
                 use_cuda=self._use_gpu,
             )
             pipeline = IntegratedPipeline(config)
@@ -542,6 +561,14 @@ class ProcessingPanel(QWidget):
         self.reg_combo.setCurrentText("star")
         form.addRow("Registration:", self.reg_combo)
 
+        self.cfa_combo = QComboBox()
+        self.cfa_combo.addItems(["auto", "RGGB", "GRBG", "BGGR", "GBRG"])
+        form.addRow("CFA override:", self.cfa_combo)
+
+        self.export_combo = QComboBox()
+        self.export_combo.addItems(["jpg", "png", "both", "none"])
+        form.addRow("Preview export:", self.export_combo)
+
         self.qthresh_spin = QDoubleSpinBox()
         self.qthresh_spin.setRange(0.0, 100.0)
         self.qthresh_spin.setValue(0.0)
@@ -553,6 +580,9 @@ class ProcessingPanel(QWidget):
         self.gpu_check = QCheckBox("Use NVIDIA GPU (CUDA)")
         self.gpu_check.setChecked(True)
         layout.addWidget(self.gpu_check)
+
+        self.drizzle_check = QCheckBox("Optional 2x Drizzle")
+        layout.addWidget(self.drizzle_check)
 
         self.ai_check = QCheckBox("AI workflow suggestion")
         layout.addWidget(self.ai_check)
@@ -586,6 +616,12 @@ class ProcessingPanel(QWidget):
             "mode": self.mode_combo.currentText(),
             "stacking": self.stack_combo.currentText(),
             "registration": self.reg_combo.currentText(),
+            "cfa_pattern": (
+                None if self.cfa_combo.currentText() == "auto"
+                else self.cfa_combo.currentText()
+            ),
+            "export": self.export_combo.currentText(),
+            "drizzle": self.drizzle_check.isChecked(),
             "quality_threshold": self.qthresh_spin.value(),
             "use_ai": self.ai_check.isChecked(),
             "use_gpu": self.gpu_check.isChecked(),
@@ -627,6 +663,12 @@ class PreviewPanel(QWidget):
         self.q_spin.valueChanged.connect(self._stretch_changed)
         controls.addWidget(self.q_spin)
 
+        controls.addWidget(QLabel("CFA:"))
+        self.cfa_combo = QComboBox()
+        self.cfa_combo.addItems(["auto", "RGGB", "GRBG", "BGGR", "GBRG"])
+        self.cfa_combo.currentTextChanged.connect(self._stretch_changed)
+        controls.addWidget(self.cfa_combo)
+
         self.fit_btn = QPushButton("Fit")
         self.fit_btn.clicked.connect(lambda: self.view.reset_zoom())
         controls.addWidget(self.fit_btn)
@@ -646,7 +688,17 @@ class PreviewPanel(QWidget):
         try:
             stretch = self.stretch_combo.currentText()
             q_val = self.q_spin.value()
-            array = _load_fits_preview(self._current_path, stretch=stretch, asinh_q=q_val, mtf_midtones=0.12)
+            cfa_override = (
+                None if self.cfa_combo.currentText() == "auto"
+                else self.cfa_combo.currentText()
+            )
+            array = _load_fits_preview(
+                self._current_path,
+                stretch=stretch,
+                asinh_q=q_val,
+                mtf_midtones=0.12,
+                cfa_pattern_override=cfa_override,
+            )
             self._current_array = array
             self.view.set_array(array)
         except Exception as exc:
@@ -702,11 +754,25 @@ class HistogramPanel(QWidget):
         layout.addWidget(self._canvas)
 
         self._ax = self._figure.add_subplot(111)
+        self._coord_label = QLabel("x: —  y: —", self)
+        self._coord_label.setStyleSheet("color: #a0a0a0; padding: 2px;")
+        layout.addWidget(self._coord_label)
+        self._canvas.mpl_connect("motion_notify_event", self._on_motion)
         self._ax.set_facecolor('#0F131C')
         self._ax.tick_params(colors='#a0a0a0', labelsize=8)
         for spine in self._ax.spines.values():
             spine.set_color('#1E2636')
         self._figure.tight_layout()
+
+    def _on_motion(self, event):
+        if self._canvas is None or event.inaxes is not self._ax:
+            return
+        if event.xdata is None or event.ydata is None:
+            self._coord_label.setText("x: —  y: —")
+            return
+        self._coord_label.setText(
+            f"x: {event.xdata:.2f}  y: {event.ydata:.0f}"
+        )
 
     def update_histogram(self, data: np.ndarray):
         """Update histogram from image data."""
@@ -948,6 +1014,9 @@ class AstroStackMainWindow(QMainWindow):
             quality_threshold=cfg["quality_threshold"],
             stacking_method=cfg["stacking"],
             registration_method=cfg["registration"],
+            cfa_pattern=cfg.get("cfa_pattern"),
+            export_format=cfg.get("export", "jpg"),
+            use_drizzle=bool(cfg.get("drizzle", False)),
             use_gpu=bool(cfg.get("use_gpu", True)),
             parent=self,
         )

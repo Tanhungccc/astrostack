@@ -101,9 +101,11 @@ def register_images(
     if apply_distortion and distortion_model is not None:
         mov = apply_distortion_correction(mov, distortion_model)
 
-    # Auto-select method if requested
+    # Auto-select method if requested.  Star/RANSAC is the safe default for
+    # astro frames; DFT remains available only when explicitly selected or
+    # when star detection/matching cannot produce a solution.
     if method == RegistrationMethod.AUTO:
-        method = _select_registration_method(ref)
+        method = RegistrationMethod.STAR_BASED
 
     # Perform registration
     if method == RegistrationMethod.DFT:
@@ -121,7 +123,8 @@ def register_images(
     else:
         raise ValueError(f"Unknown registration method: {method}")
 
-    result.method = method
+    if result.method != RegistrationMethod.DFT or method == RegistrationMethod.DFT:
+        result.method = method
     return result
 
 
@@ -186,21 +189,8 @@ def register_image_list(
 
 
 def _select_registration_method(img: np.ndarray) -> RegistrationMethod:
-    """Auto-select registration method based on image characteristics."""
-    # For large shifts or complex scenes: star-based
-    # For small shifts or uniform scenes: DFT
-    img_f = np.asarray(img, dtype=np.float64)
-    if img_f.ndim == 3:
-        img_f = img_f.mean(axis=2)
-
-    # Measure image complexity (std of Laplacian)
-    laplacian = ndimage.laplace(img_f)
-    complexity = np.std(laplacian)
-
-    # If high complexity, use star-based for better handling of rotation/scale
-    if complexity > 1000:
-        return RegistrationMethod.STAR_BASED
-    return RegistrationMethod.DFT
+    """Return the robust default registration method for astro frames."""
+    return RegistrationMethod.STAR_BASED
 
 
 def _register_dft(

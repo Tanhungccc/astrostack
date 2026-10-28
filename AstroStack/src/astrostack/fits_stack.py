@@ -18,6 +18,7 @@ from astropy.io import fits
 from astrostack.backends import CpuBackend, CudaBackend, create_backend
 from astrostack.cfa import (
     RegistrationEstimate,
+    convert_pattern_to_grbg,
     debayer_grbg_bilinear,
     estimate_similarity,
     estimate_translation,
@@ -25,6 +26,7 @@ from astrostack.cfa import (
 )
 from astrostack.errors import StackError
 from astrostack.fits_io import (
+    detect_cfa_pattern,
     inspect_inputs,
     integer_saturation_limit,
     read_tile as _read_tile,
@@ -42,13 +44,12 @@ def _read_image(path: Path, shape: tuple[int, int]) -> np.ndarray:
     return _read_tile(path, 0, shape[0])
 
 
-def _bayer_pattern(path: Path) -> str | None:
+def _bayer_pattern(path: Path, override: str | None = None) -> str | None:
     try:
         with fits.open(path, mode="readonly", memmap=True) as hdus:
-            value = hdus[0].header.get("BAYERPAT")
+            return detect_cfa_pattern(hdus[0].header, override=override)
     except (OSError, ValueError) as exc:
         raise StackError(f"Could not inspect Bayer metadata in {path}: {exc}") from exc
-    return None if value is None else str(value).strip().upper()
 
 
 def _calibration_metadata(path: Path) -> tuple[str | None, bool | None, float | None]:
@@ -88,9 +89,11 @@ def _estimate_registrations(
     *,
     model: str,
     saturation_limits: dict[Path, float],
+    cfa_patterns: dict[Path, str],
 ) -> list[RegistrationEstimate]:
     def read_green(path: Path) -> np.ndarray:
         mosaic = _read_image(path, shape)
+        mosaic = convert_pattern_to_grbg(mosaic, cfa_patterns[path])
         if path in saturation_limits:
             valid = np.isfinite(mosaic) & (mosaic < saturation_limits[path])
             return grbg_green_superpixels(mosaic, valid)
@@ -144,6 +147,7 @@ def _prepare_aligned_tile(
     saturation_limit: float | None,
     saturation_counts: dict[Path, int] | None,
     register_grbg: bool,
+    cfa_pattern: str | None,
 ) -> np.ndarray:
     height, width = image_shape
     output_region = TileRegion(image_shape, y_start, y_end, x_start, x_end)
@@ -271,9 +275,9 @@ def _prepare_aligned_tile(
     if register_grbg:
         operations.append(
             TileOperation(
-                "GRBG debayer",
+                "CFA debayer",
                 lambda tile, _region: debayer_grbg_bilinear(
-                    tile,
+                    convert_pattern_to_grbg(tile, cfa_pattern or "GRBG"),
                     valid_mask=(
                         None
                         if saturation_mask is None
@@ -589,6 +593,7 @@ def stack_fits(
     flat_path: Path | None = None,
     dark_bias_subtracted: bool = False,
     register_grbg: bool = False,
+    cfa_pattern: str | None = None,
     registration_model: str = "translation",
     combine: str = "mean",
     sigma_low: float = 3.0,
@@ -598,7 +603,7 @@ def stack_fits(
     overwrite: bool = False,
     resume: bool = False,
 ) -> None:
-    """Calibrate and combine FITS frames with optional GRBG registration."""
+    """Calibrate and combine FITS frames with optional Bayer registration."""
     paths = [Path(path).resolve() for path in input_paths]
     masters = {
         "bias": None if bias_path is None else Path(bias_path).resolve(),
@@ -671,23 +676,24 @@ def stack_fits(
             )
         master_metadata[kind] = metadata
 
-    patterns = [_bayer_pattern(path) for path in paths]
+    patterns = [_bayer_pattern(path, cfa_pattern) for path in paths]
     saturation_limits = (
         {path: integer_saturation_limit(path) for path in paths}
         if reject_saturated
         else {}
     )
     if register_grbg:
-        if any(pattern != "GRBG" for pattern in patterns):
+        if any(pattern is None for pattern in patterns):
             raise StackError(
-                "--register requires every light frame to declare BAYERPAT=GRBG."
+                "--register requires CFA metadata or an explicit --cfa-pattern "
+                "override on every light frame."
             )
         for path in calibration_paths:
-            pattern = _bayer_pattern(path)
-            if pattern != "GRBG":
+            pattern = _bayer_pattern(path, cfa_pattern)
+            if pattern is None:
                 raise StackError(
-                    "GRBG registration requires BAYERPAT=GRBG on calibration "
-                    f"master {path}; found {pattern!r}."
+                    "CFA registration requires CFA metadata or an explicit "
+                    f"override on calibration master {path}; found {pattern!r}."
                 )
     elif any(pattern is not None for pattern in patterns):
         raise StackError(
@@ -758,6 +764,10 @@ def stack_fits(
             shape,
             model=registration_model,
             saturation_limits=saturation_limits if reject_saturated else {},
+            cfa_patterns={
+                path: pattern for path, pattern in zip(paths, patterns)
+                if pattern is not None
+            },
         )
         if register_grbg
         else [
@@ -869,9 +879,9 @@ def stack_fits(
             "OUTPUT-TO-SOURCE",
             "Pixel-coordinate mapping recorded in HISTORY",
         )
-        header["DEBAYER"] = ("BILINEAR", "GRBG bilinear interpolation")
+        header["DEBAYER"] = ("BILINEAR", "Bayer bilinear interpolation")
         header.add_history(
-            f"AstroStack: GRBG CFA was bilinearly debayered to RGB before "
+            f"AstroStack: Bayer CFA was normalized and bilinearly debayered to RGB before "
             f"{registration_model} registration and stacking."
         )
         for index, (path, estimate) in enumerate(zip(paths, registrations)):
@@ -1043,7 +1053,7 @@ def stack_fits(
                 nonlocal stack_pass
                 count_saturations = stack_pass == 0
                 stack_pass += 1
-                for path, estimate in zip(paths, registrations):
+                for path, estimate, pattern in zip(paths, registrations, patterns):
                     yield _prepare_aligned_tile(
                         path,
                         estimate,
@@ -1062,6 +1072,7 @@ def stack_fits(
                             tile_saturation_counts if count_saturations else None
                         ),
                         register_grbg=register_grbg,
+                        cfa_pattern=pattern,
                     )
 
             stacked_tile = tile_stacker.run(

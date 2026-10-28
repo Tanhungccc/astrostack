@@ -19,7 +19,8 @@ an optional CuPy/CUDA backend.
 - Builds bias, dark, and flat masters using tiled mean or robust median
   combination on CPU or CUDA.
 - Applies optional master bias, dark, and flat calibration by tile.
-- Supports opt-in GRBG CFA bilinear debayering and subpixel translation
+- Supports opt-in Bayer CFA bilinear debayering for RGGB, GRBG, BGGR, and GBRG
+  and subpixel translation
   registration to an RGB FITS stack, with optional bounded rotation/scale
   alignment.
 - Optionally rejects samples at the representable ceiling of 8-bit and 16-bit
@@ -59,7 +60,8 @@ The scientific stack for each frame is:
 2. If supplied, bias-correct the flat and normalize it by the global mean of
    finite positive flat pixels, `Fₙ = (F − B) / mean(F − B)`. Then
    `Cᵢ ← Cᵢ / Fₙ`, excluding invalid/non-positive flat samples.
-3. For GRBG data, debayer calibrated sensor pixels into RGB, then sample the
+3. For Bayer data, normalize the declared CFA pattern to the internal GRBG
+   layout, debayer calibrated sensor pixels into RGB, then sample the
    registered output coordinates from the source image.
 4. Combine each output pixel using a finite-sample mean:
    `S(p) = Σᵢ validᵢ(p) / count(validᵢ(p))`. A pixel with no valid samples is
@@ -276,17 +278,26 @@ masters carry their type, method, count, backend, and dark bias semantics in
 the FITS header; the stack command validates declared master types and
 bias/exposure semantics.
 
-For Seestar S30 Pro GRBG Bayer-mosaic lights, opt in to CFA-aware registration:
+For Bayer-mosaic lights, opt in to CFA-aware registration:
 
 ```powershell
 astrostack stack "D:\Astro\lights" "D:\Astro\registered-rgb.fits" `
-  --register --device cuda
+  --register-grbg --device cuda
 ```
 
-All light frames must have matching dimensions and `BAYERPAT=GRBG`. By default,
-AstroStack estimates translation from the green CFA samples, bilinearly
+All light frames must have matching dimensions and authoritative CFA metadata.
+If a file lost its metadata, provide an explicit override such as
+`--cfa-pattern RGGB`; AstroStack never guesses from the camera name:
+
+```powershell
+astrostack stack "D:\Astro\lights" "D:\Astro\registered-rgb.fits" `
+  --register-grbg --cfa-pattern RGGB --device cuda
+```
+
+By default, AstroStack converts any declared Bayer pattern to its internal
+GRBG layout, estimates translation from the green CFA samples, and bilinearly
 debayers each calibrated mosaic, then aligns and stacks RGB tiles. The RGB
-result is written as a three-plane FITS image in R,G,B order. The reference
+result is written as a three-plane float32 FITS image in R,G,B order. The reference
 frame is the first input in sorted filename order; applied transforms and
 registration quality are recorded in FITS history.
 For registered RGB outputs, the history records each frame's source name,
@@ -304,7 +315,7 @@ similarity registration:
 
 ```powershell
 astrostack stack "D:\Astro\lights" "D:\Astro\registered-rgb.fits" `
-  --register --registration-model similarity --device cuda
+  --register-grbg --registration-model similarity --device cuda
 ```
 
 Similarity mode supports rotation up to 5 degrees and uniform scale from 0.90
@@ -318,6 +329,17 @@ poor overlap, or unmodeled optical changes can still make registration fail;
 the program reports these cases rather than silently using an invalid shift.
 Bayer input is rejected if `--register` is omitted rather than silently
 stacked as monochrome.
+
+The integrated pipeline (`astrostack-adv stack`) uses star/triangle RANSAC
+alignment for `--reg-method auto` and `--reg-method star`; it rejects a frame
+when star matching cannot produce a reliable transform instead of silently
+stacking it unaligned. DFT is available only with `--reg-method dft`.
+Optional `--drizzle` uses a 2× output scale by default and supports RGB
+frames. Preview exports can be selected with `--export jpg|png|both|none`.
+The Siril comparison is limited to logic reviewed in the vendored
+`siril-master/src/registration/matching/match.c`,
+`siril-master/src/registration/3stars.c`, and `siril-master/src/stacking/sum.c`;
+AstroStack does not claim exact parity with files absent from this tree.
 
 For integer images with clipped highlights, add `--reject-saturated` to exclude
 samples at the encoded integer ceiling from each frame's contribution:

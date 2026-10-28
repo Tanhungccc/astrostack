@@ -152,4 +152,40 @@ def save_jpg_preview(
     return output_path
 
 
-__all__ = ['stretch_to_8bit', 'save_jpg_preview']
+def save_png_preview(
+    image: np.ndarray,
+    output_path: Path,
+    stretch_method: str = "mtf",
+    midtones: float = 0.12,
+    shadows_percentile: float = 3.0,
+    saturation_boost: float = 1.15,
+) -> Path:
+    """Save a stretched lossless PNG preview using the same RGB path as JPG."""
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if image.ndim == 3 and image.shape[2] == 3:
+        img_8bit = stretch_to_8bit(
+            image,
+            method=stretch_method,
+            midtones=midtones,
+            shadows_percentile=shadows_percentile,
+        ).astype(np.uint8)
+        if saturation_boost != 1.0:
+            hsv = cv2.cvtColor(img_8bit, cv2.COLOR_RGB2HSV).astype(np.float32)
+            hsv[..., 1] = np.clip(hsv[..., 1] * saturation_boost, 0, 255)
+            img_8bit = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB)
+    elif image.ndim == 2:
+        img_8bit = stretch_to_8bit(
+            image,
+            method=stretch_method,
+            midtones=midtones,
+            shadows_percentile=shadows_percentile,
+        )
+    else:
+        raise StackError(f"Unsupported image shape: {image.shape}")
+    if not cv2.imwrite(str(output_path), img_8bit):
+        raise StackError(f"Failed to write PNG: {output_path}")
+    return output_path
+
+
+__all__ = ['stretch_to_8bit', 'save_jpg_preview', 'save_png_preview']

@@ -14,7 +14,11 @@ try:
 except ImportError as e:
     print(f"⚠️  Native module not available: {e}")
     print("Build the native module first with: cd src/native && mkdir build && cd build && cmake .. && cmake --build .")
-    sys.exit(1)
+    try:
+        import pytest
+        pytest.skip("native extension is not built", allow_module_level=True)
+    except ImportError:
+        sys.exit(1)
 
 def test_dft_registration():
     """Test FFT-based registration."""

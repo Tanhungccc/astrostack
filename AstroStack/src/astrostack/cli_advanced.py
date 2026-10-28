@@ -152,6 +152,10 @@ def cmd_stack(args):
         quality_threshold=args.quality_threshold,
         sigma_threshold=args.sigma,
         use_drizzle=args.drizzle,
+        drizzle_scale=args.drizzle_scale,
+        cfa_pattern_override=args.cfa_pattern,
+        export_format=args.export,
+        export_saturation_boost=args.saturation_boost,
         use_cuda=use_gpu,
     )
 
@@ -382,6 +386,14 @@ def main(argv=None):
     p.add_argument("--quality-threshold", type=float, default=50.0)
     p.add_argument("--sigma", type=float, default=4.0)
     p.add_argument("--drizzle", action="store_true")
+    p.add_argument("--drizzle-scale", type=float, default=2.0,
+                   help="Drizzle output scale; default is Siril-style 2x")
+    p.add_argument("--cfa-pattern", choices=["RGGB", "GRBG", "BGGR", "GBRG"],
+                   help="Explicit CFA override when FITS metadata is absent/wrong")
+    p.add_argument("--export", choices=["none", "jpg", "png", "both"], default="jpg",
+                   help="Preview export format(s); FITS output is always float32")
+    p.add_argument("--saturation-boost", type=float, default=1.15,
+                   help="RGB saturation multiplier for JPG/PNG previews")
     p.add_argument("--gpu", action="store_true", default=True, help="Use GPU acceleration (default)")
     p.add_argument("--no-gpu", action="store_false", dest="gpu", help="Force CPU processing")
     p.add_argument("--batch-size", type=int, help="GPU batch size (auto if not specified)")
