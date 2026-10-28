@@ -1,0 +1,31 @@
+# Python and test caches
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.venv/
+**/*.egg-info/
+
+# Build and packaging output
+**/build/
+**/dist/
+**/out/
+**/release/
+**/*.pyd
+**/*.so
+**/*.dll
+**/*.obj
+**/*.o
+
+# Generated benchmark and image data
+**/benchmark_results*.json
+**/*.fits
+**/*.fit
+**/*.fts
+**/results/
+**/test5/
+**/test*_out.fits
+
+# Bundled application artifacts and vendored runtime output
+astrostack_sotfware/
+**/_internal/
