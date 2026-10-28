@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astrostack"
+version = "0.1.0"
+description = "Out-of-core astronomical image stacking for Windows"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "astropy>=5.3",
+    "opencv-python-headless>=4.8",
+    "scipy>=1.10",
+    "scikit-image>=0.20",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "cupy-cuda12x>=13.0",
+    "cuda-toolkit[nvrtc,cudart]>=12.0,<13.0",
+]
+gui = ["PySide6>=6.6", "matplotlib>=3.7"]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+astrostack = "astrostack.cli:main"
+astrostack-adv = "astrostack.cli_advanced:main"
+astrostack-gui = "astrostack.gui.main_window:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
