@@ -358,6 +358,21 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     stack_parser.add_argument(
+        "--star-recovery",
+        action="store_true",
+        help=(
+            "recover stars erased by per-frame AI star suppression (Seestar "
+            "LP data): blend the second-max frame excess back into the "
+            "master where it exceeds robust noise. Requires --cfa-split"
+        ),
+    )
+    stack_parser.add_argument(
+        "--star-recovery-gain",
+        type=float,
+        default=1.0,
+        help="blend gain for --star-recovery (default 1.0)",
+    )
+    stack_parser.add_argument(
         "--overwrite", action="store_true",
         help="replace an existing output or discard an incomplete checkpoint",
     )
@@ -655,6 +670,21 @@ def main(argv: list[str] | None = None) -> int:
                 resume=args.resume,
             )
             print(f"Stack written to: {args.output.resolve()}")
+            if args.star_recovery:
+                if not args.cfa_split:
+                    raise StackError("--star-recovery requires --cfa-split")
+                from astrostack.star_recovery import recover_suppressed_stars
+
+                stats = recover_suppressed_stars(
+                    args.output,
+                    input_paths,
+                    cfa_pattern=args.cfa_pattern or "GRBG",
+                    gain=args.star_recovery_gain,
+                )
+                print(
+                    f"Star recovery applied: {stats['sources']} pixels "
+                    f"blended (gain={stats['gain']})."
+                )
             if args.palette != "none":
                 if not args.cfa_split:
                     raise StackError("--palette requires --cfa-split")
