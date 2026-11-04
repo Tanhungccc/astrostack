@@ -1,0 +1,68 @@
+{
+    // AstroStack debug configurations.
+    // A stack run writes telemetry beside its output, e.g.
+    //   reports/acceptance_825/.astrostack-telemetry.jsonl
+    // Watch it live in a terminal:
+    //   py -3.13 scripts/telemetry_monitor.py reports/acceptance_825/.astrostack-telemetry.jsonl --follow
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "AstroStack: stack CLI (150-frame test)",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "astrostack.cli",
+            "args": [
+                "stack",
+                "reports/acceptance_825/test150",
+                "reports/acceptance_825/debug_out.fits",
+                "--cfa-split",
+                "--device", "cuda",
+                "--overwrite"
+            ],
+            "env": { "PYTHONPATH": "src" },
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": false
+        },
+        {
+            // 1-click auto-optimize of the master produced by the stack run
+            // above (auto-crop, ABE, color calibration, smart stretch).
+            "name": "AstroStack: optimize CLI",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "astrostack.cli",
+            "args": [
+                "optimize",
+                "reports/acceptance_825/debug_out.fits",
+                "reports/acceptance_825/optimize_out"
+            ],
+            "env": { "PYTHONPATH": "src" },
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": false
+        },
+        {
+            // Open a test file in the editor, then launch this to debug it
+            // (single-file pytest run with the src/ import path).
+            "name": "AstroStack: pytest current file",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "pytest",
+            "args": ["${file}", "-q"],
+            "env": { "PYTHONPATH": "src" },
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            // vadimcn.vscode-lldb is used for stepping into any future
+            // pybind11 native module (a built .pyd under src/native).
+            // Start a Python process (any config above), then run this
+            // attach config: it attaches by process name "python.exe".
+            // Requires the vadimcn.vscode-lldb extension.
+            "name": "AstroStack: LLDB attach to python.exe (native/pybind11)",
+            "type": "lldb",
+            "request": "attach",
+            "attachCommands": ["process attach --name python.exe"]
+        }
+    ]
+}

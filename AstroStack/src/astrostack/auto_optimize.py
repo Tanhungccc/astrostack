@@ -16,13 +16,24 @@ modified::
                       (background neutralization + star white balance).  If
                       it cannot be applied (mono / non-RGB data) it is
                       skipped gracefully with a CALIBFAIL header note.
-  4. smart_stretch  — arcsinh / MTF / GHS stretch driven by the histogram
-                      (1st percentile and 99.9th percentile of the
-                      background-subtracted, calibrated luminance) with a
-                      virtual star mask: bright pixels above a threshold
-                      keep a gentler (identity) gain.  The stretch curve is
-                      monotonic non-decreasing; output is never clipped
-                      below 0.
+  3.5 speckle calm  — deterministic speckle-calming denoise
+                      (``_calm_speckle``, ``denoise_speckle=True``): a 2-px
+                      median filter + very light gaussian (sigma 0.6) calms
+                      single-frame speckle around recovered stars while the
+                      original pixel values are restored at star-core sites
+                      (luminance above sky + 8*MAD), so cores stay
+                      bit-identical.
+  4. smart_stretch  — arcsinh / MTF / GHS stretch with a virtual star mask:
+                      bright pixels above a threshold keep a gentler
+                      (identity) gain.  The stretch curve is monotonic
+                      non-decreasing; output is never clipped below 0.
+                      The histogram window is anchored on a ROBUST SKY
+                      estimate by default (``window="sky"``: lo = sky
+                      median, hi = sky median + ``sky_sigma`` * MAD) so the
+                      faint nebula occupies a visible band even when the
+                      bright percentile tail is dominated by recovered
+                      stars; ``window="percentile"`` keeps the legacy
+                      1st/99.9th-percentile limits.
   5. rl deconv      — optional Richardson-Lucy deconvolution
                       (``astrostack.deconvolution.apply_rl_deconvolution``)
                       with conservative defaults.  If the step produces any
@@ -31,8 +42,9 @@ modified::
 
 Output: ``<output_dir>/<stem>_AI_optimized.fits`` in channels-first
 ``(3, H, W)`` layout.  Provenance header cards: ``AIOPTPIPE=1``,
-``AIOPE1..AIOPE5`` (per-step status: ok/skip/fallback) and the crop bbox
-``CROPY0/1``, ``CROPX0/1``.
+``AIOPE1..AIOPE5`` (per-step status: ok/skip/fallback), ``AIOWIN``
+(stretch window mode: SKY / PERCENTILE), ``AIOSPEK`` (speckle-calming
+step status) and the crop bbox ``CROPY0/1``, ``CROPX0/1``.
 """
 
 from __future__ import annotations
@@ -41,7 +53,7 @@ import warnings
 from pathlib import Path
 
 import numpy as np
-from scipy.ndimage import binary_dilation, gaussian_filter, maximum_filter
+from scipy.ndimage import binary_dilation, gaussian_filter, maximum_filter, median_filter
 
 from astrostack.deconvolution import apply_rl_deconvolution
 from astrostack.stretch import asinh_curve, ghs_curve, luminance, mtf_curve
@@ -349,6 +361,114 @@ def _subtract_global_median(rgb: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# Robust sky estimate (shared by the speckle-calm step and the sky window)
+# ---------------------------------------------------------------------------
+
+def _robust_sky_stats(lum: np.ndarray, stride: int = 4) -> tuple[float, float]:
+    """Robust sky estimate of a luminance plane: ``(median, MAD)``.
+
+    MAD is scaled by 1.4826 so it approximates the Gaussian standard
+    deviation ("sigma-equivalent").  The luminance is subsampled with the
+    given ``stride`` for speed — median and MAD are order statistics and
+    insensitive to decimation, so a stride-4 grid keeps the estimate
+    accurate at a fraction of the cost on large masters.
+    """
+    s = max(1, int(stride))
+    sub = np.asarray(lum, dtype=np.float32)[::s, ::s]
+    finite = sub[np.isfinite(sub)]
+    if finite.size < 256:  # tiny image: use every pixel instead
+        finite = np.asarray(lum, dtype=np.float32)[np.isfinite(lum)]
+    if finite.size == 0:
+        return 0.0, 1.0
+    med = float(np.median(finite))
+    mad = float(np.median(np.abs(finite - med))) * 1.4826
+    if not np.isfinite(med):
+        med = 0.0
+    if not np.isfinite(mad) or mad <= 0.0:
+        mad = float(np.std(finite))
+    if not np.isfinite(mad) or mad <= 0.0:
+        mad = 1e-9
+    return med, mad
+
+
+# ---------------------------------------------------------------------------
+# Step 3.5: speckle-calming denoise (pre-stretch)
+# ---------------------------------------------------------------------------
+
+def _calm_speckle(
+    rgb: np.ndarray,
+    core_sigma: float = 8.0,
+    median_size: int = 2,
+    blur_sigma: float = 0.6,
+    fill_sigma: float = 10.0,
+) -> np.ndarray:
+    """Calm single-frame speckle around recovered stars without blurring
+    real star cores or the nebula.
+
+    Star-recovered stacks carry speckle clusters (~15-25 px of noisy
+    remnants) that survive stacking.  Each channel passes through a tiny
+    rank filter (median, ``median_size`` px) and a very light gaussian
+    (``blur_sigma``) — enough to smooth speckle, far too gentle to blur
+    star cores or large-scale nebulosity — and the ORIGINAL values are
+    restored at star-core sites: pixels whose luminance exceeds
+    ``sky + core_sigma * MAD`` (sigma-equivalent) in the input.  Cores
+    therefore stay bit-identical while their noisy surroundings and the
+    sky floor are gently calmed.
+
+    The smoothing input is core-free: core pixels are first filled with a
+    local background estimate (masked normalized convolution over the
+    non-core pixels, ``fill_sigma``; deterministic, no RNG).  Without this
+    a 15-25 px speckle cluster feeds core energy through the small median
+    window and the gaussian smears it into the very neighbourhood the pass
+    is supposed to calm.  Non-finite pixels are restored verbatim.
+    """
+    rgb = np.asarray(rgb, dtype=np.float32)
+    if rgb.ndim != 3 or rgb.shape[-1] != 3:
+        return rgb.copy()
+    L = luminance(rgb)
+    finite = L[np.isfinite(L)]
+    if finite.size < 64:
+        # Degenerate / all-NaN input: nothing to estimate from — pass through.
+        return rgb.copy()
+
+    sky_med, sky_mad = _robust_sky_stats(L)
+    core_mask = np.isfinite(L) & (
+        L > sky_med + max(float(core_sigma), 0.0) * sky_mad
+    )
+    nonfinite = ~np.isfinite(rgb)
+
+    # Working copy with non-finite pixels parked at the sky level; they are
+    # restored verbatim at the end (np.where keeps their original values).
+    safe = np.where(nonfinite, np.float32(sky_med), rgb)
+
+    smoothed = np.empty_like(rgb, dtype=np.float32)
+    if core_mask.any():
+        # Local background through the core regions: normalised convolution
+        # of the non-core pixels.  Bridges 15-25 px speckle clusters and
+        # saturated star cores so no core energy reaches the smooth pass.
+        valid = ~core_mask
+        w = gaussian_filter(valid.astype(np.float32), sigma=max(1.0, float(fill_sigma)))
+        w_safe = np.maximum(w, 1e-6)
+        for c in range(3):
+            num = gaussian_filter(
+                np.where(valid, safe[..., c], 0.0), sigma=max(1.0, float(fill_sigma))
+            )
+            bg = num / w_safe
+            bg = np.where(w > 1e-3, bg, np.float32(sky_med))
+            filled = np.where(core_mask, bg, safe[..., c])
+            sm = median_filter(filled, size=max(1, int(median_size)), mode="nearest")
+            smoothed[..., c] = gaussian_filter(sm, sigma=max(0.1, float(blur_sigma)))
+    else:
+        for c in range(3):
+            sm = median_filter(safe[..., c], size=max(1, int(median_size)), mode="nearest")
+            smoothed[..., c] = gaussian_filter(sm, sigma=max(0.1, float(blur_sigma)))
+
+    restore = core_mask[..., None] | nonfinite
+    out = np.where(restore, rgb, smoothed)
+    return out.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
 # Step 4: smart stretch
 # ---------------------------------------------------------------------------
 
@@ -363,16 +483,53 @@ def smart_stretch(
     star_mask_size: int = 15,
     star_halo: int = 21,
     mask_blur_sigma: float = 1.5,
+    window: str = "percentile",
+    sky_sigma: float = 16.0,
+    sky_floor_sigma: float = 0.0,
 ) -> np.ndarray:
     """Stretch faint detail up while protecting bright stars.
 
-    Histogram limits (1st and 99.9th percentile of the luminance) normalise
-    the data; the stretch curve (asinh / MTF / GHS, all monotonic
-    non-decreasing on [0, 1]) is applied to the luminance.  A virtual star
-    mask (local maxima above ``star_percentile``, dilated and blurred) makes
-    bright pixels keep the identity gain, i.e. a gentler stretch.  Output
-    is remapped to the original ADU range and never clipped below 0.
+    Histogram limits normalise the data; the stretch curve (asinh / MTF /
+    GHS, all monotonic non-decreasing on [0, 1]) is applied to the
+    luminance.  A virtual star mask (local maxima above ``star_percentile``,
+    dilated and blurred) makes bright pixels keep the identity gain, i.e. a
+    gentler stretch.  Output is remapped to the original ADU range and
+    never clipped below 0.
+
+    ``window`` selects how the limits are derived:
+
+    - ``"percentile"`` — legacy behaviour: 1st and 99.9th percentile of the
+      luminance.  On star-recovered data the bright tail is dominated by
+      recovered stars, which pushes ``hi`` far up and crushes the faint
+      nebula toward black.  Pixel values above ``hi`` keep their original
+      ADU (no data loss above the white point).
+    - ``"sky"`` — robust sky-anchored limits, computed on a stride-4
+      subsampled grid in MAD (sigma-equivalent) units above the sky median:
+      ``lo`` = sky median + ``sky_floor_sigma`` * MAD (noise floor),
+      ``hi`` = sky median + ``sky_sigma`` * MAD (white point).
+      ``sky_floor_sigma`` optionally pins a noise floor above the sky
+      (``lo`` = sky median + ``sky_floor_sigma`` * MAD); 0.0 (default)
+      recovers the plain ``lo = sky median`` anchor.  NOTE: a hard floor
+      larger than ~1 sigma clips most of the sky to a single value, and
+      downstream auto-display estimators (mode-of-sky-hump pedestal, GHS
+      symmetry point) misread that clip spike and crush the nebula — keep
+      the floor at 0 unless the display path is known to tolerate it.
+      Everything above ``hi`` — stars and recovered-star speckle — saturates
+      at ``hi`` in the OUTPUT (acceptable: the star mask identity gain keeps
+      the halo unstretched, so cores stay clean flat white instead of
+      curve-stretched garbage).  Compressing the tail is what makes the faint
+      nebula occupy a visible band for any downstream display normalisation;
+      keeping the original star ADU would leave the display percentile in
+      the star tail and the nebula crushed.
+      If the sky estimate degenerates (flat / non-finite image), the
+      percentile limits are used as fallback.
     """
+    window = str(window).lower()
+    if window not in ("percentile", "sky"):
+        raise ValueError(
+            f"Unknown window mode: {window!r} (expected 'percentile' or 'sky')"
+        )
+
     L = luminance(rgb)
     finite = L[np.isfinite(L)]
     if finite.size < 64:
@@ -381,8 +538,18 @@ def smart_stretch(
         # the whole pipeline (caller records the step as a fallback).
         return np.asarray(rgb, dtype=np.float32).copy()
 
-    lo = float(np.percentile(finite, shadows_percentile))
-    hi = float(np.percentile(finite, highlights_percentile))
+    lo: float | None = None
+    hi: float | None = None
+    if window == "sky":
+        sky_med, sky_mad = _robust_sky_stats(L)
+        floor = max(float(sky_floor_sigma), 0.0)
+        lo = float(sky_med) + floor * float(sky_mad)
+        hi = float(sky_med) + max(float(sky_sigma), 1.0) * float(sky_mad)
+        if not (np.isfinite(lo) and np.isfinite(hi)) or hi <= lo:
+            lo = None  # degenerate sky estimate -> percentile fallback
+    if lo is None:
+        lo = float(np.percentile(finite, shadows_percentile))
+        hi = float(np.percentile(finite, highlights_percentile))
     if not (np.isfinite(lo) and np.isfinite(hi)) or hi <= lo:
         lo, hi = float(np.min(finite)), float(np.max(finite))
     if hi <= lo:
@@ -414,8 +581,13 @@ def smart_stretch(
         gain = np.where(norm > 1e-9, final_norm / np.maximum(norm, 1e-9), 0.0)
 
     scaled = np.empty_like(rgb, dtype=np.float32)
+    # Sky window: saturate the output tail at hi (see docstring) — the
+    # original star ADU would keep any downstream display percentile in the
+    # star tail and the nebula crushed.  Percentile window: legacy behaviour,
+    # values above hi keep their original ADU.
+    v_hi = 1.0 if window == "sky" else None
     for c in range(3):
-        v = np.clip((rgb[..., c] - lo) / (hi - lo), 0.0, None)
+        v = np.clip((rgb[..., c] - lo) / (hi - lo), 0.0, v_hi)
         scaled[..., c] = v * gain
     out = lo + scaled * (hi - lo)
     np.clip(out, 0.0, None, out=out)
@@ -466,16 +638,30 @@ def auto_optimize(
     star_percentile: float = 99.7,
     shadows_percentile: float = 1.0,
     highlights_percentile: float = 99.9,
+    window: str = "sky",
+    sky_sigma: float = 16.0,
+    sky_floor_sigma: float = 0.0,
+    denoise_speckle: bool = True,
     deconv_iterations: int = 10,
     deconv_psf_size: int = 15,
     overwrite: bool = True,
 ) -> dict:
     """Run the full 1-click AI auto-optimize pipeline on a LINEAR master FITS.
 
+    ``window="sky"`` (default) anchors the smart-stretch histogram limits on
+    a robust sky estimate: black point at sky + ``sky_floor_sigma`` * MAD
+    (default 0 = the sky median itself), white point at sky +
+    ``sky_sigma`` * MAD — the faint nebula stays visible on star-recovered
+    data and the star tail saturates at the white point.
+    ``window="percentile"`` restores the legacy 1st/99.9th-percentile
+    limits.  ``denoise_speckle=True`` (default) runs the pre-stretch
+    speckle-calming pass (``_calm_speckle``) that smooths recovered-star
+    speckle while keeping real star cores bit-identical.
+
     Returns a summary dict with keys: ``output_path`` (Path), ``crop_bbox``
-    (y0, y1, x0, x1), ``steps`` ({aiope1..aiope5: ok/skip/fallback}),
-    ``layout``, ``calib_note`` and ``calibrated`` (False when color
-    calibration was skipped).
+    (y0, y1, x0, x1), ``steps`` ({aiope1..aiope5: ok/skip/fallback,
+    aiospek: ok/skip}), ``layout``, ``calib_note`` and ``calibrated``
+    (False when color calibration was skipped).
     """
     input_path = Path(input_path)
     output_dir = Path(output_dir)
@@ -514,6 +700,13 @@ def auto_optimize(
             calib_note = f"color_calibrate failed: {exc}"
             steps["aiope3"] = "skip"
 
+    # --- 3.5 speckle-calming denoise (pre-stretch) ---------------------------
+    if denoise_speckle:
+        calibrated = _calm_speckle(calibrated)
+        steps["aiospek"] = "ok"
+    else:
+        steps["aiospek"] = "skip"
+
     # --- 4. smart stretch ---------------------------------------------------
     stretched = smart_stretch(
         calibrated,
@@ -523,6 +716,9 @@ def auto_optimize(
         shadows_percentile=shadows_percentile,
         highlights_percentile=highlights_percentile,
         star_percentile=star_percentile,
+        window=window,
+        sky_sigma=sky_sigma,
+        sky_floor_sigma=sky_floor_sigma,
     )
     steps["aiope4"] = "ok"
 
@@ -547,6 +743,8 @@ def auto_optimize(
     header["AIOPE3"] = steps["aiope3"]
     header["AIOPE4"] = steps["aiope4"]
     header["AIOPE5"] = steps["aiope5"]
+    header["AIOWIN"] = "SKY" if str(window).lower() == "sky" else "PERCENTILE"
+    header["AIOSPEK"] = steps.get("aiospek", "skip")
     header["CROPY0"] = int(bbox[0])
     header["CROPY1"] = int(bbox[1])
     header["CROPX0"] = int(bbox[2])

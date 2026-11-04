@@ -64,7 +64,11 @@ def test_end_to_end_optimizes_synthetic_master(master, tmp_path):
     before = master.read_bytes()
     out_dir = tmp_path / "out"
 
-    result = auto_optimize(master, out_dir)
+    # Legacy percentile window: the synthetic star (2000 ADU over a ~0.1 ADU
+    # noise floor) intentionally saturates under the sky-anchored default
+    # window, so the ADU-range flux-retention assertion is pinned to the
+    # percentile path (kept available via the API).
+    result = auto_optimize(master, out_dir, window="percentile")
     out_path = result["output_path"]
 
     assert out_path.is_file()
@@ -88,6 +92,7 @@ def test_end_to_end_optimizes_synthetic_master(master, tmp_path):
     assert hdr["AIOPTPIPE"] == "1"
     for i in range(1, 6):
         assert hdr[f"AIOPE{i}"] in {"ok", "skip", "fallback"}
+    assert hdr["AIOWIN"] == "PERCENTILE"  # window mode is recorded
     y0, y1, x0, x1 = hdr["CROPY0"], hdr["CROPY1"], hdr["CROPX0"], hdr["CROPX1"]
     in_h, in_w = 128, 160
     assert 0 <= y0 < y1 <= in_h
@@ -205,3 +210,145 @@ def test_abe_clip_guard_keeps_98_percent_positive():
     frac = float((out > 0).mean())
     assert frac >= 0.98, f"frac positive {frac:.3f} < 0.98"
     assert all(0.0 <= s <= 1.0 for s in info["clip_scale"])
+
+
+# ---------------------------------------------------------------------------
+# Sky-anchored stretch window
+# ---------------------------------------------------------------------------
+
+def test_smart_stretch_sky_window_lifts_nebula_out_of_black():
+    """window='sky' anchors the histogram limits on a robust sky estimate
+    (median + sky_sigma*MAD): with a star-dominated bright tail (recovered
+    stars), the 1st/99.9th-percentile window crushes the faint nebula toward
+    black while the sky window keeps it in a visible band.  Stars saturate
+    (acceptable) but stay finite."""
+    from astrostack.auto_optimize import smart_stretch
+
+    rng = np.random.default_rng(7)
+    h = w = 256
+    yy, xx = np.mgrid[0:h, 0:w]
+    sky = 1000.0
+    neb = 40.0 * np.exp(-(((yy - 128) ** 2 + (xx - 128) ** 2) / (2 * 20.0**2)))
+    star = 2000.0 * np.exp(-(((yy - 60) ** 2 + (xx - 200) ** 2) / (2 * 3.0**2)))
+    img = sky + neb + star + rng.normal(0.0, 1.0, (h, w))
+    rgb = np.repeat(img[:, :, None], 3, axis=2).astype(np.float32)
+
+    out_pct = smart_stretch(rgb, window="percentile")
+    out_sky = smart_stretch(rgb, window="sky")
+
+    assert out_pct.shape == rgb.shape and out_sky.shape == rgb.shape
+    assert np.isfinite(out_pct).all()
+    assert np.isfinite(out_sky).all()
+    assert (out_pct >= 0).all() and (out_sky >= 0).all()
+
+    nebula_roi = (slice(112, 144), slice(112, 144))
+
+    def _norm_brightness(out):
+        lo, hi = float(out.min()), float(out.max())
+        return float((out[nebula_roi].mean() - lo) / (hi - lo))
+
+    b_pct = _norm_brightness(out_pct)
+    b_sky = _norm_brightness(out_sky)
+    assert b_sky > 1.5 * b_pct, (
+        f"sky-window nebula brightness {b_sky:.3f} not above "
+        f"1.5x percentile-window {b_pct:.3f}"
+    )
+
+
+def test_smart_stretch_rejects_unknown_window():
+    from astrostack.auto_optimize import smart_stretch
+
+    rng = np.random.default_rng(1)
+    rgb = rng.normal(100.0, 1.0, (64, 64, 3)).astype(np.float32)
+    with pytest.raises(ValueError):
+        smart_stretch(rgb, window="bogus")
+
+
+# ---------------------------------------------------------------------------
+# Speckle-calming denoise (pre-stretch)
+# ---------------------------------------------------------------------------
+
+def test_calm_speckle_preserves_cores_and_calms_surroundings():
+    """_calm_speckle keeps star cores bit-identical while the median-2 +
+    gaussian-0.6 pass calms single-frame speckle in the surroundings."""
+    from astrostack.auto_optimize import _calm_speckle
+
+    rng = np.random.default_rng(11)
+    h = w = 200
+    sky = 500.0
+    img = sky + rng.normal(0.0, 1.0, (h, w))
+    # Sharp star cores: 3x3 blobs ~300 sigma-MAD above sky (far above the
+    # sky + 8*MAD core threshold), on noisy surroundings.
+    cores = [(40, 40), (100, 150), (160, 60)]
+    for cy, cx in cores:
+        img[cy - 1:cy + 2, cx - 1:cx + 2] += 300.0
+    # Single-frame speckle: hot pixels a few sigma above sky — BELOW the
+    # sky + 8*MAD core threshold (a pixel above it is by definition a core
+    # and is intentionally preserved).
+    speckles = [(70, 90), (120, 30), (150, 170), (30, 160)]
+    for sy, sx in speckles:
+        img[sy, sx] += 5.0
+    rgb = np.repeat(img[:, :, None], 3, axis=2).astype(np.float32)
+
+    out = _calm_speckle(rgb)
+
+    assert out.shape == rgb.shape
+    assert np.isfinite(out).all()
+
+    # Star cores stay bit-identical.
+    for cy, cx in cores:
+        np.testing.assert_array_equal(
+            out[cy - 1:cy + 2, cx - 1:cx + 2], rgb[cy - 1:cy + 2, cx - 1:cx + 2]
+        )
+
+    # Speckle hot pixels are calmed: deviation from sky shrinks sharply.
+    for sy, sx in speckles:
+        before = abs(float(rgb[sy, sx, 0]) - sky)
+        after = abs(float(out[sy, sx, 0]) - sky)
+        assert after < 0.5 * before, (
+            f"speckle at ({sy},{sx}) only {before:.2f} -> {after:.2f}"
+        )
+
+    # Clean surroundings: local std drops by more than 30%.
+    roi = (slice(90, 110), slice(60, 90))  # far from cores and speckles
+    std_before = float(rgb[roi].std())
+    std_after = float(out[roi].std())
+    assert std_after < 0.7 * std_before, (
+        f"surrounding std {std_before:.3f} -> {std_after:.3f} "
+        f"(drop {(1 - std_after / std_before) * 100:.1f}% < 30%)"
+    )
+
+
+def test_calm_speckle_degenerate_input_passthrough():
+    """All-NaN input passes through unchanged (mirrors smart_stretch)."""
+    from astrostack.auto_optimize import _calm_speckle
+
+    nan_img = np.full((16, 16, 3), np.nan, dtype=np.float32)
+    out = _calm_speckle(nan_img)
+    np.testing.assert_array_equal(out, nan_img)
+
+
+# ---------------------------------------------------------------------------
+# End-to-end defaults: sky window + speckle calm
+# ---------------------------------------------------------------------------
+
+def test_auto_optimize_defaults_sky_window_and_speckle_calm(master, tmp_path):
+    """The pipeline defaults to the sky-anchored window and the speckle
+    calm; provenance cards record both and the output stays finite."""
+    result = auto_optimize(master, tmp_path / "out")
+    out_path = result["output_path"]
+
+    assert out_path.is_file()
+    assert result["steps"]["aiope4"] == "ok"
+    assert result["steps"]["aiospek"] == "ok"
+
+    with fits.open(out_path) as hdul:
+        hdr = hdul[0].header
+        data = hdul[0].data
+
+    assert hdr["AIOWIN"] == "SKY"
+    assert hdr["AIOSPEK"] == "ok"
+    assert hdr["AIOPE4"] == "ok"
+    nonfinite = float(np.isnan(data).mean()) + float(np.isinf(data).mean())
+    assert nonfinite == 0.0, f"non-finite fraction {nonfinite}"
+    assert data.min() >= -1e-6
