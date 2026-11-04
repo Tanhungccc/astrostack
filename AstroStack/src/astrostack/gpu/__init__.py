@@ -194,12 +194,29 @@ def _probe_cupy_kernel(cp) -> str | None:
         return f"CuPy kernel probe failed: {exc}"
     # FP-header probe: catches the CUDA 13.x + NVRTC header bug.
     try:
-        import glob as _glob
+        import site as _site
         from cupy.cuda.compiler import _NVRTCProgram
 
-        cu_includes = _glob.glob(
-            r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*\include"
-        )
+        cu_includes = []
+        # Prefer the nvidia pip-package toolkit (CUDA 12.x) headers when
+        # present: NVRTC loads a 12.x nvrtc.dll from those packages and
+        # would otherwise fall back to a 13.x system-toolkit include dir.
+        # The full headers live in cuda_runtime/include (cuda_nvcc/include
+        # only ships a few compiler stubs).
+        for _root in [*_site.getsitepackages(), _site.getusersitepackages()]:
+            if _root is None:
+                continue
+            for _rel in ("cuda_runtime", "cuda_nvcc"):
+                cand = Path(_root) / "nvidia" / _rel / "include"
+                if cand.is_dir() and (cand / "cuda_fp8.h").exists():
+                    cu_includes.append(str(cand))
+                    break
+        if not cu_includes:
+            cu_includes.extend(
+                glob.glob(
+                    r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*\include"
+                )
+            )
         if cu_includes:
             src = (
                 "#include <cuda_fp8.h>\n"
@@ -208,7 +225,10 @@ def _probe_cupy_kernel(cp) -> str | None:
             )
             program = _NVRTCProgram(src, "_astrostack_probe")
             program.compile(
-                ("--std=c++17", f"-I{cu_includes[0]}")
+                (
+                    "--std=c++17",
+                    *[f"-I{inc}" for inc in cu_includes],
+                )
             )
         return None
     except Exception as exc:  # CompileException / NVRTCError
