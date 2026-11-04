@@ -467,6 +467,44 @@ def _build_parser() -> argparse.ArgumentParser:
         help="replace an existing output FITS file",
     )
 
+    optimize_parser = commands.add_parser(
+        "optimize",
+        help="1-click AI auto-optimize a linear stacked master FITS "
+        "(auto-crop, ABE, color calibration, smart stretch, optional RL "
+        "deconvolution)",
+    )
+    optimize_parser.add_argument("input", type=Path, help="linear master FITS")
+    optimize_parser.add_argument(
+        "output_dir",
+        type=Path,
+        nargs="?",
+        default=None,
+        help="output directory (alternative to --out-dir)",
+    )
+    optimize_parser.add_argument(
+        "--crop-margin",
+        type=int,
+        default=8,
+        help="extra border pixels to crop beyond the detected empty edges (default: 8)",
+    )
+    optimize_parser.add_argument(
+        "--sigma",
+        type=float,
+        default=2.5,
+        help="ABE sigma-clip threshold in robust (MAD) sigmas (default: 2.5)",
+    )
+    optimize_parser.add_argument(
+        "--no-deconv",
+        action="store_true",
+        help="skip the optional Richardson-Lucy deconvolution step",
+    )
+    optimize_parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="output directory (default: positional output_dir)",
+    )
+
     commands.add_parser(
         "quality",
         help="report sampled noise, stellar PSF, contrast, and existing WCS metrics",
@@ -603,6 +641,31 @@ def main(argv: list[str] | None = None) -> int:
                 _run_color_calibrate(args)
             except Exception as exc:
                 raise StackError(str(exc)) from exc
+            return 0
+        if args.command == "optimize":
+            from astrostack.auto_optimize import auto_optimize
+
+            out_dir = Path(args.out_dir) if args.out_dir else args.output_dir
+            if out_dir is None:
+                parser.error("output directory required (positional or --out-dir)")
+            try:
+                result = auto_optimize(
+                    args.input,
+                    out_dir,
+                    crop_margin=args.crop_margin,
+                    enable_deconv=not args.no_deconv,
+                    sigma=args.sigma,
+                )
+            except Exception as exc:
+                raise StackError(str(exc)) from exc
+            out_path = result["output_path"]
+            print(f"Auto-optimize: {args.input.resolve()} -> {out_path.resolve()}")
+            for key in ("aiope1", "aiope2", "aiope3", "aiope4", "aiope5"):
+                print(f"  {key.upper()}: {result['steps'][key]}")
+            y0, y1, x0, x1 = result["crop_bbox"]
+            print(f"  crop bbox (y0,y1,x0,x1): {y0},{y1},{x0},{x1}")
+            if not result["calibrated"]:
+                print(f"  color calibration skipped: {result['calib_note']}")
             return 0
     except (BackendError, StackError) as exc:
         print(f"astrostack: error: {exc}", file=sys.stderr)

@@ -36,8 +36,8 @@ Ngoài ra 8 commit từ các AI khác cùng session (M2/M3 acceptance, per-frame
 - `--normalize` giờ dùng per-frame global location/scale (median + 1.4826·MAD) trên 1/4-downsample toàn bộ frame; fallback per-tile khi reference degenerate.
 - Telemetry `normalize_stats`; verified với sigma-clip + weighted_sigma_clip (không triệt tiêu).
 
-### P1.2 — Kill-resume drill 825-frame (acceptance P5)
-- `reports/acceptance_825/` đã bị xóa (commit `bfd73f5`) — chạy lại: stack 825 frame NGC 7293 (Downloads), kill -9 giữa chừng, verify `.work.dat/.checkpoint`, rerun `--resume`, NSTACK=825, telemetry.
+### P1.2 — Kill-resume drill 825-frame (acceptance P5) ✅ DONE (2026-11-04)
+- v5 fresh (`--cfa-split --tile-mb 64 --workers 31 --overwrite`) trên code có fix pool cap: dispatch telemetry `vram_free_mb=7041` (trước: 512 do cap 512 MiB), GPU active, **0 oom_fallback**. Kill -9 sau tile 1 → checkpoint giữ `completed_tiles=1`; `--resume` → "Resuming from tile 2/6" → 6/6 tile; `NSTACK=825`, `STACKDEV=CUDA`; output `reports/acceptance_825/ngc7293_stack.fits`.
 
 ### P1.3 — Stacking parity ✅ hầu hết
 - `min/max/sum` combines DONE (commit d5c5a29); rejection maps sidecar DONE; GESD DONE. Còn: rejection maps persist dưới dạng FITS ảnh (không chỉ sidecar); benchmark vs Siril trên dữ liệu thật.

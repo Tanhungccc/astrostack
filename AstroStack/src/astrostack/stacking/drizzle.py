@@ -27,6 +27,121 @@ def _drizzle_xp(use_gpu: bool):
         return np
 
 
+# CUDA kernel for the per-frame drizzle scatter.  One thread per input
+# pixel; each thread computes its drop footprint and atomically adds the
+# overlap-weighted value/weight to the output grid.  This replaces the
+# per-offset bincount loop (which allocates two full-length float64
+# temporaries per offset) with a single kernel launch and no per-frame
+# temporaries.  Arithmetic mirrors the CPU path exactly — only the
+# summation order differs (atomics vs sequential), so results agree to
+# double rounding (~1e-16 relative).
+_DRIZZLE_SCATTER_KERNEL = r"""
+__device__ __forceinline__ long long round_half_even(double x) {
+    // numpy round() semantics (round half to even) for the point kernel
+    // and the empty-spam centre fallback.
+    double f = floor(x);
+    double diff = x - f;
+    long long r = (long long)f;
+    if (diff > 0.5 || (diff == 0.5 && (r & 1LL))) r += 1LL;
+    return r;
+}
+
+__global__ void drizzle_scatter(
+    const float* __restrict__ frame, int H, int W,
+    const double* __restrict__ mat, int has_mat,
+    double dx, double dy, double scale,
+    double drop_size, double frame_weight,
+    int out_h, int out_w,
+    double* __restrict__ out, double* __restrict__ wgt,
+    int mode, double inv2s2, double half)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = H * W;
+    if (idx >= n) { return; }
+    float fval = frame[idx];
+    if (!isfinite(fval)) { return; }
+    double val = (double)fval;
+    int x = idx % W;
+    int y = idx / W;
+    double cx, cy;
+    if (has_mat) {
+        cx = (mat[0] * (double)x + mat[1] * (double)y + mat[2]) * scale;
+        cy = (mat[3] * (double)x + mat[4] * (double)y + mat[5]) * scale;
+    } else {
+        cx = ((double)x + dx) * scale;
+        cy = ((double)y + dy) * scale;
+    }
+    if (mode == 2) {
+        // point kernel: the whole drop lands on the output pixel holding
+        // its centre (Siril semantics).
+        long long px = round_half_even(cx);
+        long long py = round_half_even(cy);
+        if (px >= 0 && px < out_w && py >= 0 && py < out_h) {
+            long long fi = py * (long long)out_w + px;
+            atomicAdd(&out[fi], val * frame_weight);
+            atomicAdd(&wgt[fi], frame_weight);
+        }
+        return;
+    }
+    double extent = drop_size * scale;
+    double lx = cx - half;
+    double ly = cy - half;
+    double rx = lx + extent;
+    double ry = ly + extent;
+    long long fx = (long long)floor(lx + 0.5);
+    long long fy = (long long)floor(ly + 0.5);
+    long long tx = (long long)ceil(rx + 0.5) - 1;
+    long long ty = (long long)ceil(ry + 0.5) - 1;
+    // A sub-pixel drop may contain no output pixel centre; fall back to
+    // the pixel holding the drop centre (same rule as the CPU path).
+    if (tx < fx) { fx = tx = round_half_even(cx); }
+    if (ty < fy) { fy = ty = round_half_even(cy); }
+    for (long long r = fy; r <= ty; ++r) {
+        double wy = fmin((double)r + 0.5, ry) - fmax((double)r - 0.5, ly);
+        if (!(wy > 0.0)) { continue; }
+        for (long long c = fx; c <= tx; ++c) {
+            double wx = fmin((double)c + 0.5, rx) - fmax((double)c - 0.5, lx);
+            if (!(wx > 0.0)) { continue; }
+            if (c < 0 || c >= out_w || r < 0 || r >= out_h) { continue; }
+            double a = wx * wy;
+            double factor = a * frame_weight;
+            double contrib = val * factor;
+            if (mode == 1) {
+                double d2 = (c - cx) * (c - cx) + (r - cy) * (r - cy);
+                double g = exp(-d2 * inv2s2);
+                contrib *= g;
+                factor *= g;
+            }
+            long long fi = r * (long long)out_w + c;
+            atomicAdd(&out[fi], contrib);
+            atomicAdd(&wgt[fi], factor);
+        }
+    }
+}
+"""
+
+
+def _get_drizzle_kernel(cp):
+    """Compile the drizzle scatter kernel once per process.
+
+    Returns None (and the caller falls back to the xp-agnostic CPU loop)
+    when NVRTC cannot compile — e.g. CUDA 13.x headers on a CuPy 12.x
+    wheel, which the astrostack.gpu probe already diagnoses elsewhere.
+    """
+    kernel = getattr(_get_drizzle_kernel, "_kernel", None)
+    if kernel is not None:
+        return kernel
+    try:
+        from astrostack.gpu import _patch_nvrtc_cxx17
+
+        _patch_nvrtc_cxx17(cp)
+        kernel = cp.RawKernel(_DRIZZLE_SCATTER_KERNEL, "drizzle_scatter")
+        _get_drizzle_kernel._kernel = kernel
+        return kernel
+    except Exception:
+        return None
+
+
 @dataclass
 class DrizzleResult:
     """Result of drizzle operation."""
@@ -63,9 +178,10 @@ class DrizzleResampler:
             scale: Output pixel scale relative to input (2.0 = 2x resolution)
             kernel: Redistribution kernel ('square', 'point', 'turbo',
                     'gaussian', 'lanczos2', 'lanczos3')
-            use_gpu: run the per-pixel scatter on CuPy when available —
-                     the whole per-offset path is xp-agnostic, the GPU
-                     only needs the ~33 MB of valid-pixel vectors per frame
+            use_gpu: run the per-pixel scatter on CuPy when available — a
+                     single raw-kernel launch per frame replaces the host
+                     bincount loop; the CPU path stays the authoritative
+                     fallback (and is used when NVRTC cannot compile)
         """
         if not 0.0 < pixfrac <= 1.0:
             raise ValueError(f"pixfrac must be in (0.0, 1.0], got {pixfrac}")
@@ -79,6 +195,9 @@ class DrizzleResampler:
         
         self.pixfrac = pixfrac
         self._xp = _drizzle_xp(use_gpu)
+        self._kernel = None
+        if self._xp is not np:
+            self._kernel = _get_drizzle_kernel(self._xp)
         self.scale = scale
         self.kernel = kernel
     
@@ -175,9 +294,12 @@ class DrizzleResampler:
         else:
             out_height, out_width = output_shape
         
-        # Initialize output arrays
-        output_image = np.zeros((out_height, out_width), dtype=np.float64)
-        weight_map = np.zeros((out_height, out_width), dtype=np.float64)
+        # Initialize output arrays on the working array module; the GPU
+        # path scatters on device and only moves the finished grids to host
+        # for the (host-only) gap-fill and normalization steps.
+        xp = self._xp
+        output_image = xp.zeros((out_height, out_width), dtype=xp.float64)
+        weight_map = xp.zeros((out_height, out_width), dtype=xp.float64)
         
         # Drop size in input pixel units
         drop_size = self.pixfrac
@@ -214,6 +336,9 @@ class DrizzleResampler:
         # 0.0, and filling *values* would smear a point source across the
         # whole grid (measured 4000 -> 4096000). Filling weights keeps the
         # border test green without touching flux.
+        if xp is not np:
+            output_image = xp.asnumpy(output_image)
+            weight_map = xp.asnumpy(weight_map)
         _fill_empty_weight(weight_map)
 
         # Normalize by weight map
@@ -463,6 +588,64 @@ class DrizzleResampler:
             statistics=stats,
         )
 
+    def _drizzle_frame_gpu(
+        self,
+        frame,
+        dx: float,
+        dy: float,
+        output,
+        weights,
+        frame_weight: float,
+        drop_size: float,
+        matrix=None,
+    ) -> bool:
+        """Scatter one frame on CUDA with the raw kernel; False on any
+        failure so the caller falls back to the CPU loop."""
+        xp = self._xp
+        try:
+            in_h, in_w = frame.shape
+            out_h, out_w = output.shape
+            if matrix is not None:
+                mat = np.asarray(matrix, dtype=np.float64).reshape(-1)
+                has_mat = 1
+            else:
+                mat = np.zeros(6, dtype=np.float64)
+                has_mat = 0
+            mode = {"gaussian": 1, "point": 2}.get(self.kernel, 0)
+            inv2s2 = 0.0
+            if mode == 1:
+                sigma = max(self.pixfrac * self.scale, 1e-3) / 2.3548
+                inv2s2 = 1.0 / (2.0 * sigma * sigma)
+            half = (drop_size * self.scale) / 2.0
+            block = 256
+            grid = (int(in_h * in_w) + block - 1) // block
+            self._kernel(
+                (grid,),
+                (block,),
+                (
+                    frame,
+                    in_h,
+                    in_w,
+                    xp.asarray(mat),
+                    has_mat,
+                    float(dx),
+                    float(dy),
+                    float(self.scale),
+                    float(drop_size),
+                    float(frame_weight),
+                    out_h,
+                    out_w,
+                    output,
+                    weights,
+                    mode,
+                    inv2s2,
+                    half,
+                ),
+            )
+            return True
+        except Exception:
+            return False
+
     def _drizzle_frame(
         self,
         frame: xp.ndarray,
@@ -496,6 +679,23 @@ class DrizzleResampler:
         valid = xp.isfinite(frame)
         if not valid.any():
             return
+
+        # GPU offload: one kernel launch per frame, no per-offset
+        # temporaries. The CPU loop below stays the authoritative fallback
+        # (and the path used when the kernel could not be compiled).
+        if xp is not np and self._kernel is not None:
+            gpu_frame = xp.ascontiguousarray(frame, dtype=xp.float32)
+            if self._drizzle_frame_gpu(
+                gpu_frame,
+                dx,
+                dy,
+                output,
+                weights,
+                frame_weight,
+                drop_size,
+                matrix,
+            ):
+                return
 
         ys, xs = xp.nonzero(valid)
         # NaN pixels contribute zero value at zero weight; their footprint
@@ -691,7 +891,8 @@ def drizzle(
     kernel: str = 'square',
     output_shape: Optional[Tuple[int, int]] = None,
     weights: Optional[Sequence[float]] = None,
-    matrices: Optional[Sequence[np.ndarray]] = None
+    matrices: Optional[Sequence[np.ndarray]] = None,
+    use_gpu: bool = False,
 ) -> DrizzleResult:
     """
     Convenience function for drizzle resampling.
@@ -704,6 +905,8 @@ def drizzle(
         kernel: Redistribution kernel
         output_shape: Output (H, W) or None
         weights: Per-frame quality weights
+        use_gpu: Offload the per-frame scatter onto CuPy when available
+            (falls back to the CPU path when CUDA is unusable)
         
     Returns:
         DrizzleResult with drizzled image and weight/coverage maps
@@ -711,7 +914,8 @@ def drizzle(
     resampler = DrizzleResampler(
         pixfrac=pixfrac,
         scale=scale,
-        kernel=kernel
+        kernel=kernel,
+        use_gpu=use_gpu,
     )
     
     return resampler.drizzle(

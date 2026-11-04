@@ -161,6 +161,136 @@ def _winsorized_sigma_stack(
     return xp.where(valid, mean, xp.nan).astype(xp.float32)
 
 
+def _validate_weighted_sigma_clip_inputs(
+    frames: np.ndarray,
+    weights: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    frames = np.asarray(frames, dtype=np.float32)
+    weights = np.asarray(weights, dtype=np.float64)
+    if frames.ndim != 3:
+        raise ValueError(f"Expected a 3D frame stack, got {frames.ndim}D")
+    if frames.shape[0] < 3:
+        raise ValueError("Weighted sigma clipping requires at least 3 frames.")
+    if weights.shape != (frames.shape[0],):
+        raise ValueError(
+            f"Weighted sigma clipping needs {frames.shape[0]} per-frame "
+            f"weights; got {weights.size}."
+        )
+    if not np.all(np.isfinite(weights)) or np.any(weights < 0):
+        raise ValueError("Weights must be finite and non-negative.")
+    return frames, weights
+
+
+def _weighted_sigma_clip_cpu(
+    frames: np.ndarray,
+    weights: np.ndarray,
+    *,
+    sigma_low: float,
+    sigma_high: float,
+) -> np.ndarray:
+    """Weighted sigma clip on the CPU (reference implementation).
+
+    Mirrors ``_WeightedSigmaClipTileCombiner`` exactly: the per-pixel
+    acceptance mask uses the robust median + 1.4826*MAD scale, the
+    survivors combine with the per-frame quality weights, and pixels whose
+    surviving samples all carry zero weight fall back to the unweighted
+    survivor mean so the output stays finite.
+    """
+    shape = frames.shape[1:]
+    flat = frames.reshape(frames.shape[0], -1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        median = np.nanmedian(flat, axis=0)
+        mad = 1.4826 * np.nanmedian(np.abs(flat - median), axis=0)
+    scale = np.maximum(mad, 1e-6)
+    accepted = np.isfinite(flat) & (
+        (flat >= median - sigma_low * scale)
+        & (flat <= median + sigma_high * scale)
+    )
+    w = weights[:, None]
+    wsum = np.where(accepted, w, 0.0).sum(axis=0)
+    vsum = np.where(accepted, flat * w, 0.0).sum(axis=0)
+    kept = accepted.sum(axis=0)
+    survivor_mean = np.divide(
+        np.where(accepted, flat, 0.0).sum(axis=0),
+        np.maximum(kept, 1),
+        out=np.full(flat.shape[1], np.nan, dtype=np.float64),
+        where=kept > 0,
+    )
+    combined = np.divide(
+        vsum,
+        np.maximum(wsum, 1e-12),
+        out=np.full(flat.shape[1], np.nan, dtype=np.float64),
+        where=wsum > 0,
+    )
+    combined = np.where(wsum > 0, combined, survivor_mean)
+    return combined.reshape(shape).astype(np.float32)
+
+
+def _weighted_sigma_clip_gpu(
+    cp: Any,
+    frames: np.ndarray,
+    weights: np.ndarray,
+    *,
+    sigma_low: float,
+    sigma_high: float,
+) -> np.ndarray:
+    """Weighted sigma clip on CUDA — everything stays on the device.
+
+    Median/MAD use the same sort-with-NaN→inf median as the cosmetic GPU
+    path (``_gpu_nanmedian_axis0``): one in-place sort per statistic, then
+    gather the middle order statistics. The rest is pure vectorised device
+    work; results match the CPU reference within float32 rounding
+    (atol 1e-4 on realistic ADU scales).
+    """
+    gpu_frames = cp.asarray(frames, dtype=cp.float32).reshape(
+        frames.shape[0], -1
+    )
+    gpu_weights = cp.asarray(weights, dtype=cp.float64)
+    finite = cp.isfinite(gpu_frames)
+    work = cp.where(finite, gpu_frames, cp.inf).astype(cp.float32, copy=False)
+    work.sort(axis=0)
+    counts = finite.sum(axis=0, dtype=cp.intp)
+    idx_lo = cp.maximum((counts - 1) // 2, 0)[None].astype(cp.intp)
+    idx_hi = (counts // 2)[None].astype(cp.intp)
+    lo = cp.take_along_axis(work, idx_lo, axis=0)[0]
+    hi = cp.take_along_axis(work, idx_hi, axis=0)[0]
+    median = cp.where(counts > 0, 0.5 * (lo + hi), cp.nan).astype(
+        cp.float32
+    )
+    dev = cp.abs(gpu_frames - median)
+    finite_dev = cp.isfinite(dev)
+    work_dev = cp.where(finite_dev, dev, cp.inf).astype(
+        cp.float32, copy=False
+    )
+    work_dev.sort(axis=0)
+    counts_dev = finite_dev.sum(axis=0, dtype=cp.intp)
+    idx_lo_d = cp.maximum((counts_dev - 1) // 2, 0)[None].astype(cp.intp)
+    idx_hi_d = (counts_dev // 2)[None].astype(cp.intp)
+    lo_d = cp.take_along_axis(work_dev, idx_lo_d, axis=0)[0]
+    hi_d = cp.take_along_axis(work_dev, idx_hi_d, axis=0)[0]
+    mad = 1.4826 * cp.where(
+        counts_dev > 0, 0.5 * (lo_d + hi_d), cp.nan
+    )
+    scale = cp.maximum(mad, 1e-6)
+    accepted = finite & (
+        (gpu_frames >= median - sigma_low * scale)
+        & (gpu_frames <= median + sigma_high * scale)
+    )
+    w = gpu_weights[:, None]
+    wsum = cp.where(accepted, w, 0.0).sum(axis=0)
+    vsum = cp.where(accepted, gpu_frames * w, 0.0).sum(axis=0)
+    kept = accepted.sum(axis=0)
+    survivor_mean = cp.where(
+        kept > 0,
+        cp.where(accepted, gpu_frames, 0.0).sum(axis=0)
+        / cp.maximum(kept, 1),
+        cp.nan,
+    )
+    combined = cp.where(wsum > 0, vsum / cp.maximum(wsum, 1e-12), survivor_mean)
+    return cp.asnumpy(combined).reshape(frames.shape[1:]).astype(np.float32)
+
+
 @dataclass
 class CpuBackend:
     name: str = "cpu"
@@ -324,6 +454,36 @@ class CpuBackend:
                     "processing; reduce --tile-mb."
                 ) from exc
 
+    def weighted_sigma_clip(
+        self,
+        frames: np.ndarray,
+        weights: np.ndarray,
+        *,
+        sigma_low: float = 3.0,
+        sigma_high: float = 3.0,
+    ) -> np.ndarray:
+        """Weighted sigma clip (median+MAD acceptance, weighted survivor mean).
+
+        Same semantics as the ``weighted_sigma_clip`` tile combiner: the
+        per-pixel acceptance mask uses the robust median + 1.4826*MAD
+        scale, the survivors combine with the per-frame quality weights,
+        and pixels whose surviving samples all carry zero weight fall back
+        to the unweighted survivor mean.
+        """
+        frames, weights = _validate_weighted_sigma_clip_inputs(frames, weights)
+        try:
+            return _weighted_sigma_clip_cpu(
+                frames,
+                weights,
+                sigma_low=sigma_low,
+                sigma_high=sigma_high,
+            )
+        except MemoryError as exc:
+            raise BackendError(
+                "CPU memory is insufficient for weighted sigma clipping; "
+                "reduce --tile-mb."
+            ) from exc
+
     def release(self, accumulator: Any) -> None:
         del accumulator
 
@@ -384,8 +544,8 @@ class CudaBackend:
             # Cap the pool at min(90% of total VRAM, tile-based estimate +
             # 256 MiB headroom) so a deliberately small tile does not let
             # the pool grow into uncontrolled territory. The tile estimate
-            # mirrors device.optimal_tile_mb sizing; call set_memory_limit
-            # after VRAM probing to re-tune it against the measured pool.
+            # mirrors device.optimal_tile_mb sizing and is re-tuned below
+            # against the freshly measured free VRAM.
             from astrostack.gpu import estimate_memory_cap_bytes
 
             tile_estimate = int(tile_mb) if tile_mb else 256
@@ -396,6 +556,18 @@ class CudaBackend:
             if memory_limit_mb < 512:
                 raise BackendError("CUDA memory limit must be at least 512 MiB.")
             target_bytes = min(memory_limit_mb * 1024**2, int(total_bytes * 0.90))
+        # Re-tune against freshly measured free VRAM. The tile-based estimate
+        # is often just 512 MiB (256 MiB tile + headroom), which starves a
+        # real stack: the CuPy *pool* raises OutOfMemoryError while the
+        # device still has gigabytes free, silently forcing the CPU
+        # fallback. min(free, 90% total) tracks what the device actually
+        # has while keeping headroom for the OS/desktop and staging buffers.
+        try:
+            free_bytes, _ = self._device.mem_info
+            if free_bytes > 0:
+                target_bytes = min(int(free_bytes), int(total_bytes * 0.90))
+        except Exception:
+            pass
         target_bytes = min(int(target_bytes), int(total_bytes * 0.90))
         self._memory_limit_bytes = int(target_bytes)
         try:
@@ -404,12 +576,12 @@ class CudaBackend:
             raise _cuda_operation_error("memory limit configuration", exc) from exc
 
     def set_memory_limit(self, byte_count: int) -> None:
-        """Retune the pool cap after VRAM probing.
+        """Explicitly retune the pool cap (rarely needed).
 
-        The CLI calls this once free VRAM is measured, so the pool stops
-        being capped at the constructor-time estimate. The value must be
-        at least 512 MiB (matching the constructor's floor) and is capped
-        at 90% of total VRAM.
+        The constructor already re-tunes the cap to the measured free VRAM;
+        this override exists for callers with a specific budget. The value
+        must be at least 512 MiB (matching the constructor's floor) and is
+        capped at 90% of total VRAM.
         """
         byte_count = int(byte_count)
         if byte_count < 512 * 1024 * 1024:
@@ -569,6 +741,49 @@ class CudaBackend:
             valid = valid[None, ...] & cp.isfinite(calibrated)
             result = calibrated * flat_mean / cp.where(valid, corrected_flat, 1)
             return cp.asnumpy(cp.where(valid, result, cp.nan).astype(cp.float32))
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("batched frame calibration", exc) from exc
+
+    def calibrate_batch_device(
+        self,
+        frames: np.ndarray,
+        *,
+        bias: np.ndarray | None,
+        dark: np.ndarray | None,
+        dark_bias_subtracted: bool,
+        flat: np.ndarray | None,
+        flat_mean: float | None,
+    ) -> Any:
+        """Calibrate a batch and keep the result on the CUDA device.
+
+        Same semantics as :meth:`calibrate_batch` but returns a CuPy
+        array, so callers can chain further device-side work (e.g. fused
+        cosmetic correction) before a single D2H copy.
+        """
+        cp = self._cp
+        try:
+            calibrated = cp.asarray(frames, dtype=cp.float32).copy()
+            gpu_bias = None if bias is None else cp.asarray(bias, dtype=cp.float32)
+            if dark is not None and not dark_bias_subtracted:
+                calibrated -= cp.asarray(dark, dtype=cp.float32)
+            else:
+                if gpu_bias is not None:
+                    calibrated -= gpu_bias
+                if dark is not None:
+                    calibrated -= cp.asarray(dark, dtype=cp.float32)
+            if flat is None:
+                return calibrated
+            if flat_mean is None:
+                raise BackendError(
+                    "Flat calibration is missing its normalization mean."
+                )
+            corrected_flat = cp.asarray(flat, dtype=cp.float32)
+            if gpu_bias is not None:
+                corrected_flat -= gpu_bias
+            valid = cp.isfinite(corrected_flat) & (corrected_flat > 0)
+            valid = valid[None, ...] & cp.isfinite(calibrated)
+            result = calibrated * flat_mean / cp.where(valid, corrected_flat, 1)
+            return cp.where(valid, result, cp.nan).astype(cp.float32)
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("batched frame calibration", exc) from exc
 
@@ -1025,6 +1240,34 @@ class CudaBackend:
             raise
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("Winsorized sigma stacking", exc) from exc
+
+    def weighted_sigma_clip(
+        self,
+        frames: np.ndarray,
+        weights: np.ndarray,
+        *,
+        sigma_low: float = 3.0,
+        sigma_high: float = 3.0,
+    ) -> np.ndarray:
+        """Weighted sigma clip on CUDA (device-resident hot loop).
+
+        Same semantics as the CPU method; the median/MAD statistics are
+        computed with the sort-based device median (NaN→inf) so the whole
+        per-pixel loop stays on the GPU. Falls back to the CPU reference
+        only through the caller's normal backend selection; OOM surfaces
+        as :class:`CudaOutOfMemoryError`.
+        """
+        frames, weights = _validate_weighted_sigma_clip_inputs(frames, weights)
+        try:
+            return _weighted_sigma_clip_gpu(
+                self._cp,
+                frames,
+                weights,
+                sigma_low=sigma_low,
+                sigma_high=sigma_high,
+            )
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("weighted sigma clipping", exc) from exc
 
     def release(self, accumulator: Any) -> None:
         del accumulator

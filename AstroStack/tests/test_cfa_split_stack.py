@@ -194,3 +194,53 @@ def test_split_stack_header_records_mode(tmp_path) -> None:
     assert header["DEBAYER"] == "CFA-SPLIT"
     assert header["COSMWARM"] == pytest.approx(0.4)
     assert "BAYERPAT" not in header
+
+
+def test_cfa_identity_remap_shortcut_matches_full_remap(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    """Unregistered CFA tiles must not resample (identity shortcut) and must
+    produce the same planes as the full remap path."""
+    from astrostack.backends import CpuBackend
+    from astrostack.fits_stack import _prepare_aligned_planes
+
+    rng = np.random.default_rng(11)
+    mosaic = (100.0 + rng.normal(0, 5, (64, 64))).astype(np.float32)
+    path = tmp_path / "light.fit"
+    _write_grbg(path, mosaic)
+    masters = {"bias": None, "dark": None, "flat": None}
+    kwargs = dict(
+        masters=masters,
+        dark_bias_subtracted=False,
+        flat_mean=None,
+        saturation_limit=None,
+        saturation_counts=None,
+        cfa_pattern="GRBG",
+        warm_fraction=0.0,
+        dark_scale=1.0,
+        backend=CpuBackend(),
+    )
+    identity = _prepare_aligned_planes(
+        path, SimpleNamespace(source_map=np.eye(3)), 2, 30, 4, 40, (64, 64), **kwargs
+    )
+    shifted = _prepare_aligned_planes(
+        path,
+        SimpleNamespace(
+            source_map=np.array([[1.0, 0.0, 1e-6], [0.0, 1.0, -1e-6], [0.0, 0.0, 1.0]])
+        ),
+        2, 30, 4, 40, (64, 64), **kwargs,
+    )
+    np.testing.assert_allclose(identity, shifted, atol=1e-2, equal_nan=True)
+    # region sanity: R plane of a constant-mosaic block carries the block value
+    rng2 = np.random.default_rng(5)
+    block = np.full((32, 32), 77.0, dtype=np.float32)
+    m2 = np.full((64, 64), 10.0, dtype=np.float32)
+    m2[16:48, 16:48] = block
+    p2 = tmp_path / "light2.fit"
+    _write_grbg(p2, m2)
+    out = _prepare_aligned_planes(
+        p2, SimpleNamespace(source_map=np.eye(3)), 0, 64, 0, 64, (64, 64), **kwargs
+    )
+    # plane cell p covers mosaic rows/cols (2p, 2p+1): block rows 16-47 -> out rows 8-23
+    np.testing.assert_allclose(out[8:24, 8:24, 0], 77.0, atol=1e-4)
+    np.testing.assert_allclose(out[:8, :8, 0], 10.0, atol=1e-4)

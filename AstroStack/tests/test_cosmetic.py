@@ -65,3 +65,35 @@ def test_rejects_bad_input():
 
     with pytest.raises(ValueError):
         cosmetic_correction(np.zeros((7, 8), dtype=np.float32))
+
+
+def test_cosmetic_gpu_batch_matches_fused_per_frame():
+    """Batched CUDA cosmetic must equal per-frame fused GPU cosmetic."""
+    import importlib.util
+
+    if importlib.util.find_spec("cupy") is None:
+        import pytest
+
+        pytest.skip("CuPy is not installed.")
+    import cupy as cp
+
+    if not cp.cuda.is_available():
+        import pytest
+
+        pytest.skip("No CUDA device.")
+    from astrostack.cosmetic import _cosmetic_gpu, _cosmetic_gpu_batch
+
+    rng = np.random.default_rng(7)
+    batch, height, width = 5, 64, 80
+    values = rng.normal(100, 3, (batch, height, width)).astype(np.float32)
+    for b in range(batch):
+        values[b, 7, 9] = 10000.0  # hot pixel
+        values[b, 33, 40] = np.nan  # masked site
+        values[b, 20, 20:24] = 120.0  # star-ish blob
+    per_frame = [_cosmetic_gpu(values[b], 8.0, 0.3)[0] for b in range(batch)]
+    batched, _ = _cosmetic_gpu_batch(values, 8.0, 0.3)
+    for b in range(batch):
+        np.testing.assert_allclose(
+            per_frame[b], batched[b], atol=1e-5, rtol=1e-5,
+            equal_nan=True,
+        )

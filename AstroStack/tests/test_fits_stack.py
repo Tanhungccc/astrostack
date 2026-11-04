@@ -35,6 +35,31 @@ def _cuda_usable_or_skip() -> None:
     except Exception as exc:
         pytest.skip(f"CUDA backend failed to initialise: {exc}")
 
+def test_cuda_backend_pool_cap_tracks_free_vram() -> None:
+    """A CUDA backend must let a run allocate past the old 512 MiB cap.
+
+    Regression: the constructor-time tile-based cap (frequently 512 MiB)
+    made the CuPy *pool* raise OutOfMemoryError while the device still had
+    gigabytes free, silently forcing the CPU fallback on real stacks.
+    """
+    _cuda_usable_or_skip()
+    from astrostack.backends import CudaBackend
+    from astrostack.gpu import get_device_info
+
+    free_mb = float(get_device_info().get("free_mb", 0) or 0)
+    if free_mb < 3000:
+        pytest.skip(f"too little free VRAM for the probe ({free_mb:.0f} MiB)")
+
+    backend = CudaBackend()
+    assert backend.available_memory() > 512 * 1024 * 1024
+    cp = pytest.importorskip("cupy")
+    # One allocation well above the old 512 MiB pool cap must succeed.
+    big = cp.zeros((128, 2048, 1024), dtype=cp.float32)  # 1 GiB
+    assert big.nbytes // (1024**2) > 512
+    del big
+    cp.get_default_memory_pool().free_all_blocks()
+
+
 def _write_frame(path: Path, data: np.ndarray) -> None:
     fits.PrimaryHDU(data=data).writeto(path)
 

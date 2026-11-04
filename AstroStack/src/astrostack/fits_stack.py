@@ -59,6 +59,30 @@ def _read_image(path: Path, shape: tuple[int, int]) -> np.ndarray:
     return _read_tile(path, 0, shape[0])
 
 
+# Bounded LRU for tile reads that repeat across output tiles (registered
+# runs overlap source regions; the batched CUDA path asks for the same
+# region repeatedly).  Keyed by exact (path, region); capped by bytes.
+_READ_TILE_CACHE: dict = {}
+_READ_TILE_CACHE_LOCK = threading.Lock()
+_READ_TILE_CACHE_MAX_BYTES = 1024 * 1024 * 1024
+
+
+def _cached_read_tile(path, y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
+    key = (str(path), y0, y1, x0, x1)
+    with _READ_TILE_CACHE_LOCK:
+        hit = _READ_TILE_CACHE.get(key)
+        if hit is not None:
+            return hit
+    arr = _read_tile(path, y0, y1, x0, x1)
+    with _READ_TILE_CACHE_LOCK:
+        _READ_TILE_CACHE[key] = arr
+        total = sum(a.nbytes for a in _READ_TILE_CACHE.values())
+        while total > _READ_TILE_CACHE_MAX_BYTES and len(_READ_TILE_CACHE) > 1:
+            oldest = next(iter(_READ_TILE_CACHE))
+            total -= _READ_TILE_CACHE.pop(oldest).nbytes
+    return arr
+
+
 def _normalize_aligned_tiles(tiles, mode: str):
     """Per-frame (per-tile) normalization helper (Siril -norm).
 
@@ -2366,12 +2390,50 @@ def _prepare_aligned_planes(
         ),
         dtype=np.float32,
     )
-    work, _ = cosmetic_correction(work, sigma=8.0, warm_fraction=warm_fraction)
+    work, _ = cosmetic_correction(
+        work,
+        sigma=8.0,
+        warm_fraction=warm_fraction,
+        use_gpu=isinstance(backend, CudaBackend),
+    )
     if saturation_mask is not None:
         # Saturated samples stay excluded: their mosaic site becomes NaN so
         # only the plane that site belongs to loses that sample.
         work = np.where(saturation_mask, np.nan, work)
     planes = split_cfa_planes(work, cfa_pattern)
+
+    if (
+        source_map[0, 0] == 1.0
+        and source_map[0, 1] == 0.0
+        and source_map[0, 2] == 0.0
+        and source_map[1, 0] == 0.0
+        and source_map[1, 1] == 1.0
+        and source_map[1, 2] == 0.0
+    ):
+        # Identity registration transform: every output plane cell maps
+        # straight onto the mosaic super-pixel grid, so no resampling is
+        # needed at all (the common unregistered CFA path).  The source
+        # tile is even-aligned, hence plane cell ``p`` covers mosaic rows
+        # ``2p`` and ``2p+1``: output cell ``x`` maps to plane column
+        # ``x - source_x_start // 2``.
+        aligned = np.full(
+            (y_end - y_start, x_end - x_start, 3), np.nan, dtype=np.float32
+        )
+        offset_y = source_y_start // 2
+        offset_x = source_x_start // 2
+        for channel, name in enumerate(("R", "G", "B")):
+            plane = planes[name]
+            r0 = max(0, y_start - offset_y)
+            r1 = min(plane.shape[0], y_end - offset_y)
+            c0 = max(0, x_start - offset_x)
+            c1 = min(plane.shape[1], x_end - offset_x)
+            if r1 > r0 and c1 > c0:
+                aligned[
+                    r0 - (y_start - offset_y): r1 - (y_start - offset_y),
+                    c0 - (x_start - offset_x): c1 - (x_start - offset_x),
+                    channel,
+                ] = plane[r0:r1, c0:c1]
+        return aligned
 
     out_x, out_y = np.meshgrid(
         np.arange(x_start, x_end, dtype=np.float64),
@@ -4092,6 +4154,131 @@ def stack_fits(
                                 frame = frame.copy()
                                 frame[saturated] = np.nan
                             yield frame
+                    return
+
+                if (
+                    isinstance(backend, CudaBackend)
+                    and cfa_split
+                    and workers > 1
+                    and all(
+                        np.allclose(
+                            np.asarray(e.source_map),
+                            np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+                        )
+                        for _path, e, _pattern in jobs
+                    )
+                ):
+                    # Batched CUDA path for unregistered CFA tiles: the raw
+                    # mosaics are read in parallel, calibrated and cosmically
+                    # corrected on the GPU as one batch (one upload, one
+                    # download), then split into super-pixel planes with the
+                    # identity shortcut — no per-frame GPU round-trips, no
+                    # resampling.  Falls back to the generic per-frame path
+                    # when any estimate is a real registration transform.
+                    from astrostack.cosmetic import _cosmetic_gpu_batch
+                    from astrostack.cfa import split_cfa_planes
+
+                    bias_tile = (
+                        None
+                        if masters["bias"] is None
+                        else _read_tile(
+                            masters["bias"], y_start, y_end, x_start, x_end
+                        )
+                    )
+                    dark_tile = (
+                        None
+                        if masters["dark"] is None
+                        else _read_tile(
+                            masters["dark"], y_start, y_end, x_start, x_end
+                        )
+                    )
+                    flat_tile = (
+                        None
+                        if masters["flat"] is None
+                        else _read_tile(
+                            masters["flat"], y_start, y_end, x_start, x_end
+                        )
+                    )
+                    # The output cell grid is at half mosaic resolution: out
+                    # cell i covers mosaic rows (2i, 2i+1).  The identity
+                    # source region is therefore exactly 2x the tile, like
+                    # the per-frame corner transform (clamped to the mosaic,
+                    # padded to even extents for split_cfa_planes).  After
+                    # splitting, plane cell p covers mosaic cells 2p/2p+1,
+                    # so out row i maps to plane row i - y0 // 2.
+                    y0 = min(shape[0], 2 * y_start)
+                    y1 = min(shape[0], 2 * y_end)
+                    x0 = min(shape[1], 2 * x_start)
+                    x1 = min(shape[1], 2 * x_end)
+                    y0 -= y0 & 1
+                    y1 += y1 & 1
+                    x0 -= x0 & 1
+                    x1 += x1 & 1
+                    # Batch size scales with free VRAM.  The fused cosmetic
+                    # pass materialises ≈8 batch-sized intermediates (8-
+                    # neighbour stack, medians, gates), so budget ≈12× the
+                    # frame footprint per batch and keep a sane 8..24 cap.
+                    frame_bytes = (y1 - y0) * (x1 - x0) * np.dtype(np.float32).itemsize
+                    _BATCH = max(
+                        8,
+                        min(24, int(backend.available_memory() // (12 * max(1, frame_bytes)))),
+                    )
+                    with ThreadPoolExecutor(
+                        max_workers=min(registration_workers, len(jobs))
+                    ) as executor:
+                        for batch_start in range(0, len(jobs), _BATCH):
+                            batch_end = min(batch_start + _BATCH, len(jobs))
+                            batch_jobs = jobs[batch_start:batch_end]
+                            raw_frames = list(
+                                executor.map(
+                                    lambda job: _cached_read_tile(
+                                        job[0], y0, y1, x0, x1
+                                    ),
+                                    batch_jobs,
+                                )
+                            )
+                            corrected, _ = _cosmetic_gpu_batch(
+                                backend.calibrate_batch(
+                                    np.stack(raw_frames, axis=0),
+                                    bias=bias_tile,
+                                    dark=dark_tile,
+                                    dark_bias_subtracted=dark_bias_subtracted,
+                                    flat=flat_tile,
+                                    flat_mean=flat_mean,
+                                ),
+                                8.0,
+                                warm_fraction,
+                            )
+                            for index, (path, _estimate, pattern) in enumerate(batch_jobs):
+                                frame = corrected[index]
+                                limit = saturation_limits.get(path)
+                                if reject_saturated and limit is not None:
+                                    if count_saturations:
+                                        active_saturation_counts[path] += int(
+                                            np.count_nonzero(raw_frames[index] >= limit)
+                                        )
+                                    frame = np.where(raw_frames[index] >= limit, np.nan, frame)
+                                planes = split_cfa_planes(frame, pattern)
+                                out = np.full(
+                                    (y_end - y_start, x_end - x_start, 3),
+                                    np.nan,
+                                    dtype=np.float32,
+                                )
+                                offset_y = y0 // 2
+                                offset_x = x0 // 2
+                                for channel, name in enumerate(("R", "G", "B")):
+                                    plane = planes[name]
+                                    r0 = max(0, y_start - offset_y)
+                                    r1 = min(plane.shape[0], y_end - offset_y)
+                                    c0 = max(0, x_start - offset_x)
+                                    c1 = min(plane.shape[1], x_end - offset_x)
+                                    if r1 > r0 and c1 > c0:
+                                        out[
+                                            r0 - (y_start - offset_y): r1 - (y_start - offset_y),
+                                            c0 - (x_start - offset_x): c1 - (x_start - offset_x),
+                                            channel,
+                                        ] = plane[r0:r1, c0:c1]
+                                yield out
                     return
 
                 def prepare(job):

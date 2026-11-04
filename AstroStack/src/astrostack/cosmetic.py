@@ -85,6 +85,158 @@ def _gpu_nanmedian_cp(stack, finite=None):
     return cp.nanmedian(stack, axis=0)
 
 
+def _gpu_nanmedian_axis0_device(stack2d):
+    """Sort-based median along axis 0 ignoring NaN, staying on device.
+
+    Like :func:`_gpu_nanmedian_axis0` but returns a CuPy array (the caller
+    is mid-GPU-pipeline and must not round-trip through host memory).
+    """
+    import cupy as cp
+
+    finite = cp.isfinite(stack2d)
+    work = cp.where(finite, stack2d, cp.inf).astype(cp.float32, copy=False)
+    work.sort(axis=0)
+    counts = finite.sum(axis=0, dtype=cp.intp)
+    idx_lo = cp.maximum((counts - 1) // 2, 0)[None].astype(cp.intp)
+    idx_hi = (counts // 2)[None].astype(cp.intp)
+    lo = cp.take_along_axis(work, idx_lo, axis=0)[0]
+    hi = cp.take_along_axis(work, idx_hi, axis=0)[0]
+    out = 0.5 * (lo + hi)
+    return cp.where(counts > 0, out, cp.nan).astype(cp.float32)
+
+
+def _gpu_nanmedian_lastaxis(stack):
+    """Median along the last axis ignoring NaN (CuPy), for batched subgrids.
+
+    Rows of ``stack`` (shape ``(B, N)``) are sorted with NaN→+inf landing at
+    the end; the middle order statistics of the finite runs are gathered.
+    """
+    import cupy as cp
+
+    finite = cp.isfinite(stack)
+    work = cp.where(finite, stack, cp.inf).astype(cp.float32, copy=False)
+    work.sort(axis=-1)
+    counts = finite.sum(axis=-1, dtype=cp.intp)
+    idx_lo = cp.maximum((counts - 1) // 2, 0)
+    idx_hi = counts // 2
+    rows = cp.arange(stack.shape[0])
+    lo = work[rows, idx_lo]
+    hi = work[rows, idx_hi]
+    out = 0.5 * (lo + hi)
+    return cp.where(counts > 0, out, cp.nan).astype(cp.float32)
+
+
+def _cosmetic_gpu_batch_core(v, sigma: float, warm_fraction: float):
+    """Device-resident fused cosmetic for a CuPy batch ``(B, H, W)``.
+
+    All neighbour medians / gates / warm repair stay on the device; the
+    caller decides when to download once.  Logic-identical to
+    :func:`_cosmetic_gpu` per frame (itself bit-identical to
+    :func:`cosmetic_correction` on the CPU path).
+    """
+    import cupy as cp
+
+    batch, height, width = v.shape
+    finite = cp.isfinite(v)
+
+    ys, xs = cp.mgrid[-2:3, -2:3]
+    keep = ((cp.abs(ys) + cp.abs(xs)) > 0) & ((ys % 2 == 0) & (xs % 2 == 0))
+    offsets = list(zip(ys[keep].tolist(), xs[keep].tolist()))
+
+    padded = cp.pad(cp.where(finite, v, cp.nan), ((0, 0), (2, 2), (2, 2)), mode="constant")
+    neigh = cp.stack(
+        [
+            padded[:, 2 + dy: 2 + dy + height, 2 + dx: 2 + dx + width]
+            for dy, dx in offsets
+        ],
+        axis=0,
+    )  # (8, B, H, W)
+    neigh_flat = neigh.reshape(8, -1)
+    same_median = _gpu_nanmedian_axis0_device(neigh_flat).reshape(
+        batch, height, width
+    )
+    same_mad = _gpu_nanmedian_axis0_device(
+        cp.abs(neigh - same_median[None]).reshape(8, -1)
+    ).reshape(batch, height, width)
+
+    class_mads = cp.empty((batch, 2, 2), dtype=cp.float32)
+    for row in (0, 1):
+        for col in (0, 1):
+            sub = v[:, row::2, col::2].reshape(batch, -1)
+            class_median = _gpu_nanmedian_lastaxis(sub)
+            mad = _gpu_nanmedian_lastaxis(cp.abs(sub - class_median[:, None]))
+            class_mads[:, row, col] = mad * 1.4826
+    class_mads = cp.nan_to_num(class_mads, nan=0.0)
+    rr, cc = cp.mgrid[0:height, 0:width]
+    class_floor = class_mads[:, rr % 2, cc % 2]
+    same_mad = cp.where(cp.isfinite(same_mad), same_mad * 1.4826, cp.inf)
+    same_mad = cp.maximum(same_mad, class_floor)
+
+    cross = cp.stack(
+        [
+            padded[:, 1: 1 + height, 2: 2 + width],
+            padded[:, 3: 3 + height, 2: 2 + width],
+            padded[:, 2: 2 + height, 1: 1 + width],
+            padded[:, 2: 2 + height, 3: 3 + width],
+        ],
+        axis=0,
+    )  # (4, B, H, W)
+    cross_median = _gpu_nanmedian_axis0_device(
+        cross.reshape(4, -1)
+    ).reshape(batch, height, width)
+
+    scale = cp.maximum(same_mad, cp.float32(1e-6))
+    same_max = cp.where(finite, neigh, -cp.inf).max(axis=0)
+    suspect = (
+        finite
+        & cp.isfinite(same_median)
+        & cp.isfinite(cross_median)
+        & (cp.abs(v - same_median) > sigma * scale)
+        & (cp.abs(v - cross_median) > sigma * scale)
+        & (v > same_median)
+        & (v > cross_median)
+        & (v > cp.where(cp.isfinite(same_max), same_max, -cp.inf))
+    )
+    if warm_fraction > 0:
+        hot_level = same_median + sigma * scale
+        warm_level = same_median + warm_fraction * cp.maximum(
+            hot_level - same_median, cp.float32(0.0)
+        )
+        warm = (
+            finite
+            & ~suspect
+            & cp.isfinite(same_median)
+            & cp.isfinite(cross_median)
+            & cp.isfinite(warm_level)
+            & (v > warm_level)
+            & (v > cross_median + scale)
+        )
+        suspect = suspect | warm
+
+    out = cp.where(
+        suspect,
+        cp.where(cp.isfinite(same_median), same_median, v),
+        v,
+    )
+    return out, suspect
+
+
+def _cosmetic_gpu_batch(values: np.ndarray, sigma: float, warm_fraction: float):
+    """Fused full-GPU cosmetic for a batch of mosaics: ``(B, H, W)``.
+
+    One upload, all neighbour medians / gates / warm repair on device for
+    every frame of the batch, one download.  Mirrors
+    :func:`_cosmetic_gpu` per frame (which is itself logic-identical to
+    :func:`cosmetic_correction`); use it when many frames flow through the
+    same tile so per-frame transfer and launch overhead is amortised.
+    """
+    import cupy as cp
+
+    v = cp.asarray(values, dtype=cp.float32)
+    out, suspect = _cosmetic_gpu_batch_core(v, sigma, warm_fraction)
+    return cp.asnumpy(out.astype(cp.float32)), cp.asnumpy(suspect)
+
+
 def _cosmetic_gpu(values: np.ndarray, sigma: float, warm_fraction: float):
     """Full-GPU cosmetic correction (CuPy): one upload of the mosaic, all
     neighbour medians / gates / warm repair on device, one download.
@@ -179,10 +331,16 @@ def cosmetic_correction(
     hot_threshold: float | None = None,
     cold_threshold: float | None = None,
     warm_fraction: float = 0.0,
+    use_gpu: bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Despeckle a 2D Bayer mosaic (returns new array).
 
     Returns ``(corrected, mask)`` where ``mask`` marks replaced pixels.
+
+    ``use_gpu`` forces the fused all-on-device path regardless of the size
+    gate (the caller knows it is already working on a CUDA backend; the
+    per-window CPU path would otherwise bounce 30+ arrays through the GPU
+    per frame).  ``None`` keeps the historical size-based heuristic.
 
     ``sigma`` gates true single-pixel spikes (hot pixels).  ``warm_fraction``
     (0..1) additionally repairs *warm* pixels — thermally elevated sites
@@ -202,7 +360,7 @@ def cosmetic_correction(
         raise ValueError(f"sigma must be finite and > 0, got {sigma!r}.")
     if not 0.0 <= warm_fraction <= 1.0:
         raise ValueError(f"warm_fraction must be in [0, 1], got {warm_fraction!r}.")
-    if values.nbytes >= 16_000_000:
+    if values.nbytes >= 16_000_000 or use_gpu:
         try:
             return _cosmetic_gpu(values, sigma, warm_fraction)
         except Exception:

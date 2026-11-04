@@ -1,0 +1,531 @@
+"""1-Click AI Auto-Optimize: non-destructive macro pipeline for a LINEAR stacked FITS master.
+
+The pipeline runs five deterministic, keyword-controllable steps on an
+already-stacked master FITS and writes a new file; the input is never
+modified::
+
+  1. auto_crop      — detect empty/black (or all-NaN) border rows/cols and
+                      crop them away with a small margin (noise-tolerant).
+  2. abe            — auto background extraction: robust per-cell background
+                      estimate (darkest-quantile median + iterative sigma
+                      clip, excluding stars/nebulosity) on a coarse grid,
+                      fitted by a low-order 2D polynomial (numpy lstsq).
+                      If the fit degenerates, falls back to subtracting the
+                      global per-channel median.
+  3. color calibration — reuses ``astrostack.color_calib.color_calibrate``
+                      (background neutralization + star white balance).  If
+                      it cannot be applied (mono / non-RGB data) it is
+                      skipped gracefully with a CALIBFAIL header note.
+  4. smart_stretch  — arcsinh / MTF / GHS stretch driven by the histogram
+                      (1st percentile and 99.9th percentile of the
+                      background-subtracted, calibrated luminance) with a
+                      virtual star mask: bright pixels above a threshold
+                      keep a gentler (identity) gain.  The stretch curve is
+                      monotonic non-decreasing; output is never clipped
+                      below 0.
+  5. rl deconv      — optional Richardson-Lucy deconvolution
+                      (``astrostack.deconvolution.apply_rl_deconvolution``)
+                      with conservative defaults.  If the step produces any
+                      inf or >5% NaN it is discarded and the previous
+                      stretch result is kept (AIOPE5="fallback").
+
+Output: ``<output_dir>/<stem>_AI_optimized.fits`` in channels-first
+``(3, H, W)`` layout.  Provenance header cards: ``AIOPTPIPE=1``,
+``AIOPE1..AIOPE5`` (per-step status: ok/skip/fallback) and the crop bbox
+``CROPY0/1``, ``CROPX0/1``.
+"""
+
+from __future__ import annotations
+
+import warnings
+from pathlib import Path
+
+import numpy as np
+from scipy.ndimage import binary_dilation, gaussian_filter, maximum_filter
+
+from astrostack.deconvolution import apply_rl_deconvolution
+from astrostack.stretch import asinh_curve, ghs_curve, luminance, mtf_curve
+
+__all__ = ["auto_optimize", "auto_crop", "abe_background_subtract", "smart_stretch"]
+
+
+# ---------------------------------------------------------------------------
+# I/O helpers
+# ---------------------------------------------------------------------------
+
+def _read_master(path: Path) -> tuple[np.ndarray, object, str]:
+    """Read a master FITS into a channels-last float32 (H, W, 3) array.
+
+    Returns ``(rgb, header, layout)``; ``layout`` is one of ``"mono"``,
+    ``"channels_first"``, ``"channels_last"``.  Mono masters are replicated
+    to three planes so the pipeline can run; color calibration is skipped
+    for them (channels mismatch).
+    """
+    from astropy.io import fits
+
+    with fits.open(path, mode="readonly", memmap=False) as hdul:
+        hdu = next((h for h in hdul if getattr(h, "data", None) is not None), None)
+        if hdu is None:
+            raise ValueError(f"No image data in {path}")
+        header = hdu.header.copy()
+        data = np.asarray(hdu.data, dtype=np.float32)
+
+    if data.ndim == 2:
+        rgb = np.stack([data, data, data], axis=-1)
+        layout = "mono"
+    elif data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3:
+        rgb = np.moveaxis(data, 0, -1)
+        layout = "channels_first"
+    elif data.ndim == 3 and data.shape[-1] == 3:
+        rgb = data
+        layout = "channels_last"
+    else:
+        raise ValueError(
+            f"Unsupported master shape {data.shape}: expected (3,H,W) or (H,W,3)"
+        )
+    return rgb, header, layout
+
+
+def _write_output(out_path: Path, rgb: np.ndarray, header: object, *, overwrite: bool) -> None:
+    """Write the channels-first (3,H,W) FITS with provenance cards."""
+    from astropy.io import fits
+
+    out_data = np.moveaxis(np.asarray(rgb, dtype=np.float32), -1, 0)
+    fits.PrimaryHDU(data=out_data, header=header).writeto(out_path, overwrite=overwrite)
+
+
+# ---------------------------------------------------------------------------
+# Step 1: auto-crop
+# ---------------------------------------------------------------------------
+
+def auto_crop(
+    rgb: np.ndarray,
+    margin: int = 8,
+    max_fraction_removed: float = 0.9,
+) -> tuple[np.ndarray, tuple[int, int, int, int], bool]:
+    """Crop empty/black (or all-NaN) border rows/cols, tolerating small noise.
+
+    A row/column counts as border when its NaN-safe median luminance is at or
+    below ``3 * MAD`` (global robust noise floor).  Only the sides that
+    actually contain a border run are shrunk further by ``margin``.
+    Returns ``(cropped, bbox, changed)`` with bbox = (y0, y1, x0, x1).
+    """
+    h, w = rgb.shape[:2]
+    bbox_orig = (0, h, 0, w)
+    lum = luminance(rgb)
+    finite = lum[np.isfinite(lum)]
+    if finite.size < 64:
+        return rgb, bbox_orig, False
+
+    # Border rows/cols are empty/black: their max is ~0 (or tiny noise)
+    # while interior rows always exceed a small fraction of the image peak.
+    # A global MAD threshold would misclassify interior rows under a steep
+    # background gradient, so we threshold on the row/col MAX instead.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN slices
+        rowmax = np.nanmax(lum, axis=1)
+        colmax = np.nanmax(lum, axis=0)
+    peak = float(np.nanpercentile(lum, 99.9)) if finite.size else 0.0
+    thr = max(1e-6, 1e-3 * peak)
+    row_bad = ~np.isfinite(rowmax) | (rowmax <= thr)
+    col_bad = ~np.isfinite(colmax) | (colmax <= thr)
+
+    y0, y1 = 0, h
+    while y0 < y1 and row_bad[y0]:
+        y0 += 1
+    while y1 > y0 and row_bad[y1 - 1]:
+        y1 -= 1
+    x0, x1 = 0, w
+    while x0 < x1 and col_bad[x0]:
+        x0 += 1
+    while x1 > x0 and col_bad[x1 - 1]:
+        x1 -= 1
+
+    m = max(0, int(margin))
+    y0 = min(y0 + (m if y0 > 0 else 0), h)
+    y1 = max(y1 - (m if y1 < h else 0), 0)
+    x0 = min(x0 + (m if x0 > 0 else 0), w)
+    x1 = max(x1 - (m if x1 < w else 0), 0)
+
+    # Sanity: never drop below a tiny image, never remove ~everything.
+    if (y1 - y0) < 4 or (x1 - x0) < 4 or (
+        (y1 - y0) * (x1 - x0) < (1.0 - max_fraction_removed) * h * w
+    ):
+        return rgb, bbox_orig, False
+
+    bbox = (y0, y1, x0, x1)
+    changed = bbox != bbox_orig
+    return rgb[y0:y1, x0:x1], bbox, changed
+
+
+# ---------------------------------------------------------------------------
+# Step 2: ABE (auto background extraction)
+# ---------------------------------------------------------------------------
+
+def _cell_background(cell: np.ndarray, sigma: float) -> tuple[float | None, float]:
+    """Robust background of one grid cell: median of the darkest quantile,
+    then iterative sigma clip.  Returns (bg, weight); bg=None when the cell
+    has too few valid pixels to estimate."""
+    vals = cell[np.isfinite(cell)]
+    if vals.size < 16:
+        return None, 0.0
+    low = vals[vals <= np.percentile(vals, 25)]
+    if low.size < 16:
+        low = vals
+    med = float(np.median(low))
+    mad = float(np.median(np.abs(low - med))) * 1.4826
+    if mad <= 0.0:
+        mad = float(np.std(low)) or 1e-9
+    keep = low[np.abs(low - med) <= max(sigma, 0.0) * mad]
+    if keep.size == 0:
+        keep = low
+    return float(np.median(keep)), float(keep.size)
+
+
+def _fit_surface(
+    values: list[float],
+    xs: list[float],
+    ys: list[float],
+    weights: list[float],
+    order: int = 2,
+):
+    """Fit a low-order 2D polynomial via numpy lstsq on normalized coords.
+
+    Returns an evaluator ``f(xx, yy) -> ndarray`` or None when the fit
+    degenerates (too few samples, ill-conditioned, non-finite solution).
+    """
+    n = len(values)
+    if n < 5:
+        return None
+    X = np.asarray(xs, dtype=np.float64)
+    Y = np.asarray(ys, dtype=np.float64)
+    x0, y0 = float(np.mean(X)), float(np.mean(Y))
+    sx = float(np.max(np.abs(X - x0))) or 1.0
+    sy = float(np.max(np.abs(Y - y0))) or 1.0
+    Xn = (X - x0) / sx
+    Yn = (Y - y0) / sy
+
+    cols = [np.ones(n), Xn, Yn]
+    if order >= 2:
+        cols += [Xn**2, Xn * Yn, Yn**2]
+    if order >= 3:
+        cols += [Xn**3, Xn**2 * Yn, Xn * Yn**2, Yn**3]
+    A = np.column_stack(cols)
+    cond = np.linalg.cond(A)
+    if not np.isfinite(cond) or cond > 1e12:
+        return None
+
+    V = np.asarray(values, dtype=np.float64)
+    W = np.sqrt(np.maximum(np.asarray(weights, dtype=np.float64), 1e-6))
+    sol, *_ = np.linalg.lstsq(A * W[:, None], V * W, rcond=None)
+    if not np.all(np.isfinite(sol)):
+        return None
+
+    def evaluate(xx, yy):
+        xxn = (np.asarray(xx, dtype=np.float64) - x0) / sx
+        yyn = (np.asarray(yy, dtype=np.float64) - y0) / sy
+        res = sol[0] + sol[1] * xxn + sol[2] * yyn
+        if order >= 2:
+            res += sol[3] * xxn**2 + sol[4] * xxn * yyn + sol[5] * yyn**2
+        if order >= 3:
+            res += (
+                sol[6] * xxn**3
+                + sol[7] * xxn**2 * yyn
+                + sol[8] * xxn * yyn**2
+                + sol[9] * yyn**3
+            )
+        return res
+
+    return evaluate
+
+
+def abe_background_subtract(
+    rgb: np.ndarray,
+    grid_shape: tuple[int, int] = (8, 8),
+    order: int = 2,
+    sigma: float = 2.5,
+) -> tuple[np.ndarray, dict] | None:
+    """Subtract a smooth 2D polynomial background fitted on a coarse grid.
+
+    Returns ``(out, info)`` or None — the caller then falls back to the
+    global per-channel median subtraction.
+    """
+    h, w = rgb.shape[:2]
+    gh = max(2, min(int(grid_shape[0]), h))
+    gw = max(2, min(int(grid_shape[1]), w))
+    ys = np.linspace(0, h, gh + 1).astype(int)
+    xs = np.linspace(0, w, gw + 1).astype(int)
+
+    cells: list[list[float]] = [[], [], []]
+    cx_all: list[list[float]] = [[], [], []]
+    cy_all: list[list[float]] = [[], [], []]
+    wt_all: list[list[float]] = [[], [], []]
+    for i in range(gh):
+        y0, y1 = ys[i], ys[i + 1]
+        cy = 0.5 * (y0 + y1)
+        for j in range(gw):
+            x0, x1 = xs[j], xs[j + 1]
+            cx = 0.5 * (x0 + x1)
+            cell = rgb[y0:y1, x0:x1, :]
+            for c in range(3):
+                bg, wt = _cell_background(cell[..., c], sigma)
+                if bg is None:
+                    continue
+                cells[c].append(bg)
+                cx_all[c].append(cx)
+                cy_all[c].append(cy)
+                wt_all[c].append(wt)
+
+    surfaces = []
+    scale = []
+    for c in range(3):
+        vals = rgb[..., c][np.isfinite(rgb[..., c])]
+        lo = float(np.percentile(vals, 0.1))
+        hi = float(np.percentile(vals, 99.9))
+        scale.append(max(hi - lo, 1e-9))
+        evaluator = _fit_surface(cells[c], cx_all[c], cy_all[c], wt_all[c], order=order)
+        if evaluator is None:
+            return None
+        yy, xx = np.mgrid[0:h, 0:w]
+        surf = evaluator(xx, yy).astype(np.float32)
+        # Degeneracy guard: the surface must be finite and cannot exceed the
+        # data range by an order of magnitude.
+        if not np.all(np.isfinite(surf)) or np.max(np.abs(surf)) > 10.0 * scale[c]:
+            return None
+        surfaces.append(surf)
+
+    background = np.stack(surfaces, axis=-1)
+    out = rgb - background
+    np.clip(out, 0.0, None, out=out)
+    info = {
+        "grid_shape": (gh, gw),
+        "order": order,
+        "sigma": sigma,
+        "surface_rms": float(np.sqrt(np.mean(background**2))),
+    }
+    return out.astype(np.float32), info
+
+
+def _subtract_global_median(rgb: np.ndarray) -> np.ndarray:
+    """Fallback: subtract the robust per-channel median (clip at 0)."""
+    out = rgb.astype(np.float32, copy=True)
+    for c in range(3):
+        vals = rgb[..., c][np.isfinite(rgb[..., c])]
+        if vals.size:
+            out[..., c] -= float(np.median(vals))
+    np.clip(out, 0.0, None, out=out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Step 4: smart stretch
+# ---------------------------------------------------------------------------
+
+def smart_stretch(
+    rgb: np.ndarray,
+    method: str = "asinh",
+    stretch_factor: float = 6.0,
+    midtones: float = 0.18,
+    shadows_percentile: float = 1.0,
+    highlights_percentile: float = 99.9,
+    star_percentile: float = 99.7,
+    star_mask_size: int = 15,
+    star_halo: int = 21,
+    mask_blur_sigma: float = 1.5,
+) -> np.ndarray:
+    """Stretch faint detail up while protecting bright stars.
+
+    Histogram limits (1st and 99.9th percentile of the luminance) normalise
+    the data; the stretch curve (asinh / MTF / GHS, all monotonic
+    non-decreasing on [0, 1]) is applied to the luminance.  A virtual star
+    mask (local maxima above ``star_percentile``, dilated and blurred) makes
+    bright pixels keep the identity gain, i.e. a gentler stretch.  Output
+    is remapped to the original ADU range and never clipped below 0.
+    """
+    L = luminance(rgb)
+    finite = L[np.isfinite(L)]
+    if finite.size < 64:
+        raise ValueError("Smart stretch: not enough finite pixels")
+
+    lo = float(np.percentile(finite, shadows_percentile))
+    hi = float(np.percentile(finite, highlights_percentile))
+    if not (np.isfinite(lo) and np.isfinite(hi)) or hi <= lo:
+        lo, hi = float(np.min(finite)), float(np.max(finite))
+    if hi <= lo:
+        hi = lo + 1.0
+
+    norm = np.clip((L - lo) / (hi - lo), 0.0, 1.0)
+    if method == "asinh":
+        curve = asinh_curve(norm, stretch_factor)
+    elif method == "mtf":
+        curve = mtf_curve(norm, midtones)
+    elif method == "ghs":
+        curve = ghs_curve(norm, stretch_factor, symmetry_point=0.05)
+    else:
+        raise ValueError(f"Unknown stretch method: {method!r}")
+
+    # Virtual star mask: local maxima above the threshold, dilated + blurred.
+    thresh = float(np.percentile(finite, star_percentile))
+    peaks = (L == maximum_filter(L, size=max(3, int(star_mask_size)))) & (
+        L > thresh
+    ) & np.isfinite(L)
+    if peaks.any():
+        halo = binary_dilation(peaks, iterations=max(1, int(star_halo) // 2))
+        b = gaussian_filter(halo.astype(np.float32), sigma=max(0.5, float(mask_blur_sigma)))
+    else:
+        b = np.zeros_like(L, dtype=np.float32)
+
+    final_norm = (1.0 - b) * curve + b * norm
+    with np.errstate(divide="ignore", invalid="ignore"):
+        gain = np.where(norm > 1e-9, final_norm / np.maximum(norm, 1e-9), 0.0)
+
+    scaled = np.empty_like(rgb, dtype=np.float32)
+    for c in range(3):
+        v = np.clip((rgb[..., c] - lo) / (hi - lo), 0.0, None)
+        scaled[..., c] = v * gain
+    out = lo + scaled * (hi - lo)
+    np.clip(out, 0.0, None, out=out)
+    return out.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Step 5: optional RL deconvolution with corruption fallback
+# ---------------------------------------------------------------------------
+
+def _deconv_step(
+    stretched: np.ndarray,
+    iterations: int,
+    psf_size: int,
+    nan_tolerance: float = 0.05,
+) -> np.ndarray | None:
+    """Apply RL deconvolution; return None when the result is corrupted."""
+    try:
+        candidate = apply_rl_deconvolution(
+            stretched, iterations=int(iterations), psf_size=int(psf_size)
+        )
+    except Exception:
+        return None
+    if candidate is None or candidate.shape != stretched.shape:
+        return None
+    nan_frac = float(np.isnan(candidate).mean())
+    if bool(np.isinf(candidate).any()) or nan_frac > nan_tolerance:
+        return None
+    return candidate.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator
+# ---------------------------------------------------------------------------
+
+def auto_optimize(
+    input_path,
+    output_dir,
+    *,
+    crop_margin: int = 8,
+    enable_deconv: bool = True,
+    sigma: float = 2.5,
+    grid_shape: tuple[int, int] = (8, 8),
+    abe_order: int = 2,
+    stretch_method: str = "asinh",
+    stretch_factor: float = 6.0,
+    midtones: float = 0.18,
+    star_percentile: float = 99.7,
+    shadows_percentile: float = 1.0,
+    highlights_percentile: float = 99.9,
+    deconv_iterations: int = 10,
+    deconv_psf_size: int = 15,
+    overwrite: bool = True,
+) -> dict:
+    """Run the full 1-click AI auto-optimize pipeline on a LINEAR master FITS.
+
+    Returns a summary dict with keys: ``output_path`` (Path), ``crop_bbox``
+    (y0, y1, x0, x1), ``steps`` ({aiope1..aiope5: ok/skip/fallback}),
+    ``layout``, ``calib_note`` and ``calibrated`` (False when color
+    calibration was skipped).
+    """
+    input_path = Path(input_path)
+    output_dir = Path(output_dir)
+    rgb, header, layout = _read_master(input_path)
+    steps: dict[str, str] = {}
+
+    # --- 1. auto-crop -----------------------------------------------------
+    cropped, bbox, changed = auto_crop(rgb, margin=crop_margin)
+    steps["aiope1"] = "ok" if changed else "skip"
+
+    # --- 2. ABE -----------------------------------------------------------
+    abe_result = abe_background_subtract(
+        cropped, grid_shape=grid_shape, order=abe_order, sigma=sigma
+    )
+    if abe_result is None:
+        abe_sub = _subtract_global_median(cropped)
+        steps["aiope2"] = "fallback"
+    else:
+        abe_sub, _abe_info = abe_result
+        steps["aiope2"] = "ok"
+
+    # --- 3. photometric color calibration ----------------------------------
+    calibrated = abe_sub
+    calib_note: str | None = None
+    if layout == "mono":
+        calib_note = "mono master: channels mismatch, color calibration skipped"
+        steps["aiope3"] = "skip"
+    else:
+        from astrostack.color_calib import color_calibrate
+
+        try:
+            res = color_calibrate(calibrated, n_stars=200, enable_fallback=True)
+            calibrated = np.asarray(res.rgb, dtype=np.float32)
+            steps["aiope3"] = "ok"
+        except Exception as exc:  # graceful skip with header note
+            calib_note = f"color_calibrate failed: {exc}"
+            steps["aiope3"] = "skip"
+
+    # --- 4. smart stretch ---------------------------------------------------
+    stretched = smart_stretch(
+        calibrated,
+        method=stretch_method,
+        stretch_factor=stretch_factor,
+        midtones=midtones,
+        shadows_percentile=shadows_percentile,
+        highlights_percentile=highlights_percentile,
+        star_percentile=star_percentile,
+    )
+    steps["aiope4"] = "ok"
+
+    # --- 5. optional RL deconvolution --------------------------------------
+    final = stretched
+    if not enable_deconv:
+        steps["aiope5"] = "skip"
+    else:
+        candidate = _deconv_step(stretched, deconv_iterations, deconv_psf_size)
+        if candidate is None:
+            steps["aiope5"] = "fallback"
+        else:
+            final = candidate
+            steps["aiope5"] = "ok"
+
+    # --- output -------------------------------------------------------------
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / f"{input_path.stem}_AI_optimized.fits"
+    header["AIOPTPIPE"] = "1"
+    header["AIOPE1"] = steps["aiope1"]
+    header["AIOPE2"] = steps["aiope2"]
+    header["AIOPE3"] = steps["aiope3"]
+    header["AIOPE4"] = steps["aiope4"]
+    header["AIOPE5"] = steps["aiope5"]
+    header["CROPY0"] = int(bbox[0])
+    header["CROPY1"] = int(bbox[1])
+    header["CROPX0"] = int(bbox[2])
+    header["CROPX1"] = int(bbox[3])
+    if steps["aiope3"] == "skip":
+        header["CALIBFAIL"] = "1"
+    _write_output(out_path, final, header, overwrite=overwrite)
+
+    return {
+        "output_path": out_path,
+        "crop_bbox": bbox,
+        "steps": steps,
+        "layout": layout,
+        "calib_note": calib_note,
+        "calibrated": steps["aiope3"] == "ok",
+    }
