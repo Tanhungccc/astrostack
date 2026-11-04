@@ -185,6 +185,17 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     stack_parser.add_argument(
+        "--registration-min-quality",
+        type=float,
+        default=0.25,
+        help=(
+            "similarity registration quality guard: when the mean ECC "
+            "quality across frames falls below this threshold the "
+            "registration pre-pass is re-estimated on the robust "
+            "translation path (0 disables; default 0.25)"
+        ),
+    )
+    stack_parser.add_argument(
         "--combine",
         choices=(
             "mean",
@@ -336,6 +347,17 @@ def _build_parser() -> argparse.ArgumentParser:
             "stack independent R/G/B super-pixel planes at half resolution "
             "instead of debayering (narrowband-safe: no interpolation across "
             "colour sites); combines with --register-grbg"
+        ),
+    )
+    stack_parser.add_argument(
+        "--equalize-cfa",
+        action="store_true",
+        help=(
+            "Siril calibrate -equalize_cfa parity: per frame, equalize the "
+            "raw CFA colour-class gains to the green level BEFORE cosmetic "
+            "correction/debayer, so per-frame channel drift (H-alpha excess "
+            "on R sites, LP/moisture gradients) no longer smears nebula "
+            "contrast in the stack; requires --register-grbg or --cfa-split"
         ),
     )
     stack_parser.add_argument(
@@ -703,6 +725,7 @@ def main(argv: list[str] | None = None) -> int:
                 register_grbg=args.register_grbg,
                 cfa_pattern=args.cfa_pattern,
                 registration_model=args.registration_model,
+                registration_min_quality=args.registration_min_quality,
                 combine=args.combine,
                 quality_from=args.quality_from,
                 auto_weight=args.weight == "auto",
@@ -714,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
                 reject_saturated=args.reject_saturated,
                 warm_fraction=args.warm_fraction,
                 cfa_split=args.cfa_split,
+                equalize_cfa=args.equalize_cfa,
                 rejection_map=args.rejection_map,
                 drizzle=args.drizzle,
                 drizzle_scale=args.drizzle_scale,

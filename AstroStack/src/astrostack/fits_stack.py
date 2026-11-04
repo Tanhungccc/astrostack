@@ -2003,6 +2003,86 @@ def _cosmetic_tile(
     return corrected.astype(np.float32, copy=False)
 
 
+_CFA_CLASS_LAYOUTS = {
+    # Parity layout per astrostack.cfa.split_cfa_planes: (row parity,
+    # col parity) -> offset of the class inside each 2x2 Bayer tile.
+    "RGGB": {"R": (0, 0), "G1": (0, 1), "G2": (1, 0), "B": (1, 1)},
+    "GRBG": {"G1": (0, 0), "R": (0, 1), "B": (1, 0), "G2": (1, 1)},
+    "GBRG": {"G1": (0, 0), "B": (0, 1), "R": (1, 0), "G2": (1, 1)},
+    "BGGR": {"B": (0, 0), "G1": (0, 1), "G2": (1, 0), "R": (1, 1)},
+}
+
+
+def _equalize_cfa_gains(
+    mosaic: np.ndarray,
+    pattern: str | None,
+    reference: str = "green",
+) -> np.ndarray:
+    """Siril ``calibrate -equalize_cfa`` parity for one raw frame.
+
+    Computes the median of each Bayer colour class on the raw 2D mosaic
+    (parity classes via the same convention as
+    ``astrostack.cfa.split_cfa_planes``) and rescales every class by
+    ``class_median_of_reference / class_median``, where the reference level
+    is the green mean of the two green class medians (``reference="green"``,
+    the Siril default; ``"red"``/``"blue"`` select that single class).
+    Applied per frame BEFORE debayer, so per-frame channel drift (H-alpha
+    photons landing on R sites, LP/moisture gradients) no longer smears
+    nebula contrast in the stack.
+
+    Deterministic; the input mosaic is never modified; the result is
+    float32.  Guard rails: a class whose median is NaN/zero/negative gets
+    gain 1 (a fully NaN reference leaves the frame unchanged; with one
+    usable green class the reference falls back to that class's median).
+    """
+    out = np.array(mosaic, dtype=np.float32)
+    if pattern is None:
+        return out
+    pattern = str(pattern).strip().upper()
+    if pattern not in _CFA_CLASS_LAYOUTS:
+        raise StackError(f"Unknown Bayer pattern: {pattern!r}.")
+    if out.ndim != 2:
+        raise StackError("CFA equalization requires a 2D mosaic.")
+    height, width = out.shape
+    if height < 2 or width < 2:
+        return out
+    # Medians come from the even-aligned part; the gains apply to the whole
+    # mosaic by site parity (odd trailing rows/cols keep their parity).
+    even = out[: height - height % 2, : width - width % 2]
+    medians: dict[str, float] = {}
+    with warnings.catch_warnings():
+        # An all-NaN class must degrade to gain 1, not raise.
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for name, (dr, dc) in _CFA_CLASS_LAYOUTS[pattern].items():
+            medians[name] = float(np.nanmedian(even[dr::2, dc::2]))
+    if reference == "green":
+        usable_green = [
+            medians[name]
+            for name in ("G1", "G2")
+            if math.isfinite(medians[name])
+        ]
+        if not usable_green:
+            return out
+        target = sum(usable_green) / len(usable_green)
+    elif reference in {"red", "blue"}:
+        target = medians["R" if reference == "red" else "B"]
+    else:
+        raise StackError(f"Unknown CFA equalization reference: {reference!r}.")
+    if not math.isfinite(target) or target <= 0.0:
+        return out
+    for name, level in medians.items():
+        gain = (
+            np.float32(target / level)
+            if math.isfinite(level) and level > 0.0
+            else np.float32(1.0)
+        )
+        if gain == np.float32(1.0):
+            continue
+        dr, dc = _CFA_CLASS_LAYOUTS[pattern][name]
+        out[dr::2, dc::2] *= gain
+    return out
+
+
 def _estimate_registrations(
     paths: Sequence[Path],
     shape: tuple[int, int],
@@ -2013,6 +2093,7 @@ def _estimate_registrations(
     warm_fraction: float = 0.0,
     workers: int = 1,
     use_gpu: bool = False,
+    min_quality: float = 0.25,
 ) -> list[RegistrationEstimate]:
     def read_green(path: Path) -> np.ndarray:
         mosaic = _read_image(path, shape)
@@ -2170,6 +2251,33 @@ def _estimate_registrations(
             f"quality={estimate.response:.3f}",
             flush=True,
         )
+    if model == "similarity" and min_quality > 0.0 and results:
+        # Registration quality guard (v11 finding): ECC confidence is the
+        # fraction of variance ECC could explain; on the real Seestar run it
+        # averaged ~0.134 — the affine fit was matching noise, not stars.
+        # When the mean quality falls below the threshold, redo the whole
+        # pre-pass with the robust translation path (GPU batched phase
+        # correlation when available, CPU phase correlation otherwise).
+        mean_quality = float(
+            np.mean([estimate.response for _path, estimate in results])
+        )
+        if math.isfinite(mean_quality) and mean_quality < min_quality:
+            print(
+                f"astrostack: notice: registration quality {mean_quality:.3f} "
+                f"below {min_quality:.2f}; falling back to translation",
+                file=sys.stderr,
+                flush=True,
+            )
+            return _estimate_registrations(
+                paths,
+                shape,
+                model="translation",
+                saturation_limits=saturation_limits,
+                cfa_patterns=cfa_patterns,
+                warm_fraction=warm_fraction,
+                workers=workers,
+                use_gpu=use_gpu,
+            )
     return estimates
 
 
@@ -2193,6 +2301,7 @@ def _prepare_aligned_tile(
     cfa_pattern: str | None,
     warm_fraction: float = 0.0,
     dark_scale: float = 1.0,
+    equalize_cfa: bool = False,
 ) -> np.ndarray:
     height, width = image_shape
     output_region = TileRegion(image_shape, y_start, y_end, x_start, x_end)
@@ -2284,6 +2393,13 @@ def _prepare_aligned_tile(
     )
     if saturation_mask is not None and saturation_counts is not None:
         saturation_counts[path] += int(np.count_nonzero(saturation_mask))
+    if equalize_cfa and cfa_pattern:
+        # Siril -equalize_cfa parity, per frame and per tile: equalize the
+        # raw CFA colour-class gains to green BEFORE cosmetic correction and
+        # debayer.  The saturation mask was taken on the raw values first —
+        # sensor saturation is a property of the unmodified data and must
+        # not shift with the class gains.
+        frame_tile = _equalize_cfa_gains(frame_tile, cfa_pattern)
     source_region = TileRegion(
         image_shape,
         source_y_start,
@@ -2463,6 +2579,7 @@ def _prepare_aligned_planes(
     cfa_pattern: str,
     warm_fraction: float,
     dark_scale: float = 1.0,
+    equalize_cfa: bool = False,
 ) -> np.ndarray:
     """Narrowband super-pixel path for one output tile.
 
@@ -2558,6 +2675,13 @@ def _prepare_aligned_planes(
     )
     if saturation_mask is not None and saturation_counts is not None:
         saturation_counts[path] += int(np.count_nonzero(saturation_mask))
+    if equalize_cfa:
+        # Siril -equalize_cfa parity, per frame and per tile: equalize the
+        # raw CFA colour-class gains to green BEFORE cosmetic correction and
+        # the plane split.  The saturation mask was taken on the raw values
+        # first — sensor saturation is a property of the unmodified data and
+        # must not shift with the class gains.
+        frame_tile = _equalize_cfa_gains(frame_tile, cfa_pattern)
 
     work = np.asarray(
         backend.calibrate_frame(
@@ -2797,6 +2921,8 @@ def _checkpoint_config(
     drizzle_scale: float = 2.0,
     drizzle_pixfrac: float = 0.9,
     quality_weights: dict | None = None,
+    equalize_cfa: bool = False,
+    registration_min_quality: float = 0.25,
 ) -> str:
     config = {
         "inputs": [_file_fingerprint(path) for path in paths],
@@ -2812,6 +2938,7 @@ def _checkpoint_config(
         "dark_bias_subtracted": dark_bias_subtracted,
         "register_grbg": register_grbg,
         "registration_model": registration_model,
+        "registration_min_quality": registration_min_quality,
         "combine": combine,
         "sigma_low": sigma_low,
         "sigma_high": sigma_high,
@@ -2819,6 +2946,7 @@ def _checkpoint_config(
         "reject_saturated": reject_saturated,
         "warm_fraction": warm_fraction,
         "cfa_split": cfa_split,
+        "equalize_cfa": equalize_cfa,
         "rejection_map": (
             None if rejection_map is None else str(Path(rejection_map).resolve())
         ),
@@ -2943,6 +3071,8 @@ def stack_fits(
     drizzle_pixfrac: float = 0.9,
     overwrite: bool = False,
     resume: bool = False,
+    equalize_cfa: bool = False,
+    registration_min_quality: float = 0.25,
 ) -> None:
     """Calibrate and combine FITS frames with optional Bayer registration.
 
@@ -3022,6 +3152,20 @@ def stack_fits(
     not supported with ``cfa_split``. Header cards ``DRIZZLE``,
     ``DRIZSC`` and ``DRZPFR`` record the run.
 
+    ``equalize_cfa`` (CLI ``--equalize-cfa``) is Siril ``calibrate
+    -equalize_cfa`` parity: per frame, right after the raw tile is read and
+    BEFORE cosmetic correction, the CFA colour-class gains are equalized to
+    the green reference level (``_equalize_cfa_gains``), so per-frame
+    channel drift (H-alpha excess on R sites, LP/moisture gradients) no
+    longer smears nebula contrast in the stack. Requires ``register_grbg``
+    or ``cfa_split``; stamps ``EQCFA = True`` in the header.
+
+    ``registration_min_quality`` (CLI ``--registration-min-quality``, Siril
+    parity guard) applies only to ``registration_model="similarity"``: when
+    the mean ECC quality across frames falls below the threshold (default
+    0.25; 0 disables), the whole registration pre-pass is re-estimated on
+    the robust GPU/CPU translation path with a notice.
+
     ``tile_mb=None`` and ``workers in (0, None)`` resolve through
     ``astrostack.device.adaptive_config`` (tile budget from the device
     probe, CPU threads at cores - 1); explicit values are respected
@@ -3077,6 +3221,20 @@ def stack_fits(
         )
     if registration_model != "translation" and not register_grbg:
         raise StackError("--registration-model requires --register.")
+    if (
+        not math.isfinite(registration_min_quality)
+        or registration_min_quality < 0
+    ):
+        raise StackError(
+            "registration_min_quality must be a finite non-negative number "
+            "(0 disables the quality guard)."
+        )
+    if equalize_cfa and not (register_grbg or cfa_split):
+        raise StackError(
+            "--equalize-cfa equalizes Bayer colour classes per frame; use "
+            "it with --register-grbg (debayer path) or --cfa-split "
+            "(super-pixel planes)."
+        )
     if drizzle:
         if not register_grbg:
             raise StackError(
@@ -3655,6 +3813,7 @@ def stack_fits(
             warm_fraction=warm_fraction,
             workers=min(registration_workers, 8),
             use_gpu=isinstance(backend, CudaBackend),
+            min_quality=registration_min_quality,
         )
         if register_grbg
         else [
@@ -3813,6 +3972,16 @@ def stack_fits(
     header["BIASCOR"] = (masters["bias"] is not None, "Bias master applied")
     header["DARKCOR"] = (masters["dark"] is not None, "Dark master applied")
     header["FLATCOR"] = (masters["flat"] is not None, "Flat master applied")
+    if equalize_cfa:
+        header["EQCFA"] = (
+            True,
+            "CFA gains equalized per frame (Siril parity)",
+        )
+        header.add_history(
+            "AstroStack: each frame's raw CFA colour-class medians were "
+            "rescaled to the green reference level before cosmetic "
+            "correction and debayer (Siril calibrate -equalize_cfa parity)."
+        )
     if total_exposure is not None:
         header["TOTALEXP"] = (
             total_exposure,
@@ -4097,6 +4266,8 @@ def stack_fits(
                 "values": [float(weight) for weight in frame_weights],
             }
         ),
+        equalize_cfa=equalize_cfa,
+        registration_min_quality=registration_min_quality,
     )
     try:
         free_bytes = shutil.disk_usage(output_path.parent).free
@@ -4410,6 +4581,17 @@ def stack_fits(
                                     batch_jobs,
                                 )
                             )
+                        if equalize_cfa:
+                            # Siril -equalize_cfa parity: per-frame class
+                            # gains on the host, BEFORE the fused
+                            # calibrate+cosmetic+debayer batch.  This path is
+                            # gated on a single pattern, so one pattern covers
+                            # the whole batch.
+                            batch_pattern = batch_jobs[0][2]
+                            raw_frames = [
+                                _equalize_cfa_gains(frame, batch_pattern)
+                                for frame in raw_frames
+                            ]
                         batch_maps_x = maps_x[batch_start:batch_start + batch_size]
                         batch_maps_y = maps_y[batch_start:batch_start + batch_size]
                         processed = backend.fused_grbg_batch(
@@ -4568,6 +4750,18 @@ def stack_fits(
                                     batch_jobs,
                                 )
                             )
+                            if equalize_cfa:
+                                # Siril -equalize_cfa parity: per-frame class
+                                # gains on the host, BEFORE calibration and
+                                # the batched cosmetic pass — matching the
+                                # generic _prepare_aligned_planes ordering.
+                                raw_frames = [
+                                    _equalize_cfa_gains(
+                                        frame,
+                                        job[2],
+                                    )
+                                    for frame, job in zip(raw_frames, batch_jobs)
+                                ]
                             corrected, _ = _cosmetic_gpu_batch(
                                 backend.calibrate_batch(
                                     np.stack(raw_frames, axis=0),
@@ -4634,6 +4828,7 @@ def stack_fits(
                             cfa_pattern=pattern,
                             warm_fraction=warm_fraction,
                             dark_scale=dark_scale,
+                            equalize_cfa=equalize_cfa,
                         )
                     return _prepare_aligned_tile(
                         path,
@@ -4656,6 +4851,7 @@ def stack_fits(
                         cfa_pattern=pattern,
                         warm_fraction=warm_fraction,
                         dark_scale=dark_scale,
+                        equalize_cfa=equalize_cfa,
                     )
 
                 if workers == 1:
