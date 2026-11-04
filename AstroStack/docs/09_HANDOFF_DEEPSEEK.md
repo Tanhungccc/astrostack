@@ -32,10 +32,9 @@ Ngoài ra 8 commit từ các AI khác cùng session (M2/M3 acceptance, per-frame
 - **Docs tree**: `docs/README.md` → 00_OVERVIEW … 08_PROGRESS.md + archive/.
 
 ## 4. VIỆC TIẾP THEO (ưu tiên, theo user)
-### P1.1 — IKSS per-frame normalization full-image (ưu tiên #1)
-- Siril `-norm=addscale` (additive + multiplicative per frame, full-image robust stats).
-- Hiện tại `--normalize` = per-tile median/std → **risk grid seams** khi gradient LP/cloud (user warning cụ thể).
-- Yêu cầu: pre-pass quét downsample 25% toàn bộ frames → tính (add, scale) so reference; lưu hằng số; áp dụng vào từng tile trước sigma/WSC. Kiểm tra không triệt tiêu nebula mờ.
+### P1.1 — IKSS per-frame normalization full-image ✅ DONE (commit 9a35daf)
+- `--normalize` giờ dùng per-frame global location/scale (median + 1.4826·MAD) trên 1/4-downsample toàn bộ frame; fallback per-tile khi reference degenerate.
+- Telemetry `normalize_stats`; verified với sigma-clip + weighted_sigma_clip (không triệt tiêu).
 
 ### P1.2 — Kill-resume drill 825-frame (acceptance P5)
 - `reports/acceptance_825/` đã bị xóa (commit `bfd73f5`) — chạy lại: stack 825 frame NGC 7293 (Downloads), kill -9 giữa chừng, verify `.work.dat/.checkpoint`, rerun `--resume`, NSTACK=825, telemetry.
