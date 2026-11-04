@@ -39,8 +39,8 @@ Ngoài ra 8 commit từ các AI khác cùng session (M2/M3 acceptance, per-frame
 ### P1.2 — Kill-resume drill 825-frame (acceptance P5)
 - `reports/acceptance_825/` đã bị xóa (commit `bfd73f5`) — chạy lại: stack 825 frame NGC 7293 (Downloads), kill -9 giữa chừng, verify `.work.dat/.checkpoint`, rerun `--resume`, NSTACK=825, telemetry.
 
-### P1.3 — Stacking parity còn thiếu
-- `min/max/sum` combines; rejection maps persist dưới dạng ảnh (không chỉ sidecar); GESD CLI đã có nhưng cần benchmark vs Siril trên dữ liệu thật.
+### P1.3 — Stacking parity ✅ hầu hết
+- `min/max/sum` combines DONE (commit d5c5a29); rejection maps sidecar DONE; GESD DONE. Còn: rejection maps persist dưới dạng FITS ảnh (không chỉ sidecar); benchmark vs Siril trên dữ liệu thật.
 
 ### P1.4 — Hiệu năng (user: "GPU/CPU full")
 - Drizzle hiện tại host-side; đưa hot loop lên CuPy.
