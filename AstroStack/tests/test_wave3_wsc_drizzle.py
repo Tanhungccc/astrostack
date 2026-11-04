@@ -444,6 +444,51 @@ def test_drizzle_consumes_existing_rejection_map_without_rewriting(
     assert pre_map.read_bytes() == before
 
 
+def test_drizzle_consumes_fits_rejection_map_without_rewriting(
+    tmp_path: Path,
+) -> None:
+    frames = tmp_path / "frames"
+    _write_starfield_grbg(frames)
+
+    # A normal stacking run writes both the uint8 sidecar and the FITS
+    # rejection image; the drizzle pass consumes the FITS variant read-only.
+    pre_map = tmp_path / "pre.map"
+    pre_stack = tmp_path / "pre.fits"
+    assert (
+        _stack(
+            frames,
+            pre_stack,
+            "--register-grbg",
+            "--combine",
+            "weighted_sigma_clip",
+            "--rejection-map",
+            str(pre_map),
+        )
+        == 0
+    )
+    pre_fits = tmp_path / "pre_rej.fits"
+    assert pre_fits.is_file()
+    before_fits = pre_fits.read_bytes()
+    before_map = pre_map.read_bytes()
+
+    # The drizzle pass consumes the existing FITS image (read-only): the
+    # files are not truncated or rewritten, and the streak is suppressed.
+    output = tmp_path / "drizzle-fits.fits"
+    assert (
+        _drizzle_run(
+            frames, output, rejection_map=pre_fits, combine="mean"
+        )
+        == 0
+    )
+    data, header = _read_output(output)
+    assert header["DRIZZLE"] is True
+    assert header["STACKMTH"] == "DRIZZLE"
+    assert np.isfinite(data).mean() > 0.95
+    assert np.nanmax(data) < 200.0
+    assert pre_fits.read_bytes() == before_fits
+    assert pre_map.read_bytes() == before_map
+
+
 def test_drizzle_requires_registration(tmp_path: Path) -> None:
     input_dir = tmp_path / "frames"
     _write_flat_frames(input_dir, 4, grbg=True)

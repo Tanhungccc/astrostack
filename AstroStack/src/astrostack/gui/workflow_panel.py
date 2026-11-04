@@ -40,6 +40,13 @@ class WorkflowPanel(QWidget):
             self.buttons[key] = btn
             layout.addWidget(btn)
 
+        # Secondary action for the AI step: manual tuning of the parameters
+        # the AI chose (opens AiTweaksDialog from the main window).
+        tweaks_btn = QPushButton("🛠 Manual Tweaks…")
+        tweaks_btn.setStyleSheet("text-align: left; padding: 6px;")
+        self.buttons["ai_tweaks"] = tweaks_btn
+        layout.addWidget(tweaks_btn)
+
         layout.addStretch()
 
         self.progress = QProgressBar()

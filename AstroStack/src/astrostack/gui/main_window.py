@@ -462,15 +462,21 @@ class AIEnhanceWorker(QThread):
     finished_ok = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, input_path: Path, parent=None):
+    def __init__(self, input_path: Path, params: Optional[dict] = None, parent=None):
         super().__init__(parent)
         self._input_path = Path(input_path)
+        # Keyword overrides for auto_optimize (empty = module defaults).
+        # Kept as ``self.params`` so the main window can read back exactly
+        # what was used for this run.
+        self.params = dict(params or {})
 
     def run(self):
         try:
             from astrostack.auto_optimize import auto_optimize
 
-            result = auto_optimize(self._input_path, self._input_path.parent)
+            result = auto_optimize(
+                self._input_path, self._input_path.parent, **self.params
+            )
             self.finished_ok.emit(Path(result["output_path"]))
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -1902,6 +1908,9 @@ class AstroStackMainWindow(QMainWindow):
         self._quality_worker: Optional[QualityWorker] = None
         self._process_worker: Optional[ProcessWorker] = None
         self._output_path: Optional[Path] = None
+        # Last auto_optimize kwargs used by the AI Auto-Enhance run (empty =
+        # module defaults); pre-fills the Manual Tweaks dialog.
+        self._ai_last_params: dict = {}
 
         # Central area: preview + docked panels (left: frames/histogram,
         # right: tabbed tools, bottom: log)
@@ -2081,6 +2090,7 @@ class AstroStackMainWindow(QMainWindow):
         )
         self.workflow.buttons["gaia"].clicked.connect(self._download_gaia_field)
         self.workflow.buttons["ai"].clicked.connect(self._start_ai_enhance)
+        self.workflow.buttons["ai_tweaks"].clicked.connect(self._show_ai_tweaks)
         self.preview.view.starSizeRequested.connect(self._on_star_size_click)
 
     # ---- AI auto-config ---------------------------------------------------
@@ -2463,7 +2473,12 @@ class AstroStackMainWindow(QMainWindow):
         self.statusBar().showMessage("Pipeline complete — result shown in preview")
 
     # ---- 1-Click AI Auto-Enhance (non-destructive macro pipeline) ---------
-    def _start_ai_enhance(self):
+    def _show_ai_tweaks(self):
+        """Open the Manual Tweaks dialog pre-filled with the last used params.
+
+        On "Run with tweaks" the AI pipeline is re-run with the tweaked
+        kwargs via ``_start_ai_enhance(tweaks=...)``.
+        """
         output_path = getattr(self, "_output_path", None)
         source = Path(output_path) if output_path else None
         if source is None or not source.exists():
@@ -2473,11 +2488,28 @@ class AstroStackMainWindow(QMainWindow):
                 "No stacked result yet — run the pipeline first.",
             )
             return
-        button = self.workflow.buttons.get("ai")
-        if button is not None:
-            button.setEnabled(False)
+        from astrostack.gui.ai_tweaks import AiTweaksDialog
+
+        dialog = AiTweaksDialog(dict(getattr(self, "_ai_last_params", {})), self)
+        if dialog.exec() == AiTweaksDialog.DialogCode.Accepted:
+            self._start_ai_enhance(tweaks=dialog.values())
+
+    def _start_ai_enhance(self, tweaks: Optional[dict] = None):
+        output_path = getattr(self, "_output_path", None)
+        source = Path(output_path) if output_path else None
+        if source is None or not source.exists():
+            QMessageBox.information(
+                self,
+                "AI Auto-Enhance",
+                "No stacked result yet — run the pipeline first.",
+            )
+            return
+        for key in ("ai", "ai_tweaks"):
+            button = self.workflow.buttons.get(key)
+            if button is not None:
+                button.setEnabled(False)
         self.statusBar().showMessage("AI Auto-Enhance running …")
-        worker = AIEnhanceWorker(source, self)
+        worker = AIEnhanceWorker(source, tweaks or {}, self)
         self._ai_worker = worker
         worker.finished_ok.connect(self._on_ai_done)
         worker.failed.connect(self._on_ai_failed)
@@ -2485,9 +2517,11 @@ class AstroStackMainWindow(QMainWindow):
 
     @Slot(object)
     def _on_ai_done(self, result_path: Path):
-        button = self.workflow.buttons.get("ai")
-        if button is not None:
-            button.setEnabled(True)
+        self._set_ai_buttons_enabled(True)
+        # Remember the exact params this run used (worker carries them back).
+        worker = getattr(self, "_ai_worker", None)
+        if worker is not None:
+            self._ai_last_params = dict(getattr(worker, "params", {}))
         self.log.append(f"AI Auto-Enhance → {result_path}")
         self.preview.show_fits(result_path)
         QApplication.processEvents()
@@ -2498,12 +2532,16 @@ class AstroStackMainWindow(QMainWindow):
 
     @Slot(str)
     def _on_ai_failed(self, message: str):
-        button = self.workflow.buttons.get("ai")
-        if button is not None:
-            button.setEnabled(True)
+        self._set_ai_buttons_enabled(True)
         self.statusBar().showMessage("AI Auto-Enhance failed", 6000)
         self.log.append(f"AI Auto-Enhance error:\n{message}")
         QMessageBox.critical(self, "AI Auto-Enhance", message)
+
+    def _set_ai_buttons_enabled(self, enabled: bool):
+        for key in ("ai", "ai_tweaks"):
+            button = self.workflow.buttons.get(key)
+            if button is not None:
+                button.setEnabled(enabled)
 
     @Slot(str)
     def _on_process_error(self, tb: str):

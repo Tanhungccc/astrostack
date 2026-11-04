@@ -57,6 +57,66 @@ def _apply_palette_to_fits_file(path: Path, palette: str, *, overwrite: bool) ->
     hdu.writeto(path, overwrite=overwrite)
 
 
+def _apply_star_removal_to_fits_file(path: Path, mode: str) -> None:
+    """Apply algorithmic star removal to a finished FITS in place (post-step).
+
+    Rewrites ``path`` with a STARREM header card (``"1"``).  With
+    ``mode="stars-map"`` also writes a ``<stem>_stars.fits`` sidecar holding
+    the star map (1.0 where a star was removed, else 0.0).  Works on either
+    plane layout ((3, H, W) from the CLI stack/postprocess outputs) or mono
+    (H, W).
+    """
+    import numpy as np
+    from astropy.io import fits
+
+    from astrostack.star_removal import remove_stars
+
+    path = Path(path)
+    with fits.open(path, mode="readonly", memmap=False) as hdul:
+        hdu = next(
+            (h for h in hdul if getattr(h, "data", None) is not None), None
+        )
+        if hdu is None:
+            raise StackError(f"No image data in {path}")
+        data = np.asarray(hdu.data, dtype=np.float32)
+        header = hdu.header.copy()
+    if data.ndim == 3 and data.shape[-1] == 3 and data.shape[0] != 3:
+        arr = np.moveaxis(data, -1, 0)
+    else:
+        arr = data
+    if mode == "stars-map":
+        cleaned, star_map = remove_stars(arr, return_star_map=True)
+    else:
+        cleaned, star_map = remove_stars(arr), None
+    if cleaned.ndim == 3 and cleaned.shape[0] != 3:
+        cleaned = np.moveaxis(cleaned, -1, 0)
+    for key in ("BSCALE", "BZERO", "BLANK", "CHECKSUM", "DATASUM"):
+        header.remove(key, ignore_missing=True, remove_all=True)
+    out_hdu = fits.PrimaryHDU(
+        data=np.asarray(cleaned, dtype=np.float32), header=header
+    )
+    out_hdu.header["STARREM"] = (
+        "1",
+        "Star removal applied (algorithmic PSF subtraction)",
+    )
+    out_hdu.writeto(path, overwrite=True, checksum=True)
+    if mode == "stars-map" and star_map is not None:
+        sidecar = path.with_name(path.stem + "_stars.fits")
+        sm = star_map
+        if sm.ndim == 3 and sm.shape[0] != 3:
+            sm = np.moveaxis(sm, -1, 0)
+        map_hdu = fits.PrimaryHDU(
+            data=np.asarray(sm, dtype=np.float32), header=header
+        )
+        map_hdu.header["STARREM"] = ("1", "Star removal applied")
+        map_hdu.header["CONTENT"] = (
+            "STARMAP",
+            "Star map: 1 where stars removed, else 0",
+        )
+        map_hdu.writeto(sidecar, overwrite=True, checksum=True)
+        print(f"Star map written to: {sidecar.resolve()}")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="astrostack",
@@ -288,6 +348,16 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     stack_parser.add_argument(
+        "--star-removal",
+        choices=("off", "stars", "stars-map"),
+        default="off",
+        help=(
+            "post-process the stack: detect stars and subtract fitted PSFs "
+            "(stars rewrites the output; stars-map also writes "
+            "<output>_stars.fits with the star map)"
+        ),
+    )
+    stack_parser.add_argument(
         "--overwrite", action="store_true",
         help="replace an existing output or discard an incomplete checkpoint",
     )
@@ -350,6 +420,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="mask cosmic-ray pixels and trails and fill them with a robust "
         "local background before background/denoise",
+    )
+    postprocess_parser.add_argument(
+        "--star-removal",
+        choices=("off", "stars", "stars-map"),
+        default="off",
+        help=(
+            "post-process the result: detect stars and subtract fitted PSFs "
+            "(stars rewrites the output; stars-map also writes "
+            "<output>_stars.fits with the star map)"
+        ),
     )
 
     master_parser = commands.add_parser(
@@ -582,6 +662,14 @@ def main(argv: list[str] | None = None) -> int:
                     args.output, args.palette, overwrite=True
                 )
                 print(f"Narrowband palette {args.palette} applied in place.")
+            if args.star_removal != "off":
+                _apply_star_removal_to_fits_file(
+                    args.output, args.star_removal
+                )
+                print(
+                    f"Star removal ({args.star_removal}) applied to: "
+                    f"{args.output.resolve()}"
+                )
             return 0
         if args.command == "postprocess":
             process_background_and_noise(
@@ -595,6 +683,14 @@ def main(argv: list[str] | None = None) -> int:
                 transient_mask=args.transient_mask,
             )
             print(f"Processed FITS written to: {args.output.resolve()}")
+            if args.star_removal != "off":
+                _apply_star_removal_to_fits_file(
+                    args.output, args.star_removal
+                )
+                print(
+                    f"Star removal ({args.star_removal}) applied to: "
+                    f"{args.output.resolve()}"
+                )
             return 0
         if args.command == "master":
             output = args.output.resolve()

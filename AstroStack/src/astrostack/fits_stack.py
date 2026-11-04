@@ -1622,6 +1622,95 @@ def _load_quality_scores(path: Path, expected_count: int) -> np.ndarray:
     return np.asarray(values, dtype=np.float64)
 
 
+def _is_fits_file(path: Path) -> bool:
+    """Return True when *path* is a FITS file (magic-number sniff).
+
+    The raw rejection-map sidecar is a flat uint8 memmap, so a FITS
+    rejection image passed to ``--drizzle --rejection-map`` must be told
+    apart from it by its ``SIMPLE`` primary-card signature.
+    """
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(8) == b"SIMPLE  "
+    except OSError:
+        return False
+
+
+def _rejection_map_fits_path(mask_path: Path) -> Path:
+    """Derive the FITS rejection image path from the sidecar path.
+
+    ``--rejection-map <stem>`` writes the uint8 sidecar at ``<stem>`` and
+    the FITS rejection image at ``<stem>_rej.fits`` beside it.
+    """
+    return mask_path.with_name(f"{mask_path.stem}_rej.fits")
+
+
+def _prepare_rejection_map_fits(
+    mask_map: np.ndarray,
+    coverage: np.ndarray | None,
+    combine: str,
+    channels: int,
+) -> tuple[list[np.ndarray], int, float]:
+    """Reduce the per-frame rejection mask to FITS rejection-image planes.
+
+    ``mask_map`` is the per-frame uint8 mask of shape ``(N, H, W)``. Each
+    output plane is float32 with 1.0 = at least one rejected sample,
+    0.0 = sampled with no rejection, NaN = never sampled (any pixel the
+    stack output left non-finite, unless a rejection flags it first).
+    ``coverage`` is the stack result at the mask's resolution (``(3, H, W)``
+    for RGB/CFA-split stacks, ``(H, W)`` for mono); when None (drizzle runs,
+    where the output grid is supersampled and does not align with the mask)
+    every pixel is treated as sampled and ``channels`` planes are emitted.
+    Returns the planes plus the total rejected-sample count and rejected
+    percentage.
+    """
+    rejected = mask_map.any(axis=0)
+    n_rejected = int(mask_map.sum())
+    total_samples = int(mask_map.size)
+    pct = float(n_rejected) / total_samples * 100.0 if total_samples else 0.0
+    if coverage is None:
+        planes = [
+            np.where(rejected, 1.0, 0.0).astype(np.float32)
+            for _ in range(channels)
+        ]
+    else:
+        planes = []
+        channel_count = 1 if coverage.ndim == 2 else coverage.shape[0]
+        for channel in range(channel_count):
+            source = coverage if coverage.ndim == 2 else coverage[channel]
+            never_sampled = ~np.isfinite(source)
+            planes.append(
+                np.where(
+                    rejected,
+                    1.0,
+                    np.where(never_sampled, np.nan, 0.0),
+                ).astype(np.float32)
+            )
+    return planes, n_rejected, pct
+
+
+def _write_rejection_map_fits(
+    fits_path: Path,
+    planes: list[np.ndarray],
+    n_rejected: int,
+    pct: float,
+    combine: str,
+) -> None:
+    """Write the FITS rejection image (channels-first) with provenance header."""
+    data = planes[0] if len(planes) == 1 else np.stack(planes, axis=0)
+    header = fits.Header()
+    header["REJMAP"] = (
+        "1",
+        "Rejection image (1=rejected, 0=accepted, NaN=never sampled)",
+    )
+    header["REJN"] = (int(n_rejected), "Rejected sample count")
+    header["REJPCT"] = (round(float(pct), 4), "Percentage of rejected samples")
+    header["MODE"] = (combine, "Combine method that produced the map")
+    fits.PrimaryHDU(data=data, header=header).writeto(
+        fits_path, overwrite=True, checksum=True
+    )
+
+
 def _compute_auto_weights(
     paths: Sequence[Path],
     shape: tuple[int, int],
@@ -2813,20 +2902,28 @@ def stack_fits(
     percentile, gesd, linear-fit) records its per-sample rejection
     decisions; mean/median/weighted produce an all-false sidecar. The file
     is created through :class:`AtomicMemmap` (cleaned up on error) and is
-    the input artifact the ``drizzle`` pass consumes.
+    the input artifact the ``drizzle`` pass consumes. The same run also
+    writes a FITS rejection image at ``<stem>_rej.fits`` (where ``<stem>``
+    is the given path): float32 channels-first ``(3, H, W)`` for RGB/CFA-
+    split stacks or ``(H, W)`` for mono, with 1.0 = rejected sample,
+    0.0 = accepted, NaN = never sampled, and header cards ``REJMAP="1"``,
+    ``REJN``, ``REJPCT`` and ``MODE`` recording provenance. The sidecar
+    keeps the per-frame decisions; the FITS image collapses them per pixel.
 
     ``drizzle`` resamples the registered frames onto a supersampled output
     grid (scale ``drizzle_scale``, drop ``drizzle_pixfrac``) instead of
     combining them, out-of-core per tile: each frame's aligned tile is
     gathered at its natural dither offset (derived from the registration
     pre-pass) and drizzled with ``stacking/drizzle.py``'s core kernel.
-    When ``rejection_map`` points at an existing sidecar, rejected samples
-    are zeroed before the kernel so rejected satellites/hot pixels never
-    re-enter the drizzled result; when the path does not exist it is
-    generated first using the selected ``combine`` rejection. Drizzle
-    requires ``register_grbg`` (registration shifts) and is not supported
-    with ``cfa_split``. Header cards ``DRIZZLE``, ``DRIZSC`` and
-    ``DRZPFR`` record the run.
+    When ``rejection_map`` points at an existing sidecar or FITS rejection
+    image, rejected samples are zeroed before the kernel so rejected
+    satellites/hot pixels never re-enter the drizzled result; when the
+    path does not exist it is generated first using the selected
+    ``combine`` rejection. A FITS image (which has no per-frame axis) is
+    applied conservatively: a pixel flagged 1.0 is rejected in every
+    frame. Drizzle requires ``register_grbg`` (registration shifts) and is
+    not supported with ``cfa_split``. Header cards ``DRIZZLE``,
+    ``DRIZSC`` and ``DRZPFR`` record the run.
 
     ``tile_mb=None`` and ``workers in (0, None)`` resolve through
     ``astrostack.device.adaptive_config`` (tile budget from the device
@@ -3869,7 +3966,9 @@ def stack_fits(
     started = time.monotonic()
 
     mask_manager: AtomicMemmap | None = None
+    mask_hdul: fits.HDUList | None = None
     mask_map: np.ndarray | None = None
+    rejection_fits_path: Path | None = None
     if rejection_map is not None:
         mask_path = Path(rejection_map).resolve()
         if mask_path in paths or mask_path == output_path or mask_path in calibration_paths:
@@ -3880,26 +3979,86 @@ def stack_fits(
         mask_path.parent.mkdir(parents=True, exist_ok=True)
         mask_shape = (len(paths), stack_shape[0], stack_shape[1])
         read_only = drizzle and mask_path.is_file()
-        if read_only:
-            mode = "r"
-        elif resume and mask_path.is_file():
-            mode = "r+"
+        if read_only and _is_fits_file(mask_path):
+            # A FITS rejection image (see _write_rejection_map_fits) is
+            # consumed read-only by the drizzle pass: (3, H, W) or (H, W)
+            # float32 maps collapse the per-frame mask, so a pixel flagged
+            # 1.0 is rejected in every frame; an (N, H, W) cube keeps the
+            # per-frame decisions. NaN entries are never-sampled and are
+            # not treated as rejections.
+            mask_hdul = fits.open(mask_path, memmap=True)
+            try:
+                data = np.asarray(mask_hdul[0].data)
+            except Exception as exc:
+                mask_hdul.close()
+                mask_hdul = None
+                raise StackError(
+                    f"Could not read rejection-map FITS {mask_path}: {exc}"
+                ) from exc
+            if data.ndim == 2:
+                if data.shape != stack_shape:
+                    mask_hdul.close()
+                    mask_hdul = None
+                    raise StackError(
+                        f"Rejection map {mask_path} has shape {data.shape}; "
+                        f"expected {(stack_shape[0], stack_shape[1])} for this stack."
+                    )
+                mask_map = np.broadcast_to(data == 1.0, mask_shape)
+            elif data.ndim == 3 and data.shape[0] == 3:
+                if data.shape[1:] != stack_shape:
+                    mask_hdul.close()
+                    mask_hdul = None
+                    raise StackError(
+                        f"Rejection map {mask_path} has shape {data.shape}; "
+                        f"expected (3, {stack_shape[0]}, {stack_shape[1]})."
+                    )
+                mask_map = np.broadcast_to(
+                    np.any(data == 1.0, axis=0), mask_shape
+                )
+            elif data.ndim == 3 and data.shape == mask_shape:
+                mask_map = data == 1.0
+            else:
+                mask_hdul.close()
+                mask_hdul = None
+                raise StackError(
+                    f"Rejection map {mask_path} has shape {data.shape}; "
+                    f"expected ({len(paths)}, {stack_shape[0]}, "
+                    f"{stack_shape[1]}), (3, {stack_shape[0]}, "
+                    f"{stack_shape[1]}), or ({stack_shape[0]}, "
+                    f"{stack_shape[1]})."
+                )
         else:
-            mode = "w+"
-        mask_manager = AtomicMemmap(
-            mask_path,
-            dtype=np.uint8,
-            shape=mask_shape,
-            mode=mode,
-            cleanup_on_error=not read_only,
-        )
-        mask_map = mask_manager.__enter__()
-        if read_only and mask_map.shape != mask_shape:
-            mask_manager.__exit__(ValueError, ValueError, None)
-            raise StackError(
-                f"Rejection map {mask_path} has shape {mask_map.shape}; "
-                f"expected {mask_shape} for this stack."
+            if read_only:
+                mode = "r"
+            elif resume and mask_path.is_file():
+                mode = "r+"
+            else:
+                mode = "w+"
+            mask_manager = AtomicMemmap(
+                mask_path,
+                dtype=np.uint8,
+                shape=mask_shape,
+                mode=mode,
+                cleanup_on_error=not read_only,
             )
+            mask_map = mask_manager.__enter__()
+            if read_only and mask_map.shape != mask_shape:
+                mask_manager.__exit__(ValueError, ValueError, None)
+                raise StackError(
+                    f"Rejection map {mask_path} has shape {mask_map.shape}; "
+                    f"expected {mask_shape} for this stack."
+                )
+        if not read_only:
+            rejection_fits_path = _rejection_map_fits_path(mask_path)
+            if (
+                rejection_fits_path == output_path
+                or rejection_fits_path in paths
+                or rejection_fits_path in calibration_paths
+            ):
+                raise StackError(
+                    "The rejection-map FITS path must not collide with an "
+                    "input, calibration, or output file."
+                )
 
     try:
         if resume:
@@ -4504,7 +4663,7 @@ def stack_fits(
                             if combine in {"weighted", "weighted_sigma_clip"}
                             else None
                         ),
-                        rejection_map=mask_map if mask_manager is not None else None,
+                        rejection_map=mask_map,
                         scale=drizzle_scale,
                         pixfrac=drizzle_pixfrac,
                     )
@@ -4566,6 +4725,26 @@ def stack_fits(
         output_data = np.memmap(
             work_path, mode="r", dtype=np.float32, shape=output_shape, order="C"
         )
+        rejection_fits_pending: (
+            tuple[Path, list[np.ndarray], int, float] | None
+        ) = None
+        if mask_map is not None and mask_generating:
+            # Coverage (never-sampled pixels) comes from the stack result at
+            # the mask's resolution; the drizzle output grid is supersampled
+            # and does not align, so drizzle runs treat every pixel as sampled.
+            coverage = output_data if not drizzle else None
+            planes, n_rejected, pct = _prepare_rejection_map_fits(
+                mask_map,
+                coverage,
+                combine,
+                3 if (register_grbg or cfa_split) else 1,
+            )
+            rejection_fits_pending = (
+                rejection_fits_path,
+                planes,
+                n_rejected,
+                pct,
+            )
         output_hdu = fits.PrimaryHDU(data=output_data, header=header)
         output_hdu.header.add_history(
             f"AstroStack elapsed time: {time.monotonic() - started:.2f} seconds."
@@ -4594,6 +4773,16 @@ def stack_fits(
             raise StackError(f"Could not finalize output {output_path}: {exc}") from exc
         staged_output = None
         checkpoint_completed = True
+        if rejection_fits_pending is not None:
+            fits_path, planes, n_rejected, pct = rejection_fits_pending
+            try:
+                _write_rejection_map_fits(
+                    fits_path, planes, n_rejected, pct, combine
+                )
+            except (OSError, ValueError) as exc:
+                raise StackError(
+                    f"Could not write rejection-map FITS {fits_path}: {exc}"
+                ) from exc
         _telemetry(
             {
                 "event": "done",
@@ -4609,6 +4798,12 @@ def stack_fits(
         if mask_manager is not None:
             mask_manager.__exit__(*sys.exc_info())
             mask_manager = None
+        if mask_hdul is not None:
+            try:
+                mask_hdul.close()
+            except Exception:
+                pass
+            mask_hdul = None
         for temporary_path in (staged_path,):
             try:
                 temporary_path.unlink()
