@@ -74,3 +74,21 @@ def test_status_bar_composes_cpu_info(qtbot, monkeypatch):
     qtbot.addWidget(w)
 
     assert w._gpu_label.text() == "CPU only (CUDA unavailable) · 16 threads · tile 512 MB"
+
+
+def test_ai_enhance_button_present_and_noop_without_result(qtbot, monkeypatch):
+    """Workflow includes the AI Auto-Enhance step; without a stacked result
+    it must show an info dialog without crashing or starting a worker."""
+    from astrostack.gui import main_window
+
+    w = _make_window(qtbot)
+    assert "ai" in w.workflow.buttons
+
+    calls = []
+    monkeypatch.setattr(
+        main_window.QMessageBox, "information",
+        lambda *a, **k: calls.append(a),
+    )
+    w._start_ai_enhance()  # no _output_path yet
+    assert len(calls) == 1
+    assert not hasattr(w, "_ai_worker")

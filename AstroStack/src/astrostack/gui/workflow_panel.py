@@ -31,6 +31,7 @@ class WorkflowPanel(QWidget):
             ("10. Tilt Check", "tilt"),
             ("11. Aberration Check", "aberration"),
             ("12. Download Gaia DR3 Field", "gaia"),
+            ("13. AI Auto-Enhance", "ai"),
         ]
         self.buttons = {}
         for label, key in steps:

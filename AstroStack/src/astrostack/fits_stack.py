@@ -3205,6 +3205,18 @@ def stack_fits(
             raise
         except Exception as exc:
             print(f"astrostack: frame filtering skipped: {exc}", file=sys.stderr, flush=True)
+    # P1.4: the full-image normalization pre-pass and the auto-weight pre-pass
+    # are independent CPU/I-O passes over the same frame set — run them
+    # concurrently so one full read of the set is hidden behind the other.
+    _norm_future = None
+    if normalize != "none":
+        try:
+            _norm_pool = ThreadPoolExecutor(max_workers=1)
+            _norm_future = _norm_pool.submit(
+                _estimate_frame_normalization, paths, shape, workers
+            )
+        except Exception:
+            _norm_future = None
     if combine in {"weighted", "weighted_sigma_clip"} and weight_source == "uniform":
         if auto_weight:
             # Auto-weight pre-pass (Siril parity P1.2): measure each *kept*
@@ -3253,9 +3265,12 @@ def stack_fits(
     norm_coeffs = None
     if normalize != "none":
         try:
-            norm_coeffs = _estimate_frame_normalization(
-                paths, shape, workers=workers
-            )
+            if _norm_future is not None:
+                norm_coeffs = _norm_future.result()
+            else:
+                norm_coeffs = _estimate_frame_normalization(
+                    paths, shape, workers=workers
+                )
             if norm_coeffs is not None:
                 _telemetry(
                     {
@@ -3287,6 +3302,8 @@ def stack_fits(
                 file=sys.stderr,
                 flush=True,
             )
+    if _norm_future is not None:
+        _norm_pool.shutdown(wait=True)
     if combine != requested_combine:
         _telemetry(
             {

@@ -97,3 +97,31 @@ def test_cosmetic_gpu_batch_matches_fused_per_frame():
             per_frame[b], batched[b], atol=1e-5, rtol=1e-5,
             equal_nan=True,
         )
+
+
+def test_cosmetic_gpu_corner_parity_with_cpu():
+    """GPU fused cosmetic must treat out-of-bounds neighbours as NaN like the
+    CPU path (regression: constant pad with 0 biased border medians and made
+    corner hot pixels get repaired differently)."""
+    import importlib.util
+
+    if importlib.util.find_spec("cupy") is None:
+        import pytest
+
+        pytest.skip("CuPy is not installed.")
+    import cupy as cp
+
+    if not cp.cuda.is_available():
+        import pytest
+
+        pytest.skip("No CUDA device.")
+    from astrostack.cosmetic import _cosmetic_gpu
+
+    rng = np.random.default_rng(21)
+    mosaic = (100.0 + rng.normal(0, 5, (64, 64))).astype(np.float32)
+    mosaic[0, 0] = 9000.0  # corner hot pixel
+    mosaic[0, 63] = 8500.0  # edge hot pixel
+    cpu_fixed, cpu_mask = cosmetic_correction(mosaic, sigma=8.0, warm_fraction=0.4)
+    gpu_fixed, gpu_mask = _cosmetic_gpu(mosaic, 8.0, 0.4)
+    np.testing.assert_array_equal(cpu_mask, gpu_mask)
+    np.testing.assert_allclose(cpu_fixed, gpu_fixed, atol=1e-5, equal_nan=True)

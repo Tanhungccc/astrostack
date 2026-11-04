@@ -453,6 +453,29 @@ class ProcessWorker(QThread):
         return {kind: paths for kind, paths in result.items() if paths}
 
 
+class AIEnhanceWorker(QThread):
+    """Background thread: run the 1-Click AI Auto-Optimize macro pipeline
+    on the stacked linear master (crop → ABE → photometric calibration →
+    smart stretch → optional RL deconv).  Non-destructive: writes
+    ``<stem>_AI_optimized.fits`` next to the input."""
+
+    finished_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, input_path: Path, parent=None):
+        super().__init__(parent)
+        self._input_path = Path(input_path)
+
+    def run(self):
+        try:
+            from astrostack.auto_optimize import auto_optimize
+
+            result = auto_optimize(self._input_path, self._input_path.parent)
+            self.finished_ok.emit(Path(result["output_path"]))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class AutoConfigWorker(QThread):
     """Run the local AI analyzer + recommend_config off the UI thread."""
 
@@ -2057,6 +2080,7 @@ class AstroStackMainWindow(QMainWindow):
             lambda: self._run_optics_map("aberration")
         )
         self.workflow.buttons["gaia"].clicked.connect(self._download_gaia_field)
+        self.workflow.buttons["ai"].clicked.connect(self._start_ai_enhance)
         self.preview.view.starSizeRequested.connect(self._on_star_size_click)
 
     # ---- AI auto-config ---------------------------------------------------
@@ -2437,6 +2461,49 @@ class AstroStackMainWindow(QMainWindow):
             if array is not None:
                 self.histogram.update_histogram(array)
         self.statusBar().showMessage("Pipeline complete — result shown in preview")
+
+    # ---- 1-Click AI Auto-Enhance (non-destructive macro pipeline) ---------
+    def _start_ai_enhance(self):
+        output_path = getattr(self, "_output_path", None)
+        source = Path(output_path) if output_path else None
+        if source is None or not source.exists():
+            QMessageBox.information(
+                self,
+                "AI Auto-Enhance",
+                "No stacked result yet — run the pipeline first.",
+            )
+            return
+        button = self.workflow.buttons.get("ai")
+        if button is not None:
+            button.setEnabled(False)
+        self.statusBar().showMessage("AI Auto-Enhance running …")
+        worker = AIEnhanceWorker(source, self)
+        self._ai_worker = worker
+        worker.finished_ok.connect(self._on_ai_done)
+        worker.failed.connect(self._on_ai_failed)
+        worker.start()
+
+    @Slot(object)
+    def _on_ai_done(self, result_path: Path):
+        button = self.workflow.buttons.get("ai")
+        if button is not None:
+            button.setEnabled(True)
+        self.log.append(f"AI Auto-Enhance → {result_path}")
+        self.preview.show_fits(result_path)
+        QApplication.processEvents()
+        array = self.preview.get_linear_array()
+        if array is not None:
+            self.histogram.update_histogram(array)
+        self.statusBar().showMessage(f"AI Auto-Enhance written: {result_path.name}", 6000)
+
+    @Slot(str)
+    def _on_ai_failed(self, message: str):
+        button = self.workflow.buttons.get("ai")
+        if button is not None:
+            button.setEnabled(True)
+        self.statusBar().showMessage("AI Auto-Enhance failed", 6000)
+        self.log.append(f"AI Auto-Enhance error:\n{message}")
+        QMessageBox.critical(self, "AI Auto-Enhance", message)
 
     @Slot(str)
     def _on_process_error(self, tb: str):

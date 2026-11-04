@@ -143,7 +143,10 @@ def _cosmetic_gpu_batch_core(v, sigma: float, warm_fraction: float):
     keep = ((cp.abs(ys) + cp.abs(xs)) > 0) & ((ys % 2 == 0) & (xs % 2 == 0))
     offsets = list(zip(ys[keep].tolist(), xs[keep].tolist()))
 
-    padded = cp.pad(cp.where(finite, v, cp.nan), ((0, 0), (2, 2), (2, 2)), mode="constant")
+    padded = cp.pad(
+        cp.where(finite, v, cp.nan), ((0, 0), (2, 2), (2, 2)),
+        mode="constant", constant_values=cp.nan,
+    )
     neigh = cp.stack(
         [
             padded[:, 2 + dy: 2 + dy + height, 2 + dx: 2 + dx + width]
@@ -255,7 +258,10 @@ def _cosmetic_gpu(values: np.ndarray, sigma: float, warm_fraction: float):
     keep = ((cp.abs(ys) + cp.abs(xs)) > 0) & ((ys % 2 == 0) & (xs % 2 == 0))
     offsets = list(zip(ys[keep].tolist(), xs[keep].tolist()))
 
-    padded = cp.pad(cp.where(finite, v, cp.nan), 2, mode="constant")
+    padded = cp.pad(
+        cp.where(finite, v, cp.nan), 2,
+        mode="constant", constant_values=cp.nan,
+    )
     neigh = cp.stack(
         [padded[2 + dy: 2 + dy + height, 2 + dx: 2 + dx + width] for dy, dx in offsets],
         axis=0,
