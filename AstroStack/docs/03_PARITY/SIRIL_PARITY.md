@@ -162,6 +162,17 @@ does not have).
 ---
 
 ## Section 2 — AstroStack-only advantages (verified)
+- **Rejection maps → Drizzle** (out-of-core CLI): uint8 sidecar written
+  during stacking; drizzle consumes it so rejected samples never re-enter
+  the drizzled image (verified: satellite streak suppressed, star kept).
+- **Weighted sigma-clip on CLI** (--combine weighted_sigma_clip):
+  per-pixel median+MAD acceptance + weighted survivor mean; auto-weight or
+  quality file; N<3 demotes to median.
+- **Paper-derived ML modules now wired**: DeepGhostBusters-style ghost mask,
+  transient/cosmic-ray/trail masks, wavelet denoise, patch-MAE quality, PAIS
+  deblending, streaming lucky imaging, TV-damped Richardson-Lucy (early
+  stop + TV regularization, NaN-revert).
+
 
 1. **Out-of-core tiling with bounded memory and file handles** —
    `fits_stack.py` row-band streaming, `np.memmap` output flushed per tile,

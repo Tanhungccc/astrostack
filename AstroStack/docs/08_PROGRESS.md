@@ -14,11 +14,11 @@
 | 2026-11-04 | **GPU UNLOCKED** — nvidia pip CUDA 12.9 + cupy-cuda12x; cuda_runtime/include preferred | ✅ DONE | commit `12162bd`; suite 482 pass |
 | 2026-11-04 | **GESD Siril-exact** (`--combine gesd`, Student-t critical values, delete old simplified combiner) | ✅ DONE | commit `c2dd7a5`; suite 490 pass |
 | 2026-11-04 | Reorganize docs/ into tree (00-07 + archive) + PROGRESS.md | ✅ DONE | trong commit docs |
-| 2026-11-04 | **Wave 3 (Super-pipeline) khởi động**: wire orphan modules + Drizzle CLI + weighted_sigma_clip CLI + rejection maps | 🚧 IN-PROGRESS | 3 agents song song |
+| 2026-11-04 | **Wave 3 DONE**: wire orphan modules (ghost/transient/wavelet/patch-mae/deblend-PAIS/lucky/RL-TV) + weighted_sigma_clip CLI + rejection maps + drizzle CLI | ✅ DONE | commit `dc2f953`; suite **526 pass/0 fail** |
 | — | IKSS per-frame normalize (Siril `-norm=addscale` full-image) | ⏳ OPEN | sau Wave 3 |
 | — | AtomicMemmap wiring 3 call-sites (np.memmap trong fits_stack) | ⏳ OPEN | class đã sẵn + tests |
 | — | Kill-middle-run + resume drill trên 825 frames (P5 acceptance) | ⏳ OPEN | artifacts cũ bị xóa |
 | — | Commit theo cụm docs reorganization | ⏳ في | bước kế tiếp |
 
 ## Baseline suite
-- py -3.13: **490 passed / 0 failed / 1 skipped** (song GPU enabled, cupy-cuda12x 14.2.0)
+- py -3.13: **526 passed / 0 failed / 1 skipped** (GPU enabled, cupy-cuda12x 14.2.0)
