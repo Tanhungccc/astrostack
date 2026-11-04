@@ -7,6 +7,26 @@ from typing import Tuple, Optional
 from dataclasses import dataclass
 
 
+_MIN_VALID_SAMPLES = 2
+
+
+def _nan_median(frames: np.ndarray) -> np.ndarray:
+    """Median over the frame axis that ignores non-finite samples."""
+    finite = np.isfinite(frames)
+    if finite.all():
+        return np.median(frames, axis=0)
+    count = finite.sum(axis=0)
+    sorted_values = np.sort(
+        np.where(finite, frames, np.inf), axis=0
+    )
+    lower = np.clip((count - 1) // 2, 0, max(frames.shape[0] - 1, 0))
+    upper = np.clip(count // 2, 0, max(frames.shape[0] - 1, 0))
+    low = np.take_along_axis(sorted_values, lower[None, ...], axis=0)[0]
+    high = np.take_along_axis(sorted_values, upper[None, ...], axis=0)[0]
+    result = 0.5 * (low + high)
+    return np.where(count > 0, result, np.nan)
+
+
 @dataclass
 class MedianResult:
     """Result of median stacking operation."""
@@ -61,8 +81,17 @@ class MedianStacker:
         if n_frames < 1:
             raise ValueError(f"Need at least 1 frame, got {n_frames}")
         
-        # Compute median along frame axis
-        stacked = np.median(frames, axis=0).astype(np.float32)
+        # Ignore invalid samples per pixel instead of letting one NaN wipe out
+        # the pixel (audit finding A8).  A pixel needs at least
+        # ``_MIN_VALID_SAMPLES`` finite frames to be meaningful.
+        finite_count = np.isfinite(frames).sum(axis=0)
+        stacked = _nan_median(frames)
+        # The floor can never exceed the frame count: a single-frame median
+        # IS that frame (all-NaN output otherwise).
+        min_valid = min(_MIN_VALID_SAMPLES, n_frames)
+        stacked = np.where(
+            finite_count >= min_valid, stacked, np.nan
+        ).astype(np.float32)
         
         # Compute statistics
         stats = {
@@ -123,7 +152,12 @@ class MedianStacker:
             masked_frames = frames
         
         # Compute median along frame axis, ignoring NaN
-        stacked = np.nanmedian(masked_frames, axis=0).astype(np.float32)
+        finite_count = np.isfinite(masked_frames).sum(axis=0)
+        stacked = _nan_median(masked_frames)
+        min_valid = min(_MIN_VALID_SAMPLES, n_frames)
+        stacked = np.where(
+            finite_count >= min_valid, stacked, np.nan
+        ).astype(np.float32)
         
         # Compute statistics
         valid_count = np.isfinite(stacked).sum()

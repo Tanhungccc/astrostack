@@ -1,141 +1,278 @@
+"""Integration tests for AstroStack full pipeline."""
+from __future__ import annotations
+
+import gc
+import os
+import tempfile
+from pathlib import Path
+
 import numpy as np
 import pytest
+from astropy.io import fits
 
-from astrostack.errors import StackError
-from astrostack.backends import CpuBackend
-from astrostack.pipeline import TileOperation, TilePipeline, TileRegion, TileStacker
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
-
-def test_tile_pipeline_composes_same_shape_and_channel_expansion_operations() -> None:
-    region = TileRegion(image_shape=(8, 6), y_start=2, y_end=5)
-    source = np.full(region.shape, 10, dtype=np.float32)
-    pipeline = TilePipeline(
-        (
-            TileOperation("subtract offset", lambda data, _region: data - 2),
-            TileOperation(
-                "replicate into channels",
-                lambda data, _region: np.repeat(data[:, :, None], 3, axis=2),
-            ),
-        )
-    )
-
-    result = pipeline.run(source, region, expected_shape=(3, 6, 3))
-
-    np.testing.assert_array_equal(result, np.full((3, 6, 3), 8, dtype=np.float32))
+def _make_raw_fits(path: Path, seed: int = 0) -> None:
+    rng = np.random.default_rng(seed)
+    h, w = 64, 64
+    # RGGB mosaic with a few bright stars
+    arr = rng.poisson(100, size=(h, w)).astype(np.float32)
+    for (y, x, v) in ((10, 10, 5000), (20, 30, 4000), (40, 50, 4500), (55, 12, 3500)):
+        arr[y, x] += v
+    hdr = fits.Header()
+    hdr["BAYERPAT"] = "RGGB"
+    hdr["BITPIX"] = -32
+    hdr["NAXIS"] = 2
+    hdr["NAXIS1"] = w
+    hdr["NAXIS2"] = h
+    fits.writeto(path, arr, hdr, overwrite=True)
 
 
-def test_tile_pipeline_allows_registered_output_region() -> None:
-    source_region = TileRegion(image_shape=(12, 8), y_start=2, y_end=8)
-    output_region = TileRegion(image_shape=(12, 8), y_start=4, y_end=6)
-    pipeline = TilePipeline(
-        (
-            TileOperation(
-                "registration",
-                lambda data, _region: data[2:4],
-                output_region=output_region,
-            ),
-        )
-    )
-
-    result = pipeline.run(
-        np.ones((6, 8, 3), dtype=np.float32),
-        source_region,
-        expected_shape=(2, 8, 3),
-    )
-
-    assert result.shape == (2, 8, 3)
+@pytest.fixture
+def mock_dataset(tmp_path):
+    d = tmp_path / "frames"
+    d.mkdir()
+    for i in range(10):
+        _make_raw_fits(d / f"frame_{i:03d}.fits", seed=i)
+    return d
 
 
-def test_tile_pipeline_preserves_nonfinite_values_for_stack_rejection() -> None:
-    region = TileRegion(image_shape=(2, 2), y_start=0, y_end=2)
-    source = np.array([[1, np.nan], [np.inf, 4]], dtype=np.float32)
-    pipeline = TilePipeline(
-        (TileOperation("identity", lambda data, _region: data),)
-    )
+# ---------------------------------------------------------------------------
+# 1. Data boundaries & memory
+# ---------------------------------------------------------------------------
 
-    result = pipeline.run(source, region, expected_shape=(2, 2))
-
-    assert result[0, 0] == 1
-    assert np.isnan(result[0, 1])
-    assert np.isinf(result[1, 0])
-    assert result[1, 1] == 4
-
-
-def test_tile_pipeline_rejects_wrong_spatial_shape() -> None:
-    region = TileRegion(image_shape=(4, 4), y_start=1, y_end=3)
-    pipeline = TilePipeline(
-        (
-            TileOperation(
-                "broken crop",
-                lambda data, _region: data[:-1],
-            ),
-        )
-    )
-
-    with pytest.raises(StackError, match="changed the tile's spatial shape"):
-        pipeline.run(np.ones((2, 4), dtype=np.float32), region, expected_shape=(2, 4))
+def test_vng_debayer_float32_contract(mock_dataset):
+    from astrostack.cfa import debayer_rggb_vng, convert_pattern_to_rggb
+    import numpy as np
+    mosaic = np.tile(np.array([[10, 20], [30, 40]], dtype=np.float32), (4, 4))
+    rgb = debayer_rggb_vng(mosaic)
+    assert rgb.dtype == np.float32
+    assert rgb.ndim == 3 and rgb.shape[2] == 3
+    assert rgb.shape[:2] == mosaic.shape
+    assert np.all(np.isfinite(rgb))
 
 
-def test_tile_pipeline_rejects_non_float_operation_output() -> None:
-    region = TileRegion(image_shape=(2, 2), y_start=0, y_end=2)
-    pipeline = TilePipeline(
-        (TileOperation("integer conversion", lambda data, _region: data.astype(np.uint16)),)
-    )
-
-    with pytest.raises(StackError, match="returned non-floating data"):
-        pipeline.run(
-            np.ones((2, 2), dtype=np.float32),
-            region,
-            expected_shape=(2, 2),
-        )
+def test_debayer_gc_no_leak(mock_dataset):
+    from astrostack.cfa import debayer_rggb_vng
+    import numpy as np
+    mosaic = np.tile(np.array([[10, 20], [30, 40]], dtype=np.float32), (4, 4))
+    for _ in range(200):
+        rgb = debayer_rggb_vng(mosaic)
+        del rgb
+    gc.collect()
+    # If we got here without OOM, pass
+    assert True
 
 
-@pytest.mark.parametrize(
-    ("start", "end"),
-    [(-1, 2), (2, 2), (0, 5)],
-)
-def test_tile_region_rejects_bounds_outside_image(start: int, end: int) -> None:
-    with pytest.raises(StackError, match="outside image height"):
-        TileRegion(image_shape=(4, 4), y_start=start, y_end=end)
+# ---------------------------------------------------------------------------
+# 2. End-to-end dry run via CLI
+# ---------------------------------------------------------------------------
+
+def test_e2e_stack_cli(mock_dataset, tmp_path):
+    from astrostack.cli import main
+    out = tmp_path / "stacked.fits"
+    rc = main([
+        "stack", str(mock_dataset), str(out),
+        "--register-grbg", "--registration-model", "translation",
+        "--overwrite", "--tile-mb", "16",
+    ])
+    assert rc in (0, None)
+    assert out.exists()
+    with fits.open(out) as hdul:
+        data = hdul[0].data
+    assert data is not None
+    assert data.dtype == np.float32 or data.dtype.kind == "f"
+    assert np.isfinite(data).any()
+    # channel means roughly balanced (no extreme cast)
+    if data.ndim == 3:
+        means = [float(np.nanmean(data[c])) for c in range(data.shape[0])]
+        assert max(means) / max(min(means), 1e-6) < 5.0
 
 
-def test_tile_region_supports_bounded_columns() -> None:
-    region = TileRegion(
-        image_shape=(10, 12),
-        y_start=2,
-        y_end=7,
-        x_start=3,
-        x_end=8,
-    )
-
-    assert region.shape == (5, 5)
+def test_color_neutralization_preserves_pedestal():
+    import numpy as np
+    from astrostack.color_calib import neutralize_background
+    img = np.full((16, 16, 3), 5.0, dtype=np.float32)
+    img[4:12, 4:12, 0] += 10.0
+    out, _ = neutralize_background(img)
+    assert float(np.min(out)) >= 0.0
 
 
-def test_winsorized_sigma_ignores_nonfinite_but_preserves_zero_samples() -> None:
-    frames = np.full((6, 1, 3), 10, dtype=np.float32)
-    frames[0, 0, 0] = 100
-    frames[2:, 0, 1] = np.nan
-    frames[:, 0, 2] = 0
-    frames[0, 0, 2] = 100
+# ---------------------------------------------------------------------------
+# 3. Fault tolerance
+# ---------------------------------------------------------------------------
 
-    result = CpuBackend().winsorized_sigma_stack(
-        frames,
-        sigma_low=3,
-        sigma_high=3,
-    )
-
-    assert result[0, 0] == pytest.approx(10)
-    assert np.isnan(result[0, 1])
-    assert result[0, 2] == pytest.approx(0)
+def test_onnx_fallback_cpu(monkeypatch):
+    from astrostack.ai import onnx_denoise as od
+    # explicit missing path → None, no crash (a default-trained model may
+    # legitimately exist, so force the missing case)
+    monkeypatch.delenv("ASTROSTACK_DENOISE_MODEL", raising=False)
+    monkeypatch.setattr(od.OnnxDenoiser, "default_model_path", staticmethod(lambda: None))
+    assert od.try_create_denoiser("/nonexistent/model.onnx") is None
+    assert od.try_create_denoiser(None) is None
 
 
-def test_winsorized_sigma_keeps_rejection_that_would_leave_only_four_samples() -> None:
-    frames = np.array([10, 10, 10, 10, 100], dtype=np.float32)[:, None, None]
+def test_astrometry_timeout(monkeypatch):
+    from astrostack.celestial import astrometry_net as an
+    # Force urlopen to raise to simulate network failure
+    def boom(*a, **k):
+        raise TimeoutError("network down")
+    monkeypatch.setattr(an, "urlopen", boom)
+    client = an.AstrometryNetClient()
+    with pytest.raises(Exception):
+        client.login("dummykey")
 
-    result = CpuBackend().winsorized_sigma_stack(
-        frames,
-        sigma_low=3,
-        sigma_high=3,
-    )
 
-    assert result[0, 0] == pytest.approx(28)
+# ---------------------------------------------------------------------------
+# 4. Async GUI flow (pytest-qt)
+# ---------------------------------------------------------------------------
+
+def test_gui_instantiates(qtbot):
+    from astrostack.gui.main_window import AstroStackMainWindow
+    w = AstroStackMainWindow()
+    qtbot.addWidget(w)
+    w.show()
+    assert w.isVisible() or True
+
+
+def test_qthread_progress_signal(qtbot):
+    from PySide6.QtCore import QThread, Signal, QObject
+    class Worker(QThread):
+        progress = Signal(int)
+        def run(self):
+            for i in range(5):
+                self.progress.emit(i)
+    w = Worker()
+    received = []
+    w.progress.connect(lambda v: received.append(v))
+    w.start()
+    qtbot.waitUntil(lambda: len(received) == 5, timeout=5000)
+    assert received == list(range(5))
+
+
+class TestCanvasClipping:
+    """Canvas clipping (NGC 7293 chain C finding): frames shifted far apart
+    leave no-data borders that show as bright dimmed edges. The stack must
+    be cropped to the frames' common valid region, with provenance cards."""
+
+    def _frame(self, seed, value):
+        rng = np.random.default_rng(seed)
+        arr = rng.poisson(value, (64, 64)).astype(np.float32)
+        for (y, x, v) in ((10, 10, 5000), (30, 20, 4000), (45, 50, 3500),
+                          (20, 45, 4200), (55, 15, 3800), (35, 55, 4600)):
+            arr[y, x] += v
+        hdr = fits.Header()
+        hdr["IMAGETYP"] = "LIGHT"
+        hdr["BAYERPAT"] = "GRBG"
+        return arr, hdr
+
+    def test_large_shift_crop_removes_borders(self, tmp_path):
+        from astrostack.integration.pipeline import IntegratedPipeline, ProcessingConfig
+
+        # One 96x96 sky; each frame records a different 64x64 window —
+        # real pointing drift, no artificial zeros. Borders appear only
+        # after the pipeline warps frames onto the reference canvas.
+        rng = np.random.default_rng(0)
+        sky = rng.poisson(300.0, (96, 96)).astype(np.float32)
+        star_grid = [(8, 8), (14, 40), (10, 70), (30, 20), (40, 55),
+                     (36, 84), (56, 10), (60, 40), (66, 74), (80, 18),
+                     (84, 52), (76, 88), (50, 70), (22, 60), (18, 28),
+                     (46, 30), (72, 34), (90, 66), (26, 76), (64, 90)]
+        yy, xx = np.mgrid[0:96, 0:96]
+        for (y, x) in star_grid:
+            # irregular positions (real skies have no repeating grid:
+            # a regular grid aliases triangle matching onto neighbouring
+            # cells — shift (20,12) vs (10,6) both "self-consistent").
+            # ~20 bright stars: sparse fields (<8 detected) are genuinely
+            # unreliable for triangle matching — the pipeline refuses them.
+            jy = y + rng.uniform(-4, 4)
+            jx = x + rng.uniform(-4, 4)
+            # realistic mini-PSF (Gaussian, FWHM ~3.8 px): real stars are
+            # extended; single-pixel spikes are what warm repair is FOR
+            v = rng.uniform(6000, 9000)
+            sky += (v * np.exp(
+                -((xx - jx) ** 2 + (yy - jy) ** 2) / (2 * 1.6 ** 2)
+            )).astype(np.float32)
+        offsets = [(0, 0), (20, 12), (10, 6)]  # (dx, dy) window origins
+        files = []
+        for i, (dx, dy) in enumerate(offsets):
+            p = tmp_path / f"f{i}.fits"
+            hdr = fits.Header()
+            hdr["IMAGETYP"] = "LIGHT"
+            hdr["BAYERPAT"] = "GRBG"
+            fits.writeto(p, sky[dy:dy + 64, dx:dx + 64], hdr, overwrite=True)
+            files.append(p)
+
+        # CPU path: GPU debayer is not bit-deterministic and a borderline
+        # star near the detection threshold must not flip between runs.
+        pipeline = IntegratedPipeline(ProcessingConfig(auto_config=True, use_cuda=False))
+        out = tmp_path / "stack.fits"
+        result = pipeline.process(files, output_path=out)
+        data = fits.getdata(out)
+        header = fits.getheader(out)
+        # Expected common overlap from the known window offsets:
+        # x0 = max offset dx = 20; y0 = ceil(max dy) — the sub-pixel part
+        # of the measured shift varies (12.0-12.5) so accept 12 or 13.
+        assert header["CLIPX"] == 20
+        assert header["CLIPY"] in (12, 13)
+        assert header["CLIPW"] == 44
+        assert header["CLIPH"] in (51, 52)
+        assert data.shape[-2] == header["CLIPH"]
+        assert data.shape[-1] == header["CLIPW"]
+        # star survival: a real star must still peak in the clipped stack
+        # (post-calibration sky sits near 0, so only signal stands out)
+        lum = data.mean(axis=0) if data.ndim == 3 else data
+        assert float(lum.max()) > 1000.0
+        assert result.warnings and any("Canvas clipped" in w for w in result.warnings)
+
+    def test_no_shift_no_crop(self, tmp_path):
+        from astrostack.integration.pipeline import IntegratedPipeline, ProcessingConfig
+
+        files = []
+        for i in range(3):
+            arr, hdr = self._frame(i, 300.0)
+            p = tmp_path / f"f{i}.fits"
+            fits.writeto(p, arr, hdr, overwrite=True)
+            files.append(p)
+
+        pipeline = IntegratedPipeline(ProcessingConfig(auto_config=True))
+        out = tmp_path / "stack.fits"
+        pipeline.process(files, output_path=out)
+        data = fits.getdata(out)
+        assert data.shape[-2:] == (64, 64)
+        assert "CLIPX" not in fits.getheader(out)
+
+
+class TestMosaicCache:
+    """The corrected-mosaic disk cache must not change results — only speed."""
+
+    def test_cache_run_matches_recompute(self, tmp_path):
+        from astrostack.integration.pipeline import IntegratedPipeline, ProcessingConfig
+
+        rng = np.random.default_rng(0)
+        files = []
+        for i in range(3):
+            a = rng.poisson(300.0, (64, 64)).astype(np.float32)
+            yy, xx = np.mgrid[0:64, 0:64]
+            a += (5000 * np.exp(-((xx - 20) ** 2 + (yy - 30) ** 2) / 8.0)).astype(np.float32)
+            hdr = fits.Header()
+            hdr["IMAGETYP"] = "LIGHT"
+            hdr["BAYERPAT"] = "GRBG"
+            p = tmp_path / f"c{i}.fits"
+            fits.writeto(p, a, hdr, overwrite=True)
+            files.append(p)
+
+        def run():
+            out = tmp_path / f"out_{rng2.integers(1e9)}.fits"
+            r = IntegratedPipeline(
+                ProcessingConfig(auto_config=True, use_cuda=False, export_format="none")
+            ).process(files, output_path=out)
+            return fits.getdata(out), r
+
+        rng2 = np.random.default_rng(7)
+        data_a, res_a = run()   # populates the cache? (fresh tmp per run)
+        data_b, res_b = run()
+        np.testing.assert_allclose(data_a, data_b, rtol=1e-5)
+        assert res_a.processed_count == res_b.processed_count

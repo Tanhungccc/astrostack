@@ -1,0 +1,41 @@
+[chain] 100: 100 frames
+[chain] AI auto-config: {'stacking': 'sigma_clip', 'registration': 'star', 'quality_threshold': 7.0, 'warm_fraction': 0.5, 'cfa_split': False, 'palette': None, 'mode': 'balanced'}
+[ 5.0%] Quality 7/100
+[10.0%] Quality 17/100
+[15.0%] Quality 27/100
+[20.0%] Quality 37/100
+[25.0%] Quality 47/100
+[30.0%] Quality 57/100
+Registration failed: Implausible star transform; registration failed.
+Rejecting D:\Users\LENOVO\Downloads\NGC 7293_sub-20261029T203715Z-1-007\NGC 7293_sub\Light_NGC 7293_10.0s_LP_20260725-001042.fit: Implausible star transform; registration failed.
+[35.0%] Quality 67/100
+Registration failed: Implausible star transform; registration failed.
+Rejecting D:\Users\LENOVO\Downloads\NGC 7293_sub-20261029T203715Z-1-007\NGC 7293_sub\Light_NGC 7293_10.0s_LP_20260725-001319.fit: Implausible star transform; registration failed.
+Registration failed: Implausible star transform; registration failed.
+Rejecting D:\Users\LENOVO\Downloads\NGC 7293_sub-20261029T203715Z-1-007\NGC 7293_sub\Light_NGC 7293_10.0s_LP_20260725-001341.fit: Implausible star transform; registration failed.
+Registration failed: Implausible star transform; registration failed.
+Rejecting D:\Users\LENOVO\Downloads\NGC 7293_sub-20261029T203715Z-1-007\NGC 7293_sub\Light_NGC 7293_10.0s_LP_20260725-001352.fit: Implausible star transform; registration failed.
+Registration failed: Registration did not produce a reliable match
+Rejecting D:\Users\LENOVO\Downloads\NGC 7293_sub-20261029T203715Z-1-007\NGC 7293_sub\Light_NGC 7293_10.0s_LP_20260725-001403.fit: Registration did not produce a reliable match
+[40.0%] Quality 77/100
+Registration failed: Implausible star transform; registration failed.
+Rejecting D:\Users\LENOVO\Downloads\NGC 7293_sub-20261029T203715Z-1-007\NGC 7293_sub\Light_NGC 7293_10.0s_LP_20260725-001639.fit: Implausible star transform; registration failed.
+[45.0%] Quality 87/100
+Registration failed: Implausible star transform; registration failed.
+Rejecting D:\Users\LENOVO\Downloads\NGC 7293_sub-20261029T203715Z-1-007\NGC 7293_sub\Light_NGC 7293_10.0s_LP_20260725-001651.fit: Implausible star transform; registration failed.
+Registration failed: Implausible star transform; registration failed.
+Rejecting D:\Users\LENOVO\Downloads\NGC 7293_sub-20261029T203715Z-1-007\NGC 7293_sub\Light_NGC 7293_10.0s_LP_20260725-001702.fit: Implausible star transform; registration failed.
+[50.0%] Quality 97/100
+[65.0%] Stacking (statistics) 44/86
+[75.0%] Stacking (clipping) 1/86
+[chain] done in 653s: used=86 rejected=14
+{
+  "quality_score": 9.55,
+  "fwhm_px": 2.924,
+  "snr": 5.14,
+  "star_count": 30,
+  "saturation_frac": 0.003366,
+  "background_adu": 1196.93,
+  "snr_p999_over_mad": 7.72
+}
+[chain] report + previews written to chain_100

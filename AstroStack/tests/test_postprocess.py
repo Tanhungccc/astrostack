@@ -28,7 +28,7 @@ def test_postprocess_removes_linear_gradient_reduces_noise_and_preserves_stars(
     hdu.header["STACKMTH"] = "WINSOR"
     hdu.writeto(source)
 
-    process_background_and_noise(source, output, tile_mb=1)
+    process_background_and_noise(source, output, tile_mb=1, denoise=True)
 
     with fits.open(source, memmap=False) as source_hdus:
         with fits.open(output, memmap=False) as output_hdus:
@@ -60,7 +60,7 @@ def test_postprocess_cli_reports_background_processing(tmp_path: Path) -> None:
     fits.PrimaryHDU(data).writeto(source)
 
     assert main(
-        ["postprocess", str(source), str(output), "--tile-mb", "1"]
+        ["postprocess", str(source), str(output), "--tile-mb", "1", "--denoise"]
     ) == 0
     assert output.is_file()
 

@@ -109,7 +109,7 @@ class SigmaRejection:
                     continue
                 
                 # Sigma in units of MAD (MAD ≈ 0.6745 * sigma for normal distribution)
-                sigma = mad / 0.6745
+                sigma = mad
                 threshold = self.sigma_threshold * sigma
                 
                 # Identify outliers
@@ -181,42 +181,49 @@ class SigmaRejection:
         if n_frames < 3:
             raise ValueError(f"Need at least 3 frames, got {n_frames}")
         
-        # Compute median along frame axis
-        median = np.median(frames, axis=0)  # Shape: (H, W)
-        
-        # Compute MAD for each pixel using robust scale
-        deviations = np.abs(frames - median[np.newaxis, :, :])
-        med_deviations = np.median(deviations, axis=0)  # Shape: (H, W)
-        
-        # MAD to sigma: sigma ≈ MAD / 0.6745
-        sigma_map = med_deviations / 0.6745
-        
-        # Threshold for rejection
+        # NaN-aware median/MAD: a single NaN frame must not taint the whole
+        # pixel (parity with the per-pixel loop path).
+        finite = np.isfinite(frames)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            with np.errstate(invalid="ignore", all="ignore"):
+                median = np.nanmedian(frames, axis=0)  # Shape: (H, W)
+                deviations = np.abs(frames - median[np.newaxis, :, :])
+                deviations = np.where(finite, deviations, np.nan)
+                raw_mad = np.nanmedian(deviations, axis=0)  # Shape: (H, W)
+        # MAD normalised to the sigma scale (MAD * 1.4826 == MAD / 0.6745).
+        sigma_map = raw_mad / 0.6745
         threshold_map = self.sigma_threshold * sigma_map
-        
-        # Mark outliers
-        outlier_mask = deviations > threshold_map[np.newaxis, :, :]  # Shape: (N, H, W)
-        
-        # Count rejections per pixel
-        rejection_map = outlier_mask.sum(axis=0).astype(np.int32)  # Shape: (H, W)
-        
-        # Create mask for accepted values
-        accepted_mask = ~outlier_mask
-        
-        # Replace rejected values with NaN for averaging
+
+        # No-variation pixels (MAD ~ 0): accept every finite frame, matching
+        # the loop path which short-circuits when mad < eps.
+        no_variation = raw_mad < np.finfo(np.float32).eps
+
+        with np.errstate(invalid="ignore", all="ignore"):
+            outlier_mask = finite & (
+                deviations > threshold_map[np.newaxis, :, :]
+            )
+        # Collapse outliers on no-variation pixels.
+        outlier_mask = outlier_mask & ~no_variation[np.newaxis, :, :]
+        rejection_map = outlier_mask.sum(axis=0).astype(np.int32)
+        # All-NaN pixels: mirror the loop path (rejection_map = n_frames).
+        all_nan_pixel = ~finite.any(axis=0)
+        rejection_map = np.where(all_nan_pixel, n_frames, rejection_map).astype(np.int32)
+
+        accepted_mask = finite & ~outlier_mask
+
         masked_frames = np.where(accepted_mask, frames, np.nan)
-        
-        # Compute mean of accepted values
-        stacked = np.nanmean(masked_frames, axis=0)
-        
-        # Where all values rejected, use median
-        all_rejected = (accepted_mask.sum(axis=0) == 0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            stacked = np.nanmean(masked_frames, axis=0)
+
+        all_rejected = accepted_mask.sum(axis=0) == 0
         stacked[all_rejected] = median[all_rejected]
         
         # Compute statistics
         rejected_total = rejection_map.sum()
         total_pixels = height * width
-        accepted_count = (n_frames - rejection_map).astype(np.float32)
+        accepted_count = accepted_mask.sum(axis=0).astype(np.float32)
         
         stats = {
             'n_frames': n_frames,

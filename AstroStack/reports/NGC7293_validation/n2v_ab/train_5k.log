@@ -1,0 +1,79 @@
+2026-11-01 08:19:46,168 N2V training on cuda
+D:\tapcode\AstroStack\src\astrostack\ai\n2v.py:128: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at C:\actions-runner\_work\pytorch\pytorch\pytorch\torch\csrc\autograd\generated\python_variable_methods.cpp:837.)
+  losses.append(float(loss))
+2026-11-01 08:19:50,443 N2V iter 100/5000 loss 0.0073 (4s)
+2026-11-01 08:19:53,877 N2V iter 200/5000 loss 0.0114 (8s)
+2026-11-01 08:19:57,412 N2V iter 300/5000 loss 0.0117 (11s)
+2026-11-01 08:20:01,099 N2V iter 400/5000 loss 0.0241 (15s)
+2026-11-01 08:20:04,665 N2V iter 500/5000 loss 0.0094 (18s)
+2026-11-01 08:20:08,054 N2V iter 600/5000 loss 0.0081 (22s)
+2026-11-01 08:20:11,161 N2V iter 700/5000 loss 0.0384 (25s)
+2026-11-01 08:20:14,205 N2V iter 800/5000 loss 0.0407 (28s)
+2026-11-01 08:20:17,235 N2V iter 900/5000 loss 0.0186 (31s)
+2026-11-01 08:20:20,298 N2V iter 1000/5000 loss 0.0093 (34s)
+2026-11-01 08:20:23,354 N2V iter 1100/5000 loss 0.0245 (37s)
+2026-11-01 08:20:26,369 N2V iter 1200/5000 loss 0.0139 (40s)
+2026-11-01 08:20:29,403 N2V iter 1300/5000 loss 0.0156 (43s)
+2026-11-01 08:20:32,446 N2V iter 1400/5000 loss 0.0098 (46s)
+2026-11-01 08:20:35,500 N2V iter 1500/5000 loss 0.0078 (49s)
+2026-11-01 08:20:38,520 N2V iter 1600/5000 loss 0.0109 (52s)
+2026-11-01 08:20:41,579 N2V iter 1700/5000 loss 0.0061 (55s)
+2026-11-01 08:20:44,686 N2V iter 1800/5000 loss 0.0055 (59s)
+2026-11-01 08:20:48,906 N2V iter 1900/5000 loss 0.0092 (63s)
+2026-11-01 08:20:53,152 N2V iter 2000/5000 loss 0.0085 (67s)
+2026-11-01 08:20:57,240 N2V iter 2100/5000 loss 0.0067 (71s)
+2026-11-01 08:21:01,301 N2V iter 2200/5000 loss 0.0121 (75s)
+2026-11-01 08:21:05,267 N2V iter 2300/5000 loss 0.0091 (79s)
+2026-11-01 08:21:09,652 N2V iter 2400/5000 loss 0.0086 (83s)
+2026-11-01 08:21:13,525 N2V iter 2500/5000 loss 0.0068 (87s)
+2026-11-01 08:21:16,617 N2V iter 2600/5000 loss 0.0045 (90s)
+2026-11-01 08:21:19,703 N2V iter 2700/5000 loss 0.0085 (94s)
+2026-11-01 08:21:22,725 N2V iter 2800/5000 loss 0.0074 (97s)
+2026-11-01 08:21:25,776 N2V iter 2900/5000 loss 0.0103 (100s)
+2026-11-01 08:21:28,800 N2V iter 3000/5000 loss 0.0080 (103s)
+2026-11-01 08:21:31,876 N2V iter 3100/5000 loss 0.0087 (106s)
+2026-11-01 08:21:34,928 N2V iter 3200/5000 loss 0.0120 (109s)
+2026-11-01 08:21:38,026 N2V iter 3300/5000 loss 0.0061 (112s)
+2026-11-01 08:21:41,146 N2V iter 3400/5000 loss 0.0307 (115s)
+2026-11-01 08:21:44,212 N2V iter 3500/5000 loss 0.0066 (118s)
+2026-11-01 08:21:47,396 N2V iter 3600/5000 loss 0.0311 (121s)
+2026-11-01 08:21:50,508 N2V iter 3700/5000 loss 0.0066 (124s)
+2026-11-01 08:21:53,573 N2V iter 3800/5000 loss 0.0105 (127s)
+2026-11-01 08:21:56,624 N2V iter 3900/5000 loss 0.0098 (130s)
+2026-11-01 08:21:59,706 N2V iter 4000/5000 loss 0.0105 (134s)
+2026-11-01 08:22:02,843 N2V iter 4100/5000 loss 0.0062 (137s)
+2026-11-01 08:22:05,895 N2V iter 4200/5000 loss 0.0052 (140s)
+2026-11-01 08:22:08,995 N2V iter 4300/5000 loss 0.0082 (143s)
+2026-11-01 08:22:12,089 N2V iter 4400/5000 loss 0.0087 (146s)
+2026-11-01 08:22:15,133 N2V iter 4500/5000 loss 0.0108 (149s)
+2026-11-01 08:22:18,176 N2V iter 4600/5000 loss 0.0050 (152s)
+2026-11-01 08:22:21,201 N2V iter 4700/5000 loss 0.0041 (155s)
+2026-11-01 08:22:24,229 N2V iter 4800/5000 loss 0.0063 (158s)
+2026-11-01 08:22:27,271 N2V iter 4900/5000 loss 0.0058 (161s)
+2026-11-01 08:22:30,339 N2V iter 5000/5000 loss 0.0374 (164s)
+D:\tapcode\AstroStack\src\astrostack\ai\n2v.py:142: UserWarning: # 'dynamic_axes' is not recommended when dynamo=True, and may lead to 'torch._dynamo.exc.UserError: Constraints violated.' Supply the 'dynamic_shapes' argument instead if export is unsuccessful.
+  torch.onnx.export(
+W1101 08:22:31.484000 27808 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::nms
+W1101 08:22:31.485000 27808 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::roi_align
+W1101 08:22:31.485000 27808 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::roi_pool
+W1101 08:22:31.485000 27808 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::deform_conv2d
+W1101 08:22:31.610000 27808 site-packages\torch\utils\flop_counter.py:29] triton not found; flop counting will not work for triton kernels
+C:\Users\LENOVO\AppData\Local\Programs\Python\Python310\lib\copyreg.py:101: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+2026-11-01 08:22:33,206 No unused functions to remove
+2026-11-01 08:22:33,208 Removed 65 unused nodes
+2026-11-01 08:22:33,209 No unused functions to remove
+2026-11-01 08:22:33,210 Skipping constant folding for node 'node_conv2d' because it is graph input to preserve graph signature
+2026-11-01 08:22:33,222 No unused functions to remove
+2026-11-01 08:22:33,222 PassManager: No more graph changes detected after step 0
+2026-11-01 08:22:33,235 N2V ONNX exported to D:\tapcode\AstroStack\reports\NGC7293_validation\n2v_ab\n2v_5k.onnx
+[torch.onnx] Obtain model graph for `TinyUNet([...]` with `torch.export.export(..., strict=False)`...
+[torch.onnx] Obtain model graph for `TinyUNet([...]` with `torch.export.export(..., strict=False)`... ✅
+[torch.onnx] Run decompositions...
+[torch.onnx] Run decompositions... ✅
+[torch.onnx] Translate the graph into ONNX...
+[torch.onnx] Translate the graph into ONNX... ✅
+[torch.onnx] Optimize the ONNX graph...
+[torch.onnx] Optimize the ONNX graph... ✅
+D:\tapcode\AstroStack\reports\NGC7293_validation\n2v_ab\n2v_5k.onnx

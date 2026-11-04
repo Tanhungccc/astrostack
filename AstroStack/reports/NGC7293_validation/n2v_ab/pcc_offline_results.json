@@ -1,0 +1,30 @@
+{
+ "NGC7293": {
+  "wcs_rms_arcsec": 5.732293351215798,
+  "detected": 200,
+  "solver": "gaia_337.4100_-20.8400_1.200_14.0.csv",
+  "center": [
+   337.4227,
+   -20.8353
+  ],
+  "radius_deg": 2.145,
+  "cat_mag16": 6476,
+  "matches_mag16": 20,
+  "cat_mag18": 16446,
+  "matches_mag18": 28
+ },
+ "M45": {
+  "wcs_rms_arcsec": 0.2947950335028498,
+  "detected": 200,
+  "solver": "gaia_337.4100_-20.8400_1.200_14.0.csv",
+  "center": [
+   337.0657,
+   -19.9498
+  ],
+  "radius_deg": 17.328,
+  "cat_mag16": 0,
+  "matches_mag16": 0,
+  "cat_mag18": 0,
+  "matches_mag18": 0
+ }
+}

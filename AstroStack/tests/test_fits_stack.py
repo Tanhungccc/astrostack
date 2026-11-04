@@ -73,8 +73,10 @@ def test_grbg_registration_estimates_known_subpixel_translation() -> None:
 
     estimate = estimate_translation(reference, moving)
 
-    assert estimate.dx == pytest.approx(5.0, abs=1.0)
-    assert estimate.dy == pytest.approx(-3.0, abs=1.0)
+    # The image content was shifted by (2.5, -1.5) pixels; a shift estimate
+    # reports sensor pixels, not twice the sensor pixels (audit finding A2).
+    assert estimate.dx == pytest.approx(2.5, abs=0.5)
+    assert estimate.dy == pytest.approx(-1.5, abs=0.5)
     assert estimate.response > 0
 
 
@@ -720,7 +722,9 @@ def test_grbg_registration_outputs_rgb_fits_and_records_transform(
         history = hdus[0].header["HISTORY"]
         transform_record = next(value for value in history if "REG 0001 method=" in value)
         dx_text = transform_record.split("dx=")[1].split()[0]
-        assert float(dx_text) == pytest.approx(2.0, abs=0.75)
+        # The frame content moved by 1 sensor pixel (green superpixel
+        # registration), so the recorded dx is 1.0 (audit finding A2).
+        assert float(dx_text) == pytest.approx(1.0, abs=0.5)
         assert any("REG 0001 map0=" in value for value in history)
         assert any("REGFILE 0001 second.fit" in value for value in history)
         assert all(len(value) <= 72 for value in history if value.startswith("REG "))

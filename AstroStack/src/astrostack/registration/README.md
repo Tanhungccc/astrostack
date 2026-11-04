@@ -1,37 +1,31 @@
 # Registration Module
 
-Image registration (alignment) algorithms for astronomical image stacking.
+Image registration (alignment) for astronomical image stacking.
 
 ## Overview
 
-The registration module provides multiple algorithms for aligning images before stacking:
+The package aligns frames either with the star/triangle matcher used by the
+in-memory pipeline, or through the translation/similarity models in the
+out-of-core stacker:
 
-1. **DFT Cross-Correlation** - Fast FFT-based translation detection with sub-pixel refinement
-2. **Star-Based Alignment** - Rotation/scale-invariant triangle pattern matching
-3. **Distortion Correction** - Barrel/pincushion distortion modeling and correction
-4. **Auto-Selection Pipeline** - Intelligent method selection based on image characteristics
+1. **Star-Based Alignment** - rotation/scale-invariant triangle matching + RANSAC affine
+2. **Distortion Correction** - Brown-Conrady radial/tangential model
+3. **Pipeline** - one entry point (`register_images`) with method selection
+
+DFT/phase-correlation registration was removed from this package: the old
+`dft_correlation` module is gone and `register_images(method="dft")` raises
+`ValueError("DFT/phase registration removed; use star-based.")`. The
+out-of-core translation/similarity models (`--registration-model translation |
+similarity`) live in `astrostack.cfa` (`estimate_translation`) and the ECC
+similarity path, not here. Do not reintroduce a DFT branch in this package;
+the vendored Siril reference for star matching is
+`siril-master/src/registration/matching/match.c`.
 
 ## Modules
 
-### `dft_correlation.py`
-
-FFT-based phase correlation for translation-only alignment.
-
-**Key Functions:**
-- `compute_dft_shift(ref, mov)` - Compute translation between images
-- Returns: `DFTShiftResult` with integer and sub-pixel displacements
-
-**Features:**
-- Background plane removal to reduce low-frequency bias
-- Hann window to suppress edge discontinuities
-- Parabolic sub-pixel refinement
-- RGB image support (automatic luminance conversion)
-
-**Best for:** Small translations, uniform fields, fast alignment
-
 ### `star_alignment.py`
 
-Triangle pattern matching for rotation/scale/shear invariant alignment.
+Triangle pattern matching for rotation/scale/shear-invariant alignment.
 
 **Key Functions:**
 - `detect_stars(img)` - Find bright stars using local maxima
@@ -41,79 +35,68 @@ Triangle pattern matching for rotation/scale/shear invariant alignment.
 
 **Features:**
 - Rotation and scale invariant triangle descriptors
-- RANSAC for robust outlier rejection
-- Supports full affine transformations (6 DOF)
-- Handles complex transformations DFT cannot
+- RANSAC with per-unique-pair confidence (never count points twice)
+- Full affine transform (6 DOF)
 
-**Best for:** Large shifts, rotated images, wide-field imagery
+**Best for:** large shifts, rotated images, wide-field imagery
 
 ### `distortion.py`
 
-Optical distortion modeling and correction.
+Optical distortion modelling and correction.
 
 **Key Functions:**
 - `fit_distortion_model(ref_points, distorted_points)` - Fit Brown-Conrady model
 - `apply_distortion_correction(img, model)` - Correct image distortion
 
 **Features:**
-- Radial distortion (k1, k2 coefficients)
-- Tangential distortion (p1, p2 coefficients)
-- High-quality interpolation with scipy.ndimage
-- Handles both barrel and pincushion distortion
+- Radial distortion (`k1`, `k2`)
+- Tangential distortion (`p1`, `p2`)
+- Interpolation via `scipy.ndimage`
 
-**Best for:** Wide-field telescopes, fish-eye lenses, correcting field curvature
+**Best for:** wide-field telescopes, fish-eye lenses, field curvature
 
 ### `pipeline.py`
 
-Unified registration interface with automatic method selection.
+Unified registration interface.
 
 **Key Functions:**
-- `register_images(ref, mov, method='auto')` - Register images with selected method
+- `register_images(ref, mov, method='auto', ...)` - Register with the selected method
+- `register_image_list(images, ref_index=0, ...)` - Register a sequence
 
 **Supported Methods:**
-- `RegistrationMethod.DFT` - Force DFT cross-correlation
-- `RegistrationMethod.STAR_BASED` - Force star-based alignment
-- `RegistrationMethod.HYBRID` - Try star-based, fallback to DFT
-- `RegistrationMethod.AUTO` - Auto-select based on image complexity
+- `RegistrationMethod.STAR_BASED` - force star-based alignment
+- `RegistrationMethod.AUTO` - resolves to star-based
+- `RegistrationMethod.HYBRID` - star-based; no DFT fallback
+- `RegistrationMethod.DFT` - **removed**, raises `ValueError`
 
 **Returns:** `RegistrationResult` with:
-- `registered_image` - Aligned image
-- `translation` - (dx, dy) displacement
+- `registered_image` - aligned image
+- `translation` - `(dx, dy)` displacement
 - `transform_matrix` - 3x3 affine matrix (optional)
-- `correlation_peak` - Alignment quality metric
-- `confidence` - Match confidence [0, 1]
-- `method` - Method actually used
+- `correlation_peak` - legacy field, always `1.0` (no correlation is computed)
+- `confidence` - unique inlier-pair fraction `[0, 1]`
+- `method` - method actually used
 
-## Usage Examples
-
-### Simple DFT Registration
-
-```python
-from astrostack.registration import compute_dft_shift
-
-# Compute shift between images
-result = compute_dft_shift(reference_img, moving_img)
-print(f"Shift: dx={result.subpixel_dx:.2f}, dy={result.subpixel_dy:.2f}")
-print(f"Correlation: {result.correlation_peak:.2f}")
-```
+## Usage
 
 ### Star-Based Registration
 
 ```python
-from astrostack.registration import detect_stars, register_images, RegistrationMethod
+from astrostack.registration import (
+    detect_stars, register_images, RegistrationMethod,
+)
 
-# Detect stars
 ref_stars = detect_stars(reference_img, max_stars=50)
 print(f"Found {len(ref_stars)} stars")
 
-# Register with star-based method
 result = register_images(
-    reference_img, 
-    moving_img, 
+    reference_img,
+    moving_img,
     method=RegistrationMethod.STAR_BASED,
-    return_matrix=True
+    return_matrix=True,
 )
-print(f"Transform matrix:\n{result.transform_matrix}")
+print(result.transform_matrix)
+aligned = result.registered_image
 ```
 
 ### Auto-Select Pipeline
@@ -121,14 +104,9 @@ print(f"Transform matrix:\n{result.transform_matrix}")
 ```python
 from astrostack.registration import register_images
 
-# Let the pipeline choose the best method
-result = register_images(reference_img, moving_img, method='auto')
-print(f"Used method: {result.method}")
-print(f"Translation: {result.translation}")
-print(f"Confidence: {result.confidence:.2f}")
-
-# Use registered image
-aligned_img = result.registered_image
+result = register_images(reference_img, moving_img, method="auto")
+print(result.method, result.translation, result.confidence)
+aligned = result.registered_image
 ```
 
 ### Distortion Correction
@@ -136,37 +114,19 @@ aligned_img = result.registered_image
 ```python
 from astrostack.registration import fit_distortion_model, apply_distortion_correction
 
-# Fit distortion from matched point pairs
 model = fit_distortion_model(ideal_points, distorted_points)
-print(f"Radial: k1={model.k1:.6f}, k2={model.k2:.6f}")
-
-# Correct image
 corrected = apply_distortion_correction(distorted_img, model)
 ```
 
 ## Algorithm Details
 
-### DFT Cross-Correlation
-
-1. Convert images to grayscale (if RGB)
-2. Remove background plane (optional)
-3. Apply Hann window
-4. Compute FFT of both images
-5. Cross-correlation: `IFFT(conj(F_ref) * F_mov)`
-6. Find correlation peak → integer shift
-7. Parabolic fit around peak → sub-pixel refinement
-
-**Complexity:** O(N log N) for N = width × height
-
 ### Star Triangle Matching
 
 1. Detect bright stars (local maxima above threshold)
-2. Build triangles from brightest star triplets
-3. Compute geometric invariants:
-   - Side length ratios (scale/rotation invariant)
-   - Largest angle
-4. Match triangles between images using invariants
-5. RANSAC to find robust affine transform
+2. Build triangles from the brightest star triplets
+3. Compute geometric invariants (side ratios + largest angle)
+4. Match triangles between images using the invariants
+5. RANSAC over unique star pairs → affine transform
 6. Refine with all inliers
 
 **Complexity:** O(N³) for triangle building, O(M²) for matching
@@ -180,51 +140,35 @@ x' = x(1 + k1*r² + k2*r⁴) + 2*p1*xy + p2*(r² + 2x²)
 y' = y(1 + k1*r² + k2*r⁴) + p1*(r² + 2y²) + 2*p2*xy
 ```
 
-Where:
-- `k1, k2` = radial distortion coefficients
-- `p1, p2` = tangential distortion coefficients
-- `r² = (x - cx)² + (y - cy)²`
-
-## Performance
-
-Typical benchmarks (Intel i7, 2.5 GHz):
-
-| Method | 64×64 | 256×256 | 1024×1024 |
-|--------|-------|---------|-----------|
-| DFT    | 5 ms  | 25 ms   | 150 ms    |
-| Star   | 20 ms | 80 ms   | 400 ms    |
-
-Star-based timing depends on number of detected stars (typically 20-100).
+`r² = (x - cx)² + (y - cy)²`.
 
 ## Accuracy
 
-### DFT Translation
-- Integer shift: ±0.5 pixels
-- Sub-pixel refinement: ±0.1 pixels (for SNR > 10)
-
 ### Star-Based Affine
-- Translation: ±0.5 pixels
+- Translation: ±0.5 px
 - Rotation: ±0.1° (with >10 matched stars)
 - Scale: ±1% (with >10 matched stars)
 
 ### Distortion Correction
-- Residual error: <0.5 pixels (after 2nd-order polynomial fit)
+- Residual error: <0.5 px (after 2nd-order polynomial fit)
 
 ## Limitations
 
-- **DFT:** Translation only (no rotation/scale), requires overlap >50%, sensitive to brightness gradients
-- **Star-based:** Needs ≥3 stars, fails with sparse fields, computationally expensive
-- **Distortion:** Requires calibration targets or matched star pairs, polynomial may not fit complex optics
+- **Star-based:** needs enough stars; fails on sparse/suppressed fields, and
+  the pipeline rejects a frame instead of stacking it unaligned
+- **Distortion:** requires matched star pairs; a low-order polynomial may not
+  fit complex optics
+- **No DFT:** translation/rotation-only alignment for the out-of-core stack
+  comes from `astrostack.cfa`, not from this package
 
 ## References
 
-Based on algorithms from:
-- Siril's `registration.c` (GPL-3.0)
-- Phase correlation: Kuglin & Hines (1975)
+- Siril `src/registration/matching/match.c` and `3stars.c` (GPL-3.0, read as a
+  mathematical reference only)
 - Triangle matching: Groth (1986), astrometry.net
 - Brown-Conrady model: Brown (1966)
 
 ## See Also
 
-- `examples/registration_demo.py` - Complete usage examples
-- `tests/test_registration.py` - Comprehensive test suite
+- `examples/registration_demo.py`
+- `tests/test_registration.py`, `tests/test_registration_geometry.py`

@@ -188,9 +188,34 @@ class TileStacker:
         if self.method == "mean":
             accumulator = self.backend.create_accumulator(shape)
             try:
+                frames = []
+                batch_size = max(
+                    1,
+                    int(
+                        getattr(
+                            self.backend,
+                            "recommended_batch_size",
+                            lambda _shape: 1,
+                        )(shape)
+                    ),
+                )
+                add_batch = getattr(self.backend, "add_frame_batch", None)
                 for frame in frame_tiles():
                     _validate_stack_frame(frame, shape)
-                    self.backend.add_frame(accumulator, frame)
+                    frames.append(frame)
+                    if add_batch is not None and len(frames) >= batch_size:
+                        add_batch(
+                            accumulator,
+                            np.stack(frames, axis=0).astype(np.float32, copy=False),
+                        )
+                        frames.clear()
+                    elif add_batch is None:
+                        self.backend.add_frame(accumulator, frames.pop())
+                if add_batch is not None and frames:
+                    add_batch(
+                        accumulator,
+                        np.stack(frames, axis=0).astype(np.float32, copy=False),
+                    )
                 return self.backend.finish(accumulator)
             finally:
                 self.backend.release(accumulator)
@@ -226,6 +251,43 @@ class TileStacker:
                 sigma_low=self.sigma_low,
                 sigma_high=self.sigma_high,
             )
+
+        robust_batch = getattr(self.backend, "add_robust_batch", None)
+        if robust_batch is not None:
+            accumulator = self.backend.create_accumulator(shape)
+            try:
+                frames = []
+                batch_size = max(
+                    1,
+                    int(
+                        getattr(
+                            self.backend,
+                            "recommended_batch_size",
+                            lambda _shape: 1,
+                        )(shape)
+                    ),
+                )
+                for frame in frame_tiles():
+                    _validate_stack_frame(frame, shape)
+                    frames.append(frame)
+                    if len(frames) >= batch_size:
+                        robust_batch(
+                            accumulator,
+                            np.stack(frames, axis=0).astype(np.float32, copy=False),
+                            sigma_low=self.sigma_low,
+                            sigma_high=self.sigma_high,
+                        )
+                        frames.clear()
+                if frames:
+                    robust_batch(
+                        accumulator,
+                        np.stack(frames, axis=0).astype(np.float32, copy=False),
+                        sigma_low=self.sigma_low,
+                        sigma_high=self.sigma_high,
+                    )
+                return self.backend.finish(accumulator)
+            finally:
+                self.backend.release(accumulator)
 
         center: np.ndarray | None = None
         spread: np.ndarray | None = None

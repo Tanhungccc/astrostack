@@ -11,6 +11,8 @@ Environment variable ``ASTROSTACK_GPU``:
 
 from __future__ import annotations
 
+import contextlib
+
 import logging
 import os
 from pathlib import Path
@@ -77,6 +79,20 @@ def _register_cuda_dlls() -> None:
                     os.environ.setdefault("CUDA_PATH", str(pkg_dir))
 
 
+def estimate_memory_cap_bytes(tile_mb: int, total_mb: float, headroom_mb: int = 256) -> int:
+    """Memory pool cap: min(90% of total VRAM, tile estimate + headroom).
+
+    The default pool cap of 90% of total VRAM is too aggressive when the
+    stacker deliberately keeps the tile small: the pool could still grow
+    past the working set and thrash the GPU. Capping the pool at the
+    tile-based estimate plus a fixed headroom leaves VRAM for the OS,
+    the desktop and the H2D/D2H staging buffers.
+    """
+    total_bytes = int(total_mb * 1024 * 1024)
+    estimate_bytes = int((tile_mb + headroom_mb) * 1024 * 1024)
+    return min(int(total_bytes * 0.90), estimate_bytes)
+
+
 def _try_import() -> Any:
     """Import CuPy lazily, once. Returns the module or None."""
     global _cp, _device_info, _import_error, _import_tried
@@ -113,6 +129,15 @@ def _try_import() -> Any:
             "cupy_version": cp.__version__,
         }
         _cp = cp
+        # Cap the pool at min(90% total, tile estimate + headroom). The tile
+        # estimate mirrors the VRAM-aware sizing in device.optimal_tile_mb.
+        try:
+            pool = cp.get_default_memory_pool()
+            tile_mb = 256  # default working-set estimate; CLI re-tunes later
+            cap_bytes = estimate_memory_cap_bytes(tile_mb, _device_info["total_mb"])
+            pool.set_limit(size=cap_bytes)
+        except Exception:
+            pass
         logger.info("GPU acceleration enabled: %s (%s)", name, _device_info["compute_capability"])
     except Exception as exc:  # pragma: no cover - hardware dependent
         _import_error = str(exc)
@@ -183,6 +208,21 @@ def backend_status() -> dict[str, object]:
     }
 
 
+def set_memory_limit(byte_count: int) -> None:
+    """Re-tune the CuPy default memory pool cap.
+
+    The stacker calls this after VRAM probing so the pool stops being
+    capped at the initial (tile-estimate based) value and matches the
+    final, measured working set. Requires the GPU to be available.
+    """
+    cp = _try_import()
+    if cp is None:
+        raise RuntimeError(f"CUDA not available: {_import_error}")
+    if byte_count < 1:
+        raise ValueError("memory limit must be positive")
+    cp.get_default_memory_pool().set_limit(size=int(byte_count))
+
+
 def free_memory_mb() -> float:
     cp = _try_import()
     if cp is None:
@@ -203,8 +243,50 @@ def to_cpu(array: Any):
     return array
 
 
+def pool_used_mb() -> float:
+    """CuPy default-pool bytes in use, in MiB (0.0 when no GPU)."""
+    cp = _try_import()
+    if cp is None:
+        return 0.0
+    try:
+        return float(cp.get_default_memory_pool().used_bytes()) / (1024 * 1024)
+    except Exception:
+        return 0.0
+
+
+@contextlib.contextmanager
+def pool_guard(label: str = "", threshold: float = 0.9):
+    """Measure CuPy pool growth around one tile and drain it when too large.
+
+    The pool is capped at import (``estimate_memory_cap_bytes``), but tiles
+    allocate and release in a loop; without this guard a leak or heavy
+    fragmentation only shows up as a late OutOfMemoryError. Yields a stats
+    dict so the caller can emit telemetry (``freed`` = pool was drained).
+    """
+    stats = {"label": label, "used_mb": 0.0, "freed": False}
+    cp = _try_import()
+    if cp is None:
+        yield stats
+        return
+    before = pool_used_mb()
+    try:
+        yield stats
+    finally:
+        after = pool_used_mb()
+        stats["used_mb"] = round(after, 1)
+        try:
+            cap = int(cp.get_default_memory_pool().limit() or 0)
+        except Exception:
+            cap = 0
+        if cap and after > threshold * (cap / (1024 * 1024)) and after > before:
+            cp.get_default_memory_pool().free_all_blocks()
+            stats["freed"] = True
+
+
 __all__ = [
     "gpu_available",
+    "pool_guard",
+    "pool_used_mb",
     "get_cupy",
     "get_device_info",
     "gpu_unavailable_reason",

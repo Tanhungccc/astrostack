@@ -193,13 +193,17 @@ build/install a project located in a path containing Vietnamese characters.
 ## Stack FITS frames
 
 ```powershell
-astrostack stack "D:\Astro\lights" "D:\Astro\result.fits" --device cuda
+astrostack stack "D:\Astro\lights" "D:\Astro\result.fits" --device auto
 ```
 
-Use `--device cpu` for the reference implementation. `--tile-mb` controls the
-approximate working-memory budget per tile; `--tile-rows` optionally places
-an upper bound on tile height. Existing outputs are not overwritten unless
-`--overwrite` is supplied.
+`auto` selects CUDA when a usable CuPy device is available and otherwise uses
+the CPU. Use `--device cpu` for the reference implementation or
+`--device cuda` to require CUDA. On CPU, frame preparation uses a bounded
+worker pool; `--workers 0` selects a safe default and a positive
+`--workers` value overrides it. `--tile-mb` controls the approximate
+working-memory budget per tile; `--tile-rows` optionally places an upper bound
+on tile height. Existing outputs are not overwritten unless `--overwrite` is
+supplied.
 
 An interrupted stack can be continued with `--resume`:
 
@@ -333,7 +337,8 @@ stacked as monochrome.
 The integrated pipeline (`astrostack-adv stack`) uses star/triangle RANSAC
 alignment for `--reg-method auto` and `--reg-method star`; it rejects a frame
 when star matching cannot produce a reliable transform instead of silently
-stacking it unaligned. DFT is available only with `--reg-method dft`.
+stacking it unaligned. DFT registration was removed on 2026-11-04:
+`--reg-method dft` is now a CLI error (use `auto` or `star`).
 Optional `--drizzle` uses a 2× output scale by default and supports RGB
 frames. Preview exports can be selected with `--export jpg|png|both|none`.
 The Siril comparison is limited to logic reviewed in the vendored

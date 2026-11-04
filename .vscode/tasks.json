@@ -1,0 +1,43 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build active C/C++ file",
+      "type": "process",
+      "command": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "$source = $env:SOURCE_FILE; $extension = [System.IO.Path]::GetExtension($source); if ($extension -ieq '.c') { $compiler = 'C:\\msys64\\ucrt64\\bin\\gcc.exe' } elseif ($extension -match '^\\.(cpp|cc|cxx)$') { $compiler = 'C:\\msys64\\ucrt64\\bin\\g++.exe' } else { Write-Error \"Unsupported source file extension: $extension\"; exit 1 }; & $compiler -g $source -o $env:OUTPUT_FILE; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
+      ],
+      "options": {
+        "env": {
+          "SOURCE_FILE": "${file}",
+          "OUTPUT_FILE": "${env:TEMP}\\vscode-${fileBasenameNoExtension}.exe"
+        }
+      },
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "Run active C/C++ file",
+      "type": "process",
+      "command": "${env:TEMP}\\vscode-${fileBasenameNoExtension}.exe",
+      "dependsOn": "Build active C/C++ file",
+      "dependsOrder": "sequence",
+      "problemMatcher": [],
+      "presentation": {
+        "echo": true,
+        "focus": true,
+        "panel": "shared"
+      }
+    }
+  ]
+}

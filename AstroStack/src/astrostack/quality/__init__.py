@@ -40,6 +40,8 @@ from .analyzer import (
     QualityReport,
     analyze_fits_quality,
 )
+from .tilt import detect_tilt
+from .aberration import detect_aberration
 
 from .quality_score import (
     QualityMetrics,

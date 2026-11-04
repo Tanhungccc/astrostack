@@ -8,9 +8,54 @@ from typing import Any
 
 import numpy as np
 
+__all__ = [
+    "BackendError",
+    "CudaOutOfMemoryError",
+    "CpuBackend",
+    "CudaBackend",
+    "create_backend",
+]
+
+# Finite-data guards. guards.py is created in parallel; until it lands the
+# module still works (guards are no-ops) because both names fall back to
+# None here.
+try:
+    from astrostack.guards import assert_no_nans, clamp_float32
+except ImportError:
+    assert_no_nans = None
+    clamp_float32 = None
+
 
 class BackendError(RuntimeError):
     """Raised when a requested processing backend is unavailable."""
+
+
+class CudaOutOfMemoryError(BackendError):
+    """A CUDA operation failed with GPU out-of-memory.
+
+    The CuPy default memory pool has already been drained via
+    ``free_all_blocks()`` when this is raised, so a caller (for example
+    the out-of-core stack) can halve ``tile_mb`` and retry the operation
+    on a clean pool.
+    """
+
+
+def _is_cuda_out_of_memory(exc: BaseException) -> bool:
+    """True when ``exc`` is a CuPy / CUDA out-of-memory failure.
+
+    Covers ``cupy.cuda.memory.OutOfMemoryError`` (a ``RuntimeError``
+    subclass) and generic RuntimeErrors whose message mentions
+    out-of-memory, which some CuPy versions surface that way.
+    """
+    if "out of memory" in str(exc).lower():
+        return True
+    try:
+        from cupy.cuda import memory as _cupy_memory
+
+        oom = _cupy_memory.OutOfMemoryError
+    except Exception:
+        return False
+    return isinstance(exc, oom)
 
 
 def _cuda_operation_error(
@@ -26,7 +71,28 @@ def _cuda_operation_error(
         )
     else:
         detail = str(exc)
+    if _is_cuda_out_of_memory(exc) or isinstance(exc, MemoryError):
+        _drain_cuda_pool()
+        return CudaOutOfMemoryError(
+            f"CUDA {operation} failed: {detail} "
+            "(GPU pool drained; halve the tile size and retry)"
+        )
     return BackendError(f"CUDA {operation} failed: {detail}")
+
+
+def _drain_cuda_pool() -> None:
+    """Return the CuPy default pool to a clean state after an OOM.
+
+    Best-effort: if CuPy is not importable or the pool call fails, the
+    exception is swallowed — the caller already has the raised
+    ``CudaOutOfMemoryError`` to act on.
+    """
+    try:
+        import cupy as cp
+
+        cp.get_default_memory_pool().free_all_blocks()
+    except Exception:
+        pass
 
 
 def _winsorized_sigma_stack(
@@ -262,10 +328,19 @@ class CpuBackend:
         del accumulator
 
 
+# GIL note: CuPy kernels run out-of-process on the device and release the
+# GIL for their whole duration; the CPU numpy paths release it inside tight
+# loops. Either way, worker threads (e.g. ThreadPoolExecutor) run safely in
+# parallel with backend work — no GIL contention makes a GPU pass appear
+# to block other Python threads.
 class CudaBackend:
     name = "cuda"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        memory_limit_mb: int | None = None,
+        tile_mb: int | None = None,
+    ) -> None:
         try:
             import cupy as cp
         except ImportError as exc:
@@ -284,6 +359,51 @@ class CudaBackend:
 
         self._cp = cp
         self._device = cp.cuda.Device()
+        free_bytes, total_bytes = self._device.mem_info
+        self._total_bytes = int(total_bytes)
+        if memory_limit_mb is None:
+            # Cap the pool at min(90% of total VRAM, tile-based estimate +
+            # 256 MiB headroom) so a deliberately small tile does not let
+            # the pool grow into uncontrolled territory. The tile estimate
+            # mirrors device.optimal_tile_mb sizing; call set_memory_limit
+            # after VRAM probing to re-tune it against the measured pool.
+            from astrostack.gpu import estimate_memory_cap_bytes
+
+            tile_estimate = int(tile_mb) if tile_mb else 256
+            target_bytes = estimate_memory_cap_bytes(
+                tile_estimate, total_bytes / (1024 * 1024)
+            )
+        else:
+            if memory_limit_mb < 512:
+                raise BackendError("CUDA memory limit must be at least 512 MiB.")
+            target_bytes = min(memory_limit_mb * 1024**2, int(total_bytes * 0.90))
+        target_bytes = min(int(target_bytes), int(total_bytes * 0.90))
+        self._memory_limit_bytes = int(target_bytes)
+        try:
+            cp.get_default_memory_pool().set_limit(size=self._memory_limit_bytes)
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("memory limit configuration", exc) from exc
+
+    def set_memory_limit(self, byte_count: int) -> None:
+        """Retune the pool cap after VRAM probing.
+
+        The CLI calls this once free VRAM is measured, so the pool stops
+        being capped at the constructor-time estimate. The value must be
+        at least 512 MiB (matching the constructor's floor) and is capped
+        at 90% of total VRAM.
+        """
+        byte_count = int(byte_count)
+        if byte_count < 512 * 1024 * 1024:
+            raise BackendError(
+                "CUDA memory limit must be at least 512 MiB, got "
+                f"{byte_count / (1024 * 1024):.0f} MiB."
+            )
+        target_bytes = min(byte_count, int(self._total_bytes * 0.90))
+        self._memory_limit_bytes = int(target_bytes)
+        try:
+            self._cp.get_default_memory_pool().set_limit(size=self._memory_limit_bytes)
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("memory limit configuration", exc) from exc
 
     def create_accumulator(self, shape: tuple[int, ...]) -> tuple[Any, Any]:
         try:
@@ -294,6 +414,34 @@ class CudaBackend:
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("accumulator allocation", exc) from exc
 
+    def _clamp_nonnegative(self, array: Any) -> None:
+        """Keep a frame-accumulation total non-negative, in place.
+
+        Accumulated signal sums are expected to be >= 0, so negative
+        results indicate a corrupted value that would otherwise poison
+        the stack. Host arrays go through the host-side ``clamp_float32``
+        guard; device arrays use an in-place CuPy maximum so per-frame
+        clamping does not pay a D2H round-trip.
+        """
+        if array is None:
+            return
+        if clamp_float32 is not None and type(array) is np.ndarray:
+            out = clamp_float32(array, lo=0.0, hi=None)
+            if out is not array:
+                array[...] = out
+        else:
+            self._cp.maximum(array, 0.0, out=array)
+
+    def recommended_batch_size(self, shape: tuple[int, ...]) -> int:
+        """Return a conservative batch size with VRAM headroom preserved."""
+        frame_bytes = max(1, int(np.prod(shape)) * np.dtype(np.float32).itemsize)
+        try:
+            free_bytes = min(self.available_memory(), self._memory_limit_bytes)
+        except BackendError:
+            return 1
+        budget = min(free_bytes // 6, 192 * 1024 * 1024)
+        return max(1, min(8, budget // frame_bytes))
+
     def add_frame(self, accumulator: tuple[Any, Any], frame: np.ndarray) -> None:
         cp = self._cp
         total, count = accumulator
@@ -302,8 +450,367 @@ class CudaBackend:
             valid = cp.isfinite(gpu_frame)
             cp.add(total, cp.where(valid, gpu_frame, 0), out=total)
             cp.add(count, valid.astype(cp.uint32), out=count)
+            self._clamp_nonnegative(total)
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("frame accumulation", exc) from exc
+
+    def add_frame_batch(
+        self,
+        accumulator: tuple[Any, Any],
+        frames: np.ndarray,
+    ) -> None:
+        """Accumulate a host batch with one H2D transfer and one GPU pass."""
+        cp = self._cp
+        total, count = accumulator
+        try:
+            gpu_frames = cp.asarray(frames, dtype=cp.float32)
+            valid = cp.isfinite(gpu_frames)
+            cp.add(
+                total,
+                cp.sum(cp.where(valid, gpu_frames, 0), axis=0, dtype=cp.float64),
+                out=total,
+            )
+            cp.add(
+                count,
+                cp.sum(valid, axis=0, dtype=cp.uint32),
+                out=count,
+            )
+            self._clamp_nonnegative(total)
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("batched frame accumulation", exc) from exc
+
+    def add_robust_batch(
+        self,
+        accumulator: tuple[Any, Any],
+        frames: np.ndarray,
+        *,
+        sigma_low: float,
+        sigma_high: float,
+    ) -> None:
+        """Reject isolated batch outliers and accumulate in one GPU pass."""
+        cp = self._cp
+        total, count = accumulator
+        try:
+            values = cp.asarray(frames, dtype=cp.float32)
+            finite = cp.isfinite(values)
+            safe = cp.where(finite, values, cp.nan)
+            centre = cp.nanmedian(safe, axis=0)
+            deviation = cp.abs(values - centre)
+            spread = cp.nanmedian(cp.where(finite, deviation, cp.nan), axis=0) * 1.4826
+            scale = cp.maximum(spread, cp.maximum(cp.abs(centre) * 1e-6, 1e-6))
+            lower = centre - sigma_low * scale
+            upper = centre + sigma_high * scale
+            accepted = finite & ((values >= lower) & (values <= upper))
+            cp.add(
+                total,
+                cp.sum(cp.where(accepted, values, 0), axis=0, dtype=cp.float64),
+                out=total,
+            )
+            cp.add(
+                count,
+                cp.sum(accepted, axis=0, dtype=cp.uint32),
+                out=count,
+            )
+            self._clamp_nonnegative(total)
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("robust batch accumulation", exc) from exc
+
+    def calibrate_batch(
+        self,
+        frames: np.ndarray,
+        *,
+        bias: np.ndarray | None,
+        dark: np.ndarray | None,
+        dark_bias_subtracted: bool,
+        flat: np.ndarray | None,
+        flat_mean: float | None,
+    ) -> np.ndarray:
+        """Calibrate a same-shaped frame batch on CUDA before one D2H copy."""
+        cp = self._cp
+        try:
+            calibrated = cp.asarray(frames, dtype=cp.float32).copy()
+            gpu_bias = None if bias is None else cp.asarray(bias, dtype=cp.float32)
+            if dark is not None and not dark_bias_subtracted:
+                calibrated -= cp.asarray(dark, dtype=cp.float32)
+            else:
+                if gpu_bias is not None:
+                    calibrated -= gpu_bias
+                if dark is not None:
+                    calibrated -= cp.asarray(dark, dtype=cp.float32)
+            if flat is None:
+                return cp.asnumpy(calibrated)
+            if flat_mean is None:
+                raise BackendError(
+                    "Flat calibration is missing its normalization mean."
+                )
+            corrected_flat = cp.asarray(flat, dtype=cp.float32)
+            if gpu_bias is not None:
+                corrected_flat -= gpu_bias
+            valid = cp.isfinite(corrected_flat) & (corrected_flat > 0)
+            valid = valid[None, ...] & cp.isfinite(calibrated)
+            result = calibrated * flat_mean / cp.where(valid, corrected_flat, 1)
+            return cp.asnumpy(cp.where(valid, result, cp.nan).astype(cp.float32))
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("batched frame calibration", exc) from exc
+
+    def remap_rgb(
+        self,
+        rgb_source: np.ndarray,
+        map_x: np.ndarray,
+        map_y: np.ndarray,
+        *,
+        valid: np.ndarray,
+    ) -> np.ndarray:
+        """Resample RGB on CUDA and download only the completed tile.
+
+        ``map_coordinates(order=1)`` matches the linear interpolation used by
+        the CPU path while keeping the expensive interpolation and channel
+        work on the device.
+        """
+        cp = self._cp
+        try:
+            from cupyx.scipy import ndimage as cp_ndimage
+
+            source = cp.asarray(rgb_source, dtype=cp.float32)
+            coordinates = cp.stack(
+                (
+                    cp.asarray(map_y, dtype=cp.float32),
+                    cp.asarray(map_x, dtype=cp.float32),
+                )
+            )
+            output = cp.empty((*map_x.shape, 3), dtype=cp.float32)
+            for channel in range(3):
+                channel_values = source[:, :, channel]
+                finite = cp.isfinite(channel_values)
+                numerator = cp_ndimage.map_coordinates(
+                    cp.where(finite, channel_values, 0),
+                    coordinates,
+                    order=1,
+                    mode="constant",
+                    cval=0,
+                )
+                weights = cp_ndimage.map_coordinates(
+                    finite.astype(cp.float32),
+                    coordinates,
+                    order=1,
+                    mode="constant",
+                    cval=0,
+                )
+                safe_weights = cp.where(weights > 0, weights, 1)
+                output[:, :, channel] = cp.where(
+                    weights > 0, numerator / safe_weights, cp.nan
+                )
+            output[~cp.asarray(valid)] = cp.nan
+            return cp.asnumpy(output)
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("GPU registration resampling", exc) from exc
+
+    def fused_grbg_batch(
+        self,
+        frames: np.ndarray,
+        *,
+        bias: np.ndarray | None,
+        dark: np.ndarray | None,
+        dark_bias_subtracted: bool,
+        flat: np.ndarray | None,
+        flat_mean: float | None,
+        maps_x: np.ndarray,
+        maps_y: np.ndarray,
+        pattern: str,
+        warm_fraction: float,
+    ) -> np.ndarray:
+        """Run GRBG calibration, cosmetic repair, debayer and warp on CUDA."""
+        cp = self._cp
+        try:
+            values = cp.asarray(frames, dtype=cp.float32).copy()
+            gpu_bias = None if bias is None else cp.asarray(bias, dtype=cp.float32)
+            if dark is not None and not dark_bias_subtracted:
+                values -= cp.asarray(dark, dtype=cp.float32)
+            else:
+                if gpu_bias is not None:
+                    values -= gpu_bias
+                if dark is not None:
+                    values -= cp.asarray(dark, dtype=cp.float32)
+            if flat is not None:
+                if flat_mean is None:
+                    raise BackendError(
+                        "Flat calibration is missing its normalization mean."
+                    )
+                corrected = cp.asarray(flat, dtype=cp.float32)
+                if gpu_bias is not None:
+                    corrected -= gpu_bias
+                valid_flat = cp.isfinite(corrected) & (corrected > 0)
+                values = cp.where(
+                    valid_flat[None, ...] & cp.isfinite(values),
+                    values * flat_mean / cp.where(valid_flat, corrected, 1),
+                    cp.nan,
+                )
+
+            height, width = values.shape[1:]
+            finite = cp.isfinite(values)
+            padded = cp.pad(
+                cp.where(finite, values, cp.nan),
+                ((0, 0), (2, 2), (2, 2)),
+                mode="constant",
+                constant_values=cp.nan,
+            )
+            same_neighbours = cp.stack(
+                [
+                    padded[:, 2 + dy:2 + dy + height,
+                           2 + dx:2 + dx + width]
+                    for dy, dx in (
+                        (-2, -2), (-2, 0), (-2, 2), (0, -2),
+                        (0, 2), (2, -2), (2, 0), (2, 2),
+                    )
+                ],
+                axis=1,
+            )
+            same_median = cp.nanmedian(same_neighbours, axis=1)
+            same_mad = cp.nanmedian(
+                cp.abs(same_neighbours - same_median[:, None, ...]),
+                axis=1,
+            ) * 1.4826
+            class_mads = cp.empty((values.shape[0], 2, 2), dtype=cp.float32)
+            for row in (0, 1):
+                for col in (0, 1):
+                    sub = values[:, row::2, col::2].reshape(values.shape[0], -1)
+                    class_median = cp.nanmedian(sub, axis=1)
+                    class_mad = cp.nanmedian(
+                        cp.abs(sub - class_median[:, None]),
+                        axis=1,
+                    )
+                    class_mads[:, row, col] = class_mad * 1.4826
+            class_mads = cp.nan_to_num(class_mads, nan=0.0)
+            row_grid = cp.arange(height)[:, None] % 2
+            col_grid = cp.arange(width)[None, :] % 2
+            class_floor = class_mads[:, row_grid, col_grid]
+            same_mad = cp.where(cp.isfinite(same_mad), same_mad, cp.inf)
+            same_mad = cp.maximum(same_mad, class_floor)
+            cross_neighbours = cp.stack(
+                [
+                    padded[:, 1:1 + height, 2:2 + width],
+                    padded[:, 3:3 + height, 2:2 + width],
+                    padded[:, 2:2 + height, 1:1 + width],
+                    padded[:, 2:2 + height, 3:3 + width],
+                ],
+                axis=1,
+            )
+            cross_median = cp.nanmedian(cross_neighbours, axis=1)
+            scale = cp.maximum(same_mad, cp.float32(1e-6))
+            same_max = cp.nanmax(same_neighbours, axis=1)
+            suspect = (
+                finite
+                & cp.isfinite(same_median)
+                & cp.isfinite(cross_median)
+                & (cp.abs(values - same_median) > 8.0 * scale)
+                & (cp.abs(values - cross_median) > 8.0 * scale)
+                & (values > same_median)
+                & (values > cross_median)
+                & (values > same_max)
+            )
+            if warm_fraction > 0:
+                hot_level = same_median + 8.0 * scale
+                warm_level = same_median + warm_fraction * cp.maximum(
+                    hot_level - same_median,
+                    cp.float32(0.0),
+                )
+                warm = (
+                    finite
+                    & ~suspect
+                    & cp.isfinite(same_median)
+                    & cp.isfinite(cross_median)
+                    & cp.isfinite(warm_level)
+                    & (values > warm_level)
+                    & (values > cross_median + scale)
+                )
+                suspect |= warm
+            values = cp.where(
+                suspect,
+                cp.where(cp.isfinite(same_median), same_median, values),
+                values,
+            )
+
+            pattern = pattern.upper()
+            if pattern != "GRBG":
+                tiles = values.reshape(
+                    values.shape[0], values.shape[1] // 2, 2,
+                    values.shape[2] // 2, 2
+                ).transpose(0, 1, 3, 2, 4)
+                mapping = {
+                    "RGGB": (2, 0, 3, 1),
+                    "BGGR": (1, 3, 0, 2),
+                    "GBRG": (0, 2, 1, 3),
+                }[pattern]
+                flat_tiles = tiles.reshape(values.shape[0], tiles.shape[1], tiles.shape[2], 4)
+                reordered = cp.stack(
+                    [flat_tiles[..., index] for index in mapping], axis=-1
+                )
+                values = reordered.reshape(
+                    values.shape[0], values.shape[1] // 2, values.shape[2] // 2, 2, 2
+                ).transpose(0, 1, 3, 2, 4).reshape(values.shape)
+
+            padded = cp.pad(values, ((0, 0), (1, 1), (1, 1)), mode="reflect")
+            centre = padded[:, 1:-1, 1:-1]
+            left, right = padded[:, 1:-1, :-2], padded[:, 1:-1, 2:]
+            up, down = padded[:, :-2, 1:-1], padded[:, 2:, 1:-1]
+            diagonal = (
+                padded[:, :-2, :-2] + padded[:, :-2, 2:]
+                + padded[:, 2:, :-2] + padded[:, 2:, 2:]
+            ) * 0.25
+            horizontal, vertical = (left + right) * 0.5, (up + down) * 0.5
+            rows = cp.arange(values.shape[1])[:, None] % 2 == 0
+            cols = cp.arange(values.shape[2])[None, :] % 2 == 0
+            red_sites, blue_sites = rows & ~cols, ~rows & cols
+            green_even, green_odd = rows & cols, ~rows & ~cols
+            green_sites = green_even | green_odd
+            red = cp.where(red_sites, centre, cp.where(green_even, horizontal,
+                                                        cp.where(green_odd, vertical, diagonal)))
+            green = cp.where(green_sites, centre,
+                             cp.where(red_sites, horizontal, vertical))
+            blue = cp.where(blue_sites, centre, cp.where(green_even, vertical,
+                                                         cp.where(green_odd, horizontal, diagonal)))
+            rgb = cp.stack((red, green, blue), axis=-1)
+
+            from cupyx.scipy import ndimage as cp_ndimage
+
+            output = cp.empty(
+                (frames.shape[0], maps_x.shape[1], maps_x.shape[2], 3),
+                dtype=cp.float32,
+            )
+            coordinates = cp.stack(
+                (cp.asarray(maps_y, dtype=cp.float32),
+                 cp.asarray(maps_x, dtype=cp.float32))
+            )
+            for index in range(frames.shape[0]):
+                for channel in range(3):
+                    channel_values = rgb[index, :, :, channel]
+                    finite = cp.isfinite(channel_values)
+                    numerator = cp_ndimage.map_coordinates(
+                        cp.where(finite, channel_values, 0),
+                        coordinates[:, index],
+                        order=1,
+                        mode="constant",
+                        cval=0,
+                    )
+                    weights = cp_ndimage.map_coordinates(
+                        finite.astype(cp.float32),
+                        coordinates[:, index],
+                        order=1,
+                        mode="constant",
+                        cval=0,
+                    )
+                    safe_weights = cp.where(weights > 0, weights, 1)
+                    output[index, :, :, channel] = cp.where(
+                        weights > 0, numerator / safe_weights, cp.nan
+                    )
+            valid = (
+                (maps_x >= 0) & (maps_x <= rgb.shape[2] - 1)
+                & (maps_y >= 0) & (maps_y <= rgb.shape[1] - 1)
+            )
+            output[~cp.asarray(valid)] = cp.nan
+            return cp.asnumpy(output)
+        except (MemoryError, RuntimeError, ValueError, KeyError) as exc:
+            raise _cuda_operation_error("fused GRBG batch", exc) from exc
 
     def create_moment_accumulator(self, shape: tuple[int, ...]) -> tuple[Any, Any, Any]:
         cp = self._cp
@@ -346,6 +853,8 @@ class CudaBackend:
                 out=square_total,
             )
             cp.add(count, valid.astype(cp.uint32), out=count)
+            self._clamp_nonnegative(total)
+            self._clamp_nonnegative(square_total)
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("sigma-clipping accumulation", exc) from exc
 
@@ -364,12 +873,23 @@ class CudaBackend:
             enough_samples = count >= 3
             mean = cp.where(enough_samples, mean, cp.nan)
             spread = cp.where(enough_samples, spread, cp.nan)
-            return (
-                cp.asnumpy(mean.astype(cp.float32)),
-                cp.asnumpy(spread.astype(cp.float32)),
-            )
+            mean_host = cp.asnumpy(mean.astype(cp.float32))
+            spread_host = cp.asnumpy(spread.astype(cp.float32))
+            enough_host = cp.asnumpy(enough_samples)
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("sigma-clipping statistics", exc) from exc
+        # Guards run outside the try block so a StackError from the guard
+        # (a RuntimeError subclass) is not swallowed by CUDA error
+        # translation.
+        if assert_no_nans is not None:
+            assert_no_nans(
+                mean_host[enough_host], where="cuda-sigma-clip-finalize"
+            )
+        if clamp_float32 is not None:
+            spread_host[enough_host] = clamp_float32(
+                spread_host[enough_host], lo=0.0, hi=None
+            )
+        return mean_host, spread_host
 
     def flat_statistics(
         self,
@@ -436,11 +956,27 @@ class CudaBackend:
             valid = count != 0
             safe_count = cp.where(valid, count, 1)
             result = total / safe_count
-            return cp.asnumpy(
+            out_host = cp.asnumpy(
                 cp.where(valid, result, cp.nan).astype(cp.float32, copy=False)
             )
+            valid_host = cp.asnumpy(valid)
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("tile finalization", exc) from exc
+        # The guards run outside the try block so that a StackError raised
+        # by assert_no_nans (a RuntimeError subclass) is not swallowed by
+        # the CUDA error translation below.
+        if assert_no_nans is not None:
+            # Edge pixels with zero samples are legitimately NaN; only the
+            # accumulated region must be finite.
+            assert_no_nans(out_host[valid_host], where="cuda-tile-finalize")
+        if clamp_float32 is not None:
+            # The accumulator sums non-negative counts, so its mean must be
+            # non-negative. Clamp the finite region only, keeping NaN as the
+            # "no samples" marker.
+            out_host[valid_host] = clamp_float32(
+                out_host[valid_host], lo=0.0, hi=None
+            )
+        return out_host
 
     def median(self, frames: np.ndarray) -> np.ndarray:
         try:
@@ -481,7 +1017,7 @@ class CudaBackend:
     def available_memory(self) -> int:
         try:
             free_bytes, _ = self._device.mem_info
-            return int(free_bytes)
+            return min(int(free_bytes), self._memory_limit_bytes)
         except RuntimeError as exc:
             raise _cuda_operation_error("memory query", exc) from exc
 

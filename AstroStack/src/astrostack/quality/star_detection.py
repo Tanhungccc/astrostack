@@ -265,24 +265,20 @@ def extract_star_image(image: np.ndarray, x: float, y: float,
     """
     h, w = image.shape
     half_size = size // 2
-    
-    y_min = max(0, int(y) - half_size)
-    y_max = min(h, y_min + size)
-    x_min = max(0, int(x) - half_size)
-    x_max = min(w, x_min + size)
-    
-    # Pad if at edge
+
+    y_min = int(round(y)) - half_size
+    x_min = int(round(x)) - half_size
+    # Shift the window fully inside the image; padding with edge values would
+    # fabricate a flat shoulder and corrupt FWHM/eccentricity near borders.
+    y_min = min(max(y_min, 0), max(h - size, 0))
+    x_min = min(max(x_min, 0), max(w - size, 0))
+    y_max = y_min + size
+    x_max = x_min + size
+
     star_image = image[y_min:y_max, x_min:x_max]
-    
-    if star_image.shape != (size, size):
-        padded = np.pad(star_image, 
-                       ((max(0, y_min), max(0, size - (h - y_min))),
-                        (max(0, x_min), max(0, size - (w - x_min)))),
-                       mode='edge')
-        star_image = padded[:size, :size]
-    
+
     # Center position in extracted image
     center_x = x - x_min
     center_y = y - y_min
-    
+
     return star_image, (center_x, center_y)

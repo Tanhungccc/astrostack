@@ -1,0 +1,129 @@
+INFO:__main__:N2V training on cuda
+D:\tapcode\AstroStack\src\astrostack\ai\n2v.py:128: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at C:\actions-runner\_work\pytorch\pytorch\pytorch\torch\csrc\autograd\generated\python_variable_methods.cpp:837.)
+  losses.append(float(loss))
+INFO:__main__:N2V iter 100/10000 loss 0.0073 (5s)
+INFO:__main__:N2V iter 200/10000 loss 0.0116 (8s)
+INFO:__main__:N2V iter 300/10000 loss 0.0120 (11s)
+INFO:__main__:N2V iter 400/10000 loss 0.0240 (14s)
+INFO:__main__:N2V iter 500/10000 loss 0.0093 (17s)
+INFO:__main__:N2V iter 600/10000 loss 0.0077 (20s)
+INFO:__main__:N2V iter 700/10000 loss 0.0435 (23s)
+INFO:__main__:N2V iter 800/10000 loss 0.0379 (26s)
+INFO:__main__:N2V iter 900/10000 loss 0.0318 (29s)
+INFO:__main__:N2V iter 1000/10000 loss 0.0095 (32s)
+INFO:__main__:N2V iter 1100/10000 loss 0.0219 (35s)
+INFO:__main__:N2V iter 1200/10000 loss 0.0177 (38s)
+INFO:__main__:N2V iter 1300/10000 loss 0.0193 (42s)
+INFO:__main__:N2V iter 1400/10000 loss 0.0112 (45s)
+INFO:__main__:N2V iter 1500/10000 loss 0.0091 (48s)
+INFO:__main__:N2V iter 1600/10000 loss 0.0103 (51s)
+INFO:__main__:N2V iter 1700/10000 loss 0.0061 (54s)
+INFO:__main__:N2V iter 1800/10000 loss 0.0066 (57s)
+INFO:__main__:N2V iter 1900/10000 loss 0.0091 (60s)
+INFO:__main__:N2V iter 2000/10000 loss 0.0076 (63s)
+INFO:__main__:N2V iter 2100/10000 loss 0.0070 (66s)
+INFO:__main__:N2V iter 2200/10000 loss 0.0159 (69s)
+INFO:__main__:N2V iter 2300/10000 loss 0.0084 (72s)
+INFO:__main__:N2V iter 2400/10000 loss 0.0068 (75s)
+INFO:__main__:N2V iter 2500/10000 loss 0.0072 (78s)
+INFO:__main__:N2V iter 2600/10000 loss 0.0043 (81s)
+INFO:__main__:N2V iter 2700/10000 loss 0.0073 (84s)
+INFO:__main__:N2V iter 2800/10000 loss 0.0091 (87s)
+INFO:__main__:N2V iter 2900/10000 loss 0.0092 (90s)
+INFO:__main__:N2V iter 3000/10000 loss 0.0077 (93s)
+INFO:__main__:N2V iter 3100/10000 loss 0.0078 (96s)
+INFO:__main__:N2V iter 3200/10000 loss 0.0256 (99s)
+INFO:__main__:N2V iter 3300/10000 loss 0.0065 (103s)
+INFO:__main__:N2V iter 3400/10000 loss 0.0122 (106s)
+INFO:__main__:N2V iter 3500/10000 loss 0.0059 (109s)
+INFO:__main__:N2V iter 3600/10000 loss 0.0162 (112s)
+INFO:__main__:N2V iter 3700/10000 loss 0.0071 (115s)
+INFO:__main__:N2V iter 3800/10000 loss 0.0108 (118s)
+INFO:__main__:N2V iter 3900/10000 loss 0.0111 (121s)
+INFO:__main__:N2V iter 4000/10000 loss 0.0086 (124s)
+INFO:__main__:N2V iter 4100/10000 loss 0.0058 (127s)
+INFO:__main__:N2V iter 4200/10000 loss 0.0055 (130s)
+INFO:__main__:N2V iter 4300/10000 loss 0.0087 (133s)
+INFO:__main__:N2V iter 4400/10000 loss 0.0090 (136s)
+INFO:__main__:N2V iter 4500/10000 loss 0.0112 (139s)
+INFO:__main__:N2V iter 4600/10000 loss 0.0049 (142s)
+INFO:__main__:N2V iter 4700/10000 loss 0.0041 (145s)
+INFO:__main__:N2V iter 4800/10000 loss 0.0071 (148s)
+INFO:__main__:N2V iter 4900/10000 loss 0.0069 (151s)
+INFO:__main__:N2V iter 5000/10000 loss 0.0134 (154s)
+INFO:__main__:N2V iter 5100/10000 loss 0.0057 (157s)
+INFO:__main__:N2V iter 5200/10000 loss 0.0451 (161s)
+INFO:__main__:N2V iter 5300/10000 loss 0.0112 (164s)
+INFO:__main__:N2V iter 5400/10000 loss 0.0141 (167s)
+INFO:__main__:N2V iter 5500/10000 loss 0.0063 (170s)
+INFO:__main__:N2V iter 5600/10000 loss 0.0088 (173s)
+INFO:__main__:N2V iter 5700/10000 loss 0.0067 (176s)
+INFO:__main__:N2V iter 5800/10000 loss 0.0068 (179s)
+INFO:__main__:N2V iter 5900/10000 loss 0.0043 (182s)
+INFO:__main__:N2V iter 6000/10000 loss 0.0063 (185s)
+INFO:__main__:N2V iter 6100/10000 loss 0.0085 (188s)
+INFO:__main__:N2V iter 6200/10000 loss 0.0116 (191s)
+INFO:__main__:N2V iter 6300/10000 loss 0.0839 (194s)
+INFO:__main__:N2V iter 6400/10000 loss 0.0065 (197s)
+INFO:__main__:N2V iter 6500/10000 loss 0.0054 (200s)
+INFO:__main__:N2V iter 6600/10000 loss 0.0090 (203s)
+INFO:__main__:N2V iter 6700/10000 loss 0.0058 (206s)
+INFO:__main__:N2V iter 6800/10000 loss 0.0080 (209s)
+INFO:__main__:N2V iter 6900/10000 loss 0.0836 (212s)
+INFO:__main__:N2V iter 7000/10000 loss 0.0078 (215s)
+INFO:__main__:N2V iter 7100/10000 loss 0.0137 (218s)
+INFO:__main__:N2V iter 7200/10000 loss 0.0055 (221s)
+INFO:__main__:N2V iter 7300/10000 loss 0.0075 (224s)
+INFO:__main__:N2V iter 7400/10000 loss 0.0352 (227s)
+INFO:__main__:N2V iter 7500/10000 loss 0.0089 (230s)
+INFO:__main__:N2V iter 7600/10000 loss 0.0168 (233s)
+INFO:__main__:N2V iter 7700/10000 loss 0.0068 (237s)
+INFO:__main__:N2V iter 7800/10000 loss 0.0058 (240s)
+INFO:__main__:N2V iter 7900/10000 loss 0.0073 (243s)
+INFO:__main__:N2V iter 8000/10000 loss 0.0081 (246s)
+INFO:__main__:N2V iter 8100/10000 loss 0.0072 (249s)
+INFO:__main__:N2V iter 8200/10000 loss 0.0055 (252s)
+INFO:__main__:N2V iter 8300/10000 loss 0.0055 (255s)
+INFO:__main__:N2V iter 8400/10000 loss 0.0059 (258s)
+INFO:__main__:N2V iter 8500/10000 loss 0.0052 (261s)
+INFO:__main__:N2V iter 8600/10000 loss 0.0089 (264s)
+INFO:__main__:N2V iter 8700/10000 loss 0.0055 (267s)
+INFO:__main__:N2V iter 8800/10000 loss 0.0053 (270s)
+INFO:__main__:N2V iter 8900/10000 loss 0.0109 (273s)
+INFO:__main__:N2V iter 9000/10000 loss 0.0044 (277s)
+INFO:__main__:N2V iter 9100/10000 loss 0.0032 (280s)
+INFO:__main__:N2V iter 9200/10000 loss 0.0105 (284s)
+INFO:__main__:N2V iter 9300/10000 loss 0.0123 (287s)
+INFO:__main__:N2V iter 9400/10000 loss 0.0048 (290s)
+INFO:__main__:N2V iter 9500/10000 loss 0.0062 (293s)
+INFO:__main__:N2V iter 9600/10000 loss 0.0133 (297s)
+INFO:__main__:N2V iter 9700/10000 loss 0.0046 (300s)
+INFO:__main__:N2V iter 9800/10000 loss 0.0057 (303s)
+INFO:__main__:N2V iter 9900/10000 loss 0.0052 (306s)
+INFO:__main__:N2V iter 10000/10000 loss 0.0049 (309s)
+D:\tapcode\AstroStack\src\astrostack\ai\n2v.py:142: UserWarning: # 'dynamic_axes' is not recommended when dynamo=True, and may lead to 'torch._dynamo.exc.UserError: Constraints violated.' Supply the 'dynamic_shapes' argument instead if export is unsuccessful.
+  torch.onnx.export(
+W1101 07:43:29.944000 19000 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::nms
+W1101 07:43:29.945000 19000 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::roi_align
+W1101 07:43:29.945000 19000 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::roi_pool
+W1101 07:43:29.947000 19000 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::deform_conv2d
+W1101 07:43:30.091000 19000 site-packages\torch\utils\flop_counter.py:29] triton not found; flop counting will not work for triton kernels
+C:\Users\LENOVO\AppData\Local\Programs\Python\Python310\lib\copyreg.py:101: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+INFO:onnx_ir.passes.common.unused_removal:No unused functions to remove
+INFO:onnx_ir.passes.common.unused_removal:Removed 65 unused nodes
+INFO:onnx_ir.passes.common.unused_removal:No unused functions to remove
+INFO:onnxscript.optimizer._constant_folding:Skipping constant folding for node 'node_conv2d' because it is graph input to preserve graph signature
+INFO:onnx_ir.passes.common.unused_removal:No unused functions to remove
+INFO:onnx_ir.passes._pass_infra:PassManager: No more graph changes detected after step 0
+INFO:__main__:N2V ONNX exported to C:\Users\LENOVO\.astrostack\models\noise2astro_n2v.onnx
+[torch.onnx] Obtain model graph for `TinyUNet([...]` with `torch.export.export(..., strict=False)`...
+[torch.onnx] Obtain model graph for `TinyUNet([...]` with `torch.export.export(..., strict=False)`... ✅
+[torch.onnx] Run decompositions...
+[torch.onnx] Run decompositions... ✅
+[torch.onnx] Translate the graph into ONNX...
+[torch.onnx] Translate the graph into ONNX... ✅
+[torch.onnx] Optimize the ONNX graph...
+[torch.onnx] Optimize the ONNX graph... ✅
+C:\Users\LENOVO\.astrostack\models\noise2astro_n2v.onnx

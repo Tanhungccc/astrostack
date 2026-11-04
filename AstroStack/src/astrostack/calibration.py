@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from astrostack.fits_io import open_fits
+
 import math
 import os
 import shutil
@@ -66,7 +68,7 @@ def _read_headers(
     headers = [first_header]
     for path in paths[1:]:
         try:
-            with fits.open(path, mode="readonly", memmap=True) as hdus:
+            with open_fits(path, memmap=True) as hdus:
                 headers.append(hdus[0].header.copy())
         except (OSError, ValueError) as exc:
             raise StackError(f"Could not inspect FITS header {path}: {exc}") from exc

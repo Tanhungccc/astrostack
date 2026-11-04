@@ -1,0 +1,27 @@
+[chain] 50: 50 frames
+[chain] AI auto-config: {'stacking': 'sigma_clip', 'registration': 'star', 'quality_threshold': 7.0, 'warm_fraction': 0.5, 'cfa_split': False, 'palette': None, 'mode': 'balanced'}
+[ 5.0%] Quality 4/50
+[10.0%] Quality 9/50
+[15.0%] Quality 14/50
+[20.0%] Quality 19/50
+[25.0%] Quality 24/50
+[30.0%] Quality 29/50
+[35.0%] Quality 34/50
+[40.0%] Quality 39/50
+[45.0%] Quality 44/50
+[50.0%] Quality 49/50
+[60.0%] Stacking (statistics) 13/48
+[65.0%] Stacking (statistics) 25/48
+[70.0%] Stacking (statistics) 37/48
+[75.0%] Stacking (clipping) 1/48
+[chain] done in 63s: used=48 rejected=2
+{
+  "quality_score": 9.57,
+  "fwhm_px": 2.768,
+  "snr": 4.74,
+  "star_count": 30,
+  "saturation_frac": 0.003208,
+  "background_adu": 1197.86,
+  "snr_p999_over_mad": 7.6
+}
+[chain] report + previews written to chain_050

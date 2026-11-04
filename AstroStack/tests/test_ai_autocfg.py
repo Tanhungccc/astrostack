@@ -1,0 +1,98 @@
+"""Rules tests for the AI auto-config recommender."""
+
+import numpy as np
+
+from astrostack.ai.agent import recommend_config
+
+
+def _analysis(**overrides):
+    base = {
+        "n_files": 30,
+        "n_lights": 30,
+        "has_bias": True,
+        "has_dark": True,
+        "has_flat": False,
+        "shape": [3840, 2160],
+        "mean_quality": 50.0,
+        "median_snr": 25.0,
+        "median_fwhm": 3.0,
+        "mean_star_count": 40,
+        "quality_scores": [50.0] * 10,
+        "files": [{"filter": ""} for _ in range(30)],
+    }
+    base.update(overrides)
+    return base
+
+
+def test_broadband_widefield_defaults():
+    rec = recommend_config(_analysis(n_files=60, n_lights=60))
+    assert rec["stacking"] == "sigma_clip"
+    assert rec["registration"] == "star"
+    assert rec["cfa_split"] is False
+    assert rec["warm_fraction"] == 0.3
+    assert rec["mode"] == "balanced"
+    # Frame/star counts do not prove sub-pixel dither diversity.
+    assert rec["drizzle"] is False
+
+
+def test_narrowband_filter_enables_cfa_split():
+    files = [{"filter": "Ha"} for _ in range(30)]
+    rec = recommend_config(_analysis(files=files))
+    assert rec["cfa_split"] is True
+
+
+def test_sparse_stars_keep_star_registration():
+    rec = recommend_config(_analysis(mean_star_count=5))
+    assert rec["registration"] == "star"
+
+
+def test_low_snr_raises_warm_repair():
+    assert recommend_config(_analysis(median_snr=5.0))["warm_fraction"] == 0.5
+    assert recommend_config(_analysis(median_snr=15.0))["warm_fraction"] == 0.4
+    assert recommend_config(_analysis(median_snr=40.0))["warm_fraction"] == 0.3
+
+
+def test_quality_spread_sets_threshold():
+    rec = recommend_config(_analysis(mean_quality=60.0, quality_scores=[60, 40, 55, 70, 45, 65, 50, 75, 35, 60]))
+    assert rec["quality_threshold"] >= 20.0
+    # uniform quality -> 80% of mean
+    rec2 = recommend_config(_analysis(mean_quality=50.0, quality_scores=[50.0] * 10))
+    assert rec2["quality_threshold"] == 40.0
+
+
+def test_low_scoring_dataset_keeps_threshold_below_mean():
+    # A dataset scoring ~10-12 must keep a threshold BELOW the mean so
+    # frames pass — the old absolute floor of 20 rejected everything.
+    rec = recommend_config(
+        _analysis(mean_quality=12.0, median_snr=10.0,
+                  quality_scores=[11.5, 12.0, 11.8, 12.2, 11.9,
+                                  12.1, 11.7, 12.3, 11.6, 12.0])
+    )
+    assert rec["quality_threshold"] < 12.0
+    assert rec["quality_threshold"] > 0.0
+
+
+def test_small_set_uses_median_and_no_threshold():
+    rec = recommend_config(_analysis(n_files=4, n_lights=4, quality_scores=[]))
+    assert rec["stacking"] == "median"
+    assert rec["quality_threshold"] == 0.0
+    assert rec["mode"] == "best"
+
+
+def test_huge_set_switches_to_fast_mode_and_drizzle():
+    rec = recommend_config(
+        _analysis(n_files=200, n_lights=200, mean_quality=70.0, dithered=True)
+    )
+    assert rec["mode"] == "fast"
+    assert rec["drizzle"] is True
+
+
+def test_drizzle_requires_dither_evidence():
+    rec = recommend_config(
+        _analysis(n_files=30, n_lights=30, dithered=False)
+    )
+    assert rec["drizzle"] is False
+    rec = recommend_config(
+        _analysis(n_files=30, n_lights=30, dithered=True)
+    )
+    assert rec["drizzle"] is True

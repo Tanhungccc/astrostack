@@ -43,7 +43,7 @@ from astropy.io import fits
 from astropy.visualization import ZScaleInterval
 
 from PySide6.QtCore import (
-    QObject, Qt, QThread, Signal, Slot, QSize, QPointF, QRectF,
+    QObject, Qt, QThread, Signal, Slot, QSize, QPointF, QRectF, QTimer,
 )
 from PySide6.QtGui import (
     QAction, QImage, QKeySequence, QPainter, QPixmap, QWheelEvent,
@@ -52,8 +52,9 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDockWidget, QFileDialog,
     QFormLayout, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView,
     QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox,
-    QProgressBar, QPushButton, QSplitter, QStatusBar, QTableWidget,
-    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget, QTabWidget,
+    QProgressBar, QPushButton, QScrollArea, QSplitter, QStatusBar,
+    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QTabWidget,
     QDoubleSpinBox, QSpinBox, QGroupBox, QSizePolicy,
 )
 
@@ -74,167 +75,11 @@ logger = logging.getLogger(__name__)
 # FITS → QImage helpers
 # ---------------------------------------------------------------------------
 
-def _fits_to_display_array(
-    data: np.ndarray,
-    stretch: str = "asinh",
-    asinh_q: float = 8.0,
-    percentile: float = 99.5,
-    apply_negative_shift: bool = True,
-    mtf_midtones: float = 0.12,
-) -> np.ndarray:
-    """Normalize a FITS array to uint8 for display."""
-    data = np.asarray(data, dtype=np.float64)
+# The Qt-free FITS-to-display helpers live in astrostack.preview so they are
+# unit-testable headless (no PySide6); re-exported here for the GUI call sites
+# (and gui/post_worker.py) that import them from this module.
+from astrostack.preview import _fits_to_display_array, _load_fits_preview  # noqa: E402,F401
 
-    # Background extraction for grayscale: subtract sky pedestal.
-    finite = data[np.isfinite(data)]
-    if finite.size:
-        thresh = np.percentile(finite, 25.0)
-        sky = finite[finite <= thresh]
-        bg = float(np.median(sky)) if sky.size else float(np.median(finite))
-        data = data - bg
-
-    # Handle negative values by shifting (per-image, for grayscale/mono).
-    if apply_negative_shift and np.any(data < 0):
-        data = data - np.nanmin(data)
-
-    finite = data[np.isfinite(data)]
-    if finite.size == 0:
-        return np.zeros(data.shape, dtype=np.uint8)
-
-    # Use percentile-based scaling for better contrast. A higher black point
-    # (5th percentile) keeps the sky background dark so faint nebula/galaxy
-    # structure is not washed out by the negative tail.
-    try:
-        lo = np.percentile(finite, 5.0)
-        hi = np.percentile(finite, percentile)
-    except Exception:
-        lo, hi = float(finite.min()), float(finite.max())
-
-    if hi <= lo:
-        hi = lo + 1.0
-
-    normalized = np.clip((data - lo) / (hi - lo), 0.0, 1.0)
-    normalized = np.nan_to_num(normalized, nan=0.0, posinf=1.0, neginf=0.0)
-
-    if stretch == "asinh":
-        q = max(asinh_q, 1e-6)
-        normalized = np.arcsinh(q * normalized) / np.arcsinh(q)
-    elif stretch == "mtf":
-        mid = float(np.clip(mtf_midtones, 1e-6, 1.0 - 1e-6))
-        num = (mid - 1.0) * normalized
-        den = (2.0 * mid - 1.0) * normalized - mid
-        normalized = np.clip(num / np.where(np.abs(den) < 1e-9, 1e-9, den), 0.0, 1.0)
-
-    return np.rint(normalized * 255.0).astype(np.uint8)
-
-
-def _load_fits_preview(
-    path: Path,
-    max_dim: int = 2048,
-    stretch: str = "linear",
-    asinh_q: float = 8.0,
-    mtf_midtones: float = 0.12,
-    cfa_pattern_override: str | None = None,
-) -> np.ndarray:
-    """Load FITS and return a uint8 display array (H, W) or (H, W, 3)."""
-    from astrostack.fits_io import detect_cfa_pattern
-    from astrostack.cfa import debayer_any_pattern
-
-    with fits.open(path, mode="readonly", memmap=False) as hdul:
-        data = None
-        header = None
-        for hdu in hdul:
-            if getattr(hdu, "data", None) is not None:
-                data = hdu.data
-                header = hdu.header
-                break
-        if data is None:
-            raise ValueError("No image data in FITS file")
-
-        # Detect CFA pattern and debayer if needed
-        pattern = (
-            detect_cfa_pattern(header, override=cfa_pattern_override)
-            if header is not None else None
-        )
-        if pattern and np.asarray(data).ndim == 2:
-            try:
-                logger.info(f"Debayering {pattern} pattern")
-                data = debayer_any_pattern(np.asarray(data).astype(np.float32), pattern)
-            except Exception as e:
-                logger.warning(f"Debayer failed ({e}), using grayscale")
-                # Fallback to grayscale if debayer fails
-                pass
-
-    data = np.asarray(data, dtype=np.float32)
-
-    # Downsample for very large images
-    if data.ndim >= 2 and max(data.shape[:2]) > max_dim:
-        step = int(np.ceil(max(data.shape[:2]) / max_dim))
-        if data.ndim == 2:
-            data = data[::step, ::step]
-        else:
-            data = data[::step, ::step, :] if data.shape[2] <= 4 else data[:, ::step, ::step]
-
-    # Handle different array shapes
-    if data.ndim == 2:
-        # Grayscale
-        return _fits_to_display_array(data, stretch, asinh_q, mtf_midtones=mtf_midtones)
-    elif data.ndim == 3:
-        # Color image - use a SHARED (luminance-based) stretch so the
-        # relative channel balance (colors) is preserved instead of each
-        # channel being stretched independently (which causes color casts).
-        if data.shape[2] == 1:
-            # (H, W, 1) - squeeze to 2D
-            return _fits_to_display_array(data[..., 0], stretch, asinh_q)
-        if data.shape[0] == 3:
-            arr = np.transpose(np.asarray(data, dtype=np.float64), (1, 2, 0))  # (H, W, 3)
-        elif data.shape[2] == 3:
-            arr = np.asarray(data, dtype=np.float64)
-        else:
-            raise ValueError(f"Unsupported FITS shape {data.shape}")
-
-        # Background extraction: subtract per-channel sky pedestal so the
-        # faint nebula/galaxy structure is not buried in the sky level.
-        for c in range(3):
-            ch = arr[..., c]
-            finite = ch[np.isfinite(ch)]
-            if finite.size:
-                thresh = np.percentile(finite, 25.0)
-                sky = finite[finite <= thresh]
-                bg = float(np.median(sky)) if sky.size else float(np.median(finite))
-                arr[..., c] = arr[..., c] - bg
-
-        gmin = np.nanmin(arr)
-        if gmin < 0:
-            arr = arr - gmin
-
-        # Common black/white points from luminance
-        lum = arr.mean(axis=2)
-        finite = lum[np.isfinite(lum)]
-        if finite.size == 0:
-            return np.zeros(arr.shape[:2] + (3,), dtype=np.uint8)
-        try:
-            lo = float(np.percentile(finite, 5.0))
-            hi = float(np.percentile(finite, 99.5))
-        except Exception:
-            lo, hi = float(finite.min()), float(finite.max())
-        if hi <= lo:
-            hi = lo + 1.0
-
-        normalized = np.clip((arr - lo) / (hi - lo), 0.0, 1.0)
-        normalized = np.nan_to_num(normalized, nan=0.0, posinf=1.0, neginf=0.0)
-        if stretch == "asinh":
-            q = max(asinh_q, 1e-6)
-            normalized = np.arcsinh(q * normalized) / np.arcsinh(q)
-        elif stretch == "mtf":
-            mid = float(np.clip(mtf_midtones, 1e-6, 1.0 - 1e-6))
-            num = (mid - 1.0) * normalized
-            den = (2.0 * mid - 1.0) * normalized - mid
-            normalized = np.clip(num / np.where(np.abs(den) < 1e-9, 1e-9, den), 0.0, 1.0)
-        out = np.rint(normalized * 255.0).astype(np.uint8)
-        return out
-
-    raise ValueError(f"Unsupported FITS shape {data.shape}")
 
 
 def _array_to_qimage(array: np.ndarray) -> QImage:
@@ -255,27 +100,134 @@ def _array_to_qimage(array: np.ndarray) -> QImage:
 class ImageView(QGraphicsView):
     """Graphics view for FITS preview with wheel zoom and drag pan."""
 
+    annotationRequested = Signal(float, float)  # scene (x, y) of a click
+    starSizeRequested = Signal(float, float)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self._pixmap_item: Optional[QGraphicsPixmapItem] = None
+        self._overlay_items: list = []
+        self._annotation_enabled = False
         self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setBackgroundBrush(Qt.GlobalColor.black)
         self._zoom = 1.0
+        self._wallpaper = self._load_wallpaper()
+
+    @staticmethod
+    def _load_wallpaper() -> Optional["QPixmap"]:
+        """App wallpaper shown in the empty preview canvas (user's choice)."""
+        from pathlib import Path as _Path
+
+        wp = _Path(__file__).parent / "assets" / "wallpaper.jpg"
+        if not wp.exists():
+            return None
+        pm = QPixmap(str(wp))
+        if pm.isNull():
+            return None
+        return pm
+
+    def drawBackground(self, painter, rect):
+        super().drawBackground(painter, rect)
+        # Empty state: show the wallpaper in the preview canvas.  Once a
+        # FITS is loaded the image takes over and the background stays black.
+        if self._pixmap_item is None and self._wallpaper is not None:
+            vw = min(rect.width(), self.viewport().width())
+            vh = min(rect.height(), self.viewport().height())
+            scaled = self._wallpaper.scaled(
+                int(vw * 0.92), int(vh * 0.92),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.setOpacity(0.9)
+            painter.drawPixmap(
+                int(rect.center().x() - scaled.width() / 2),
+                int(rect.center().y() - scaled.height() / 2),
+                scaled,
+            )
+
+    def setAnnotationEnabled(self, enabled: bool):
+        self._annotation_enabled = bool(enabled)
+
+    def setStarSizeEnabled(self, enabled: bool):
+        self._star_size_enabled = bool(enabled)
 
     def set_array(self, array: np.ndarray):
         """Display a uint8 array."""
         qimg = _array_to_qimage(array)
         pixmap = QPixmap.fromImage(qimg)
         self._scene.clear()
+        self._overlay_items = []
         self._pixmap_item = self._scene.addPixmap(pixmap)
         self._scene.setSceneRect(QRectF(pixmap.rect()))
         self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
         self._zoom = 1.0
+
+    def clear_annotations(self):
+        for item in self._overlay_items:
+            try:
+                self._scene.removeItem(item)
+            except Exception:
+                pass
+        self._overlay_items = []
+
+    def draw_annotations(self, entries: list, img_w: int, img_h: int):
+        """Draw catalog circles + labels.
+
+        entries: [{x, y, radius_px|None, label, kind}] in *image pixels*.
+        Small objects (stars) get circle + name; large objects (galaxies)
+        get name text only, astronomy.net style.
+        """
+        from PySide6.QtGui import QColor as _QColor, QFont as _QFont, QPen as _QPen
+
+        self.clear_annotations()
+        if not self._pixmap_item or not entries:
+            return
+        pm = self._pixmap_item.pixmap()
+        sx = pm.width() / max(img_w, 1)
+        sy = pm.height() / max(img_h, 1)
+        for entry in entries:
+            try:
+                x = float(entry["x"]) * sx
+                y = float(entry["y"]) * sy
+                label = str(entry.get("label", ""))
+                kind = str(entry.get("kind", ""))
+                radius = entry.get("radius_px")
+            except Exception:
+                continue
+            if radius is not None:
+                try:
+                    r = float(radius) * (sx + sy) / 2.0
+                except Exception:
+                    r = 8.0
+                r = max(4.0, min(r, 120.0))
+                colour = _QColor("#7dd3a8") if kind != "star" else _QColor("#8ab8ff")
+                ellipse = self._scene.addEllipse(
+                    x - r, y - r, 2 * r, 2 * r,
+                    _QPen(colour, 1.2),
+                )
+                self._overlay_items.append(ellipse)
+            text = self._scene.addText(label, _QFont("Segoe UI", 8))
+            text.setDefaultTextColor(_QColor("#e8eef4"))
+            text.setPos(x + 6, y - 18)
+            text.setZValue(10)
+            self._overlay_items.append(text)
+
+    def mousePressEvent(self, event):
+        if getattr(self, "_star_size_enabled", False) and event.button() == Qt.MouseButton.LeftButton:
+            pos = self.mapToScene(event.position().toPoint())
+            self.starSizeRequested.emit(float(pos.x()), float(pos.y()))
+            return
+        if self._annotation_enabled and event.button() == Qt.MouseButton.LeftButton:
+            pos = self.mapToScene(event.position().toPoint())
+            self.annotationRequested.emit(float(pos.x()), float(pos.y()))
+            return
+        super().mousePressEvent(event)
 
     def clear(self):
         self._scene.clear()
@@ -321,6 +273,8 @@ class QualityWorker(QThread):
             for i, path, q in iter_assess_files(
                 self._files, use_gpu=self._use_gpu, progress_callback=on_progress
             ):
+                if self.isInterruptionRequested():
+                    break
                 q = dict(q)
                 q["filename"] = path.name
                 if "error" in q:
@@ -353,6 +307,13 @@ class ProcessWorker(QThread):
         export_format: str = "jpg",
         use_drizzle: bool = False,
         use_gpu: bool = True,
+        warm_fraction: float = 0.4,
+        cfa_split: bool = False,
+        narrowband_palette: Optional[str] = None,
+        catalog_assisted_registration: bool = False,
+        auto_finish: bool = True,
+        finish_denoiser: str = "auto",
+        pinned: Optional[set] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -366,6 +327,13 @@ class ProcessWorker(QThread):
         self._export_format = export_format
         self._use_drizzle = use_drizzle
         self._use_gpu = use_gpu
+        self._warm_fraction = warm_fraction
+        self._cfa_split = cfa_split
+        self._narrowband_palette = narrowband_palette
+        self._catalog_assisted_registration = catalog_assisted_registration
+        self._auto_finish = auto_finish
+        self._finish_denoiser = finish_denoiser
+        self._pinned = set(pinned or ())
 
     def run(self):
         try:
@@ -400,10 +368,20 @@ class ProcessWorker(QThread):
                 export_format=self._export_format,
                 use_drizzle=self._use_drizzle,
                 use_cuda=self._use_gpu,
+                warm_fraction=self._warm_fraction,
+                cfa_split=self._cfa_split,
+                narrowband_palette=self._narrowband_palette,
+                catalog_assisted_registration=self._catalog_assisted_registration,
+                auto_finish=self._auto_finish,
+                finish_denoiser=self._finish_denoiser,
+                auto_config=True,  # AI agent analyzes dataset before stacking
+                pinned=self._pinned,  # user-changed controls are never overridden
             )
             pipeline = IntegratedPipeline(config)
 
             def cb(msg, frac):
+                if self.isInterruptionRequested():
+                    raise InterruptedError("Processing stopped by user")
                 try:
                     self.progress.emit(str(msg), float(frac))
                     logger.debug(f"Progress: {msg} ({frac*100:.1f}%)")
@@ -411,12 +389,97 @@ class ProcessWorker(QThread):
                     logger.warning(f"Progress callback error: {e}")
 
             logger.info(f"Starting pipeline with {len(self._files)} files")
-            result = pipeline.process(self._files, output_path=self._output, progress_callback=cb)
+            calibration = self._discover_calibration(self._files)
+            if calibration:
+                summary = ", ".join(
+                    f"{kind}: {len(paths)} frame(s)"
+                    for kind, paths in calibration.items()
+                )
+                logger.info(f"Calibration frames found — {summary}")
+                self.progress.emit(f"Calibration: {summary}", 0.01)
+            else:
+                logger.info(
+                    "No bias/dark/flat frames found — stacking WITHOUT "
+                    "calibration (expect hot pixels and gradient)."
+                )
+                self.progress.emit(
+                    "No bias/dark/flat found — stacking uncalibrated", 0.01
+                )
+            result = pipeline.process(
+                self._files,
+                output_path=self._output,
+                calibration_frames=calibration,
+                progress_callback=cb,
+            )
             logger.info(f"Pipeline complete: {result.processed_count} processed")
             self.finished_ok.emit(result)
         except Exception as e:
             logger.exception("Pipeline failed")
             self.failed.emit(traceback.format_exc())
+
+    @staticmethod
+    def _discover_calibration(files) -> dict:
+        """Find bias/dark/flat frames the Siril way: sibling subfolders whose
+        name says bias/offset, dark, or flat (e.g. ``<dir>/darks/*.fit``).
+
+        Returns ``{"bias": [...], "dark": [...], "flat": [...]}`` with only
+        the non-empty kinds; empty dict when nothing is found.
+        """
+        kinds = {
+            "bias": ("bias", "offset"),
+            "dark": ("dark",),
+            "flat": ("flat",),
+        }
+        result: dict = {"bias": [], "dark": [], "flat": []}
+        seen = set()
+        parents = {f.parent for f in files}
+        for parent in parents:
+            try:
+                subs = [p for p in parent.iterdir() if p.is_dir()]
+            except OSError:
+                continue
+            for sub in subs:
+                name = sub.name.lower()
+                for kind, keys in kinds.items():
+                    if any(key in name for key in keys):
+                        frames = sorted(
+                            list(sub.glob("*.fit")) + list(sub.glob("*.fits"))
+                        )
+                        for path in frames:
+                            key = (kind, str(path).lower())
+                            if key not in seen:
+                                seen.add(key)
+                                result[kind].append(path)
+        return {kind: paths for kind, paths in result.items() if paths}
+
+
+class AutoConfigWorker(QThread):
+    """Run the local AI analyzer + recommend_config off the UI thread."""
+
+    done = Signal(dict)
+
+    def __init__(self, directory: Path, parent=None):
+        super().__init__(parent)
+        self._directory = Path(directory)
+
+    def run(self):
+        try:
+            from astrostack.ai.agent import ImageAnalyzer, recommend_config
+
+            analysis = ImageAnalyzer().analyze_dataset(self._directory)
+            rec = recommend_config(analysis)
+            rec["analysis"] = {
+                key: analysis.get(key)
+                for key in (
+                    "n_files", "n_lights", "has_bias", "has_dark", "has_flat",
+                    "mean_quality", "median_snr", "median_fwhm",
+                    "mean_star_count",
+                )
+            }
+            self.done.emit(rec)
+        except Exception:
+            logger.exception("AI auto-config failed")
+            self.done.emit({"error": "AI auto-config failed — xem Log."})
 
 
 # ---------------------------------------------------------------------------
@@ -535,16 +598,244 @@ class FilePanel(QWidget):
             self.file_selected.emit(f)
 
 
-class ProcessingPanel(QWidget):
-    """Processing configuration + start/stop controls."""
+class OpticsQAWorker(QThread):
+    """ASIFitView-style optics QA off the UI thread (star detection on an
+    8 MP plane takes seconds)."""
 
-    process_requested = Signal(dict)
-    stop_requested = Signal()
+    done = Signal(dict, str)  # result dict, aberration-map png path
+    failed = Signal(str)
+
+    def __init__(self, path: Path, parent=None):
+        super().__init__(parent)
+        self._path = Path(path)
+
+    def run(self):
+        try:
+            from astropy.io import fits as _fits
+
+            d = np.asarray(_fits.getdata(self._path), dtype=np.float32)
+            if d.ndim == 3 and d.shape[0] == 3:
+                rgb = np.moveaxis(d, 0, -1)
+            elif d.ndim == 3 and d.shape[-1] == 3:
+                rgb = d
+            elif d.ndim == 2:
+                rgb = d[..., None]
+            else:
+                raise ValueError(f"Unexpected shape {d.shape}")
+            green = np.nan_to_num(rgb[..., min(1, rgb.shape[2] - 1)])
+            from astrostack.quality.optics_qa import (
+                analyze_optics_qa, render_aberration_map,
+            )
+
+            res = analyze_optics_qa(green, include_rows=True)
+            rows = res.pop("rows", [])
+            png = str(self._path.with_name(
+                self._path.stem + "_aberration_map.png"))
+            if rows:
+                render_aberration_map(green, rows, png)
+            else:
+                png = ""
+            self.done.emit(res, png)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class OpticsQAPanel(QWidget):
+    """Tilt / aberration / star-shape QA of the current stack
+    (ASIFitView-style: 3x3 zones, tilt plane fit, coma, streaks)."""
+
+    analyze_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        self.info = QLabel(
+            "Phân tích quang học của stack đang mở: tilt (mặt phẳng FWHM), "
+            "coma, độ tròn sao, streak. Chọn file FITS trong File panel rồi "
+            "bấm Analyze."
+        )
+        self.info.setWordWrap(True)
+        layout.addWidget(self.info)
+
+        self.run_btn = QPushButton("🔍  Analyze optics")
+        self.run_btn.clicked.connect(self.analyze_requested.emit)
+        layout.addWidget(self.run_btn)
+
+        self.verdict = QLabel("Chưa phân tích.")
+        self.verdict.setWordWrap(True)
+        self.verdict.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.verdict.setStyleSheet("font-family: Consolas, monospace;")
+        layout.addWidget(self.verdict)
+
+        self.map_label = QLabel()
+        self.map_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.map_label)
+        layout.addStretch(1)
+
+        self._worker = None
+
+    @Slot(Path)
+    def run(self, path: Path):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self.run_btn.setEnabled(False)
+        self.verdict.setText("Đang phân tích (detect + fit ellipse)...")
+        self._worker = OpticsQAWorker(path)
+        self._worker.done.connect(self._on_done)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.start()
+
+    @Slot(dict, str)
+    def _on_done(self, res: dict, png: str):
+        self.run_btn.setEnabled(True)
+        self.verdict.setText(res.get("verdict", "(no verdict)"))
+        if png and Path(png).exists():
+            pm = QPixmap(png)
+            pm = pm.scaled(
+                340, 460, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation)
+            self.map_label.setPixmap(pm)
+        self._worker = None
+
+    @Slot(str)
+    def _on_failed(self, msg: str):
+        self.run_btn.setEnabled(True)
+        self.verdict.setText(f"Lỗi: {msg}")
+        self._worker = None
+
+
+class PostProcessPanel(QWidget):
+    """Post-stack workspace: gradient removal / denoise / export preview.
+
+    Operates ONLY on the stacked result file.  Sliders re-render the preview
+    (FITS never touched); the Run button writes the final processed FITS.
+    """
+
+    post_requested = Signal(dict)
+    preview_requested = Signal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
+
+        info = QLabel(
+            "Applies to the <b>stacked result</b> only. "
+            "Sliders re-render the preview live; Run writes the FITS."
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #a0a0a0;")
+        layout.addWidget(info)
+
+        form = QFormLayout()
+
+        self.model_combo = QComboBox()
+        self.model_combo.addItems(["plane", "quadratic", "auto"])
+        self.model_combo.setCurrentText("auto")
+        self.model_combo.setToolTip("Background surface: plane (gradient), quadratic (curvature), auto (rank check).")
+        form.addRow("BG model:", self.model_combo)
+
+        self.denoise_check = QCheckBox("Denoise (star-masked soft-threshold)")
+        self.denoise_check.setToolTip(
+            "Opt-in. Default OFF — changes noise statistics downstream stacking assumes."
+        )
+        form.addRow("Denoise:", self.denoise_check)
+
+        self.denoise_spin = QDoubleSpinBox()
+        self.denoise_spin.setRange(0.0, 2.0)
+        self.denoise_spin.setValue(0.5)
+        self.denoise_spin.setSingleStep(0.1)
+        self.denoise_spin.setToolTip("Soft-threshold in units of robust noise sigma.")
+        form.addRow("Denoise σ:", self.denoise_spin)
+
+        self.clahe_check = QCheckBox("CLAHE local contrast (preview only)")
+        self.clahe_check.setToolTip("Contrast Limited Adaptive Histogram Equalization for inspecting faint dust lanes. Preview only.")
+        form.addRow("CLAHE:", self.clahe_check)
+
+        self.clahe_spin = QDoubleSpinBox()
+        self.clahe_spin.setRange(1.0, 8.0)
+        self.clahe_spin.setValue(2.5)
+        self.clahe_spin.setSingleStep(0.5)
+        self.clahe_spin.setToolTip("CLAHE clip limit.")
+        form.addRow("CLAHE clip:", self.clahe_spin)
+
+        self.colour_combo = QComboBox()
+        self.colour_combo.addItems(["none", "star-wb", "PCC (Gaia)"])
+        self.colour_combo.setToolTip(
+            "Hiệu chuẩn màu sau BE (bước ColorCalibration của Siril): "
+            "star-wb = cân bằng trắng theo sao (offline); PCC (Gaia) = "
+            "photometric calibration theo danh mục Gaia (tự plate-solve + "
+            "WCS offline; internet chỉ cần lần đầu cho mỗi field — sau đó "
+            "dùng cache Gaia dày G<18 offline, lỗi thì fallback star-wb)."
+        )
+        form.addRow("Colour cal:", self.colour_combo)
+
+        layout.addLayout(form)
+
+        self.status_label = QLabel("No stacked result yet — run the pipeline first.")
+        self.status_label.setStyleSheet("color: #a0a0a0;")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        btn_row = QHBoxLayout()
+        self.preview_btn = QPushButton("Preview")
+        self.preview_btn.setToolTip("Re-render the stacked result with these settings (FITS untouched)")
+        self.preview_btn.clicked.connect(self._emit_preview)
+        btn_row.addWidget(self.preview_btn)
+        self.run_btn = QPushButton("▶  Run post-process")
+        self.run_btn.setStyleSheet("font-weight: bold")
+        self.run_btn.clicked.connect(self._emit_run)
+        btn_row.addWidget(self.run_btn)
+        layout.addLayout(btn_row)
+        layout.addStretch()
+
+    def set_result(self, path: Path):
+        self.status_label.setText(f"Result: {path.name}\nTune sliders, then Run post-process.")
+
+    def current_config(self) -> dict:
+        colour = self.colour_combo.currentText()
+        return {
+            "model": self.model_combo.currentText(),
+            "denoise": bool(self.denoise_check.isChecked()),
+            "denoise_sigma": float(self.denoise_spin.value()),
+            "clahe": bool(self.clahe_check.isChecked()),
+            "clahe_clip": float(self.clahe_spin.value()),
+            "color_method": (
+                "pcc" if colour.startswith("PCC")
+                else ("star-wb" if colour == "star-wb" else "none")
+            ),
+        }
+
+    def _emit_preview(self):
+        self.preview_requested.emit(self.current_config())
+
+    def _emit_run(self):
+        self.post_requested.emit(self.current_config())
+
+
+class ProcessingPanel(QWidget):
+    """Processing configuration + start/stop controls."""
+
+    process_requested = Signal(dict)
+    auto_process_requested = Signal()
+    stop_requested = Signal()
+    autocfg_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+
+        guide = QLabel(
+            "<b>Quy trình (như Siril):</b> "
+            "① Mở thư mục → ② Assess quality → ③ <b>Process</b> (calibrate + "
+            "register + stack) → ④ Post-process → ⑤ Xuất ảnh. "
+            "Chỉ cần bấm nút in đậm ở mỗi bước."
+        )
+        guide.setWordWrap(True)
+        guide.setStyleSheet("color: #a0a0a0; margin-bottom: 4px;")
+        layout.addWidget(guide)
 
         form = QFormLayout()
 
@@ -575,17 +866,92 @@ class ProcessingPanel(QWidget):
         self.qthresh_spin.setSingleStep(5.0)
         form.addRow("Quality ≥:", self.qthresh_spin)
 
+        self.warm_spin = QDoubleSpinBox()
+        self.warm_spin.setRange(0.0, 1.0)
+        self.warm_spin.setValue(0.4)
+        self.warm_spin.setSingleStep(0.05)
+        self.warm_spin.setToolTip(
+            "Repair hot/warm pixels BEFORE debayer (0 = off). 0.3-0.5 for "
+            "typical deep-sky frames — removes the bright speckles in the "
+            "dark sky."
+        )
+        form.addRow("Warm repair:", self.warm_spin)
+
         layout.addLayout(form)
 
         self.gpu_check = QCheckBox("Use NVIDIA GPU (CUDA)")
         self.gpu_check.setChecked(True)
         layout.addWidget(self.gpu_check)
 
+        self.cfa_split_check = QCheckBox("CFA split (narrowband, half-res)")
+        self.cfa_split_check.setToolTip(
+            "Stack independent R/G/B super-pixel planes instead of debayering: "
+            "a hot pixel can never smear into the other two colours. Half "
+            "resolution output."
+        )
+        layout.addWidget(self.cfa_split_check)
+
+        self.catalog_registration_check = QCheckBox(
+            "Use Gaia catalog to refine registration"
+        )
+        self.catalog_registration_check.setToolTip(
+            "Chỉ dùng Gaia khi có WCS/cache và đủ sao khớp; nếu không đủ tin cậy "
+            "AstroStack tự động quay về star registration trên ảnh."
+        )
+        layout.addWidget(self.catalog_registration_check)
+
+        self.autofinish_check = QCheckBox("✨ Auto-finish (BE + SCNR + denoise)")
+        self.autofinish_check.setChecked(True)
+        self.autofinish_check.setToolTip(
+            "Tự động hoàn thiện sau khi stack: Background Extraction + cân bằng "
+            "nền + SCNR + khử nhiễu, ghi ra <tên>_finish.fits (file gốc giữ "
+            "nguyên). Bỏ chọn nếu muốn xử lý tay."
+        )
+        layout.addWidget(self.autofinish_check)
+
+        self.denoiser_combo = QComboBox()
+        self.denoiser_combo.addItems(["Auto (N2V)", "NL-means"])
+        self.denoiser_combo.setToolTip(
+            "Bộ khử nhiễu của Auto-finish: Auto (N2V) dùng model Noise2Astro "
+            "tự học từ dữ liệu của bạn (nhanh + sạch 5×); NL-means chậm hơn "
+            "nhưng không cần model."
+        )
+        form.addRow("Denoiser:", self.denoiser_combo)
+
+        self.palette_combo = QComboBox()
+        self.palette_combo.addItems(["auto", "SHO", "HOO", "FORAXX", "none"])
+        self.palette_combo.setToolTip(
+            "Quy ước màu khoa học cho ảnh narrowband (Hubble Palette): "
+            "SHO = SII→Đỏ, Ha→Xanh lá, OIII→Xanh dương. auto = AI agent "
+            "tự chọn khi CFA split bật; none = không map."
+        )
+        form.addRow("Palette:", self.palette_combo)
+
         self.drizzle_check = QCheckBox("Optional 2x Drizzle")
         layout.addWidget(self.drizzle_check)
 
         self.ai_check = QCheckBox("AI workflow suggestion")
+        self.ai_check.setToolTip(
+            "Before Process: run the local AI agent and show the suggested workflow."
+        )
         layout.addWidget(self.ai_check)
+
+        self.autocfg_btn = QPushButton("⚡ AI Auto-config")
+        self.autocfg_btn.setToolTip(
+            "Phân tích dataset (frame types, SNR, số sao, filter narrowband) "
+            "và TỰ ĐIỀN toàn bộ giá trị ở panel này — như Siril nhưng tự động."
+        )
+        self.autocfg_btn.clicked.connect(self.autocfg_requested)
+        layout.addWidget(self.autocfg_btn)
+
+        self.auto_process_btn = QPushButton("✨ AI Auto Process")
+        self.auto_process_btn.setToolTip(
+            "Một nút: AI phân tích dataset, chọn cấu hình tương thích, "
+            "chạy pipeline và hiển thị kết quả."
+        )
+        self.auto_process_btn.setStyleSheet("font-weight: bold;")
+        self.auto_process_btn.clicked.connect(self.auto_process_requested)
+        layout.addWidget(self.auto_process_btn)
 
         self.workflow_text = QTextEdit()
         self.workflow_text.setReadOnly(True)
@@ -611,8 +977,13 @@ class ProcessingPanel(QWidget):
         layout.addLayout(btn_row)
         layout.addStretch()
 
-    def _emit_run(self):
-        self.process_requested.emit({
+        # Baseline for dirty-tracking: controls still at these values when
+        # Process is clicked may be auto-configured by the AI agent.
+        self._panel_defaults = self._collect()
+
+    def _collect(self) -> dict:
+        """Current processing-panel values."""
+        return {
             "mode": self.mode_combo.currentText(),
             "stacking": self.stack_combo.currentText(),
             "registration": self.reg_combo.currentText(),
@@ -623,17 +994,63 @@ class ProcessingPanel(QWidget):
             "export": self.export_combo.currentText(),
             "drizzle": self.drizzle_check.isChecked(),
             "quality_threshold": self.qthresh_spin.value(),
-            "use_ai": self.ai_check.isChecked(),
+            "warm_fraction": self.warm_spin.value(),
+            "cfa_split": self.cfa_split_check.isChecked(),
+            "catalog_assisted_registration": (
+                self.catalog_registration_check.isChecked()
+            ),
+            "auto_finish": self.autofinish_check.isChecked(),
+            "finish_denoiser": (
+                "auto" if self.denoiser_combo.currentText().startswith("Auto")
+                else "nlmeans"
+            ),
+            "palette": self.palette_combo.currentText(),
             "use_gpu": self.gpu_check.isChecked(),
+        }
+
+    def _emit_run(self):
+        # Controls the user changed from their defaults are pinned: the AI
+        # agent's pre-stack auto-config will never override them.
+        current = self._collect()
+        pinned = {
+            key for key, value in self._panel_defaults.items()
+            if current.get(key) != value
+        }
+        self.process_requested.emit({
+            **current,
+            "use_ai": self.ai_check.isChecked(),
+            "pinned": sorted(pinned),
         })
 
     def set_running(self, running: bool):
         self.run_btn.setEnabled(not running)
+        self.auto_process_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
 
     def set_progress(self, stage: str, fraction: float):
         self.stage_label.setText(stage)
         self.progress_bar.setValue(int(fraction * 100))
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def _signals_blocked(*widgets):
+    """Block Qt signals for a batch widget update (reset button)."""
+    for widget in widgets:
+        try:
+            widget.blockSignals(True)
+        except Exception:
+            pass
+    try:
+        yield
+    finally:
+        for widget in widgets:
+            try:
+                widget.blockSignals(False)
+            except Exception:
+                pass
 
 
 class PreviewPanel(QWidget):
@@ -647,11 +1064,16 @@ class PreviewPanel(QWidget):
         self.view = ImageView()
         layout.addWidget(self.view, stretch=1)
 
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(180)
+        self._render_timer.timeout.connect(self._debounced_render)
+
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Stretch:"))
         self.stretch_combo = QComboBox()
-        self.stretch_combo.addItems(["linear", "asinh", "mtf"])
-        self.stretch_combo.setCurrentText("linear")
+        self.stretch_combo.addItems(["linear", "asinh", "mtf", "ghs"])
+        self.stretch_combo.setCurrentText("ghs")
         self.stretch_combo.currentTextChanged.connect(self._stretch_changed)
         controls.addWidget(self.stretch_combo)
 
@@ -660,20 +1082,113 @@ class PreviewPanel(QWidget):
         self.q_spin.setRange(1.0, 20.0)
         self.q_spin.setValue(8.0)
         self.q_spin.setSingleStep(1.0)
+        self.q_spin.setToolTip(
+            "Softening of the asinh stretch: smaller q = bright cores keep "
+            "colour, larger q = faint nebulosity pushed harder."
+        )
         self.q_spin.valueChanged.connect(self._stretch_changed)
         controls.addWidget(self.q_spin)
 
-        controls.addWidget(QLabel("CFA:"))
+        from PySide6.QtWidgets import QSlider
+        from PySide6.QtCore import Qt as _Qt
+
+        controls.addWidget(QLabel("GHS D:"))
+        from astrostack.preview import DEFAULT_GHS_D
+
+        self.ghs_d_spin = QDoubleSpinBox()
+        self.ghs_d_spin.setRange(1.0, 20.0)
+        self.ghs_d_spin.setValue(DEFAULT_GHS_D)
+        self.ghs_d_spin.setSingleStep(0.5)
+        self.ghs_d_spin.setToolTip("GHS stretch strength (higher = harder push on faint nebulosity)")
+        self.ghs_d_spin.valueChanged.connect(self._stretch_changed)
+        controls.addWidget(self.ghs_d_spin)
+
+        controls.addWidget(QLabel("Black:"))
+        self.black_slider = QSlider(_Qt.Orientation.Horizontal)
+        self.black_slider.setRange(0, 200)  # 0.000 - 0.200
+        self.black_slider.setValue(0)
+        self.black_slider.setFixedWidth(90)
+        self.black_slider.setToolTip("Black point: pin the bottom fraction to black (cuts skyglow floor)")
+        self.black_slider.valueChanged.connect(self._black_changed)
+        controls.addWidget(self.black_slider)
+        self.black_val = QLabel("0.00")
+        self.black_val.setMinimumWidth(30)
+        controls.addWidget(self.black_val)
+
+        controls.addWidget(QLabel("SCNR:"))
+        self.scnr_slider = QSlider(_Qt.Orientation.Horizontal)
+        self.scnr_slider.setRange(0, 100)
+        self.scnr_slider.setValue(0)
+        self.scnr_slider.setFixedWidth(90)
+        self.scnr_slider.setToolTip("Green-cast removal: blend G toward min(R,B). Display only, FITS untouched.")
+        self.scnr_slider.valueChanged.connect(self._scnr_changed)
+        controls.addWidget(self.scnr_slider)
+        self.scnr_val = QLabel("0%")
+        self.scnr_val.setMinimumWidth(30)
+        controls.addWidget(self.scnr_val)
+
+        from PySide6.QtWidgets import QCheckBox as _QCheckBox
+
+        self.starless_check = _QCheckBox("Starless")
+        self.starless_check.setToolTip("Attenuate star cores (morphological + inpaint) to inspect faint nebulosity. Display only.")
+        self.starless_check.stateChanged.connect(self._stretch_changed)
+        controls.addWidget(self.starless_check)
+        self.starless_spin = QDoubleSpinBox()
+        self.starless_spin.setRange(0.0, 1.0)
+        self.starless_spin.setValue(1.0)
+        self.starless_spin.setSingleStep(0.1)
+        self.starless_spin.setToolTip("Starless blend: 1.0 = full removal, 0 = original stars")
+        self.starless_spin.valueChanged.connect(self._stretch_changed)
+        controls.addWidget(self.starless_spin)
+
+        self.annotate_check = _QCheckBox("Annotate")
+        self.annotate_check.setToolTip("Overlay catalog objects (circles + names for small, names only for large). Toggle on/off anytime.")
+        self.annotate_check.stateChanged.connect(self._annotation_toggled)
+        controls.addWidget(self.annotate_check)
+
+        self.reset_btn = QPushButton("Reset")
+        self.reset_btn.setToolTip("Reset all display sliders to defaults (FITS untouched)")
+        self.reset_btn.clicked.connect(self._reset_display)
+        controls.addWidget(self.reset_btn)
+
+        controls.addWidget(QLabel("Preview CFA:"))
         self.cfa_combo = QComboBox()
         self.cfa_combo.addItems(["auto", "RGGB", "GRBG", "BGGR", "GBRG"])
         self.cfa_combo.currentTextChanged.connect(self._stretch_changed)
+        self.cfa_combo.setToolTip(
+            "Bayer pattern for DISPLAYING a raw mosaic FITS only (auto = read "
+            "FITS metadata). The pattern used when STACKING is set in the "
+            "Processing tab (CFA override)."
+        )
         controls.addWidget(self.cfa_combo)
+
+        self.chan_label = QLabel("R:— G:— B:—")
+        self.chan_label.setStyleSheet("color: #7dd3a8; padding-left: 8px;")
+        self.chan_label.setToolTip(
+            "Per-channel data status BEFORE stretch.\n"
+            "ok = channel carries signal; zero/no-data = CFA or filter problem.\n"
+            "A missing red (dual-band) or blue (LP filter) channel shows here, "
+            "it is never guessed or synthesised."
+        )
+        controls.addWidget(self.chan_label)
 
         self.fit_btn = QPushButton("Fit")
         self.fit_btn.clicked.connect(lambda: self.view.reset_zoom())
         controls.addWidget(self.fit_btn)
         controls.addStretch()
-        layout.addLayout(controls)
+        # Wrap the toolbar in its own horizontal scroll: without this the
+        # row's ~1000px minimum width pins the central widget and stops the
+        # side docks from being dragged wider than half the screen.
+        controls_widget = QWidget()
+        controls_widget.setLayout(controls)
+        controls_scroll = QScrollArea()
+        controls_scroll.setWidget(controls_widget)
+        controls_scroll.setWidgetResizable(True)
+        controls_scroll.setFixedHeight(64)
+        controls_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        controls_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        layout.addWidget(controls_scroll)
 
         self._current_path: Optional[Path] = None
         self._current_array: Optional[np.ndarray] = None
@@ -682,32 +1197,525 @@ class PreviewPanel(QWidget):
         self._current_path = path
         self._render()
 
+    def refresh_post_view(self):
+        """Re-render the stacked result with the post-process panel settings.
+
+        Display-only: FITS untouched.  Runs background-model subtraction +
+        denoise preview on the stacked result, then the normal display
+        stretch chain (black point / SCNR / starless / GHS).
+        """
+        self._render()
+
+    def _display_knobs(self) -> dict:
+        """Current preview-chain knob values (reset reads these)."""
+        return {
+            "stretch": self.stretch_combo.currentText(),
+            "asinh_q": float(self.q_spin.value()),
+            "ghs_d": float(self.ghs_d_spin.value()),
+            "black": float(self.black_slider.value()) / 1000.0,
+            "scnr": float(self.scnr_slider.value()) / 100.0,
+            "starless": bool(self.starless_check.isChecked()),
+            "starless_strength": float(self.starless_spin.value()),
+        }
+
+    def _sync_knob_labels(self):
+        self.black_val.setText(f"{self.black_slider.value() / 1000.0:.2f}")
+        self.scnr_val.setText(f"{self.scnr_slider.value()}%")
+
+    def _reset_display(self):
+        """Reset every display knob to defaults. FITS untouched."""
+        from astrostack.preview import (
+            DEFAULT_ASINH_Q,
+            DEFAULT_BLACK_POINT,
+            DEFAULT_GHS_D,
+            DEFAULT_SCNR,
+            DEFAULT_STARLESS,
+            DEFAULT_STARLESS_STRENGTH,
+            DEFAULT_STRETCH,
+        )
+
+        with _signals_blocked(self.stretch_combo, self.q_spin, self.ghs_d_spin,
+                              self.black_slider, self.scnr_slider,
+                              self.starless_check, self.starless_spin,
+                              self.cfa_combo, self.annotate_check):
+            self.stretch_combo.setCurrentText(DEFAULT_STRETCH)
+            self.q_spin.setValue(DEFAULT_ASINH_Q)
+            self.ghs_d_spin.setValue(DEFAULT_GHS_D)
+            self.black_slider.setValue(int(DEFAULT_BLACK_POINT * 1000))
+            self.scnr_slider.setValue(int(DEFAULT_SCNR * 100))
+            self.starless_check.setChecked(DEFAULT_STARLESS)
+            self.starless_spin.setValue(DEFAULT_STARLESS_STRENGTH)
+            self.cfa_combo.setCurrentText("auto")
+            self.annotate_check.setChecked(False)
+        self.view.clear_annotations()
+        self._sync_knob_labels()
+        if self._current_path:
+            self.show_fits(self._current_path)
+
+    def get_linear_array(self) -> Optional[np.ndarray]:
+        """Return the pre-stretch linear float array for the histogram.
+
+        The preview renders a stretched uint8 for the screen; histogramming
+        that uint8 shows the display curve, not the data.  This reloads the
+        raw FITS section (debayered, downsampled like the preview) WITHOUT
+        any stretch so the histogram reflects photons, not pixels.
+        """
+        if self._current_path is None:
+            return None
+        try:
+            from astrostack.preview import prepare_display_image
+
+            with fits.open(self._current_path, mode="readonly", memmap=False) as hdul:
+                data = None
+                header = None
+                for hdu in hdul:
+                    if getattr(hdu, "data", None) is not None:
+                        data = hdu.data
+                        header = hdu.header
+                        break
+                if data is None:
+                    return None
+                arr = prepare_display_image(
+                    np.asarray(data),
+                    header=header,
+                    cfa_pattern_override=(
+                        None if self.cfa_combo.currentText() == "auto"
+                        else self.cfa_combo.currentText()
+                    ),
+                )
+            arr = np.asarray(arr, dtype=np.float32)
+            if max(arr.shape[:2]) > 2048:
+                step = int(np.ceil(max(arr.shape[:2]) / 2048))
+                arr = arr[::step, ::step] if arr.ndim == 2 else arr[::step, ::step, :]
+            return arr
+        except Exception:
+            logger.error("Linear histogram reload failed", exc_info=True)
+            return None
+
     def _render(self):
         if self._current_path is None:
             return
         try:
-            stretch = self.stretch_combo.currentText()
-            q_val = self.q_spin.value()
+            knobs = self._display_knobs()
+            # Palette-mapped FITS: SCNR would un-map the chemistry — disable
+            # the slider so the convention stays intact on screen.
+            from astrostack.preview import fits_palette
+
+            is_palette = bool(fits_palette(self._current_path))
+            self.scnr_slider.setEnabled(not is_palette)
+            self.scnr_slider.setToolTip(
+                "SCNR unavailable: this image uses a scientific narrowband "
+                "palette (SHO/HOO/FORAXX) — colour correction would destroy "
+                "the channel mapping."
+                if is_palette
+                else "Green-cast removal: blend G toward min(R,B). Display only, FITS untouched."
+            )
             cfa_override = (
                 None if self.cfa_combo.currentText() == "auto"
                 else self.cfa_combo.currentText()
             )
-            array = _load_fits_preview(
+            from astrostack.gui.post_worker import preview_postprocessed
+
+            array = preview_postprocessed(
                 self._current_path,
-                stretch=stretch,
-                asinh_q=q_val,
+                stretch=knobs["stretch"],
+                asinh_q=knobs["asinh_q"],
                 mtf_midtones=0.12,
                 cfa_pattern_override=cfa_override,
+                ghs_d=knobs["ghs_d"],
+                black_point=knobs["black"],
+                scnr_amount=knobs["scnr"],
+                starless=knobs["starless"],
+                starless_strength=knobs["starless_strength"],
+                postprocess=self._post_cfg if getattr(self, "_post_cfg", None) else None,
+                clahe=self._clahe if getattr(self, "_clahe", None) else None,
             )
             self._current_array = array
             self.view.set_array(array)
+            if self.annotate_check.isChecked():
+                self._refresh_annotations()
+            status = getattr(array, "_astrostack_channel_status", None)
+            if status is None:
+                try:
+                    from astrostack.preview import render_display_uint8
+
+                    raw = self.get_linear_array()
+                    if raw is not None and getattr(raw, "ndim", 0) == 3:
+                        import numpy as _np
+
+                        status = []
+                        for c in range(3):
+                            f = _np.asarray(raw[..., c]).ravel()
+                            f = f[_np.isfinite(f)]
+                            status.append(
+                                "no-data"
+                                if f.size == 0
+                                else ("zero" if _np.max(_np.abs(f)) <= 0 else "ok")
+                            )
+                except Exception:
+                    status = None
+            names = ("R", "G", "B")
+            if status is not None and len(status) == 3:
+                self.chan_label.setText(
+                    "  ".join(f"{n}:{s}" for n, s in zip(names, status))
+                )
+                bad = [n for n, s in zip(names, status) if s != "ok"]
+                if bad:
+                    self.chan_label.setStyleSheet("color: #ff9d5c; padding-left: 8px;")
+                    self.chan_label.setToolTip(
+                        f"Channel(s) {', '.join(bad)} carry no signal. "
+                        "Check CFA pattern / filter wheel — AstroStack will not "
+                        "invent the missing colour."
+                    )
+                else:
+                    self.chan_label.setStyleSheet("color: #7dd3a8; padding-left: 8px;")
+            else:
+                self.chan_label.setText("mono")
+                self.chan_label.setStyleSheet("color: #7dd3a8; padding-left: 8px;")
         except Exception as exc:
             logger.error(f"Preview failed: {exc}", exc_info=True)
             self._current_array = None
+            # Drop sticky post-process config so a failed preview does not
+            # poison every subsequent render.
+            self._post_cfg = None
+            self._clahe = None
+            self.chan_label.setText("R:— G:— B:—")
 
     def _stretch_changed(self, *_):
+        # Debounce: sliders/spinboxes fire per pixel; coalesce to one render
+        # 180 ms after the last change so dragging stays smooth.
+        self._render_timer.start()
+
+    def _debounced_render(self):
         if self._current_path:
             self.show_fits(self._current_path)
+
+    def _annotation_toggled(self, *_):
+        enabled = bool(self.annotate_check.isChecked())
+        self.view.setAnnotationEnabled(enabled)
+        if enabled:
+            self._refresh_annotations()
+        else:
+            self.view.clear_annotations()
+
+    def _wcs_for_current(self):
+        """WCS of the current file, or None (no guessing, no network).
+
+        Cached on first access so the FITS file is not reopened on every
+        annotation refresh.
+        """
+        if self._current_path is None:
+            return None
+        cache = getattr(self, "_wcs_cache_single", None)
+        if cache is not None and cache[0] == str(self._current_path):
+            return cache[1]
+        result = None
+        try:
+            from astropy.wcs import WCS
+
+            with fits.open(self._current_path, mode="readonly", memmap=False) as hdul:
+                for hdu in hdul:
+                    if getattr(hdu, "data", None) is not None and getattr(hdu, "header", None) is not None:
+                        try:
+                            wcs = WCS(hdu.header)
+                        except Exception:
+                            return None
+                        if getattr(wcs, "is_celestial", False) and wcs.pixel_n_dim == 2:
+                            return wcs
+                        return None
+        except Exception:
+            logger.debug("WCS read failed", exc_info=True)
+        return None
+
+    def _solve_wcs(self):
+        """Offline plate solve of the current view against the vendored
+        bright-star catalog (no network).  Returns WCS or None."""
+        if self._current_path is None:
+            return None
+        try:
+            import pandas as pd
+            from astrostack.celestial.plate_solving import solve_plate
+
+            arr = self.get_linear_array()
+            if arr is None:
+                return None
+            img = np.asarray(arr, dtype=np.float32)
+            if img.ndim == 3:
+                img = (
+                    0.2126 * img[..., 0]
+                    + 0.7152 * img[..., 1]
+                    + 0.0722 * img[..., 2]
+                )
+            catalog_path = (
+                Path(__file__).resolve().parent.parent.parent
+                / "siril-master" / "data" / "stars.csv"
+            )
+            df = pd.read_csv(catalog_path)
+            cols = {c.lower(): c for c in df.columns}
+            ra_c = cols.get("ra") or cols.get("raj2000") or cols.get("ra_deg")
+            dec_c = cols.get("dec") or cols.get("dej2000") or cols.get("dec_deg")
+            mag_c = cols.get("mag") or cols.get("magnitude") or cols.get("vmag")
+            if not (ra_c and dec_c):
+                return None
+            if mag_c:
+                df = df.sort_values(mag_c).head(40)
+            catalog = df[[ra_c, dec_c]].dropna().to_numpy(dtype=float)
+            solution = solve_plate(img, catalog)
+            logger.info(
+                "Local plate solve ok: rms=%.2f\" confidence=%.2f (%d matches)",
+                solution.rms_arcsec, solution.confidence, len(solution.matches),
+            )
+            return solution.wcs
+        except Exception:
+            logger.debug("Local plate solve failed", exc_info=True)
+            return None
+
+    def _refresh_annotations(self):
+        """Recompute catalog overlay entries for the current view."""
+        if not self.annotate_check.isChecked():
+            return
+        status = []
+        try:
+            from astrostack.annotation import entries_for_view
+
+            # Header WCS first; otherwise solve once per file against the
+            # local star catalog (cached — never re-solved per slider move).
+            cache = getattr(self, "_wcs_cache", None)
+            if cache is None:
+                cache = {}
+                self._wcs_cache = cache
+            key = str(self._current_path)
+            if key not in cache:
+                wcs = self._wcs_for_current()
+                if wcs is None:
+                    self.statusBar().showMessage(
+                        "Annotate: đang plate-solve bằng catalog sao cục bộ…"
+                    )
+                    QApplication.processEvents()
+                    wcs = self._solve_wcs()
+                    if wcs is None:
+                        self.statusBar().showMessage(
+                            "Annotate: không có WCS trong header và "
+                            "plate-solve cục bộ thất bại. Hãy chạy "
+                            "'Plate Solve (Online)' trước.", 8000
+                        )
+                cache[key] = wcs
+            status = entries_for_view(
+                cache[key],
+                self._current_array,
+                solve_if_missing=False,
+            )
+            self._annotation_entries = list(status)
+        except Exception:
+            logger.debug("Annotation refresh failed", exc_info=True)
+            status = []
+        arr = self._current_array
+        shape = getattr(arr, "shape", None)
+        if shape is None or len(shape) < 2:
+            return
+        h, w = (int(shape[0]), int(shape[1])) if len(shape) == 2 else (int(shape[0]), int(shape[1]))
+        # channels-last display array is (H, W[, 3]); channels-first FITS
+        # sections arrive as (C, H, W) — normalise both.
+        if len(shape) == 3 and shape[0] == 3 and shape[2] != 3:
+            _, h, w = (int(v) for v in shape)
+        self.view.draw_annotations(status, w, h)
+        n = len(status)
+        self.chan_label.setToolTip(
+            ("Annotation: %d object(s) in view. " % n)
+            + "Circles + names for small objects, names only for galaxies. "
+            + "Toggle Annotate to hide."
+        )
+
+    def _on_annotation_click(self, scene_x: float, scene_y: float):
+        """Identify the nearest annotated object to a click.
+
+        Local catalog first; offer online query (Astrometry.net) if nothing
+        is found nearby.
+        """
+        from PySide6.QtWidgets import QMenu, QMessageBox
+        entries = getattr(self, "_annotation_entries", []) or []
+        best = None
+        best_d = 1e9
+        for e in entries:
+            try:
+                dx = float(e["x"]) - scene_x
+                dy = float(e["y"]) - scene_y
+            except Exception:
+                continue
+            d = (dx * dx + dy * dy) ** 0.5
+            if d < best_d:
+                best_d = d
+                best = e
+
+        menu = QMenu(self)
+        if best is not None and best_d <= 40:
+            label = best.get("label", "?")
+            kind = best.get("kind", "")
+            act_info = menu.addAction(f"Local: {label} ({kind})")
+            act_info.setEnabled(False)
+        else:
+            menu.addAction("No local object nearby").setEnabled(False)
+
+        act_online = menu.addAction("Query online (Astrometry.net)…")
+        chosen = menu.exec(self.view.mapToGlobal(self.view.mapFromScene(scene_x, scene_y)))
+
+        if chosen is act_online:
+            self._plate_solve_online()
+
+    def _run_optics_map(self, mode: str):
+        """Analyze star shapes and draw an interactive field-quality map."""
+        arr = self.preview.get_linear_array()
+        if arr is None:
+            self.statusBar().showMessage("Hãy mở một ảnh FITS trước.", 5000)
+            return
+        image = np.asarray(arr, dtype=np.float32)
+        if image.ndim == 3:
+            image = (
+                0.2126 * image[..., 0]
+                + 0.7152 * image[..., 1]
+                + 0.0722 * image[..., 2]
+            )
+        try:
+            from astrostack.quality.optics_qa import analyze_optics_qa
+
+            report = analyze_optics_qa(image, include_rows=True)
+            rows = report.get("rows", [])
+            entries = [
+                {
+                    "x": row["x"],
+                    "y": row["y"],
+                    "radius_px": max(row["fx"], row["fy"]) * 1.4,
+                    "label": "",
+                    "kind": "star",
+                    "star_row": row,
+                }
+                for row in rows
+            ]
+            self._star_size_entries = entries
+            self._star_size_labels = set()
+            self.preview.view.setStarSizeEnabled(mode == "star_size")
+            self.preview.view.draw_annotations(
+                entries, int(image.shape[1]), int(image.shape[0])
+            )
+            verdict = report.get("verdict", "Không đủ sao để phân tích.")
+            if mode == "aberration":
+                verdict = (
+                    f"ABERRATION: coma={report.get('coma_trend_per_radius', 0):+.3f}, "
+                    f"ecc p90={report.get('ecc_p90', 0):.2f}\n{verdict}"
+                )
+            self.processing.workflow_text.setPlainText(verdict)
+            self.log.append(
+                f"Optics QA: {len(rows)} stars; mode={mode}; {verdict.splitlines()[0]}"
+            )
+            self.statusBar().showMessage(
+                f"Đã đo {len(rows)} sao. Bấm vào vòng tròn để hiện/ẩn tên sao.",
+                7000,
+            )
+        except Exception as exc:
+            logger.exception("Optics QA failed")
+            QMessageBox.warning(self, "Optics QA", str(exc))
+
+    def _on_star_size_click(self, scene_x: float, scene_y: float):
+        entries = getattr(self, "_star_size_entries", []) or []
+        best = None
+        best_d = float("inf")
+        for entry in entries:
+            d = float(np.hypot(float(entry["x"]) - scene_x, float(entry["y"]) - scene_y))
+            if d < best_d:
+                best, best_d = entry, d
+        if best is None or best_d > max(float(best.get("radius_px", 8.0)) * 2.0, 14.0):
+            return
+        key = id(best)
+        if key in self._star_size_labels:
+            self._star_size_labels.remove(key)
+            best["label"] = ""
+        else:
+            self._star_size_labels.add(key)
+            best["label"] = self._gaia_label_for_pixel(best["x"], best["y"])
+        arr = self.preview.get_linear_array()
+        if arr is not None:
+            self.preview.view.draw_annotations(
+                self._star_size_entries, int(arr.shape[1]), int(arr.shape[0])
+            )
+
+    def _gaia_label_for_pixel(self, x: float, y: float) -> str:
+        """Return a Gaia DR3 name for a clicked pixel when WCS/cache exists."""
+        try:
+            from astrostack.finish_guided import _gaia_cache_files
+            wcs = self.preview._wcs_for_current()
+            if wcs is None:
+                return "Star (WCS needed for Gaia name)"
+            ra, dec = wcs.all_pix2world([x], [y], 0)
+            import pandas as pd
+            from astropy.coordinates import SkyCoord
+            import astropy.units as u
+            best = None
+            for path in _gaia_cache_files():
+                df = pd.read_csv(path)
+                if df.empty:
+                    continue
+                sep = SkyCoord(ra[0] * u.deg, dec[0] * u.deg).separation(
+                    SkyCoord(df["ra"].to_numpy() * u.deg, df["dec"].to_numpy() * u.deg)
+                ).arcsec
+                index = int(np.argmin(sep))
+                if best is None or float(sep[index]) < best[0]:
+                    best = (float(sep[index]), int(df.iloc[index]["source_id"]))
+            if best is not None and best[0] <= 8.0:
+                return f"Gaia DR3 {best[1]} ({best[0]:.1f}\")"
+        except Exception:
+            logger.debug("Gaia label lookup failed", exc_info=True)
+        return "Star (Gaia cache unavailable)"
+
+    def _download_gaia_field(self):
+        """Fetch and cache Gaia DR3 stars for the current WCS field."""
+        wcs = self.preview._wcs_for_current()
+        arr = self.preview.get_linear_array()
+        if wcs is None or arr is None:
+            self.statusBar().showMessage(
+                "Gaia cần WCS trong FITS; hãy Plate Solve trước.", 7000
+            )
+            return
+        try:
+            from astrostack.photometric_calib import query_gaia_field
+            h, w = arr.shape[:2]
+            ra, dec = wcs.all_pix2world([w / 2], [h / 2], 0)
+            corners = wcs.all_pix2world(
+                [0, w, 0, w], [0, 0, h, h], 0
+            )
+            radius = max(
+                float(np.max(np.hypot(
+                    (corners[0] - ra[0]) * np.cos(np.deg2rad(dec[0])),
+                    corners[1] - dec[0],
+                ))),
+                0.05,
+            )
+            self.statusBar().showMessage("Đang tải Gaia DR3 và lưu cache…")
+            QApplication.processEvents()
+            stars = query_gaia_field(
+                float(ra[0]), float(dec[0]), radius,
+                mag_limit=18.0, min_bp_rp=-0.5, max_bp_rp=3.5,
+            )
+            self.statusBar().showMessage(
+                f"Gaia DR3: đã cache {len(stars)} sao trong trường ảnh.", 8000
+            )
+        except Exception as exc:
+            logger.exception("Gaia field download failed")
+            QMessageBox.warning(self, "Gaia DR3", str(exc))
+
+        if best is not None and best_d <= 40:
+            self.statusBar().showMessage(
+                f"{best.get('label','?')} ({best.get('kind','')}) — {best_d:.0f}px", 5000
+            )
+        else:
+            self.statusBar().showMessage("No object near click.", 3000)
+
+    def _black_changed(self, value: int):
+        self.black_val.setText(f"{value / 1000.0:.2f}")
+        self._stretch_changed()
+
+    def _scnr_changed(self, value: int):
+        self.scnr_val.setText(f"{value}%")
+        self._stretch_changed()
 
     def get_current_array(self) -> Optional[np.ndarray]:
         """Get the currently displayed array for histogram."""
@@ -775,32 +1783,73 @@ class HistogramPanel(QWidget):
         )
 
     def update_histogram(self, data: np.ndarray):
-        """Update histogram from image data."""
+        """Update histogram from image data.
+
+        Astro images are linear: one huge sky spike plus a flat tail of
+        stars.  A linear y-axis buries the tail (the reported "tiny plot"
+        bug), so the axis is logarithmic with a floor of 1, and the x-range
+        follows the data (linear preview is 0-255 uint8, but FITS/stack data
+        can be ADU float) instead of a hardcoded 0-255 window.
+
+        The histogram is computed on the LINEAR display input, not on the
+        stretched uint8: stretching (asinh/GHS/MTF) is a display mapping,
+        and histogramming its output would show the curve, not the data.
+        Pass the pre-stretch float array (or FITS section) here; the panel
+        title records which one it is.
+        """
         if not HAS_MATPLOTLIB or self._canvas is None:
             return
 
         self._ax.clear()
 
-        if data.ndim == 2:
+        arr = np.asarray(data)
+        finite = arr[np.isfinite(arr)]
+        if finite.size:
+            lo = float(np.min(finite))
+            hi = float(np.max(finite))
+        else:
+            lo, hi = 0.0, 1.0
+        if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+            lo, hi = 0.0, 1.0
+        pad = (hi - lo) * 0.02 or 1.0
+        lo -= pad
+        hi += pad
+
+        if arr.ndim == 2:
             # Grayscale
-            hist, bins = np.histogram(data.flatten(), bins=256, range=(0, 255))
+            hist, bins = np.histogram(finite, bins=256, range=(lo, hi))
             self._ax.fill_between(bins[:-1], hist, color='#6EE7B7', alpha=0.7, step='mid')
             self._ax.plot(bins[:-1], hist, color='#38BDF8', linewidth=1.5, drawstyle='steps-mid')
-        elif data.ndim == 3 and data.shape[2] == 3:
+        elif arr.ndim == 3 and arr.shape[2] == 3:
             # RGB
             colors = [('#EF4444', '#FF6B6B'), ('#10B981', '#6EE7B7'), ('#3B82F6', '#60A5FA')]
             labels = ['R', 'G', 'B']
             for i, (fill_c, line_c) in enumerate(colors):
-                hist, bins = np.histogram(data[..., i].flatten(), bins=256, range=(0, 255))
+                ch = arr[..., i]
+                chf = ch[np.isfinite(ch)]
+                if chf.size == 0:
+                    continue
+                hist, bins = np.histogram(chf, bins=256, range=(lo, hi))
                 self._ax.fill_between(bins[:-1], hist, color=fill_c, alpha=0.3, step='mid')
                 self._ax.plot(bins[:-1], hist, color=line_c, linewidth=1.5,
                              drawstyle='steps-mid', label=labels[i])
             self._ax.legend(loc='upper right', fontsize=8, framealpha=0.8)
+        else:
+            self._ax.text(0.5, 0.5, f"Unsupported shape {arr.shape}",
+                          transform=self._ax.transAxes, color='#a0a0a0',
+                          ha='center', va='center')
+            self._canvas.draw()
+            return
 
-        self._ax.set_xlim(0, 255)
+        self._ax.set_xlim(lo, hi)
+        self._ax.set_yscale('log')
+        # Log scale needs a positive floor: empty bins read as the axis
+        # bottom instead of collapsing the visible curve.
+        self._ax.set_ylim(bottom=1.0)
         self._ax.set_xlabel('Pixel Value', color='#d0d0d0', fontsize=9)
-        self._ax.set_ylabel('Frequency', color='#d0d0d0', fontsize=9)
-        self._ax.grid(True, alpha=0.2, color='#404040', linestyle='-', linewidth=0.5)
+        self._ax.set_ylabel('Frequency (log)', color='#d0d0d0', fontsize=9)
+        self._ax.grid(True, alpha=0.2, color='#404040', linestyle='-', linewidth=0.5,
+                      which='both')
         self._ax.set_facecolor('#0F131C')
 
         self._figure.tight_layout()
@@ -831,41 +1880,104 @@ class AstroStackMainWindow(QMainWindow):
         self._process_worker: Optional[ProcessWorker] = None
         self._output_path: Optional[Path] = None
 
-        # Central area: preview + right-side processing panel
+        # Central area: preview + docked panels (left: frames/histogram,
+        # right: tabbed tools, bottom: log)
         self.preview = PreviewPanel()
 
-        self.processing = ProcessingPanel()
-        proc_dock = QDockWidget("Processing", self)
-        proc_dock.setWidget(self.processing)
-        proc_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, proc_dock)
+        from astrostack.gui.workflow_panel import WorkflowPanel
+        self.workflow = WorkflowPanel()
 
         self.file_panel = FilePanel()
-        file_dock = QDockWidget("Frames", self)
-        file_dock.setWidget(self.file_panel)
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, file_dock)
+        self.histogram = HistogramPanel()
+        left_split = QSplitter(Qt.Orientation.Vertical)
+        # Each half gets its own scrollbars (natural size, real range) so a
+        # narrow dock scrolls instead of clipping the controls.
+        for panel in (self.file_panel, self.histogram):
+            scroll = QScrollArea()
+            scroll.setWidget(panel)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            left_split.addWidget(scroll)
+        left_split.setStretchFactor(0, 3)
+        left_split.setStretchFactor(1, 2)
+        workflow_dock = QDockWidget("Workflow", self)
+        workflow_dock.setWidget(self.workflow)
+        workflow_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable | QDockWidget.DockWidgetFeature.DockWidgetFloatable | QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, workflow_dock)
+
+        left_dock = QDockWidget("Frames & Histogram", self)
+        left_dock.setWidget(left_split)
+        left_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable | QDockWidget.DockWidgetFeature.DockWidgetFloatable | QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, left_dock)
+
+        self.processing = ProcessingPanel()
+        self.post_panel = PostProcessPanel()
+        self.optics_panel = OpticsQAPanel()
+        tools_tabs = QTabWidget()
+        tools_tabs.setDocumentMode(True)
+        for tab_label, panel in (
+            ("Processing", self.processing),
+            ("Post-process", self.post_panel),
+            ("Optics QA", self.optics_panel),
+        ):
+            scroll = QScrollArea()
+            scroll.setWidget(panel)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            tools_tabs.addTab(scroll, tab_label)
+        tools_dock = QDockWidget("Tools", self)
+        tools_dock.setWidget(tools_tabs)
+        tools_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable | QDockWidget.DockWidgetFeature.DockWidgetFloatable | QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, tools_dock)
 
         self.log = LogPanel()
         log_dock = QDockWidget("Log", self)
         log_dock.setWidget(self.log)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, log_dock)
 
-        self.histogram = HistogramPanel()
-        hist_dock = QDockWidget("Histogram", self)
-        hist_dock.setWidget(self.histogram)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, hist_dock)
-
         self.setCentralWidget(self.preview)
+        self.resizeDocks([left_dock], [330], Qt.Orientation.Horizontal)
+        self.resizeDocks([tools_dock], [360], Qt.Orientation.Horizontal)
+        self.resizeDocks([log_dock], [160], Qt.Orientation.Vertical)
 
         self._make_menus()
         self._connect_signals()
+        self.post_panel.post_requested.connect(self._start_postprocess)
+        self.post_panel.preview_requested.connect(self._preview_postprocess)
+        self.optics_panel.analyze_requested.connect(self._run_optics_qa)
 
-        from astrostack.gpu import device_summary
-
-        self._gpu_label = QLabel(device_summary())
+        self._gpu_label = QLabel(self._device_status_text())
         self._gpu_label.setStyleSheet("color: #4c9be8; padding-right: 8px;")
         self.statusBar().addPermanentWidget(self._gpu_label)
         self.statusBar().showMessage("Ready — open a folder of FITS frames to begin")
+
+    @staticmethod
+    def _device_status_text() -> str:
+        """Hardware line for the status bar: device summary + adaptive sizing.
+
+        Composed once at startup (no timers/polling). Each probe is wrapped
+        so a hardware-detection failure degrades to a placeholder instead of
+        blocking window construction.
+        """
+        try:
+            from astrostack.gpu import device_summary
+
+            text = str(device_summary())
+        except Exception:
+            return "device: unknown"
+        try:
+            from astrostack.device import adaptive_config
+
+            cfg = adaptive_config()
+            tile_mb = int(cfg.get("tile_mb", 0) or 0)
+            workers = int(cfg.get("threads", 0) or 0)
+            if cfg.get("device") == "cuda":
+                text += f" · tile {tile_mb} MB · workers {workers}"
+            else:
+                text += f" · {workers} threads · tile {tile_mb} MB"
+        except Exception:
+            pass
+        return text
 
     # ---- menus ------------------------------------------------------------
     def _make_menus(self):
@@ -882,6 +1994,11 @@ class AstroStackMainWindow(QMainWindow):
         m_file.addAction(open_result)
 
         m_file.addSeparator()
+        settings_act = QAction("S&ettings…", self)
+        settings_act.triggered.connect(self._open_settings)
+        m_file.addAction(settings_act)
+
+        m_file.addSeparator()
         quit_act = QAction("E&xit", self)
         quit_act.setShortcut(QKeySequence.StandardKey.Quit)
         quit_act.triggered.connect(self.close)
@@ -896,10 +2013,19 @@ class AstroStackMainWindow(QMainWindow):
         run_act.triggered.connect(self.processing._emit_run)
         m_proc.addAction(run_act)
 
+        m_proc.addSeparator()
+        solve_act = QAction("Plate Solve (Online, Astrometry.net)…", self)
+        solve_act.triggered.connect(self._plate_solve_online)
+        m_proc.addAction(solve_act)
+
         m_help = mb.addMenu("&Help")
         about = QAction("&About", self)
         about.triggered.connect(self._about)
         m_help.addAction(about)
+
+        test_cat = QAction("Test &Catalog", self)
+        test_cat.triggered.connect(self._test_catalog)
+        m_help.addAction(test_cat)
 
     # ---- signals ----------------------------------------------------------
     def _connect_signals(self):
@@ -907,7 +2033,247 @@ class AstroStackMainWindow(QMainWindow):
         self.file_panel.file_selected.connect(self._on_file_selected)
         self.file_panel.quality_requested.connect(self._start_quality)
         self.processing.process_requested.connect(self._start_processing)
+        self.processing.auto_process_requested.connect(self._start_auto_process)
         self.processing.stop_requested.connect(self._stop_processing)
+        self.processing.autocfg_requested.connect(self._start_autocfg)
+
+        # Annotation click -> identify nearest object
+        try:
+            self.preview.view.annotationRequested.connect(self._on_annotation_click)
+        except Exception:
+            pass
+
+        # Workflow buttons
+        self.workflow.buttons["open"].clicked.connect(self._open_dir)
+        self.workflow.buttons["stack"].clicked.connect(self.processing._emit_run)
+        self.workflow.buttons["solve"].clicked.connect(self._plate_solve_online)
+        self.workflow.buttons["tilt"].clicked.connect(
+            lambda: self._run_optics_map("tilt")
+        )
+        self.workflow.buttons["star_size"].clicked.connect(
+            lambda: self._run_optics_map("star_size")
+        )
+        self.workflow.buttons["aberration"].clicked.connect(
+            lambda: self._run_optics_map("aberration")
+        )
+        self.workflow.buttons["gaia"].clicked.connect(self._download_gaia_field)
+        self.preview.view.starSizeRequested.connect(self._on_star_size_click)
+
+    # ---- AI auto-config ---------------------------------------------------
+    def _start_autocfg(self):
+        if not self._files and not self.file_panel.current_dir:
+            self.statusBar().showMessage(
+                "AI Auto-config: hãy mở thư mục FITS trước", 5000
+            )
+            return
+        directory = self.file_panel.current_dir
+        self.processing.autocfg_btn.setEnabled(False)
+        self.processing.workflow_text.setPlainText(
+            "⚡ Đang phân tích dataset (lấy mẫu 10 frame)…"
+        )
+        self._autocfg_worker = AutoConfigWorker(directory, parent=self)
+        self._autocfg_worker.done.connect(self._apply_ai_config)
+        self._autocfg_worker.start()
+
+    def _start_auto_process(self):
+        """Analyze the dataset, apply the recommendation, then run the pipeline."""
+        if not self._files or not self.file_panel.current_dir:
+            self.statusBar().showMessage(
+                "AI Auto Process: hãy mở thư mục FITS trước", 5000
+            )
+            return
+        if self._process_worker and self._process_worker.isRunning():
+            return
+        self._run_after_autocfg = True
+        self.processing.auto_process_btn.setEnabled(False)
+        self.processing.autocfg_btn.setEnabled(False)
+        self.processing.workflow_text.setPlainText(
+            "✨ AI đang phân tích dataset và chuẩn bị pipeline…"
+        )
+        self._autocfg_worker = AutoConfigWorker(
+            self.file_panel.current_dir, parent=self
+        )
+        self._autocfg_worker.done.connect(self._apply_ai_config)
+        self._autocfg_worker.start()
+
+    def _apply_ai_config(self, rec: dict):
+        self.processing.autocfg_btn.setEnabled(True)
+        if "error" in rec:
+            self.processing.workflow_text.setPlainText(rec["error"])
+            if getattr(self, "_run_after_autocfg", False):
+                self._run_after_autocfg = False
+                self.processing.auto_process_btn.setEnabled(True)
+            return
+        p = self.processing
+        p.mode_combo.setCurrentText(str(rec["mode"]))
+        p.stack_combo.setCurrentText(str(rec["stacking"]))
+        p.reg_combo.setCurrentText(str(rec["registration"]))
+        p.qthresh_spin.setValue(float(rec["quality_threshold"]))
+        p.warm_spin.setValue(float(rec["warm_fraction"]))
+        p.cfa_split_check.setChecked(bool(rec["cfa_split"]))
+        palette = str(rec.get("palette", "RGB")).upper()
+        # combo choices: auto/SHO/HOO/FORAXX/none — RGB → auto (agent decides)
+        p.palette_combo.setCurrentText(
+            palette if palette in ("SHO", "HOO", "FORAXX") else "auto"
+        )
+        p.drizzle_check.setChecked(bool(rec["drizzle"]))
+        a = rec.get("analysis", {})
+        header = (
+            f"⚡ AI Auto-config — {a.get('n_files', '?')} file "
+            f"(light={a.get('n_lights', '?')}, bias={a.get('has_bias')}, "
+            f"dark={a.get('has_dark')}, flat={a.get('has_flat')})\n"
+            f"Quality trung bình {a.get('mean_quality', 0):.0f} · "
+            f"SNR trung vị {a.get('median_snr', 0):.1f} · "
+            f"FWHM {a.get('median_fwhm', 0):.2f}\" · "
+            f"{a.get('mean_star_count', 0)} sao/frame\n\n"
+        )
+        p.workflow_text.setPlainText(
+            header + "\n".join(f"• {r}" for r in rec.get("reasons", []))
+        )
+        self.log.append("AI Auto-config applied: " + ", ".join(rec.get("reasons", [])))
+        if getattr(self, "_run_after_autocfg", False):
+            self._run_after_autocfg = False
+            self.processing.auto_process_btn.setEnabled(True)
+            self.processing._emit_run()
+
+    # ---- post-process panel ----------------------------------------------
+    def _preview_postprocess(self, cfg: dict):
+        """Display-only: re-render the stacked result with panel settings."""
+        self._post_cfg = dict(cfg)
+        self._clahe = {
+            "enabled": bool(cfg.get("clahe", False)),
+            "clip": float(cfg.get("clahe_clip", 2.5) or 2.5),
+        }
+        self.preview.refresh_post_view()
+        self.statusBar().showMessage(
+            "Post preview rendered (FITS on disk untouched)", 4000
+        )
+
+    def _start_postprocess(self, cfg: dict):
+        """Write the processed FITS with the same fitter the preview shows."""
+        source = self.preview._current_path
+        if source is None:
+            QMessageBox.warning(
+                self,
+                "Post-process",
+                "No stacked result loaded. Run the stack pipeline first.",
+            )
+            return
+        output = source.with_name(f"{source.stem}_post.fits")
+        model = "rbf" if cfg.get("model") == "rbf" else "low-order"
+        self.statusBar().showMessage("Running post-process ...")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            from astrostack.postprocess import process_background_and_noise
+
+            process_background_and_noise(
+                source,
+                output,
+                overwrite=True,
+                denoise=bool(cfg.get("denoise", False)),
+                background_model=model,
+            )
+        except Exception as exc:
+            logger.error("Post-process failed", exc_info=True)
+            QMessageBox.critical(self, "Post-process", str(exc))
+            self.statusBar().showMessage("Post-process failed", 4000)
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        # Siril ColorCalibration step: star WB (offline) or Gaia PCC.
+        method = cfg.get("color_method", "none")
+        if method != "none":
+            self.statusBar().showMessage(f"Colour calibration ({method}) ...")
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                from astrostack.color_calib import apply_post_colour
+
+                wcs, plate_rms = self._current_wcs_with_rms(output) if method == "pcc" else (None, None)
+                output, used = apply_post_colour(
+                    output, output, method=method, wcs=wcs,
+                    plate_rms_arcsec=plate_rms, overwrite=True,
+                )
+                self.log.append(f"Colour calibration: {used}")
+            except Exception as exc:
+                logger.error("Colour calibration failed", exc_info=True)
+                QMessageBox.critical(self, "Colour calibration", str(exc))
+            finally:
+                QApplication.restoreOverrideCursor()
+
+        self.post_panel.set_result(output)
+        self.preview.show_fits(output)
+        self.log.append(
+            f"Post-process written: {output} "
+            f"(model={model}, denoise={bool(cfg.get('denoise', False))})"
+        )
+        self.statusBar().showMessage(f"Post-process written: {output.name}", 6000)
+
+    def _current_wcs_with_rms(self, path):
+        """(WCS, plate_rms) for PCC: FITS header first, else offline plate
+        solve against the vendored + Gaia-cached catalogs."""
+        from astropy.io import fits as _fits
+        from astropy.wcs import WCS
+
+        try:
+            h = _fits.getheader(path)
+            if any(k in h for k in ("CTYPE1", "CRVAL1")):
+                return WCS(h), None
+        except Exception:
+            pass
+        try:
+            if self.preview._current_path == Path(path):
+                arr = self.preview.get_linear_array()
+                if arr is None:
+                    return None, None
+                import pandas as pd
+                from astrostack.celestial.plate_solving import solve_plate
+
+                img = np.nan_to_num(arr)
+
+                # 1st try: vendored bright-star catalog (150 rows, fast) —
+                # works when the field holds named stars.
+                cat_path = (
+                    Path(__file__).resolve().parent.parent.parent
+                    / "siril-master" / "data" / "stars.csv"
+                )
+                try:
+                    df = pd.read_csv(cat_path).sort_values("mag").head(150)
+                    sol = solve_plate(img, df[["ra", "dec"]].to_numpy(), max_stars=60)
+                    return sol.wcs, float(sol.rms_arcsec)
+                except Exception:
+                    logger.debug("bright-catalog solve failed — trying Gaia cache")
+
+                # 2nd try: the dense local Gaia cache (offline PCC fields).
+                # G<12 keeps triangle matching cheap; deep enough for
+                # star-poor fields the bright catalog cannot solve.
+                cache_dir = Path.home() / ".astrostack" / "gaia_cache"
+                for cf in sorted(cache_dir.glob("gaia_*.csv")):
+                    try:
+                        df = pd.read_csv(cf)
+                        df = df[df["phot_g_mean_mag"] < 12.0]
+                        if len(df) < 10:
+                            continue
+                        sol = solve_plate(
+                            img, df[["ra", "dec"]].to_numpy(), max_stars=60
+                        )
+                        return sol.wcs, float(sol.rms_arcsec)
+                    except Exception:
+                        continue
+        except Exception:
+            logger.debug("offline plate solve failed", exc_info=True)
+        return None, None
+
+    @Slot()
+    def _run_optics_qa(self):
+        """Analyze the currently previewed FITS (tilt/aberration/stars)."""
+        path = getattr(self.preview, "_current_path", None)
+        if path is None or not Path(path).exists():
+            self.statusBar().showMessage(
+                "Optics QA: mở một file FITS (stack) trước", 5000)
+            return
+        self.log.append(f"Optics QA: analyzing {Path(path).name}")
+        self.optics_panel.run(Path(path))
 
     # ---- actions ----------------------------------------------------------
     def _open_dir(self):
@@ -923,7 +2289,7 @@ class AstroStackMainWindow(QMainWindow):
             p = Path(path)
             self.preview.show_fits(p)
             QApplication.processEvents()
-            array = self.preview.get_current_array()
+            array = self.preview.get_linear_array()
             if array is not None:
                 self.histogram.update_histogram(array)
 
@@ -938,9 +2304,11 @@ class AstroStackMainWindow(QMainWindow):
         """Handle file selection - update preview and histogram."""
         try:
             self.preview.show_fits(path)
-            # Update histogram after a short delay to ensure preview is rendered
+            # Histogram the LINEAR data, not the stretched preview: the
+            # stretch is a display mapping, histogramming it would show the
+            # curve instead of the photons.
             QApplication.processEvents()
-            array = self.preview.get_current_array()
+            array = self.preview.get_linear_array()
             if array is not None:
                 self.histogram.update_histogram(array)
         except Exception as exc:
@@ -975,6 +2343,16 @@ class AstroStackMainWindow(QMainWindow):
             logger.exception("Failed to start quality assessment")
             self.log.append(f"ERROR: {exc}")
             QMessageBox.critical(self, "Error", f"Failed to start quality assessment:\n{exc}")
+
+    @staticmethod
+    def _palette_value(text: str) -> Optional[str]:
+        # "auto" -> None (AI agent decides), "none" -> "NONE" (explicitly
+        # disabled), otherwise the palette name itself.
+        if text == "auto":
+            return None
+        if text == "none":
+            return "NONE"
+        return text.upper()
 
     @Slot(dict)
     def _start_processing(self, cfg: dict):
@@ -1018,6 +2396,15 @@ class AstroStackMainWindow(QMainWindow):
             export_format=cfg.get("export", "jpg"),
             use_drizzle=bool(cfg.get("drizzle", False)),
             use_gpu=bool(cfg.get("use_gpu", True)),
+            warm_fraction=float(cfg.get("warm_fraction", 0.4)),
+            cfa_split=bool(cfg.get("cfa_split", False)),
+            narrowband_palette=self._palette_value(cfg.get("palette", "auto")),
+            catalog_assisted_registration=bool(
+                cfg.get("catalog_assisted_registration", False)
+            ),
+            auto_finish=bool(cfg.get("auto_finish", True)),
+            finish_denoiser=str(cfg.get("finish_denoiser", "auto")),
+            pinned=set(cfg.get("pinned", ())),
             parent=self,
         )
         self._process_worker.progress.connect(self.processing.set_progress)
@@ -1029,8 +2416,8 @@ class AstroStackMainWindow(QMainWindow):
     def _stop_processing(self):
         for worker in (self._process_worker, self._quality_worker):
             if worker and worker.isRunning():
-                worker.terminate()
-                worker.wait(2000)
+                worker.requestInterruption()
+                worker.wait(5000)
         self.processing.set_running(False)
         self.log.append("Processing stopped by user")
 
@@ -1046,7 +2433,7 @@ class AstroStackMainWindow(QMainWindow):
         if self._output_path and self._output_path.exists():
             self.preview.show_fits(self._output_path)
             QApplication.processEvents()
-            array = self.preview.get_current_array()
+            array = self.preview.get_linear_array()
             if array is not None:
                 self.histogram.update_histogram(array)
         self.statusBar().showMessage("Pipeline complete — result shown in preview")
@@ -1062,8 +2449,22 @@ class AstroStackMainWindow(QMainWindow):
     def _on_error(self, tb: str):
         self.log.append(f"Error:\n{tb}")
 
+    # These actions operate on the preview image but must run on the main
+    # window because they update workflow/log/status widgets.
+    def _run_optics_map(self, mode: str):
+        return PreviewPanel._run_optics_map(self, mode)
+
+    def _on_star_size_click(self, scene_x: float, scene_y: float):
+        return PreviewPanel._on_star_size_click(self, scene_x, scene_y)
+
+    def _gaia_label_for_pixel(self, x: float, y: float) -> str:
+        return PreviewPanel._gaia_label_for_pixel(self, x, y)
+
+    def _download_gaia_field(self):
+        return PreviewPanel._download_gaia_field(self)
+
     def _show_ai_workflow(self):
-        """Run the AI agent analyzer + planner and display the suggested workflow."""
+        """Display the concrete recommendation used by automatic processing."""
         if not self.file_panel.current_dir:
             self.processing.workflow_text.setPlainText("Please select a folder first")
             return
@@ -1072,23 +2473,22 @@ class AstroStackMainWindow(QMainWindow):
         QApplication.processEvents()
 
         try:
-            from astrostack.ai.agent import ImageAnalyzer, WorkflowPlanner
+            from astrostack.ai.agent import ImageAnalyzer, recommend_config
 
             analyzer = ImageAnalyzer()
             analysis = analyzer.analyze_dataset(self.file_panel.current_dir)
-            planner = WorkflowPlanner()
-            workflow = planner.generate_workflow(analysis)
+            recommendation = recommend_config(analysis)
 
             lines = [
                 f"Dataset: {analysis['n_files']} files "
                 f"(lights={analysis['has_lights']}, bias={analysis['has_bias']}, "
                 f"dark={analysis['has_dark']}, flat={analysis['has_flat']})",
                 "",
-                "Suggested workflow:",
+                "Selected automatic configuration:",
             ]
-            for step in workflow.steps:
-                mark = "✓" if step.enabled else "○"
-                lines.append(f"  {mark} {step.step_type.value}: {step.reason}")
+            lines.extend(
+                f"  • {reason}" for reason in recommendation.get("reasons", [])
+            )
             self.processing.workflow_text.setPlainText("\n".join(lines))
         except Exception as exc:
             logger.exception("AI workflow analysis failed")
@@ -1106,11 +2506,83 @@ class AstroStackMainWindow(QMainWindow):
             "Built with PySide6, NumPy, Astropy, SciPy, OpenCV",
         )
 
+    def _test_catalog(self):
+        from PySide6.QtWidgets import QMessageBox
+        from astrostack.celestial.catalogs.loader import CatalogLoader
+        try:
+            loader = CatalogLoader()
+            stars = loader.load_stars(mag_limit=8.0)
+            messier = loader.load_messier()
+            ngc = loader.load_ngc(mag_limit=12.0)
+            msg = (
+                f"Catalog OK\\n"
+                f"Stars (mag<=8): {len(stars)}\\n"
+                f"Messier: {len(messier)}\\n"
+                f"NGC (mag<=12): {len(ngc)}\\n"
+                f"Data dir: {loader.data_dir}"
+            )
+            QMessageBox.information(self, "Catalog Test", msg)
+        except Exception as exc:
+            QMessageBox.critical(self, "Catalog Test Failed", str(exc))
+
+    def _open_settings(self):
+        from astrostack.gui.settings_dialog import SettingsDialog
+        dlg = SettingsDialog(self)
+        dlg.exec()
+
+    def _plate_solve_online(self):
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        from astrostack.gui.settings_dialog import load_config
+        from astrostack.celestial.astrometry_net import solve_image_online, RequestError
+
+        config = load_config()
+        api_key = config.get("an_api_key", "")
+        if not api_key:
+            QMessageBox.critical(self, "Error", "No API key configured. Open Settings first.")
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Select image to solve", "", "Images (*.fits *.png *.jpg *.jpeg)"
+        )
+        if not file_path:
+            return
+        self.statusBar().showMessage("Uploading to Astrometry.net…", 0)
+        try:
+            result = solve_image_online(file_path, api_key)
+            QMessageBox.information(self, "Plate Solve", f"Job {result['job_id']}: {result['status'].get('status')}")
+            self.statusBar().showMessage("Plate solve done", 5000)
+        except Exception as exc:
+            QMessageBox.critical(self, "Plate Solve Failed", str(exc))
+            self.statusBar().showMessage("Plate solve failed", 5000)
+
+    def _check_tilt_aberration(self):
+        from PySide6.QtWidgets import QMessageBox
+        from astrostack.quality.tilt import detect_tilt
+        from astrostack.quality.aberration import detect_aberration
+        arr = self.preview.get_linear_array()
+        if arr is None:
+            QMessageBox.warning(self, "Tilt/Aberration", "No image loaded.")
+            return
+        img = np.asarray(arr, dtype=np.float32)
+        if img.ndim == 3:
+            img = img.mean(axis=2) if img.shape[2] == 3 else img[..., 0]
+        t = detect_tilt(img)
+        a = detect_aberration(img)
+        msg = (
+            f"Tilt: angle={t['tilt_angle_deg']:.2f}°, R²={t['r_squared']:.2f}, "
+            f"{'TILTED' if t['tilted'] else 'OK'} ({t['n_stars']} stars)\n"
+            f"Aberration: mean ecc={a['mean_eccentricity']:.3f}, "
+            f"coma={a['coma_score']:.2f}, astig={a['astigmatism_score']:.3f}, "
+            f"{'ABERRATED' if a['aberrated'] else 'OK'} ({a['n_stars']} stars)"
+        )
+        QMessageBox.information(self, "Tilt & Aberration", msg)
+        self.statusBar().showMessage(msg.split(chr(10))[0], 5000)
+
     def closeEvent(self, event):
         for worker in (self._process_worker, self._quality_worker):
             if worker and worker.isRunning():
-                worker.terminate()
-                worker.wait(1000)
+                worker.requestInterruption()
+                if not worker.wait(5000):
+                    logger.warning("GUI worker did not stop within 5s; leaving it running")
         event.accept()
 
 

@@ -88,6 +88,23 @@ cmake .. -DCMAKE_BUILD_TYPE=Release \
 make -j$(sysctl -n hw.ncpu)
 ```
 
+### Windows/Linux CPU-only native backend
+
+CUDA is optional. On machines without an NVIDIA GPU or CUDA toolkit, build
+the CPU statistics extension with:
+
+```powershell
+cmake -S src/native -B src/native/build-cpu -DASTROSTACK_ENABLE_CUDA=OFF `
+    -Dpybind11_DIR="<pybind11 CMake directory>"
+cmake --build src/native/build-cpu --config Release --target astrostack_native
+```
+
+Place the generated `astrostack_native*.pyd`/`*.so` and
+`astrostack_core.dll`/`*.so` on the Python module path. AstroStack will
+import it automatically; `has_cuda()` returns `False`, while CPU MAD, BWMV,
+IKSS, and statistics implementations remain available. If the extension is
+not installed, AstroStack continues using its Python fallback.
+
 ## CMake Options
 
 | Option | Default | Description |

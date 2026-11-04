@@ -53,7 +53,7 @@ def gaussian_profile(r: np.ndarray, amplitude: float, sigma: float,
     Parameters:
     - r: radial distance from center
     - amplitude: peak amplitude above background
-    - sigma: standard deviation (FWHM = 2.355 * sigma)
+    - sigma: scale parameter (FWHM = 2 * sqrt(ln(2)) * sigma ≈ 1.665 * sigma)
     - background: background level
     
     Returns:
@@ -75,9 +75,9 @@ def compute_fwhm_gaussian(sigma: float) -> float:
     """
     Compute FWHM from Gaussian sigma.
     
-    FWHM = 2.355 * sigma (= 2 * sqrt(2 * ln(2)) * sigma)
+    FWHM = 2 * sqrt(ln(2)) * sigma (profile exp(-(r/sigma)^2))
     """
-    return 2.355 * sigma
+    return 2.0 * float(np.sqrt(np.log(2.0))) * float(sigma)
 
 
 def fit_moffat_psf(star_data: np.ndarray, center: Tuple[float, float],
@@ -94,11 +94,11 @@ def fit_moffat_psf(star_data: np.ndarray, center: Tuple[float, float],
     - PSFFitResult with fit parameters and quality metrics
     """
     height, width = star_data.shape
-    cy, cx = center
+    cx, cy = center
     
     # Create coordinate grids
     y, x = np.ogrid[:height, :width]
-    r = np.sqrt((x - cx) ** 2 + (y - cx) ** 2)
+    r = np.sqrt((x - cx) ** 2 + (y - cy) ** 2)
     
     # Flatten arrays for fitting
     r_flat = r.ravel()
@@ -167,7 +167,7 @@ def fit_gaussian_psf(star_data: np.ndarray, center: Tuple[float, float],
     - PSFFitResult with fit parameters and quality metrics
     """
     height, width = star_data.shape
-    cy, cx = center
+    cx, cy = center
     
     # Create coordinate grids
     y, x = np.ogrid[:height, :width]

@@ -48,16 +48,16 @@ def neutralize_background(rgb: np.ndarray) -> tuple[np.ndarray, tuple[float, flo
     This preserves the relative channel balance of the stars and
     nebulosity — it only removes the additive sky offset, not the
     multiplicative channel imbalance (handled by star_white_balance).
+    Delegates to :func:`astrostack.stretch.background_neutralization`
+    (below-median sky estimator); the pedestals are returned for the
+    FITS header, most-negative first.
     """
     if rgb.ndim != 3 or rgb.shape[2] != 3:
         raise ValueError("Expected RGB image (H, W, 3)")
 
-    bg = tuple(_background_estimate(rgb[..., c]) for c in range(3))
+    from astrostack.stretch import background_neutralization as _neutralize
 
-    out = rgb.astype(np.float32, copy=True)
-    for c in range(3):
-        out[..., c] = out[..., c] - bg[c]
-
+    out, bg = _neutralize(np.asarray(rgb, dtype=np.float32))
     return out, bg
 
 
@@ -254,3 +254,89 @@ __all__ = [
     "star_white_balance",
     "color_calibrate",
 ]
+
+
+def apply_post_colour(
+    input_path, output_path, method: str = "star-wb", wcs=None, overwrite: bool = True,
+    plate_rms_arcsec: float | None = None, gaia_mag_limit: float = 18.0,
+):
+    """Post-process colour calibration on a saved FITS (Siril CC/SPCC step).
+
+    Methods:
+    - ``"star-wb"``: offline star white balance + background neutralisation.
+    - ``"pcc"``: Gaia photometric colour calibration — needs a WCS (from the
+      FITS header or an offline plate solve) and ``astroquery`` for the
+      catalog query (Gaia results are cached locally after the first
+      online query); falls back to ``"star-wb"`` automatically when the
+      query or matching fails.
+
+    ``plate_rms_arcsec``: rms of the plate solution — the PCC match radius
+    auto-scales to 3x this value (floored at 3") so pixel-scale solutions
+    still match.
+
+    The provenance header is preserved and a COLMETH card records the
+    method actually used.
+    """
+    from pathlib import Path as _Path
+
+    import numpy as np
+    from astropy.io import fits as _fits
+
+    src = _Path(input_path)
+    dst = _Path(output_path)
+    with _fits.open(src, mode="readonly", memmap=False) as hdus:
+        data = hdus[0].data
+        header = hdus[0].header.copy()
+    if data is None:
+        raise ValueError(f"No image data in {src}")
+    data = np.asarray(data, dtype=np.float32)
+    channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
+    rgb = np.moveaxis(data, 0, -1) if channels_first else data
+
+    method_used = method
+    if method == "pcc":
+        if wcs is None and any(k in header for k in ("CTYPE1", "CRVAL1")):
+            from astropy.wcs import WCS
+
+            wcs = WCS(header)
+        if wcs is None:
+            logger.warning("PCC needs a WCS — falling back to star-wb")
+            method_used = "star-wb"
+        else:
+            try:
+                from astrostack.photometric_calib import (
+                    photometric_color_calibration,
+                )
+
+                # Match radius scales with the plate solution: 3" floor,
+                # else 3x the solve rms (a 4.6"-rms solve cannot match at 3").
+                match_r = (
+                    max(3.0, 3.0 * float(plate_rms_arcsec))
+                    if plate_rms_arcsec else 3.0
+                )
+                result = photometric_color_calibration(
+                    rgb, wcs, match_radius_arcsec=match_r,
+                    gaia_mag_limit=gaia_mag_limit,
+                    fallback_method="star_wb",
+                )
+                rgb = result.rgb
+                method_used = f"pcc-{result.method}"
+                header["PCCNMT"] = int(result.n_matches)
+                header["PCCMAG"] = float(gaia_mag_limit)
+                logger.info(
+                    "PCC: method=%s matches=%d", result.method, result.n_matches
+                )
+            except Exception as exc:
+                logger.warning("PCC failed (%s) — falling back to star-wb", exc)
+                method_used = "star-wb"
+    if method_used == "star-wb":
+        result = color_calibrate(rgb)
+        rgb = result.rgb
+        header["COLNST"] = int(result.n_stars_used)
+
+    header["COLMETH"] = str(method_used)
+    out = np.moveaxis(rgb, -1, 0).astype(np.float32) if channels_first else rgb
+    _fits.PrimaryHDU(data=out.astype(np.float32), header=header).writeto(
+        dst, overwrite=overwrite
+    )
+    return dst, method_used

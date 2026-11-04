@@ -1,8 +1,14 @@
 #ifndef ASTROSTACK_COMMON_H
 #define ASTROSTACK_COMMON_H
 
+#ifdef __cplusplus
 #include <cstdint>
 #include <cstddef>
+#else
+#include <stdint.h>
+#include <stddef.h>
+#endif
+#include <stdio.h>
 
 // Platform detection
 #ifdef _WIN32
@@ -29,7 +35,8 @@
     #define ASTROSTACK_KERNEL
 #endif
 
-// Common type definitions
+#ifdef __cplusplus
+// Common C++ type definitions
 namespace astrostack {
 
 // Floating-point types
@@ -106,6 +113,7 @@ struct ArrayDescriptor {
 };
 
 } // namespace astrostack
+#endif
 
 // Utility macros
 #define ASTROSTACK_STRINGIFY(x) #x
@@ -148,6 +156,11 @@ struct ArrayDescriptor {
 // Memory alignment
 #define ASTROSTACK_ALIGN(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
 #define ASTROSTACK_CACHE_LINE_SIZE 64
+
+#ifndef ASTRO_LOG_ERROR
+#define ASTRO_LOG_ERROR(message) \
+    do { fprintf(stderr, "AstroStack native error: %s\n", (message)); } while (0)
+#endif
 
 // Thread block sizes for CUDA
 #define ASTROSTACK_CUDA_BLOCK_SIZE_1D 256

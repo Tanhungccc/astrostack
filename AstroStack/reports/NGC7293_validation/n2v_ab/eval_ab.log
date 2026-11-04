@@ -1,0 +1,14 @@
+D:\tapcode\AstroStack\reports\NGC7293_validation\n2v_ab\eval_ab.py:119: RuntimeWarning: divide by zero encountered in scalar divide
+  "snr_top": float(np.max(peaks) / sigma) if peaks else 0.0,
+D:\tapcode\AstroStack\reports\NGC7293_validation\n2v_ab\eval_ab.py:160: RuntimeWarning: overflow encountered in cast
+  np.save(HERE / f"arr_{sname.split('(')[0]}_{label}.npy", out.astype(np.float16))
+
+=== NGC7293(chain_all_v3) (60 stars) ===
+orig     sigma=  0.000  flux_ret=6450.614  peak_ret=362.575  killed= 0  fwhm=6.33  snr_top=     inf
+n2v-10k  sigma=  0.438  flux_ret=1.040  peak_ret=1.013  killed= 0  fwhm=5.75  snr_top= 12930.9
+n2v-5k   sigma=  0.077  flux_ret=0.592  peak_ret=0.610  killed= 0  fwhm=6.19  snr_top= 31175.5
+
+=== M45(test5,5fr) (60 stars) ===
+orig     sigma=  6.160  flux_ret=490715.422  peak_ret=31667.324  killed= 0  fwhm=6.07  snr_top=  8399.4
+n2v-10k  sigma=  9.351  flux_ret=1.104  peak_ret=1.006  killed= 0  fwhm=6.49  snr_top=  8407.0
+n2v-5k   sigma=  5.660  flux_ret=0.570  peak_ret=0.501  killed= 0  fwhm=6.97  snr_top=  8255.4

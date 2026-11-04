@@ -452,3 +452,70 @@ class TestIntegration:
 
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])
+
+
+class TestStackArraysRGB:
+    """Regression: stack_arrays with channels-last RGB frames (N, H, W, 3)
+    used to crash on MEDIAN because median_stack is mono-only."""
+
+    def test_median_rgb_channels_last(self):
+        rng = np.random.default_rng(0)
+        frames = rng.poisson(100, size=(5, 32, 32, 3)).astype(np.float32)
+        config = StackingConfig(method=StackMethod.MEDIAN)
+        result = StackingPipeline(config).stack_arrays(frames)
+        assert result.stacked_image.shape == (32, 32, 3)
+        assert np.isfinite(result.stacked_image).all()
+
+    def test_median_rgb_channels_first(self):
+        rng = np.random.default_rng(1)
+        frames = rng.poisson(100, size=(5, 3, 32, 32)).astype(np.float32)
+        config = StackingConfig(method=StackMethod.MEDIAN)
+        result = StackingPipeline(config).stack_arrays(frames)
+        assert result.stacked_image.shape[-3:] == (3, 32, 32)
+
+    def test_median_mono_unchanged(self):
+        rng = np.random.default_rng(2)
+        frames = rng.poisson(100, size=(5, 32, 32)).astype(np.float32)
+        config = StackingConfig(method=StackMethod.MEDIAN)
+        result = StackingPipeline(config).stack_arrays(frames)
+        assert result.stacked_image.shape == (32, 32)
+
+
+class TestBackgroundNeutralizationBorders:
+    """Regression (NGC 7293 chain C): black no-data borders from large
+    registration shifts must not collapse the sky pedestal to 0."""
+
+    def test_black_border_does_not_kill_pedestal(self):
+        from astrostack.stretch import background_neutralization
+
+        rng = np.random.default_rng(0)
+        h, w = 200, 200
+        sky = 340.0  # light-pollution pedestal, B channel higher
+        rgb = np.stack([
+            sky * 1.0 + rng.normal(0, 5, (h, w)),
+            sky * 0.97 + rng.normal(0, 5, (h, w)),
+            sky * 1.43 + rng.normal(0, 5, (h, w)),
+        ], axis=-1).astype(np.float32)
+        # 25% black border (large-shift stack, like the real 825-frame run)
+        rgb[:50, :] = 0.0
+        rgb[:, :50] = 0.0
+
+        out, bg = background_neutralization(rgb)
+        assert all(300 < p < 500 for p in bg), f"pedestals collapsed: {bg}"
+        # post-neutralization the border-free sky sits near zero in all channels
+        interior = out[60:200, 60:200]
+        meds = [float(np.median(interior[..., c])) for c in range(3)]
+        assert max(meds) < 20.0, f"sky not neutralized: {meds}"
+
+    def test_clean_stack_unchanged_behaviour(self):
+        from astrostack.stretch import background_neutralization
+
+        rng = np.random.default_rng(1)
+        rgb = np.stack([
+            300.0 + rng.normal(0, 5, (64, 64)),
+            300.0 + rng.normal(0, 5, (64, 64)),
+            300.0 + rng.normal(0, 5, (64, 64)),
+        ], axis=-1).astype(np.float32)
+        out, bg = background_neutralization(rgb)
+        assert all(280 < p < 320 for p in bg)
+        assert float(np.median(out)) < 20.0

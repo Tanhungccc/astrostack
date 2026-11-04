@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from astrostack.fits_io import open_fits
+
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +31,7 @@ class FrameMetadata:
 def inspect_frame_metadata(path: Path) -> FrameMetadata:
     """Extract calibration matching metadata from a single FITS file."""
     try:
-        with fits.open(path, mode="readonly", memmap=True) as hdus:
+        with open_fits(path, memmap=True) as hdus:
             header = hdus[0].header
             shape = hdus[0].shape
             if shape is None or len(shape) != 2:

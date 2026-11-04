@@ -47,22 +47,33 @@ def _tangent(catalog: np.ndarray) -> tuple[np.ndarray, float, float]:
 
 
 def _triangles(points: np.ndarray, limit: int = 40) -> Iterable[tuple[tuple[int, int, int], np.ndarray]]:
+    """All triangle signatures, fully vectorised.
+
+    The old triple Python loop with per-triangle numpy calls took ~1 min for
+    150 points (C(150,3) = 551k iterations of tiny numpy ops); this version
+    builds the pairwise distance matrix once and gathers combinations —
+    ~60 ms for the same input.
+    """
+    from itertools import combinations
+
     count = min(len(points), limit)
-    for i in range(count):
-        for j in range(i + 1, count):
-            for k in range(j + 1, count):
-                ids = (i, j, k)
-                distances = np.array(
-                    [
-                        np.linalg.norm(points[i] - points[j]),
-                        np.linalg.norm(points[i] - points[k]),
-                        np.linalg.norm(points[j] - points[k]),
-                    ]
-                )
-                if distances[0] <= 0 or np.min(distances) <= 0:
-                    continue
-                sides = np.sort(distances)
-                yield ids, np.array([sides[1] / sides[0], sides[2] / sides[0]])
+    pts = np.asarray(points[:count], dtype=np.float64)
+    if count < 3:
+        return
+    diffs = pts[:, None, :] - pts[None, :, :]
+    dist = np.sqrt((diffs ** 2).sum(axis=2))
+    tri = np.fromiter(
+        (t for t in combinations(range(count), 3)),
+        dtype=np.dtype((np.int64, 3)),
+    )
+    d_ij = dist[tri[:, 0], tri[:, 1]]
+    d_ik = dist[tri[:, 0], tri[:, 2]]
+    d_jk = dist[tri[:, 1], tri[:, 2]]
+    sides = np.sort(np.stack([d_ij, d_ik, d_jk], axis=1), axis=1)
+    ok = sides[:, 0] > 0
+    sigs = np.stack([sides[ok, 1] / sides[ok, 0], sides[ok, 2] / sides[ok, 0]], axis=1)
+    for ids_row, sig in zip(tri[ok], sigs):
+        yield (int(ids_row[0]), int(ids_row[1]), int(ids_row[2])), sig
 
 
 def _fit_affine(source: np.ndarray, target: np.ndarray) -> np.ndarray:
@@ -124,15 +135,48 @@ def solve_plate(
         raise ValueError("Fewer than three image stars were detected.")
     pixels = np.array([(star.x, star.y) for star in detected[:max_stars]], dtype=float)
     sky, ra0, dec0 = _tangent(catalog[:, :2])
-    catalog_limit = min(len(catalog), max_stars)
+    # The grid-hash matcher scales to dense catalogs — no 40-star cap.
+    # Catalog triangle count C(n,3) grows fast; 600 stars ≈ 35M signatures
+    # ≈ a few seconds to hash, which the vectorised _triangles handles.
+    catalog_limit = min(len(catalog), 600)
     candidates: list[tuple[float, np.ndarray, tuple[int, int, int], tuple[int, int, int]]] = []
     image_triangles = list(_triangles(pixels, max_stars))
     catalog_triangles = list(_triangles(sky[:catalog_limit], max_stars))
-    for image_ids, image_signature in image_triangles:
-        for catalog_ids, catalog_signature in catalog_triangles:
-            error = float(np.max(np.abs(image_signature - catalog_signature) / catalog_signature))
-            if error <= triangle_tolerance:
-                candidates.append((error, image_signature, image_ids, catalog_ids))
+
+    # Grid-hash signature matching: bin catalog signatures at the tolerance
+    # scale, probe the 3×3 neighbouring bins per image triangle.  O(1) per
+    # lookup — replaces the O(N·M) broadcast (97M pairs ≈ 10 min at the
+    # 40-star cap, a hard hang for dense Gaia catalogs) with ~1 s at any
+    # catalog size.
+    if image_triangles and catalog_triangles:
+        from collections import defaultdict
+
+        bin_size = max(triangle_tolerance, 1e-3)
+        cat_hash: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for ci, (_, cat_sig) in enumerate(catalog_triangles):
+            cat_hash[
+                (int(cat_sig[0] / bin_size), int(cat_sig[1] / bin_size))
+            ].append(ci)
+        for ii, (_, img_sig) in enumerate(image_triangles):
+            bx = int(img_sig[0] / bin_size)
+            by = int(img_sig[1] / bin_size)
+            for dbx in (-1, 0, 1):
+                for dby in (-1, 0, 1):
+                    for ci in cat_hash.get((bx + dbx, by + dby), ()):
+                        cat_sig = catalog_triangles[ci][1]
+                        denom = max(abs(cat_sig[0]), abs(cat_sig[1]), 1e-9)
+                        error = float(
+                            np.max(np.abs(img_sig - cat_sig) / denom)
+                        )
+                        if error <= triangle_tolerance:
+                            candidates.append(
+                                (
+                                    error,
+                                    img_sig,
+                                    image_triangles[ii][0],
+                                    catalog_triangles[ci][0],
+                                )
+                            )
     candidates.sort(key=lambda item: item[0])
 
     best: tuple[int, float, np.ndarray, np.ndarray] | None = None

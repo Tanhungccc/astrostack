@@ -140,23 +140,55 @@ def cmd_stack(args):
     elif args.best:
         mode = ProcessingMode.BEST
 
-    reg_map = {"auto": RegistrationMethod.AUTO, "dft": RegistrationMethod.DFT,
-               "star": RegistrationMethod.STAR_BASED}
+    # DFT/phase registration was removed from registration.pipeline, so the
+    # CLI no longer offers it; keeping the choice would raise a bare
+    # ValueError deep inside the pipeline.
+    reg_map = {"auto": RegistrationMethod.AUTO, "star": RegistrationMethod.STAR_BASED}
     stack_map = {"average": StackingMethod.AVERAGE, "median": StackingMethod.MEDIAN,
                  "sigma_clip": StackingMethod.SIGMA_CLIP, "weighted": StackingMethod.WEIGHTED}
 
+    # AI agent pre-stack analysis: on by default. Parameters the user
+    # explicitly passed are pinned and never overridden by the agent.
+    pinned = set()
+    if args.fast or args.best:
+        pinned.add("mode")
+    if args.stack_method:
+        pinned.add("stacking_method")
+    if args.reg_method:
+        pinned.add("registration_method")
+    if args.quality_threshold is not None:
+        pinned.add("quality_threshold")
+    if args.drizzle:
+        pinned.add("use_drizzle")
+    if args.palette != "auto":
+        pinned.add("narrowband_palette")
+    if pinned:
+        print(f"User-pinned (AI won't override): {', '.join(sorted(pinned))}")
+    elif not args.no_auto_config:
+        print("AI agent: auto-analyzing dataset before stacking (--no-auto-config to disable)")
+
     config = ProcessingConfig(
         mode=mode,
-        stacking_method=stack_map.get(args.stack_method, StackingMethod.SIGMA_CLIP),
-        registration_method=reg_map.get(args.reg_method, RegistrationMethod.AUTO),
-        quality_threshold=args.quality_threshold,
+        stacking_method=stack_map.get(args.stack_method or "sigma_clip", StackingMethod.SIGMA_CLIP),
+        registration_method=reg_map.get(args.reg_method or "auto", RegistrationMethod.AUTO),
+        quality_threshold=(
+            args.quality_threshold if args.quality_threshold is not None else 0.0
+        ),
         sigma_threshold=args.sigma,
         use_drizzle=args.drizzle,
         drizzle_scale=args.drizzle_scale,
         cfa_pattern_override=args.cfa_pattern,
+        color_calibrate=getattr(args, "color_cal", False),
+        narrowband_palette=(
+            None if args.palette == "auto"
+            else args.palette.upper()  # "NONE" = explicitly disabled
+        ),
+        auto_finish=not args.no_auto_finish,
         export_format=args.export,
         export_saturation_boost=args.saturation_boost,
         use_cuda=use_gpu,
+        auto_config=not args.no_auto_config,
+        pinned=pinned,
     )
 
     def progress(msg, frac):
@@ -366,7 +398,98 @@ def cmd_agent(args):
     return 0
 
 
+def cmd_combine(args):
+    """Combine separate per-filter mono stacks into a palette-mapped RGB."""
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
+
+    from astrostack.narrowband import combine_filter_stacks
+
+    palette = args.palette.upper()
+    if palette == "HOO":
+        if len(args.inputs) != 2:
+            print("Error: HOO combine needs exactly 2 stacks: <Ha> <OIII>", file=sys.stderr)
+            return 1
+        plane_paths = {"ha": args.inputs[0], "oiii": args.inputs[1]}
+    else:
+        if len(args.inputs) != 3:
+            print(
+                f"Error: {palette} combine needs exactly 3 stacks: <SII> <Ha> <OIII>",
+                file=sys.stderr,
+            )
+            return 1
+        plane_paths = {
+            "sii": args.inputs[0], "ha": args.inputs[1], "oiii": args.inputs[2],
+        }
+
+    try:
+        out = combine_filter_stacks(
+            plane_paths, palette, Path(args.output), overwrite=args.overwrite,
+        )
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Palette {palette} combined → {out}")
+    return 0
+
+
+def _optimize_threads():
+    import os
+    n = os.cpu_count() or 4
+    workers = max(1, n - 1)
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ.setdefault(var, str(workers))
+
+
+
+def cmd_spcc(args):
+    """Spectrophotometric color calibration (SPCC) on a FITS image."""
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
+    from pathlib import Path
+    import numpy as np
+    from astropy.io import fits
+    from astrostack.photometric_calib import photometric_color_calibration
+
+    path = Path(args.input)
+    out = Path(args.output)
+    with fits.open(path, mode="readonly", memmap=False) as hdul:
+        data = np.asarray(hdul[0].data, dtype=np.float32)
+        header = hdul[0].header
+    # normalize to channels-last (H, W, 3)
+    if data.ndim == 3 and data.shape[0] == 3:
+        rgb = np.transpose(data, (1, 2, 0))
+    else:
+        rgb = data
+    # WCS from header
+    wcs = None
+    try:
+        from astropy.wcs import WCS
+        wcs = WCS(header)
+        if not getattr(wcs, "is_celestial", False):
+            wcs = None
+    except Exception:
+        wcs = None
+    if wcs is None:
+        print("No WCS in header; attempting local plate solve...", flush=True)
+        try:
+            from astrostack.gui.main_window import AstroStackMainWindow
+        except Exception:
+            pass
+        # fallback: use GUI solve if available; else skip
+        print("SPCC requires WCS. Run plate solve first.", file=sys.stderr)
+        return 1
+    res = photometric_color_calibration(rgb, wcs)
+    out_img = res.calibrated_rgb if hasattr(res, "calibrated_rgb") else rgb
+    # save channels-first
+    if out_img.ndim == 3 and out_img.shape[2] == 3:
+        out_img = np.transpose(out_img, (2, 0, 1))
+    from astrostack.cli_advanced import _save_fits
+    _save_fits(out_img.astype(np.float32), out, {"SPCC": "APPLIED"})
+    print(f"SPCC applied -> {out}")
+    return 0
+
 def main(argv=None):
+    _optimize_threads()
     parser = argparse.ArgumentParser(
         prog="astrostack-adv",
         description="AstroStack advanced processing commands",
@@ -380,23 +503,38 @@ def main(argv=None):
     p.add_argument("-o", "--output", required=True)
     p.add_argument("--fast", action="store_true")
     p.add_argument("--best", action="store_true")
-    p.add_argument("--stack-method", choices=["average", "median", "sigma_clip", "weighted"],
-                   default="sigma_clip")
-    p.add_argument("--reg-method", choices=["auto", "dft", "star"], default="auto")
-    p.add_argument("--quality-threshold", type=float, default=50.0)
+    p.add_argument("--stack-method", choices=["average", "median", "sigma_clip", "weighted", "winsorized", "linear_fit"],
+                   default=None,
+                   help="Default: chosen by the AI agent from dataset analysis")
+    p.add_argument("--reg-method", choices=["auto", "star"], default=None,
+                   help="Default: chosen by the AI agent from dataset analysis "
+                        "(DFT was removed; star/RANSAC only)")
+    p.add_argument("--quality-threshold", type=float, default=None,
+                   help="Default: chosen by the AI agent (keeps ~80%% of frames)")
     p.add_argument("--sigma", type=float, default=4.0)
     p.add_argument("--drizzle", action="store_true")
+    p.add_argument("--no-auto-config", action="store_true",
+                   help="Disable the pre-stack AI agent analysis")
     p.add_argument("--drizzle-scale", type=float, default=2.0,
                    help="Drizzle output scale; default is Siril-style 2x")
     p.add_argument("--cfa-pattern", choices=["RGGB", "GRBG", "BGGR", "GBRG"],
                    help="Explicit CFA override when FITS metadata is absent/wrong")
+    p.add_argument("--color-cal", action="store_true",
+                   help="Enable star white-balance color calibration (default off)")
+    p.add_argument("--no-auto-finish", action="store_true",
+                   help="Disable the automatic post-stack finish (BE + SCNR + denoise)")
+    p.add_argument("--palette", choices=["auto", "SHO", "HOO", "FORAXX", "none"],
+                   default="auto",
+                   help="Narrowband false-color convention (Hubble SHO = SII/Ha/OIII "
+                        "→ R/G/B). auto = AI agent decides when cfa_split is on; "
+                        "none = never map")
     p.add_argument("--export", choices=["none", "jpg", "png", "both"], default="jpg",
                    help="Preview export format(s); FITS output is always float32")
     p.add_argument("--saturation-boost", type=float, default=1.15,
                    help="RGB saturation multiplier for JPG/PNG previews")
-    p.add_argument("--gpu", action="store_true", default=True, help="Use GPU acceleration (default)")
-    p.add_argument("--no-gpu", action="store_false", dest="gpu", help="Force CPU processing")
-    p.add_argument("--batch-size", type=int, help="GPU batch size (auto if not specified)")
+    # GPU is the default; only the opt-out needs a flag (--gpu was a no-op).
+    p.add_argument("--no-gpu", action="store_false", dest="gpu",
+                   help="Force CPU processing (GPU is used by default)")
     p.add_argument("-q", "--quiet", action="store_true")
     p.set_defaults(func=cmd_stack)
 
@@ -416,7 +554,7 @@ def main(argv=None):
     p.add_argument("reference")
     p.add_argument("images", nargs="+")
     p.add_argument("-o", "--output", required=True, help="Output directory")
-    p.add_argument("-m", "--method", choices=["auto", "dft", "star"], default="auto")
+    p.add_argument("-m", "--method", choices=["auto", "star"], default="auto")
     p.set_defaults(func=cmd_register)
 
     # calibrate
@@ -433,10 +571,30 @@ def main(argv=None):
     p.add_argument("--analyze-only", action="store_true", help="Show analysis + plan only")
     p.add_argument("--sample", type=int, default=10, help="Max frames for quality sampling")
     p.set_defaults(func=cmd_agent)
+
+    # spcc
+    p = sub.add_parser("spcc", help="Spectrophotometric color calibration (SPCC)")
+    p.add_argument("input")
+    p.add_argument("-o", "--output", required=True)
+    p.set_defaults(func=cmd_spcc)
     
     # info
     p = sub.add_parser("info", help="Show system and GPU information")
     p.set_defaults(func=cmd_info)
+
+    # combine
+    p = sub.add_parser(
+        "combine",
+        help="Combine per-filter mono stacks into a scientific palette RGB "
+             "(multi-session SHO/HOO)",
+    )
+    p.add_argument("inputs", nargs="+",
+                   help="SHO/FORAXX: <SII stack> <Ha stack> <OIII stack>; "
+                        "HOO: <Ha stack> <OIII stack>")
+    p.add_argument("-o", "--output", required=True)
+    p.add_argument("--palette", choices=["SHO", "HOO", "FORAXX"], default="SHO")
+    p.add_argument("--overwrite", action="store_true")
+    p.set_defaults(func=cmd_combine)
 
     args = parser.parse_args(argv)
     return args.func(args)

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -137,6 +138,7 @@ def query_gaia_field(
     mag_limit: float = 18.0,
     min_bp_rp: float = -0.5,
     max_bp_rp: float = 3.5,
+    cache_dir: "Path | None" = None,
 ) -> list[GaiaStar]:
     """Query Gaia DR3 catalog for stars in a circular field.
 
@@ -147,6 +149,7 @@ def query_gaia_field(
         mag_limit: Maximum G magnitude
         min_bp_rp: Minimum BP-RP color (filter out hot/blue stars)
         max_bp_rp: Maximum BP-RP color (filter out cool/red giants)
+        cache_dir: Override the Gaia cache directory (tests only)
 
     Returns:
         List of GaiaStar objects
@@ -175,11 +178,124 @@ def query_gaia_field(
     logger.info("Querying Gaia DR3: RA=%.4f, Dec=%.4f, radius=%.4f deg",
                 ra_center, dec_center, radius_deg)
 
+    # --- local cache: query online once per field, offline forever after ---
+    # Tolerant lookup: ANY cached field whose centre is within 0.3 deg and
+    # whose radius/mag-limit cover the request satisfies it (cached rows are
+    # then filtered to the requested circle/magnitude).  This keeps PCC
+    # offline even when the caller's centre/radius differ slightly from the
+    # original query.
+    if cache_dir is None:
+        cache_dir = Path.home() / ".astrostack" / "gaia_cache"
+    cache_dir = Path(cache_dir)
+    cache_file = (
+        cache_dir / f"gaia_{ra_center:.4f}_{dec_center:.4f}_"
+        f"{radius_deg:.3f}_{mag_limit:.1f}.csv"
+    )
+    candidates_cache = sorted(cache_dir.glob("gaia_*.csv")) if cache_dir.exists() else []
+    chosen = None
+    if cache_file.exists():
+        chosen = cache_file
+    else:
+        # Pick the DENSEST cached field that fully covers the request
+        # (largest mag limit, then largest radius) — with several caches on
+        # disk, name-order could otherwise pick a sparser one.  Coverage
+        # needs true angular separation: the old planar hypot() ignored
+        # cos(dec) and the RA wrap, so it both wrongly rejected valid
+        # off-axis caches and accepted non-covering far-away ones.
+        from astropy.coordinates import SkyCoord
+        import astropy.units as u
+
+        want = SkyCoord(ra_center * u.deg, dec_center * u.deg)
+        best = None  # (cmag, crad, path)
+        for cf in candidates_cache:
+            try:
+                parts = cf.stem.split("_")
+                cra, cdec, crad, cmag = (
+                    float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
+                )
+            except Exception:
+                continue
+            offset = want.separation(SkyCoord(cra * u.deg, cdec * u.deg)).deg
+            if offset + radius_deg <= crad and cmag >= mag_limit:
+                if best is None or (cmag, crad) > best[:2]:
+                    best = (cmag, crad, cf)
+        if best is not None:
+            chosen = best[2]
+    if chosen is not None:
+        try:
+            import csv as _csv
+
+            cosr = float(np.cos(np.deg2rad(max(abs(dec_center), 1e-6))))
+            stars = []
+            with open(chosen, newline="", encoding="utf-8") as f:
+                for row in _csv.DictReader(f):
+                    sra, sdec = float(row["ra"]), float(row["dec"])
+                    dra = (sra - ra_center + 180.0) % 360.0 - 180.0  # RA wrap
+                    off = float(np.hypot(dra * cosr, sdec - dec_center))
+                    if off > radius_deg or float(row["phot_g_mean_mag"]) >= mag_limit:
+                        continue
+                    stars.append(GaiaStar(
+                        source_id=int(row["source_id"]),
+                        ra=sra, dec=sdec,
+                        phot_g_mean_mag=float(row["phot_g_mean_mag"]),
+                        phot_bp_mean_mag=float(row["phot_bp_mean_mag"]),
+                        phot_rp_mean_mag=float(row["phot_rp_mean_mag"]),
+                        bp_rp=float(row["bp_rp"]),
+                        parallax=float(row["parallax"]) if row["parallax"] else None,
+                    ))
+            if len(stars) >= 20:
+                logger.info("Gaia cache hit: %d stars from %s", len(stars), chosen.name)
+                return stars
+            logger.warning("Gaia cache too sparse (%d) — re-querying", len(stars))
+        except Exception as exc:
+            logger.warning("Gaia cache unreadable (%s) — re-querying", exc)
+
+    def _run_query(sql: str, attempts: int = 2):
+        """Launch a TAP job with one retry — the Gaia server intermittently
+        500s under load."""
+        last: Exception = RuntimeError("unreachable")
+        for i in range(attempts):
+            try:
+                return Gaia.launch_job_async(sql).get_results()
+            except Exception as exc:
+                last = exc
+                logger.warning("Gaia query attempt %d failed: %s", i + 1, exc)
+        raise last
+
     try:
-        job = Gaia.launch_job_async(query)
-        table = job.get_results()
+        try:
+            table = _run_query(query)
+        except Exception as big_exc:
+            # Wide+faint queries blow the TAP server up (HTTP 500).  Cover
+            # the circle with a hexagonal 7-cell pattern — centre + 6 cells
+            # at R/2 offset, each of radius R/2, reaching exactly R — and
+            # merge; every chunk stays small enough to serve.
+            logger.warning("Full-field Gaia query failed (%s) — chunking", big_exc)
+            cosd = max(float(np.cos(np.deg2rad(dec_center))), 0.2)
+            cells = [(ra_center, dec_center)]
+            for k in range(6):
+                ang = np.deg2rad(60.0 * k)
+                cells.append((
+                    ra_center + radius_deg / 2 * float(np.cos(ang)) / cosd,
+                    dec_center + radius_deg / 2 * float(np.sin(ang)),
+                ))
+            merged = []
+            seen_ids: set[int] = set()
+            for cra, cdec in cells:
+                sub = query.replace(
+                    f"CIRCLE('ICRS', {ra_center}, {dec_center}, {radius_deg})",
+                    f"CIRCLE('ICRS', {cra}, {cdec}, {radius_deg / 2 + 0.01})",
+                )
+                for row in _run_query(sub):
+                    sid = int(row["source_id"])
+                    if sid in seen_ids:
+                        continue
+                    seen_ids.add(sid)
+                    merged.append(row)
+            table = merged
 
         stars = []
+        rows_for_cache = []
         for row in table:
             star = GaiaStar(
                 source_id=int(row['source_id']),
@@ -192,6 +308,26 @@ def query_gaia_field(
                 parallax=float(row['parallax']) if row['parallax'] else None,
             )
             stars.append(star)
+            rows_for_cache.append({
+                "source_id": star.source_id, "ra": star.ra, "dec": star.dec,
+                "phot_g_mean_mag": star.phot_g_mean_mag,
+                "phot_bp_mean_mag": star.phot_bp_mean_mag,
+                "phot_rp_mean_mag": star.phot_rp_mean_mag,
+                "bp_rp": star.bp_rp, "parallax": star.parallax or "",
+            })
+
+        # persist for offline reuse
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            import csv as _csv
+
+            with open(cache_file, "w", newline="", encoding="utf-8") as f:
+                writer = _csv.DictWriter(f, fieldnames=list(rows_for_cache[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows_for_cache)
+            logger.info("Gaia results cached to %s", cache_file)
+        except Exception as exc:
+            logger.warning("Gaia cache write failed: %s", exc)
 
         logger.info("Retrieved %d Gaia stars", len(stars))
         return stars
@@ -232,14 +368,18 @@ def match_stars_to_catalog(
             logger.warning("Failed to convert pixel (%.1f, %.1f) to WCS: %s", x, y, e)
             continue
 
-    if not detected_coords:
+    if not detected_coords or not gaia_stars:
         return []
 
-    # Gaia catalog coordinates
-    gaia_coords = [
-        SkyCoord(ra=s.ra*u.deg, dec=s.dec*u.deg, frame='icrs')
-        for s in gaia_stars
-    ]
+    # Gaia catalog coordinates — a single SkyCoord ARRAY.  A Python list
+    # of SkyCoord objects made ``separation()`` raise
+    # "is_equivalent_frame on something that isn't a frame" (astropy needs
+    # a proper frame array, not a list).
+    gaia_coords = SkyCoord(
+        ra=np.array([s.ra for s in gaia_stars]) * u.deg,
+        dec=np.array([s.dec for s in gaia_stars]) * u.deg,
+        frame='icrs',
+    )
 
     # Match using nearest neighbor within radius
     matches = []
@@ -382,7 +522,7 @@ def photometric_color_calibration(
     rgb: np.ndarray,
     wcs,  # astropy.wcs.WCS object
     detected_stars: Optional[list[tuple[float, float]]] = None,
-    gaia_mag_limit: float = 16.0,
+    gaia_mag_limit: float = 18.0,
     match_radius_arcsec: float = 3.0,
     fallback_method: str = "star_wb",  # "star_wb" or "gray_world"
 ) -> PhotometricCalibrationResult:

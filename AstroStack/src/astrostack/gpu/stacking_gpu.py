@@ -54,6 +54,7 @@ class StreamingStack:
         method: str = "sigma_clip",
         sigma: float = 4.0,
         use_gpu: Optional[bool] = None,
+        protected_mask: Optional[np.ndarray] = None,
     ):
         method = method.lower()
         if method == "average":
@@ -67,6 +68,17 @@ class StreamingStack:
         self.use_gpu = bool(use_gpu and gpu_available())
         self.xp = get_cupy() if self.use_gpu else np
         self.shape = tuple(shape)
+        if protected_mask is None:
+            self._protected_mask = None
+        else:
+            mask = np.asarray(protected_mask, dtype=bool)
+            if mask.shape == self.shape[:2] and len(self.shape) == 3:
+                mask = np.broadcast_to(mask[..., None], self.shape)
+            if mask.shape != self.shape:
+                raise ValueError(
+                    f"protected_mask shape {mask.shape} does not match stack shape {self.shape}"
+                )
+            self._protected_mask = self.xp.asarray(mask)
 
         xp = self.xp
         self._sum = xp.zeros(self.shape, dtype=xp.float64)
@@ -121,6 +133,8 @@ class StreamingStack:
         xp = self.xp
         f = xp.asarray(frame, dtype=xp.float64)
         keep = xp.isfinite(f) & (xp.abs(f - self._mean) <= self.sigma * self._std)
+        if self._protected_mask is not None:
+            keep = keep | (xp.isfinite(f) & self._protected_mask)
         self._csum += xp.where(keep, f, 0.0)
         self._ccount += keep
 
@@ -131,13 +145,17 @@ class StreamingStack:
     def result(self) -> np.ndarray:
         xp = self.xp
         if self.method == "sigma_clip":
-            out = self._csum / xp.maximum(self._ccount, 1.0)
+            out = self._csum / xp.where(self._ccount > 0, self._ccount, 1.0)
+            out = xp.where(self._ccount > 0, out, xp.nan)
         else:
-            out = self._mean
+            out = xp.where(self._count > 0, self._mean, xp.nan)
         return np.asarray(to_cpu(out)).astype(np.float32)
 
     def release(self) -> None:
-        for name in ("_sum", "_sumsq", "_weight", "_count", "_csum", "_ccount", "_mean", "_std"):
+        for name in (
+            "_sum", "_sumsq", "_weight", "_count", "_csum", "_ccount",
+            "_mean", "_std", "_protected_mask",
+        ):
             setattr(self, name, None)
         try:
             self.xp.get_default_memory_pool().free_all_blocks()

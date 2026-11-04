@@ -1,0 +1,341 @@
+diff --git a/AstroStack/src/astrostack/registration/__init__.py b/AstroStack/src/astrostack/registration/__init__.py
+index aadb293..af70e0a 100644
+--- a/AstroStack/src/astrostack/registration/__init__.py
++++ b/AstroStack/src/astrostack/registration/__init__.py
+@@ -8,7 +8,7 @@ from .star_alignment import (
+     compute_affine_transform,
+ )
+ from .distortion import fit_distortion_model, apply_distortion_correction
+-from .pipeline import register_images, RegistrationMethod
++from .pipeline import register_images, register_image_list, RegistrationMethod
+ 
+ __all__ = [
+     'compute_dft_shift',
+@@ -20,5 +20,6 @@ __all__ = [
+     'fit_distortion_model',
+     'apply_distortion_correction',
+     'register_images',
++    'register_image_list',
+     'RegistrationMethod',
+ ]
+diff --git a/AstroStack/src/astrostack/registration/pipeline.py b/AstroStack/src/astrostack/registration/pipeline.py
+index 269902b..c3d59a6 100644
+--- a/AstroStack/src/astrostack/registration/pipeline.py
++++ b/AstroStack/src/astrostack/registration/pipeline.py
+@@ -157,11 +157,15 @@ def register_image_list(
+     """
+     if len(images) < 1:
+         raise ValueError("Need at least 1 image")
+-    
++
++    if not 0 <= ref_index < len(images):
++        raise IndexError(f"ref_index {ref_index} out of range for {len(images)} images")
++
+     ref = images[ref_index]
+-    registered = [ref.copy()]  # Reference stays as-is
+-    translations = [(0.0, 0.0)]
+-    
++    registered = [None] * len(images)
++    translations = [(0.0, 0.0)] * len(images)
++    registered[ref_index] = ref.copy()
++
+     for i, mov in enumerate(images):
+         if i == ref_index:
+             continue
+@@ -176,14 +180,14 @@ def register_image_list(
+                 return_matrix=False,
+                 use_gpu=use_gpu
+             )
+-            registered.append(result.registered_image)
+-            translations.append(result.translation)
++            registered[i] = result.registered_image
++            translations[i] = result.translation
+         except Exception as e:
+             import logging
+             logging.warning(f"Registration failed for frame {i}: {e}")
+             # Keep original image and record zero translation on failure
+-            registered.append(mov)
+-            translations.append((0.0, 0.0))
++            registered[i] = mov
++            translations[i] = (0.0, 0.0)
+     
+     return registered, translations
+ 
+diff --git a/AstroStack/src/astrostack/registration/star_alignment.py b/AstroStack/src/astrostack/registration/star_alignment.py
+index 50ef48d..0b86ee0 100644
+--- a/AstroStack/src/astrostack/registration/star_alignment.py
++++ b/AstroStack/src/astrostack/registration/star_alignment.py
+@@ -9,6 +9,7 @@ used in Siril's registration.c for complex transformations.
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
++from itertools import permutations
+ from typing import List, Tuple
+ 
+ import numpy as np
+@@ -269,19 +270,25 @@ def compute_affine_transform(
+     if len(matches) < min_inliers:
+         return None, 0.0
+ 
+-    # Build correspondences from triangle vertices
++    # Build correspondences from triangle vertices. Each candidate must remain
++    # a coherent three-point hypothesis for RANSAC. Triangle invariants do not
++    # preserve vertex order, so include all moving-vertex permutations.
+     ref_pts = []
+     mov_pts = []
++    group_slices = []
+ 
+     for match in matches[:50]:  # use top 50 matches to avoid combinatorial explosion
+         ref_tri = match.ref_triangle
+         mov_tri = match.mov_triangle
+ 
+-        for ri, mi in zip(ref_tri.star_indices, mov_tri.star_indices):
+-            ref_star = ref_stars[ri]
+-            mov_star = mov_stars[mi]
+-            ref_pts.append([ref_star.x, ref_star.y])
+-            mov_pts.append([mov_star.x, mov_star.y])
++        for mov_indices in permutations(mov_tri.star_indices):
++            group_start = len(ref_pts)
++            for ri, mi in zip(ref_tri.star_indices, mov_indices):
++                ref_star = ref_stars[ri]
++                mov_star = mov_stars[mi]
++                ref_pts.append([ref_star.x, ref_star.y])
++                mov_pts.append([mov_star.x, mov_star.y])
++            group_slices.append(slice(group_start, group_start + 3))
+ 
+     ref_pts = np.array(ref_pts, dtype=np.float64)
+     mov_pts = np.array(mov_pts, dtype=np.float64)
+@@ -291,12 +298,12 @@ def compute_affine_transform(
+     best_matrix = None
+ 
+     for _ in range(ransac_iterations):
+-        # Sample 3 correspondences (minimum for affine)
+-        if len(ref_pts) < 3:
++        # Sample one complete triangle hypothesis (three correspondences).
++        if not group_slices:
+             break
+-        sample_idx = np.random.choice(len(ref_pts), size=3, replace=False)
+-        ref_sample = ref_pts[sample_idx]
+-        mov_sample = mov_pts[sample_idx]
++        group = group_slices[np.random.randint(len(group_slices))]
++        ref_sample = ref_pts[group]
++        mov_sample = mov_pts[group]
+ 
+         # Solve for affine transform
+         matrix = _estimate_affine_from_points(ref_sample, mov_sample)
+diff --git a/AstroStack/src/astrostack/stacking/pipeline.py b/AstroStack/src/astrostack/stacking/pipeline.py
+index 44460d7..bb8c1ae 100644
+--- a/AstroStack/src/astrostack/stacking/pipeline.py
++++ b/AstroStack/src/astrostack/stacking/pipeline.py
+@@ -120,17 +120,35 @@ class StackingPipeline:
+         n_files = len(file_paths)
+         if n_files == 0:
+             raise StackError("No input files provided")
+-        
++        if quality_scores is not None and len(quality_scores) != n_files:
++            raise ValueError(
++                f"quality_scores must contain one score per input file "
++                f"({n_files}), got {len(quality_scores)}"
++            )
++        if shifts is not None and len(shifts) != n_files:
++            raise ValueError(
++                f"shifts must contain one shift per input file "
++                f"({n_files}), got {len(shifts)}"
++            )
++
++        input_quality_scores = (
++            [float(score) for score in quality_scores]
++            if quality_scores is not None
++            else None
++        )
++
+         self._report_progress(progress_callback, 0, 5, "Loading frames...")
+         
+         # Load frames
+         frames = []
+         valid_paths = []
+-        for path in file_paths:
++        loaded_indices = []
++        for index, path in enumerate(file_paths):
+             try:
+                 frame = self._load_frame(path)
+                 frames.append(frame)
+                 valid_paths.append(path)
++                loaded_indices.append(index)
+             except Exception as e:
+                 self.logger.warning(f"Failed to load {path}: {e}")
+                 warnings.append(f"Failed to load {path}: {e}")
+@@ -141,13 +159,14 @@ class StackingPipeline:
+         frames = np.array(frames, dtype=np.float32)
+         
+         # Use provided quality scores or use default
+-        if quality_scores is None:
++        if input_quality_scores is None:
+             self._report_progress(progress_callback, 1, 5, "Computing quality scores...")
+             # Use neutral quality scores for all frames
+             quality_scores = [50.0] * len(valid_paths)
+             self.logger.info("Using default neutral quality scores (measure_quality module not imported)")
+         else:
+             self._report_progress(progress_callback, 1, 5, "Using provided quality scores...")
++            quality_scores = [input_quality_scores[index] for index in loaded_indices]
+         
+         self._report_progress(progress_callback, 2, 5, "Filtering frames...")
+         
+@@ -165,7 +184,8 @@ class StackingPipeline:
+         filtered_scores = [s for s, m in zip(quality_scores, quality_mask) if m]
+         
+         if shifts is not None:
+-            filtered_shifts = [s for s, m in zip(shifts, quality_mask) if m]
++            loaded_shifts = [shifts[index] for index in loaded_indices]
++            filtered_shifts = [s for s, m in zip(loaded_shifts, quality_mask) if m]
+         else:
+             filtered_shifts = None
+         
+@@ -263,7 +283,7 @@ class StackingPipeline:
+             n_frames_used=len(filtered_frames),
+             n_frames_rejected=n_files - len(filtered_frames),
+             quality_scores=quality_scores,
+-            frame_paths=list(file_paths),
++            frame_paths=list(valid_paths),
+             rejection_map=rejection_map,
+             weight_map=weight_map,
+             drizzle_coverage=drizzle_coverage,
+diff --git a/AstroStack/src/native/src/bindings/module.cpp b/AstroStack/src/native/src/bindings/module.cpp
+index 3e22b52..58e366f 100644
+--- a/AstroStack/src/native/src/bindings/module.cpp
++++ b/AstroStack/src/native/src/bindings/module.cpp
+@@ -1,5 +1,6 @@
+ #include <pybind11/pybind11.h>
+ #include <pybind11/numpy.h>
++#include <stdexcept>
+ #include "astrostack/common.h"
+ 
+ namespace py = pybind11;
+@@ -22,13 +23,19 @@ PYBIND11_MODULE(native, m) {
+     m.def("cuda_available", &astrostack::cuda_available,
+           "Check if CUDA is available");
+     
+-    m.def("test_cuda_multiply", [](py::array_t<float> array) {
++    m.def("test_cuda_multiply", [](py::array_t<float, py::array::c_style> array) {
++        if (!(array.flags() & py::array::writeable)) {
++            throw std::invalid_argument(
++                "Expected a writable C-contiguous float32 NumPy array"
++            );
++        }
++
+         auto buf = array.request();
+         if (buf.ndim != 1) {
+             throw std::runtime_error("Expected 1D array");
+         }
+-        
+-        float* ptr = static_cast<float*>(buf.ptr);
++
++        float* ptr = array.mutable_data();
+         size_t n = buf.shape[0];
+         
+         astrostack::test_cuda_multiply(ptr, n);
+diff --git a/AstroStack/tests/test_registration.py b/AstroStack/tests/test_registration.py
+index eee54fc..9b48a28 100644
+--- a/AstroStack/tests/test_registration.py
++++ b/AstroStack/tests/test_registration.py
+@@ -19,6 +19,7 @@ from astrostack.registration import (
+     fit_distortion_model,
+     apply_distortion_correction,
+     register_images,
++    register_image_list,
+     RegistrationMethod,
+ )
+ from astrostack.registration.dft_correlation import _parabolic_refine
+@@ -371,6 +372,45 @@ class TestRegistrationPipeline:
+         with pytest.raises(ValueError):
+             register_images(img1, img2)
+ 
++    def test_register_image_list_preserves_input_order_for_nonzero_reference(self, monkeypatch):
++        from astrostack.registration import pipeline as registration_pipeline
++        from astrostack.registration.pipeline import RegistrationResult
++
++        images = [np.full((2, 2), value, dtype=np.float32) for value in (1, 2, 3)]
++
++        def fake_register(ref, mov, **kwargs):
++            value = float(mov[0, 0])
++            return RegistrationResult(
++                registered_image=mov + 10,
++                translation=(value, -value),
++            )
++
++        monkeypatch.setattr(registration_pipeline, "register_images", fake_register)
++
++        registered, translations = register_image_list(images, ref_index=1)
++
++        assert [frame[0, 0] for frame in registered] == [11, 2, 13]
++        assert translations == [(1.0, -1.0), (0.0, 0.0), (3.0, -3.0)]
++
++    def test_register_image_list_keeps_failed_frame_in_place(self, monkeypatch):
++        from astrostack.registration import pipeline as registration_pipeline
++
++        images = [np.full((2, 2), value, dtype=np.float32) for value in (1, 2, 3)]
++
++        def fail_on_last(ref, mov, **kwargs):
++            if mov[0, 0] == 3:
++                raise RuntimeError("registration failed")
++            return type("Result", (), {
++                "registered_image": mov + 1,
++                "translation": (2.0, 3.0),
++            })()
++
++        monkeypatch.setattr(registration_pipeline, "register_images", fail_on_last)
++        registered, translations = register_image_list(images, ref_index=1)
++
++        np.testing.assert_array_equal(registered[2], images[2])
++        assert translations[2] == (0.0, 0.0)
++
+     def test_registration_result_metadata(self):
+         """Result should include metadata."""
+         img = np.random.randn(32, 32)
+diff --git a/AstroStack/tests/test_stacking.py b/AstroStack/tests/test_stacking.py
+index 3c77b58..68d1b16 100644
+--- a/AstroStack/tests/test_stacking.py
++++ b/AstroStack/tests/test_stacking.py
+@@ -5,6 +5,7 @@ import numpy as np
+ import tempfile
+ from pathlib import Path
+ from typing import Tuple
++from astropy.io import fits
+ 
+ from astrostack.stacking.sigma_rejection import SigmaRejection, sigma_reject
+ from astrostack.stacking.median import MedianStacker, median_stack
+@@ -396,6 +397,34 @@ class TestStackingPipeline:
+         
+         assert result.stacked_image.shape == (64, 64)
+         assert result.method == StackMethod.WEIGHTED
++
++    def test_stack_files_aligns_quality_scores_after_failed_load(self, tmp_path):
++        valid_a = tmp_path / "valid-a.fits"
++        invalid = tmp_path / "invalid.fits"
++        valid_b = tmp_path / "valid-b.fits"
++        fits.writeto(valid_a, np.ones((4, 4), dtype=np.float32), overwrite=True)
++        fits.writeto(valid_b, np.full((4, 4), 3, dtype=np.float32), overwrite=True)
++        invalid.write_text("not a FITS file")
++
++        pipeline = StackingPipeline(
++            StackingConfig(method=StackMethod.WEIGHTED, quality_threshold=0.0)
++        )
++        result = pipeline.stack_files(
++            [valid_a, invalid, valid_b],
++            quality_scores=[10.0, 20.0, 30.0],
++        )
++
++        assert result.n_frames_input == 3
++        assert result.n_frames_used == 2
++        assert result.frame_paths == [valid_a, valid_b]
++        assert result.quality_scores == [10.0, 30.0]
++
++    def test_stack_files_validates_per_input_quality_scores(self, tmp_path):
++        frame = tmp_path / "frame.fits"
++        fits.writeto(frame, np.ones((2, 2), dtype=np.float32), overwrite=True)
++
++        with pytest.raises(ValueError, match="one score per input file"):
++            StackingPipeline().stack_files([frame], quality_scores=[])
+     
+     def test_pipeline_processing_time(self, synthetic_frames):
+         """Test that pipeline tracks processing time."""

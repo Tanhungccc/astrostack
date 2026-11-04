@@ -38,7 +38,7 @@ def generate_synthetic_star(size=64, fwhm=3.0, amplitude=1000.0,
     r = np.sqrt((x - center)**2 + (y - center)**2)
     
     if profile == 'gaussian':
-        sigma = fwhm / 2.355
+        sigma = fwhm / (2.0 * np.sqrt(np.log(2.0)))
         star = amplitude * np.exp(-(r / sigma)**2) + background
     elif profile == 'moffat':
         alpha = fwhm / (2 * np.sqrt(2**(1/2.5) - 1))
@@ -130,7 +130,7 @@ class TestPSFFitting:
         """Test FWHM computation for Gaussian."""
         sigma = 2.0
         fwhm = compute_fwhm_gaussian(sigma)
-        expected = 2.355 * sigma
+        expected = 2.0 * np.sqrt(np.log(2.0)) * sigma
         assert np.isclose(fwhm, expected, rtol=0.01)
     
     def test_fwhm_moffat_formula(self):

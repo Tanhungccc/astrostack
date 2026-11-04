@@ -14,7 +14,47 @@ from astrostack.fits_io import discover_fits_files
 from astrostack.fits_stack import stack_fits
 from astrostack.postprocess import process_background_and_noise
 from astrostack.preview import create_preview
-from astrostack.quality import analyze_fits_quality
+from astrostack.quality.analyzer import analyze_fits_quality
+
+
+def _apply_palette_to_fits_file(path: Path, palette: str, *, overwrite: bool) -> None:
+    """Apply a scientific narrowband palette to a stacked FITS in place.
+
+    Works on either plane layout ((3, H, W) from the out-of-core stack or
+    (H, W, 3) from the in-memory pipeline) via
+    ``astrostack.narrowband.map_planes`` and stamps a PALETTE header card.
+    """
+    import numpy as np
+    from astropy.io import fits
+
+    from astrostack.narrowband import map_planes
+
+    path = Path(path)
+    with fits.open(path, mode="readonly", memmap=False) as hdul:
+        data = None
+        header = None
+        for hdu in hdul:
+            if getattr(hdu, "data", None) is not None:
+                data = hdu.data
+                header = hdu.header.copy()
+                break
+    if data is None:
+        raise StackError(f"No image data in {path}")
+    arr = np.asarray(data, dtype=np.float32)
+    if arr.ndim != 3 or 3 not in (arr.shape[0], arr.shape[-1]):
+        raise StackError(
+            f"--palette needs a 3-plane stack, {path} has shape {arr.shape} "
+            "(did you stack with --cfa-split?)"
+        )
+    mapped = map_planes(arr, palette)
+    # Preserve the stack's full provenance header (NSTACK, STACKMTH,
+    # calibration cards, …) and stamp the palette on top of it.
+    hdu = fits.PrimaryHDU(
+        data=np.asarray(mapped, dtype=np.float32),
+        header=header,
+    )
+    hdu.header["PALETTE"] = str(palette).upper()
+    hdu.writeto(path, overwrite=overwrite)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -30,12 +70,19 @@ def _build_parser() -> argparse.ArgumentParser:
     stack_parser.add_argument("input_dir", type=Path)
     stack_parser.add_argument("output", type=Path)
     stack_parser.add_argument(
-        "--device", choices=("cpu", "cuda"), default="cpu",
-        help="processing device; CUDA is explicit and never silently falls back",
+        "--device", choices=("auto", "cpu", "cuda"), default="auto",
+        help="processing device; auto selects CUDA when available",
     )
     stack_parser.add_argument(
-        "--tile-mb", type=int, default=128,
-        help="approximate memory budget per tile in MiB (default: 128)",
+        "--workers", type=int, default=0,
+        help="parallel CPU frame workers; 0 selects a bounded safe default",
+    )
+    stack_parser.add_argument(
+        "--tile-mb", type=int, default=None,
+        help=(
+            "approximate memory budget per tile in MiB "
+            "(default: auto from device probe)"
+        ),
     )
     stack_parser.add_argument(
         "--tile-rows", type=int,
@@ -77,11 +124,68 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     stack_parser.add_argument(
         "--combine",
-        choices=("mean", "sigma-clip", "winsorized-sigma"),
+        choices=(
+            "mean",
+            "median",
+            "sigma-clip",
+            "winsorized-sigma",
+            "weighted",
+            "linear-fit",
+            "mad",
+            "median-sigma",
+            "percentile",
+        ),
         default="mean",
         help=(
-            "mean preserves all valid samples; sigma-clip uses streaming "
-            "mean/std; winsorized-sigma uses exact per-pixel medians"
+            "combination method, with where it runs: mean streams "
+            "per-pixel sums; sigma-clip refines streaming mean/std; "
+            "winsorized-sigma, median, linear-fit, mad, median-sigma and "
+            "percentile buffer every frame of each tile in memory before "
+            "combining (peak memory scales with frame count x tile size; "
+            "--tile-mb accounts for it); weighted keeps streaming weighted "
+            "sums and equals mean unless --quality-from supplies per-frame "
+            "scores. mad, median-sigma and percentile are Siril-exact "
+            "(stacking/rejection_float.c) and small-stack friendly: mad "
+            "uses --sigma-low/high as raw-MAD scales; median-sigma "
+            "replaces outliers with the running median; percentile uses "
+            "--sigma-low/high as fractions of the per-pixel median and "
+            "requires values in [0, 1] (Siril defaults 0.2/0.1). "
+            "weighted_sigma_clip exists only in the in-memory GUI "
+            "pipeline: it needs a per-frame whole-image background "
+            "baseline a tile stream cannot reproduce"
+        ),
+    )
+    stack_parser.add_argument(
+        "--quality-from",
+        type=Path,
+        default=None,
+        help=(
+            "JSON file with a list of per-frame quality scores (one "
+            "number per input frame, in the sorted input order reported "
+            "at startup); requires --combine weighted; non-positive "
+            "scores drop a frame, all-non-positive falls back to uniform"
+        ),
+    )
+    stack_parser.add_argument(
+        "--weight",
+        choices=("uniform", "auto"),
+        default="uniform",
+        help=(
+            "per-frame weight source for --combine weighted: uniform "
+            "(default) or auto — measure each frame's star count, FWHM and "
+            "SNR (center crop, CPU pre-pass) and weight proportionally, "
+            "with a robust MAD clamp so one outlier frame cannot skew the "
+            "distribution; overrides --quality-from"
+        ),
+    )
+    stack_parser.add_argument(
+        "--weight-auto-clip",
+        type=float,
+        default=5.0,
+        help=(
+            "zero-weights frames whose auto weight falls below this "
+            "percentile of the distribution (default 5; 0 disables the "
+            "clip); only applies with --weight auto"
         ),
     )
     stack_parser.add_argument(
@@ -105,6 +209,36 @@ def _build_parser() -> argparse.ArgumentParser:
     stack_parser.add_argument(
         "--reject-saturated", action="store_true",
         help="exclude pixels at the integer FITS ceiling (8-bit/16-bit images only)",
+    )
+    stack_parser.add_argument(
+        "--warm-fraction",
+        type=float,
+        default=0.0,
+        help=(
+            "repair warm pixels pre-debayer: threshold at this fraction of "
+            "the sigma-gated hot level above the local same-colour median "
+            "(0 disables; typical deep-sky value 0.3-0.5)"
+        ),
+    )
+    stack_parser.add_argument(
+        "--cfa-split",
+        action="store_true",
+        help=(
+            "stack independent R/G/B super-pixel planes at half resolution "
+            "instead of debayering (narrowband-safe: no interpolation across "
+            "colour sites); combines with --register-grbg"
+        ),
+    )
+    stack_parser.add_argument(
+        "--palette",
+        choices=("none", "SHO", "HOO", "FORAXX"),
+        default="none",
+        help=(
+            "scientific false-color convention applied to a --cfa-split "
+            "stack: HOO merges the two OIII planes (dual-band filters), "
+            "SHO keeps SII/Ha/OIII plane order, FORAXX uses the dynamic "
+            "Blanshan blend. Requires --cfa-split"
+        ),
     )
     stack_parser.add_argument(
         "--overwrite", action="store_true",
@@ -131,6 +265,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--overwrite",
         action="store_true",
         help="replace an existing output FITS file",
+    )
+    postprocess_parser.add_argument(
+        "--denoise",
+        action="store_true",
+        help="also softly shrink low-amplitude detail outside star masks "
+        "(lossy; changes downstream noise statistics)",
     )
 
     master_parser = commands.add_parser(
@@ -193,9 +333,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     preview_parser.add_argument(
         "--stretch",
-        choices=("linear", "asinh"),
+        choices=("linear", "asinh", "ghs"),
         default="linear",
-        help="display stretch applied after automatic ZScale limits",
+        help="display stretch applied after automatic ZScale limits "
+             "(ghs = generalized hyperbolic, best for faint nebulae)",
     )
     preview_parser.add_argument(
         "--asinh-q",
@@ -231,8 +372,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="maximum stars used for photometric white balance (default: 200)",
     )
     color_parser.add_argument(
-        "--gaia-mag-limit", type=float, default=16.0,
-        help="faintest Gaia G magnitude to include (default: 16)",
+        "--gaia-mag-limit", type=float, default=18.0,
+        help="faintest Gaia G magnitude to include (default: 18; cached offline)",
     )
     color_parser.add_argument(
         "--match-radius", type=float, default=3.0,
@@ -254,7 +395,18 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _optimize_threads():
+    """Maximize CPU throughput for non-GPU machines."""
+    import os
+    n = os.cpu_count() or 4
+    workers = max(1, n - 1)
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ.setdefault(var, str(workers))
+
+
 def main(argv: list[str] | None = None) -> int:
+    _optimize_threads()
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
@@ -270,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
                 input_paths,
                 args.output,
                 device=args.device,
+                workers=args.workers,
                 tile_mb=args.tile_mb,
                 tile_rows=args.tile_rows,
                 bias_path=args.bias,
@@ -280,14 +433,27 @@ def main(argv: list[str] | None = None) -> int:
                 cfa_pattern=args.cfa_pattern,
                 registration_model=args.registration_model,
                 combine=args.combine,
+                quality_from=args.quality_from,
+                auto_weight=args.weight == "auto",
+                weight_auto_clip=args.weight_auto_clip,
+                allow_method_fallback=True,
                 sigma_low=args.sigma_low,
                 sigma_high=args.sigma_high,
                 sigma_iterations=args.sigma_iterations,
                 reject_saturated=args.reject_saturated,
+                warm_fraction=args.warm_fraction,
+                cfa_split=args.cfa_split,
                 overwrite=args.overwrite,
                 resume=args.resume,
             )
             print(f"Stack written to: {args.output.resolve()}")
+            if args.palette != "none":
+                if not args.cfa_split:
+                    raise StackError("--palette requires --cfa-split")
+                _apply_palette_to_fits_file(
+                    args.output, args.palette, overwrite=True
+                )
+                print(f"Narrowband palette {args.palette} applied in place.")
             return 0
         if args.command == "postprocess":
             process_background_and_noise(
@@ -295,6 +461,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.output,
                 tile_mb=args.tile_mb,
                 overwrite=args.overwrite,
+                denoise=args.denoise,
             )
             print(f"Processed FITS written to: {args.output.resolve()}")
             return 0
@@ -395,6 +562,8 @@ def _run_color_calibrate(args) -> None:
         method_used = result.method
         print(f"Method: {method_used}  matches: {result.n_matches}")
         header["COLMETH"] = method_used
+        header["PCCNMT"] = int(result.n_matches)
+        header["PCCMAG"] = float(args.gaia_mag_limit)
     else:
         result = color_calibrate(
             rgb,
@@ -414,3 +583,7 @@ def _run_color_calibrate(args) -> None:
     out_data = np.moveaxis(calibrated, -1, 0).astype(np.float32)
     fits.PrimaryHDU(data=out_data, header=header).writeto(output, overwrite=True)
     print(f"Calibrated FITS written to: {output}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from astrostack.fits_io import open_fits
+
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -238,7 +240,7 @@ def analyze_fits_quality(
         )
 
     try:
-        with fits.open(source, mode="readonly", memmap=True) as hdus:
+        with open_fits(source, memmap=True) as hdus:
             hdu = hdus[0]
             shape = hdu.shape
             if shape is None or len(shape) not in (2, 3):

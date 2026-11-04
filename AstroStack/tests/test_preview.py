@@ -8,6 +8,7 @@ from astropy.io import fits
 from astrostack.cli import main
 from astrostack.errors import StackError
 from astrostack.preview import create_preview
+from astrostack.preview import prepare_display_image, render_display_uint8
 
 
 def test_rgb_preview_is_bounded_and_does_not_modify_fits_pixels(
@@ -87,3 +88,28 @@ def test_preview_rejects_output_overwrite_without_permission(
 
     with pytest.raises(StackError, match="Use --overwrite"):
         create_preview(input_path, output_path)
+
+
+def test_singleton_mono_planes_are_not_rendered_as_one_column() -> None:
+    image = np.arange(48, dtype=np.float32).reshape(1, 6, 8)
+    normalized = prepare_display_image(image)
+    assert normalized.shape == (6, 8)
+    rendered = render_display_uint8(normalized)
+    assert rendered.shape == (6, 8)
+
+
+@pytest.mark.parametrize(
+    ("shape", "layout"),
+    [
+        ((3, 6, 8), "channels-first"),
+        ((6, 8, 3), "channels-last"),
+        ((1, 6, 8), "auto"),
+        ((6, 8, 1), "auto"),
+    ],
+)
+def test_preview_layouts_are_explicit_and_spatially_preserved(shape, layout) -> None:
+    data = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    from astrostack.representation import normalize_image_layout
+
+    normalized, _ = normalize_image_layout(data, layout=layout)
+    assert normalized.shape in {(6, 8), (6, 8, 3)}

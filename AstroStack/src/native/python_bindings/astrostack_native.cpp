@@ -84,7 +84,7 @@ void check_error(astro_error_t err) {
 /**
  * @brief Convert NumPy array (float32 or float64) to float32 buffer
  */
-std::vector<float> numpy_to_float_vec(py::array_t<float>& arr) {
+std::vector<float> numpy_to_float_vec(py::array_t<float, py::array::c_style | py::array::forcecast>& arr) {
     auto buf = arr.request();
     if (buf.ndim != 1) {
         throw py::value_error("Input array must be 1-dimensional");
@@ -98,7 +98,7 @@ std::vector<float> numpy_to_float_vec(py::array_t<float>& arr) {
 /**
  * @brief Python binding: compute MAD (Median Absolute Deviation)
  */
-float py_compute_mad(py::array_t<float> data) {
+float py_compute_mad(py::array_t<float, py::array::c_style | py::array::forcecast> data) {
     auto vec = numpy_to_float_vec(data);
     float result;
     check_error(astro_compute_mad(vec.data(), vec.size(), &result));
@@ -108,7 +108,7 @@ float py_compute_mad(py::array_t<float> data) {
 /**
  * @brief Python binding: compute MAD normalized to sigma scale
  */
-float py_compute_mad_sigma(py::array_t<float> data) {
+float py_compute_mad_sigma(py::array_t<float, py::array::c_style | py::array::forcecast> data) {
     auto vec = numpy_to_float_vec(data);
     float result;
     check_error(astro_compute_mad_sigma(vec.data(), vec.size(), &result));
@@ -118,7 +118,7 @@ float py_compute_mad_sigma(py::array_t<float> data) {
 /**
  * @brief Python binding: compute BiWeight Midvariance (BWMV)
  */
-float py_compute_bwmv(py::array_t<float> data, float median, float mad) {
+float py_compute_bwmv(py::array_t<float, py::array::c_style | py::array::forcecast> data, float median, float mad) {
     auto vec = numpy_to_float_vec(data);
     float result;
     check_error(astro_compute_bwmv(vec.data(), vec.size(), median, mad, &result));
@@ -128,7 +128,7 @@ float py_compute_bwmv(py::array_t<float> data, float median, float mad) {
 /**
  * @brief Python binding: compute IKSS lite (single-pass 6-sigma clipping)
  */
-float py_compute_ikss_lite(py::array_t<float> data, float sigma) {
+float py_compute_ikss_lite(py::array_t<float, py::array::c_style | py::array::forcecast> data, float sigma) {
     auto vec = numpy_to_float_vec(data);
     float result;
     check_error(astro_compute_ikss_lite(vec.data(), vec.size(), sigma, &result));
@@ -138,7 +138,7 @@ float py_compute_ikss_lite(py::array_t<float> data, float sigma) {
 /**
  * @brief Python binding: compute IKSS full (iterative 4-sigma clipping)
  */
-float py_compute_ikss_full(py::array_t<float> data) {
+float py_compute_ikss_full(py::array_t<float, py::array::c_style | py::array::forcecast> data) {
     auto vec = numpy_to_float_vec(data);
     float result;
     check_error(astro_compute_ikss_full(vec.data(), vec.size(), &result));
@@ -148,7 +148,7 @@ float py_compute_ikss_full(py::array_t<float> data) {
 /**
  * @brief Python binding: compute standard deviation
  */
-double py_compute_stddev(py::array_t<float> data) {
+double py_compute_stddev(py::array_t<float, py::array::c_style | py::array::forcecast> data) {
     auto vec = numpy_to_float_vec(data);
     double result;
     check_error(astro_stats_sd(vec.data(), vec.size(), &result));
@@ -158,7 +158,7 @@ double py_compute_stddev(py::array_t<float> data) {
 /**
  * @brief Python binding: compute complete statistics package
  */
-py::dict py_compute_stats(py::array_t<float> data) {
+py::dict py_compute_stats(py::array_t<float, py::array::c_style | py::array::forcecast> data) {
     auto vec = numpy_to_float_vec(data);
     astro_stats_t stats = {};
     check_error(astro_compute_stats(vec.data(), vec.size(), &stats));
@@ -187,7 +187,7 @@ py::dict py_compute_stats(py::array_t<float> data) {
  * 
  * Transfers data to GPU, computes MAD, returns result to CPU
  */
-float py_cuda_compute_mad(py::array_t<float> data) {
+float py_cuda_compute_mad(py::array_t<float, py::array::c_style | py::array::forcecast> data) {
     auto vec = numpy_to_float_vec(data);
     
     // Allocate GPU memory
@@ -218,7 +218,7 @@ float py_cuda_compute_mad(py::array_t<float> data) {
 /**
  * @brief Python binding: CUDA-accelerated BWMV computation
  */
-float py_cuda_compute_bwmv(py::array_t<float> data, float median, float mad) {
+float py_cuda_compute_bwmv(py::array_t<float, py::array::c_style | py::array::forcecast> data, float median, float mad) {
     auto vec = numpy_to_float_vec(data);
     
     // Allocate GPU memory
@@ -249,7 +249,7 @@ float py_cuda_compute_bwmv(py::array_t<float> data, float median, float mad) {
 /**
  * @brief Python binding: CUDA-accelerated complete statistics
  */
-py::dict py_cuda_compute_stats(py::array_t<float> data) {
+py::dict py_cuda_compute_stats(py::array_t<float, py::array::c_style | py::array::forcecast> data) {
     auto vec = numpy_to_float_vec(data);
     
     // Allocate GPU memory
@@ -416,7 +416,7 @@ PYBIND11_MODULE(astrostack_native, m) {
        "Returns:\n"
        "  Dictionary with free_mb, total_mb, used_mb");
     
-    m.def("cuda_compute_quality_score", [](py::array_t<float> image, int num_stars_limit) {
+    m.def("cuda_compute_quality_score", [](py::array_t<float, py::array::c_style | py::array::forcecast> image, int num_stars_limit) {
         auto buf = image.request();
         if (buf.ndim != 2) {
             throw py::value_error("Image must be 2-dimensional");
@@ -453,7 +453,7 @@ PYBIND11_MODULE(astrostack_native, m) {
        "  Dictionary with quality metrics",
        "image"_a, "num_stars_limit"_a=50);
     
-    m.def("cuda_detect_stars", [](py::array_t<float> image, float threshold, int min_separation) {
+    m.def("cuda_detect_stars", [](py::array_t<float, py::array::c_style | py::array::forcecast> image, float threshold, int min_separation) {
         auto buf = image.request();
         if (buf.ndim != 2) {
             throw py::value_error("Image must be 2-dimensional");
@@ -498,7 +498,7 @@ PYBIND11_MODULE(astrostack_native, m) {
        "  List of detected stars",
        "image"_a, "threshold"_a=5.0f, "min_separation"_a=10);
     
-    m.def("cuda_measure_fwhm", [](py::array_t<float> cutouts, int cutout_size) {
+    m.def("cuda_measure_fwhm", [](py::array_t<float, py::array::c_style | py::array::forcecast> cutouts, int cutout_size) {
         auto buf = cutouts.request();
         if (buf.ndim != 3) {
             throw py::value_error("Cutouts must be 3-dimensional (N×R×R)");
@@ -527,7 +527,7 @@ PYBIND11_MODULE(astrostack_native, m) {
         cudaFree(d_cutouts);
         
         // Convert to NumPy array
-        py::array_t<float> result(num_stars);
+        py::array_t<float, py::array::c_style | py::array::forcecast> result(num_stars);
         float* result_ptr = static_cast<float*>(result.request().ptr);
         memcpy(result_ptr, h_fwhm, num_stars * sizeof(float));
         free(h_fwhm);
@@ -541,7 +541,7 @@ PYBIND11_MODULE(astrostack_native, m) {
        "  1D NumPy array of FWHM values",
        "cutouts"_a, "cutout_size"_a);
     
-    m.def("cuda_fit_moffat_psf", [](py::array_t<float> cutouts, int cutout_size, float initial_fwhm) {
+    m.def("cuda_fit_moffat_psf", [](py::array_t<float, py::array::c_style | py::array::forcecast> cutouts, int cutout_size, float initial_fwhm) {
         auto buf = cutouts.request();
         if (buf.ndim != 3) {
             throw py::value_error("Cutouts must be 3-dimensional (N×R×R)");
@@ -585,7 +585,7 @@ PYBIND11_MODULE(astrostack_native, m) {
        "  List of PSF parameters",
        "cutouts"_a, "cutout_size"_a, "initial_fwhm"_a=3.0f);
     
-    m.def("cuda_fit_gaussian_psf", [](py::array_t<float> cutouts, int cutout_size, float initial_fwhm) {
+    m.def("cuda_fit_gaussian_psf", [](py::array_t<float, py::array::c_style | py::array::forcecast> cutouts, int cutout_size, float initial_fwhm) {
         auto buf = cutouts.request();
         if (buf.ndim != 3) {
             throw py::value_error("Cutouts must be 3-dimensional (N×R×R)");
@@ -632,8 +632,8 @@ PYBIND11_MODULE(astrostack_native, m) {
     // GPU Image Registration Functions
     // =========================================================================
     
-    m.def("cuda_compute_dft_shift", [](py::array_t<float> reference, 
-                                       py::array_t<float> moving,
+    m.def("cuda_compute_dft_shift", [](py::array_t<float, py::array::c_style | py::array::forcecast> reference, 
+                                       py::array_t<float, py::array::c_style | py::array::forcecast> moving,
                                        bool apply_hann,
                                        bool subpixel) {
         auto ref_buf = reference.request();
@@ -686,9 +686,9 @@ PYBIND11_MODULE(astrostack_native, m) {
        "  Dictionary with dx, dy, subpixel offsets, confidence, and peak",
        "reference"_a, "moving"_a, "apply_hann"_a=true, "subpixel"_a=true);
     
-    m.def("cuda_build_triangles", [](py::array_t<float> stars_x,
-                                     py::array_t<float> stars_y,
-                                     py::array_t<float> stars_intensity) {
+    m.def("cuda_build_triangles", [](py::array_t<float, py::array::c_style | py::array::forcecast> stars_x,
+                                     py::array_t<float, py::array::c_style | py::array::forcecast> stars_y,
+                                     py::array_t<float, py::array::c_style | py::array::forcecast> stars_intensity) {
         auto x_buf = stars_x.request();
         auto y_buf = stars_y.request();
         auto int_buf = stars_intensity.request();
@@ -765,10 +765,10 @@ PYBIND11_MODULE(astrostack_native, m) {
        "  List of triangle descriptors with side ratios and angles",
        "stars_x"_a, "stars_y"_a, "stars_intensity"_a);
     
-    m.def("cuda_ransac_affine", [](py::array_t<float> ref_x,
-                                   py::array_t<float> ref_y,
-                                   py::array_t<float> mov_x,
-                                   py::array_t<float> mov_y,
+    m.def("cuda_ransac_affine", [](py::array_t<float, py::array::c_style | py::array::forcecast> ref_x,
+                                   py::array_t<float, py::array::c_style | py::array::forcecast> ref_y,
+                                   py::array_t<float, py::array::c_style | py::array::forcecast> mov_x,
+                                   py::array_t<float, py::array::c_style | py::array::forcecast> mov_y,
                                    uint32_t iterations,
                                    float inlier_threshold,
                                    uint32_t min_inliers) {
@@ -843,7 +843,7 @@ PYBIND11_MODULE(astrostack_native, m) {
        "ref_x"_a, "ref_y"_a, "mov_x"_a, "mov_y"_a,
        "iterations"_a=1024, "inlier_threshold"_a=2.0f, "min_inliers"_a=10);
     
-    m.def("cuda_warp_affine", [](py::array_t<float> image,
+    m.def("cuda_warp_affine", [](py::array_t<float, py::array::c_style | py::array::forcecast> image,
                                   py::tuple affine_matrix,
                                   bool use_texture) {
         auto img_buf = image.request();
@@ -891,7 +891,7 @@ PYBIND11_MODULE(astrostack_native, m) {
                                           d_out, use_texture));
         
         // Download result
-        auto result = py::array_t<float>({(ssize_t)height, (ssize_t)width});
+        auto result = py::array_t<float, py::array::c_style | py::array::forcecast>({(ssize_t)height, (ssize_t)width});
         float* result_ptr = static_cast<float*>(result.request().ptr);
         check_error(astro_cuda_download_image(d_out, n, result_ptr, nullptr));
         

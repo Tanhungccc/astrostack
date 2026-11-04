@@ -150,10 +150,29 @@ def _median_fwhm_from_stars(stars: list, image: np.ndarray) -> float:
     from .star_detection import extract_star_image
     unsaturated = [s for s in stars if s.brightness < 0.98]
     candidates = unsaturated if len(unsaturated) >= 3 else stars
+    used = candidates[:20]
+    # A fixed 32-px stamp also contains neighbouring stars on a crowded
+    # field, and their light swells the radial profile: a 10-star 64-px crop
+    # measured a 11.6 px median FWHM for stars that are really ~3 px wide.
+    # Size each stamp from the nearest-neighbour distance so the profile is
+    # measured on the star it belongs to; cap at the 32-px working stamp.
+    coords = np.array([(s.x, s.y) for s in used], dtype=np.float64).reshape(-1, 2)
     fwhm_values = []
-    for star in candidates[:20]:
+    for index, star in enumerate(used):
         try:
-            star_img, (cx, cy) = extract_star_image(image, star.x, star.y, size=32)
+            nearest = 32.0
+            if len(coords) > 1:
+                dist = np.hypot(
+                    coords[:, 0] - coords[index, 0],
+                    coords[:, 1] - coords[index, 1],
+                )
+                positive = dist[dist > 0]
+                if positive.size:
+                    nearest = float(positive.min())
+            size = int(min(32, max(9, 2 * int(nearest // 2) + 1)))
+            star_img, (cx, cy) = extract_star_image(
+                image, star.x, star.y, size=size
+            )
             fwhm = measure_fwhm_profile(star_img, (cx, cy))
             if 0.5 <= fwhm <= 25.0:
                 fwhm_values.append(fwhm)
@@ -168,26 +187,53 @@ def _median_snr_from_stars(stars: list) -> float:
     return float(np.median(snr_values)) if snr_values else 0.0
 
 
-def measure_saturation(image: np.ndarray, threshold: float = 0.98) -> float:
+def measure_saturation(
+    image: np.ndarray,
+    threshold: float = 0.98,
+    bit_depth: Optional[int] = None,
+) -> float:
     """
     Measure fraction of saturated pixels.
-    
+
     Parameters:
-    - image: input image (normalized to [0, 1])
-    - threshold: relative threshold for saturation (e.g., 0.98 of max)
-    
+    - image: input image on its native scale (ADU, electrons, or [0, 1]).
+      The function never rescales by ``image.max()``: dividing by the
+      brightest pixel would move the goalposts so a single bright star
+      hides real clipping elsewhere.
+    - threshold: absolute saturation level in the image's own units when
+      ``bit_depth`` is None; otherwise the fraction of the integer full
+      scale (e.g. 0.98 of 65535 for 16-bit).
+    - bit_depth: integer full-scale bits (8/12/14/16) used to derive the
+      absolute ceiling as ``2**bit_depth - 1``.
+
     Returns:
     - fraction of saturated pixels
     """
-    # Normalize to [0, 1] if needed
-    if image.max() > 1.0:
-        image = image.astype(float) / image.max()
-    
-    saturation_level = threshold
-    saturated = image >= saturation_level
-    
-    fraction = np.sum(saturated) / image.size
-    
+    arr = np.asarray(image, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return 0.0
+    if bit_depth is not None:
+        if bit_depth <= 0:
+            raise ValueError(f"bit_depth must be positive, got {bit_depth}")
+        ceiling = float(2 ** int(bit_depth) - 1)
+        level = threshold * ceiling
+    elif float(np.nanmax(finite)) <= 1.0 and float(np.nanmin(finite)) >= 0.0:
+        # Genuine [0, 1] data (e.g. a stretched preview): fractional level.
+        level = threshold
+    else:
+        # Linear data: saturation means piled up at the sensor ceiling, not
+        # at 98 % of whatever the brightest pixel happens to be.  Use a
+        # high percentile of the finite data as the empirical ceiling so one
+        # hot pixel cannot mask a clipped population.
+        ceiling = float(np.percentile(finite, 99.99))
+        level = threshold * ceiling if ceiling > 0 else threshold
+
+    saturated = arr >= level
+    saturated &= np.isfinite(arr)
+
+    fraction = float(np.sum(saturated) / arr.size)
+
     return fraction
 
 
@@ -224,11 +270,22 @@ def compute_quality_score(image: np.ndarray, ideal_fwhm: float = 2.5,
         except (ImportError, AttributeError):
             use_gpu = False
     
-    # Normalize image to [0, 1] for consistent processing
-    if image.max() > 1.0:
-        image_norm = image.astype(float) / image.max()
+    # Normalize image to [0, 1] for consistent processing.  Star detection
+    # and FWHM are scale-invariant, so the normalisation is only a display
+    # convenience; saturation is measured on the *native* scale (A12).
+    import numpy as _np
+
+    finite = _np.asarray(image, dtype=_np.float64)
+    finite = finite[_np.isfinite(finite)]
+    if finite.size:
+        lo, hi = float(_np.min(finite)), float(_np.max(finite))
     else:
-        image_norm = image
+        lo, hi = 0.0, 1.0
+    span = hi - lo
+    if span > 0 and _np.isfinite(span):
+        image_norm = ((_np.asarray(image, dtype=float) - lo) / span).astype(float)
+    else:
+        image_norm = _np.zeros_like(_np.asarray(image, dtype=float))
     
     # GPU path
     if use_gpu:
@@ -272,8 +329,8 @@ def compute_quality_score(image: np.ndarray, ideal_fwhm: float = 2.5,
     # Measure SNR from detected stars
     snr = _median_snr_from_stars(stars)
 
-    # Measure saturation
-    saturation = measure_saturation(image_norm, threshold=0.98)
+    # Measure saturation on the native (unnormalised) scale; see A12.
+    saturation = measure_saturation(image, threshold=0.98)
 
     # Compute individual scores
     fwhm_score = compute_fwhm_score(fwhm_pixels, ideal_fwhm)

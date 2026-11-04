@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import threading
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Sequence
 
@@ -11,8 +14,53 @@ import numpy as np
 from astropy.io import fits
 
 from astrostack.errors import StackError
+from astrostack.atomic_memmap import AtomicMemmap, atomic_memmap
 
 logger = logging.getLogger(__name__)
+
+
+class OpenFitsLimiter:
+    """Bound concurrent readonly ``fits.open`` calls (Windows handle pressure).
+
+    On Windows each open FITS consumes a file handle; a large frame list
+    read through several helpers must not hold unbounded handles at once.
+    Capacity comes from ``ASTROSTACK_MAX_OPEN`` (default 96).
+    """
+
+    def __init__(self, capacity: int | None = None) -> None:
+        if capacity is None:
+            try:
+                capacity = int(os.environ.get("ASTROSTACK_MAX_OPEN", "96"))
+            except ValueError:
+                capacity = 96
+        self.capacity = max(1, capacity)
+        self._semaphore = threading.BoundedSemaphore(self.capacity)
+
+    def __enter__(self) -> "OpenFitsLimiter":
+        self._semaphore.acquire()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._semaphore.release()
+
+
+# One limiter per process: every FITS read goes through open_fits() so the
+# whole pipeline shares a single handle budget.
+OPEN_FITS_LIMIT = OpenFitsLimiter()
+
+
+@contextmanager
+def open_fits(path: Path, *, memmap: bool = False, limit: bool = True):
+    """Open a FITS file under the shared file-descriptor budget.
+
+    All modules must open FITS through this helper instead of calling
+    ``fits.open`` directly: an 800-frame stack otherwise opens handles
+    outside the budget and Windows answers "Too many open files".
+    """
+    guard = OPEN_FITS_LIMIT if limit else nullcontext()
+    with guard:
+        with fits.open(Path(path), mode="readonly", memmap=memmap) as hdus:
+            yield hdus
 
 
 def discover_fits_files(input_dir: Path) -> list[Path]:
@@ -36,7 +84,7 @@ def read_tile(
     x_end: int | None = None,
 ) -> np.ndarray:
     try:
-        with fits.open(path, mode="readonly", memmap=False) as hdus:
+        with open_fits(path, memmap=False) as hdus:
             x_slice = slice(x_start, x_end)
             return np.asarray(
                 hdus[0].section[y_start:y_end, x_slice],
@@ -51,7 +99,7 @@ def read_tile(
 
 def integer_saturation_limit(path: Path) -> float:
     try:
-        with fits.open(path, mode="readonly", memmap=True) as hdus:
+        with open_fits(path, memmap=True) as hdus:
             header = hdus[0].header
             bitpix = int(header["BITPIX"])
             bscale = float(header.get("BSCALE", 1.0))
@@ -77,6 +125,7 @@ def integer_saturation_limit(path: Path) -> float:
 def detect_cfa_pattern(
     header: fits.Header,
     override: str | None = None,
+    image_shape: tuple[int, ...] | None = None,
 ) -> str | None:
     """Detect Bayer CFA pattern from FITS header.
 
@@ -94,28 +143,66 @@ def detect_cfa_pattern(
             )
         return pattern
 
-    # Check common keywords
+    # Check common keywords.  Offsets are applied below, even when BAYERPAT
+    # is present; Siril treats them as coordinates into the declared tile.
     raw_bayer = header.get('BAYERPAT', header.get('COLORTYP', ''))
     bayerpat = '' if raw_bayer is None else str(raw_bayer).strip().upper()
-    if bayerpat in ('RGGB', 'GRBG', 'BGGR', 'GBRG'):
-        return bayerpat
+    if bayerpat not in ('RGGB', 'GRBG', 'BGGR', 'GBRG'):
+        bayerpat = ''
 
-    # ZWO ASI cameras often use ROWORDER/COLORDER. Only treat these
-    # keywords when they are actually present in the header, otherwise a
-    # plain monochrome/RGB frame would be misclassified as a Bayer mosaic.
-    if 'XBAYROFF' in header or 'YBAYROFF' in header:
-        xbayroff = int(header.get('XBAYROFF', 0))
-        ybayroff = int(header.get('YBAYROFF', 0))
-        if (xbayroff, ybayroff) == (0, 0):
-            return 'RGGB'
-        elif (xbayroff, ybayroff) == (1, 0):
-            return 'GRBG'
-        elif (xbayroff, ybayroff) == (0, 1):
-            return 'BGGR'
-        elif (xbayroff, ybayroff) == (1, 1):
-            return 'GBRG'
+    # ZWO/Siril-compatible offset aliases.  If only offsets are supplied,
+    # retain the historical RGGB default; otherwise do not guess a CFA.
+    offset_keys = (
+        ("XBAYROFF", "YBAYROFF"),
+        ("BAYOFFX", "BAYOFFY"),
+        ("BAYER_XOFFSET", "BAYER_YOFFSET"),
+    )
+    xbayroff = ybayroff = 0
+    offsets_present = False
+    for x_key, y_key in offset_keys:
+        if x_key in header or y_key in header:
+            xbayroff = int(header.get(x_key, 0)) % 2
+            ybayroff = int(header.get(y_key, 0)) % 2
+            offsets_present = True
+            break
+    if not bayerpat and offsets_present:
+        bayerpat = "RGGB"
+    if not bayerpat:
+        return None
 
-    return None
+    pattern = _adjust_bayer_pattern_offset(bayerpat, xbayroff, ybayroff)
+    row_order = str(header.get("ROWORDER", header.get("ROW_ORDER", ""))).strip().upper()
+    if row_order in {"BOTTOM-UP", "BOTTOMUP", "FLIPY", "Y-FLIP"}:
+        height = int(image_shape[-2]) if image_shape and len(image_shape) >= 2 else 0
+        pattern = _adjust_bayer_pattern_offset(
+            _flip_bayer_rows(pattern, odd_height=bool(height % 2)),
+            0,
+            0,
+        )
+    return pattern
+
+
+def _adjust_bayer_pattern_offset(pattern: str, x_offset: int, y_offset: int) -> str:
+    """Apply a sensor tile offset using Siril's row/column semantics."""
+    x_map = {"RGGB": "GRBG", "GRBG": "RGGB", "BGGR": "GBRG", "GBRG": "BGGR"}
+    y_map = {"RGGB": "GBRG", "GBRG": "RGGB", "BGGR": "GRBG", "GRBG": "BGGR"}
+    if x_offset % 2:
+        pattern = x_map[pattern]
+    if y_offset % 2:
+        pattern = y_map[pattern]
+    return pattern
+
+
+def _flip_bayer_rows(pattern: str, *, odd_height: bool) -> str:
+    """Return the pattern seen after a bottom-up row-order conversion.
+
+    Mirrors Siril's ``adjust_Bayer_pattern_orientation``: the row swap
+    happens only for an even image height; an odd height cancels the swap.
+    """
+    rows = (pattern[:2], pattern[2:])
+    if odd_height:
+        return "".join(rows)
+    return "".join((rows[1], rows[0]))
 
 
 def inspect_inputs(
@@ -128,7 +215,7 @@ def inspect_inputs(
     input_set = set(paths)
     for path in (*paths, *calibration_paths):
         try:
-            with fits.open(path, mode="readonly", memmap=True) as hdus:
+            with open_fits(path, memmap=True) as hdus:
                 hdu = hdus[0]
                 shape = hdu.shape
                 if shape is None or len(shape) != 2:

@@ -1,0 +1,1953 @@
+/*
+ * This file is part of Siril, an astronomy image processor.
+ * Copyright (C) 2005-2011 Francois Meyer (dulle at free.fr)
+ * Copyright (C) 2012-2026 team free-astro (see more in AUTHORS file)
+ * Reference site is https://siril.org
+ *
+ * Siril is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * Siril is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with Siril. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/socket.h>
+#include <sys/wait.h>
+#endif
+
+#include <assert.h>
+#include <string.h>
+
+#include <glib.h>
+
+#include "algos/siril_wcs.h"
+#include "algos/statistics.h"
+#include "core/gui_iface.h"
+#include "core/masks.h"
+#include "core/op_descriptor.h"
+#include "core/OS_utils.h"
+#include "core/processing.h"
+#include "core/proto.h"
+#include "core/sequence_filtering.h"
+#include "core/siril.h"
+#include "core/siril_log.h"
+#include "core/undo.h"
+#include "io/annotation_catalogues.h"
+#include "io/fits_sequence.h"
+#include "io/image_format_fits.h"
+#include "io/sequence.h"
+#include "io/seqwriter.h"
+#include "io/ser.h"
+#include "io/single_image.h"
+#include "registration/registration.h"
+
+static GMutex child_mutex = { 0 };
+
+void child_mutex_lock() {
+	g_mutex_lock(&child_mutex);
+}
+
+void child_mutex_unlock() {
+	g_mutex_unlock(&child_mutex);
+}
+
+/* destroy_any_args() will destroy any operation-specific arguments struct that
+ * contains a destructor as its first member.
+ * The idea is that all structs passed to generic_seq_args or generic_img_args as
+ * user_data fit this polymorphic pattern. If the destroy_fn is NULL we assume
+ * there are no dynamically allocated members and the struct can just be freed.
+ */
+static void destroy_any_args(void *obj) {
+    destructor *destroy_fn = obj; // first field assumed destroy
+    if (*destroy_fn)
+		(*destroy_fn)(obj);
+	else
+		free(obj);
+}
+
+// called in start_in_new_thread only
+// works in parallel if the arg->parallel is TRUE for FITS or SER sequences
+gpointer generic_sequence_worker(gpointer p) {
+	struct generic_seq_args *args = (struct generic_seq_args *)p;
+	struct timeval t_start, t_end;
+	int frame;	// output frame index
+	int input_idx;	// index of the frame being processed in the sequence
+	int *index_mapping = NULL;
+	int nb_frames, excluded_frames = 0, progress = 0;
+	int abort = 0;	// variable for breaking out of loop
+#ifdef _OPENMP
+	int* threads_per_image = NULL;
+#endif
+	gboolean have_seqwriter = FALSE;
+
+	assert(args);
+	assert(args->seq);
+	assert(args->image_hook);
+	g_rw_lock_reader_lock(&com.pref_rwlock);
+	gui_iface.set_progress(PROGRESS_RESET, NULL);
+	gettimeofday(&t_start, NULL);
+
+	if (args->nb_filtered_images > 0)
+		nb_frames = args->nb_filtered_images;
+	else {
+		nb_frames = compute_nb_filtered_images(args->seq, args->filtering_criterion, args->filtering_parameter);
+		args->nb_filtered_images = nb_frames;
+		if (nb_frames <= 0) {
+			siril_log_error(_("No image selected for processing, aborting\n"));
+			args->retval = 1;
+			goto the_end;
+		}
+	}
+	float nb_framesf = (float)nb_frames + 0.3f;	// leave margin for rounding errors and post processing
+	args->retval = 0;
+
+#ifdef HAVE_FFMS2
+	// If the sequence is of type SEQ_AVI, lock out the sequence browser as it can cause a crash
+	if (args->seq->type == SEQ_AVI && !com.headless) {
+		gui_iface.set_seq_browser_active(FALSE);
+	}
+#endif
+#ifdef _OPENMP
+	// max_parallel_images can be computed by another function too, hence the check
+	if (args->max_parallel_images < 1) {
+		if (args->compute_mem_limits_hook)
+			args->max_parallel_images = args->compute_mem_limits_hook(args, FALSE);
+		else args->max_parallel_images = seq_compute_mem_limits(args, FALSE);
+	}
+	if (args->max_parallel_images < 1) {
+		args->retval = 1;
+		goto the_end;
+	}
+	/* if there are less images in the sequence than threads, we still
+	 * distribute them */
+	if (args->max_parallel_images > nb_frames)
+		args->max_parallel_images = nb_frames;
+
+	siril_log_message(_("%s: with the current memory and thread limits, up to %d thread(s) can be used\n"),
+			args->description, args->max_parallel_images);
+
+	// remaining threads distribution per image thread
+	threads_per_image = compute_thread_distribution(args->max_parallel_images, com.max_thread);
+#endif
+
+	if (args->prepare_hook && args->prepare_hook(args)) {
+		siril_log_error(_("Preparing sequence processing failed.\n"));
+		args->retval = 1;
+		goto the_end;
+	}
+
+	/* We have a sequence in which images can be filtered out. In order to
+	 * distribute the workload fairly among all threads, the main iteration
+	 * should not be on the list of images of the sequence, but on the
+	 * actual list of selected images.
+	 * Here we create this map of images to be processed, each cell of the
+	 * array providing the image number in the input sequence. It cannot be
+	 * done in parallel.
+	 * This is mandatory for SER contiguous output. */
+	if (args->filtering_criterion) {
+		index_mapping = malloc(nb_frames * sizeof(int));
+		if (!index_mapping) {
+			PRINT_ALLOC_ERR;
+			args->retval = 1;
+			goto the_end;
+		}
+		for (input_idx = 0, frame = 0; input_idx < args->seq->number; input_idx++) {
+			if (!args->filtering_criterion(args->seq, input_idx, args->filtering_parameter)) {
+				continue;
+			}
+			index_mapping[frame++] = input_idx;
+		}
+		if (frame != nb_frames) {
+			siril_log_error(_("Output index mapping failed (%d/%d).\n"), frame, nb_frames);
+			args->retval = 1;
+			goto the_end;
+		}
+	}
+
+	if (args->has_output && !args->partial_image && !(args->seq->type == SEQ_INTERNAL)) {
+		gint64 size;
+		if (args->compute_size_hook)
+			size = args->compute_size_hook(args, nb_frames);
+		else size = seq_compute_size(args->seq, nb_frames, args->output_type);
+		if (test_available_space(size)) {
+			siril_log_error(_("Not enough space to save the output images, aborting\n"));
+			args->retval = 1;
+			goto the_end;
+		}
+	}
+
+	/* Output print of algorithm description */
+	if (args->description) {
+		gchar *desc = g_strdup_printf(_("%s: processing...\n"), args->description);
+		siril_log_info(desc);
+		g_free(desc);
+	}
+
+	have_seqwriter = args->has_output &&
+		((args->force_fitseq_output || args->seq->type == SEQ_FITSEQ) ||
+		 (args->force_ser_output || args->seq->type == SEQ_SER));
+#ifdef _OPENMP
+	omp_init_lock(&args->lock);
+	if (have_seqwriter)
+		omp_set_schedule(omp_sched_dynamic, 1);
+	else omp_set_schedule(omp_sched_guided, 0);
+#ifdef HAVE_FFMS2
+	// we don't want to enable parallel processing for films, as ffms2 is not thread-safe
+#pragma omp parallel for num_threads(args->max_parallel_images) private(input_idx) schedule(runtime) \
+	if(args->max_parallel_images > 1 && args->seq->type != SEQ_AVI && args->parallel && (args->seq->type == SEQ_SER || fits_is_reentrant()))
+#else
+#pragma omp parallel for num_threads(args->max_parallel_images) private(input_idx) schedule(runtime) \
+	if(args->max_parallel_images > 1 && args->parallel && (args->seq->type == SEQ_SER || fits_is_reentrant()))
+#endif // HAVE_FFMS2
+#endif // _OPENMP
+	for (frame = 0; frame < nb_frames; frame++) {
+		if (abort) continue;
+
+		char filename[256];
+		rectangle area = { .x = args->area.x, .y = args->area.y,
+			.w = args->area.w, .h = args->area.h };
+
+		if (!processing_should_continue()) {
+			abort = 1;
+			continue;
+		}
+		if (index_mapping)
+			input_idx = index_mapping[frame];
+		else input_idx = frame;
+
+		if (!seq_get_image_filename(args->seq, input_idx, filename)) {
+			abort = 1;
+			continue;
+		}
+
+		int thread_id = -1;
+		int nb_subthreads = 1;
+#ifdef _OPENMP
+		thread_id = omp_get_thread_num();
+		if (have_seqwriter) {
+			seqwriter_wait_for_memory();
+			if (abort) {
+				seqwriter_release_memory();
+				continue;
+			}
+		}
+		nb_subthreads = threads_per_image[thread_id];
+#endif
+
+		gboolean read_image = args->image_read_hook ? args->image_read_hook(args, input_idx) : TRUE;
+
+		fits *fit = calloc(1, sizeof(fits));
+		if (!fit) {
+			PRINT_ALLOC_ERR;
+			abort = 1;
+			continue;
+		}
+
+		if (args->partial_image) {
+			regdata *regparam = NULL;
+			if (args->regdata_for_partial)
+				regparam = args->seq->regparam[args->layer_for_partial];
+			if (regparam &&
+					guess_transform_from_H(regparam[input_idx].H) > NULL_TRANSFORMATION &&
+					guess_transform_from_H(regparam[args->seq->reference_image].H) > NULL_TRANSFORMATION) {
+				// do not try to transform area if img matrix is null
+				selection_H_transform(&area,
+						regparam[args->seq->reference_image].H,
+						regparam[input_idx].H);
+			}
+			// args->area may be modified in hooks
+
+			/* We need to detect if the box has crossed the borders to invalidate
+			 * the current frame in case the box position was computed from reg data.
+			 */
+			gboolean has_crossed = enforce_area_in_image(&area, args->seq, input_idx) && args->regdata_for_partial;
+
+			if (has_crossed || (read_image && seq_read_frame_part(args->seq, args->layer_for_partial,
+						input_idx, fit, &area,
+						args->get_photometry_data_for_partial, thread_id)))
+			{
+				if (args->stop_on_error)
+					abort = 1;
+				else {
+					g_atomic_int_inc(&excluded_frames);
+				}
+				clearfits(fit);
+				g_free(fit);
+				// TODO: for seqwriter, we need to notify the failed frame
+				continue;
+			}
+			/*char tmpfn[100];	// this is for debug purposes
+			  sprintf(tmpfn, "/tmp/partial_%d.fit", input_idx);
+			  savefits(tmpfn, fit);*/
+		} else {
+			// image is read bottom-up here, while it's top-down for partial images
+			if (read_image && seq_read_frame(args->seq, input_idx, fit, args->force_float, thread_id)) {
+				abort = 1;
+				clearfits(fit);
+				free(fit);
+				continue;
+			}
+			// TODO: for seqwriter, we need to notify the failed frame
+		}
+		// checking nb layers consistency, not for partial image
+		if (read_image && !args->partial_image && (fit->naxes[2] != args->seq->nb_layers)) {
+			siril_log_error(_("Image #%d: number of layers (%d) is not consistent with sequence (%d), aborting\n"), input_idx + 1, fit->naxes[2], args->seq->nb_layers);
+			abort = 1;
+			clearfits(fit);
+			free(fit);
+			continue;
+		}
+		// If not reading image, we still load its metadata to fill imgparam
+		if (!read_image && seq_read_frame_metadata(args->seq, input_idx, fit)) {
+			abort = 1;
+			clearfits(fit);
+			free(fit);
+			continue;
+		}
+
+		if (read_image && args->image_hook(args, frame, input_idx, fit, &area, nb_subthreads)) {
+			if (args->stop_on_error)
+				abort = 1;
+			else {
+				g_atomic_int_inc(&excluded_frames);
+				g_atomic_int_inc(&progress);
+				gui_iface.set_progress((float)progress / nb_framesf, NULL);
+			}
+			if (args->seq->type == SEQ_INTERNAL) {
+				fit->data = NULL;
+				fit->fdata = NULL;
+			}
+			clearfits(fit);
+			free(fit);
+			// for seqwriter, we need to notify the failed frame
+			if (have_seqwriter) {
+				int retval;
+				if (args->save_hook)
+					retval = args->save_hook(args, frame, input_idx, NULL);
+				else retval = generic_save(args, frame, input_idx, NULL);
+				if (retval)
+					abort = 1;
+			}
+			continue;
+		}
+
+		if (args->has_output) {
+			int retval;
+			if (args->save_hook)
+				retval = args->save_hook(args, frame, input_idx, fit);
+			else retval = generic_save(args, frame, input_idx, fit);
+			if (retval) {
+				abort = 1;
+				clearfits(fit);
+				free(fit);
+				continue;
+			}
+		} else {
+			/* save stats that may have been computed for the first
+			 * time, but if fit has been modified for the new
+			 * sequence, we shouldn't save it for the old one.
+			 */
+			save_stats_from_fit(fit, args->seq, input_idx);
+		}
+
+		if (!have_seqwriter) {
+			if (!(args->seq->type == SEQ_INTERNAL)) {
+				clearfits(fit);
+				free(fit);
+			} else {
+				clearfits_header(fit);
+				free(fit);
+			}
+		}
+
+		g_atomic_int_inc(&progress);
+		gchar *msg = g_strdup_printf(_("%s. Processing image %d (%s)"), args->description, input_idx + 1, filename);
+		gui_iface.set_progress((float)progress / nb_framesf, msg);
+		g_free(msg);
+	}
+
+	/* the finalize hook contains the sequence writer synchronization, it
+	 * should be called before outputting the logs */
+	if (have_seqwriter && args->finalize_hook && args->finalize_hook(args)) {
+		siril_log_error(_("Finalizing sequence processing failed.\n"));
+		abort = 1;
+	}
+	if (abort || excluded_frames == nb_frames) {
+		gui_iface.set_progress(PROGRESS_RESET, _("Sequence processing failed. Check the log."));
+		siril_log_error(_("Sequence processing failed.\n"));
+		if (!abort)
+			abort = 1;
+		args->retval = abort;
+	}
+	else {
+		if (excluded_frames) {
+			gui_iface.set_progress(PROGRESS_RESET, _("Sequence processing partially succeeded. Check the log."));
+			siril_log_warning(_("Sequence processing partially succeeded, with %d images that failed.\n"), excluded_frames);
+		} else {
+			gui_iface.set_progress(PROGRESS_RESET, _("Sequence processing succeeded."));
+			siril_log_info(_("Sequence processing succeeded.\n"));
+		}
+		gettimeofday(&t_end, NULL);
+		show_time(t_start, t_end);
+	}
+
+#ifdef _OPENMP
+	omp_destroy_lock(&args->lock);
+#endif
+the_end:
+	g_rw_lock_reader_unlock(&com.pref_rwlock);
+#ifdef _OPENMP
+	free(threads_per_image);
+#endif
+
+	if (index_mapping) free(index_mapping);
+	if (!have_seqwriter && args->finalize_hook && args->finalize_hook(args)) {
+		siril_log_error(_("Finalizing sequence processing failed.\n"));
+		args->retval = 1;
+	}
+	int retval = args->retval;	// so we can free args if needed in the idle
+#ifdef HAVE_FFMS2
+	if (args->seq->type == SEQ_AVI && !com.headless)
+		gui_iface.set_seq_browser_active(TRUE); // re-enable the sequence browser if necessary
+#endif
+
+	if (!args->already_in_a_thread) {
+		gboolean run_idle;
+		if (args->idle_function)
+			run_idle = siril_add_idle(args->idle_function, args) > 0; // not python safe because of the call to
+					// update_sequences_list, which may be running after the next python command has started
+					// and clobbers things
+		else run_idle = siril_add_idle(end_generic_sequence, args) > 0; // the generic idle
+
+		if (!run_idle) {
+			// some generic cleanup for scripts
+			// here we make sure the new .seq is created if needed
+			if (args->has_output && args->load_new_sequence &&
+				args->new_seq_prefix && !args->retval) {
+				const gchar *basename = g_path_get_basename(args->seq->seqname);
+				const char *root = remove_ext_from_filename(basename);
+				const gchar *seqname = g_strdup_printf("%s%s%s", args->new_seq_prefix, root, ".seq");
+				gboolean seqfilecreated = create_one_seq(seqname, args->seq->type);
+				if (!seqfilecreated) { // just a fallback
+					check_seq();
+				}
+			}
+			free_generic_seq_args(args, TRUE);
+			// we then make sure we stop the thread and reset cursor to FALSE
+			end_generic(NULL);
+		}
+	}
+	return GINT_TO_POINTER(retval);
+}
+
+void free_generic_seq_args(struct generic_seq_args *args, gboolean free_seq) {
+	free(args->new_seq_prefix);
+	if (free_seq && !check_seq_is_comseq(args->seq))
+		free_sequence(args->seq, TRUE);
+	free(args);
+}
+
+// default idle function (in GTK main thread) to run at the end of the generic sequence processing
+gboolean end_generic_sequence(gpointer p) {
+	struct generic_seq_args *args = (struct generic_seq_args *) p;
+
+	if (args->has_output && args->load_new_sequence &&
+			args->new_seq_prefix && !args->retval) {
+		gchar *basename = g_path_get_basename(args->seq->seqname);
+		gchar *seqname = g_strdup_printf("%s%s.seq", args->new_seq_prefix, basename);
+		check_seq();
+		gui_iface.update_sequences_list(seqname);
+		g_free(seqname);
+		g_free(basename);
+	}
+	// frees new_seq_prefix. This means that new_seq_prefix (or the seqEntry
+	// string in function-specific structs) *must* always be allocated using
+	// a stdlib freeable function, i.e. char* seqEntry = strdup("prefix_");
+	// rather than char* seqEntry = "prefix_";
+	free_generic_seq_args(args, TRUE);
+	return end_generic(NULL);
+}
+
+/* If for_writer is false, it computes how many images can be processed in
+ * parallel, with regard to how many of them can fit in memory. It returns at
+ * most com.max_thread.
+ * If for_writer is true, it computes how many images can be stored in the
+ * queue. It returns at most 3 times com.max_thread.
+ */
+int seq_compute_mem_limits(struct generic_seq_args *args, gboolean for_writer) {
+	unsigned int MB_per_image, MB_avail;
+	int thread_limit = compute_nb_images_fit_memory(args->seq, args->upscale_ratio, args->force_float, NULL, &MB_per_image, &MB_avail);
+	int limit = thread_limit;
+	if (limit == 0) {
+		gchar *mem_per_image = g_format_size_full(MB_per_image * BYTES_IN_A_MB, G_FORMAT_SIZE_IEC_UNITS);
+		gchar *mem_available = g_format_size_full(MB_avail * BYTES_IN_A_MB, G_FORMAT_SIZE_IEC_UNITS);
+
+		siril_log_error(_("%s: not enough memory to do this operation (%s required per image, %s considered available)\n"), args->description, mem_per_image, mem_available);
+
+		g_free(mem_per_image);
+		g_free(mem_available);
+	} else {
+#ifdef _OPENMP
+		/* number of threads for the main computation */
+		if (limit > com.max_thread)
+			limit = com.max_thread;
+		if (for_writer) {
+			/* we take the remainder for the writer */
+			int max_queue_size = com.max_thread * 3;
+			if (thread_limit - limit > max_queue_size)
+				limit = max_queue_size;
+			else limit = thread_limit - limit;
+			if (limit < 1)
+				limit = 1;	// bug #777
+		}
+#else
+		if (!for_writer)
+			limit = 1;
+		else {
+			limit = max(1, limit-1);
+			if (limit > 3)
+				limit = 3;
+		}
+#endif
+	}
+	return limit;
+}
+
+int seq_prepare_hook(struct generic_seq_args *args) {
+	int retval = 0;
+	g_assert(args->has_output); // don't call this hook otherwise
+	if (!(args->seq->type == SEQ_INTERNAL))
+		g_assert(args->new_seq_prefix); // don't call this hook otherwise
+	//removing existing files
+	if (args->seq->type != SEQ_INTERNAL) {
+		remove_prefixed_sequence_files(args->seq, args->new_seq_prefix);
+		remove_prefixed_star_files(args->seq, args->new_seq_prefix);
+		remove_prefixed_drizzle_files(args->seq, args->new_seq_prefix);
+	}
+	if (args->force_ser_output || (args->seq->type == SEQ_SER && !args->force_fitseq_output)) {
+		gchar *dest;
+		const char *ptr = strrchr(args->seq->seqname, G_DIR_SEPARATOR);
+		if (ptr)
+			dest = g_strdup_printf("%s%s.ser", args->new_seq_prefix, ptr + 1);
+		else dest = g_strdup_printf("%s%s.ser", args->new_seq_prefix, args->seq->seqname);
+
+		args->new_ser = calloc(1, sizeof(struct ser_struct));
+		if (ser_create_file(dest, args->new_ser, TRUE, args->seq->ser_file)) {
+			free(args->new_ser);
+			args->new_ser = NULL;
+			retval = 1;
+		}
+		g_free(dest);
+	}
+	else if (args->force_fitseq_output || (args->seq->type == SEQ_FITSEQ && !args->force_ser_output)) {
+		gchar *dest;
+		const char *ptr = strrchr(args->seq->seqname, G_DIR_SEPARATOR);
+		if (ptr)
+			dest = g_strdup_printf("%s%s%s", args->new_seq_prefix, ptr + 1, com.pref.ext);
+		else dest = g_strdup_printf("%s%s%s", args->new_seq_prefix, args->seq->seqname, com.pref.ext);
+
+		args->new_fitseq = calloc(1, sizeof(fitseq));
+		if (fitseq_create_file(dest, args->new_fitseq, args->nb_filtered_images)) {
+			free(args->new_fitseq);
+			args->new_fitseq = NULL;
+			retval = 1;
+		}
+		g_free(dest);
+	}
+	else return 0;
+
+	if (!retval)
+		retval = seq_prepare_writer(args);
+	return retval;
+}
+
+int seq_prepare_writer(struct generic_seq_args *args) {
+	int limit = 0;
+	if (args->compute_mem_limits_hook)
+		limit = args->compute_mem_limits_hook(args, TRUE);
+	else limit = seq_compute_mem_limits(args, TRUE); // the default
+
+	if (limit == 0) {
+		if (args->force_ser_output || (args->seq->type == SEQ_SER && !args->force_fitseq_output)) {
+			ser_close_file(args->new_ser);
+			free(args->new_ser);
+			args->new_ser = NULL;
+		}
+		else if (args->force_fitseq_output || (args->seq->type == SEQ_FITSEQ && !args->force_ser_output)) {
+			fitseq_close_file(args->new_fitseq);
+			free(args->new_fitseq);
+			args->new_fitseq = NULL;
+		}
+		return 1;
+	}
+	seqwriter_set_max_active_blocks(limit);
+	return 0;
+}
+
+int seq_finalize_hook(struct generic_seq_args *args) {
+	int retval = 0;
+	g_assert(args->has_output); // don't call this hook otherwise
+	if ((args->force_ser_output || (args->seq->type == SEQ_SER && !args->force_fitseq_output)) && args->new_ser) {
+		retval = ser_write_and_close(args->new_ser);
+		free(args->new_ser);
+	}
+	else if ((args->force_fitseq_output || (args->seq->type == SEQ_FITSEQ && !args->force_ser_output)) && args->new_fitseq) {
+		retval = fitseq_close_file(args->new_fitseq);
+		free(args->new_fitseq);
+	}
+	return retval;
+}
+
+	/* Internal sequences work differently to all other sequence types.
+	 * Where other sequence types save their results to a new file,
+	 * internal sequences update their results in the internal_fits[]
+	 * array. They therefore need different handling within the save hook.
+	 *
+	 * We copy the fits metadata back to the internal_fits[in_index]
+	 * pointer.
+	 * Only the pointer to data / fdata was copied across in seq_read_frame
+	 * We re-copy the pointers back, because they are set to NULL in
+	 * copyfits. We then set the pointers in fit to NULL so that the memory
+	 * doesn't get freed by the generic sequence worker.
+	*/
+
+static int generic_save_internal(struct generic_seq_args *args, int in_index, fits *fit) {
+	clearfits_header(args->seq->internal_fits[in_index]);
+	copyfits(fit, args->seq->internal_fits[in_index], CP_FORMAT | CP_WCS | CP_UNKNOWNKEYS | CP_DATES, -1);
+	if (fit->type == DATA_USHORT) {
+		args->seq->internal_fits[in_index]->data = fit->data;
+		args->seq->internal_fits[in_index]->pdata[0] = fit->pdata[0];
+		args->seq->internal_fits[in_index]->pdata[1] = fit->pdata[1];
+		args->seq->internal_fits[in_index]->pdata[2] = fit->pdata[2];
+	} else if (fit->type == DATA_FLOAT) {
+		args->seq->internal_fits[in_index]->fdata = fit->fdata;
+		args->seq->internal_fits[in_index]->fpdata[0] = fit->fpdata[0];
+		args->seq->internal_fits[in_index]->fpdata[1] = fit->fpdata[1];
+		args->seq->internal_fits[in_index]->fpdata[2] = fit->fpdata[2];
+	}
+	fit->data = NULL;
+	fit->fdata = NULL;
+	clearfits(fit);
+	return 0;
+}
+
+/* In SER, all images must be in a contiguous sequence, so we use the out_index.
+ * In FITS sequences, to keep track of image across processings, we keep the
+ * input file number all along (in_index is the index in the sequence, not the name).
+ * The 2nd condition ensures that any force condition prevails over opposite
+ * input-type condition
+ */
+int generic_save(struct generic_seq_args *args, int out_index, int in_index, fits *fit) {
+	if (args->seq->type == SEQ_INTERNAL) {
+		return generic_save_internal(args, in_index, fit);
+	} else {
+		if (args->force_ser_output || (args->seq->type == SEQ_SER && !args->force_fitseq_output)) {
+			return ser_write_frame_from_fit(args->new_ser, fit, out_index);
+		} else if (args->force_fitseq_output || (args->seq->type == SEQ_FITSEQ && !args->force_ser_output)) {
+			return fitseq_write_image(args->new_fitseq, fit, out_index);
+		} else {
+			char *dest = fit_sequence_get_image_filename_prefixed(args->seq,
+					args->new_seq_prefix, in_index);
+			fit->bitpix = fit->orig_bitpix;
+			int retval = savefits(dest, fit);
+			free(dest);
+			return retval;
+		}
+	}
+}
+
+/* Functions for use in sequence operations that can generate multiple sequences
+ * of output images
+ */
+int multi_prepare(struct generic_seq_args *args) {
+	struct multi_output_data *multi_args = (struct multi_output_data *) args->user;
+	int n = max(multi_args->n, 1);
+	multi_args->n = n; // Deal with cases where multi_args->n has not been set after calloc
+	multi_args->new_ser = calloc(n, sizeof(char*));
+	multi_args->new_fitseq = calloc(n, sizeof(char*));
+	// we call the generic prepare n times with different prefixes
+	for (int i = 0 ; i < n ; i++) {
+		args->new_seq_prefix = strdup(multi_args->prefixes[i]);
+		if (seq_prepare_hook(args))
+			return 1;
+		// but we copy the result between each call
+		multi_args->new_ser[i] = args->new_ser;
+		multi_args->new_fitseq[i] = args->new_fitseq;
+		free(args->new_seq_prefix);
+		args->new_seq_prefix = NULL;
+	}
+
+	args->new_seq_prefix = strdup(multi_args->prefixes[multi_args->new_seq_index]);
+	args->new_ser = NULL;
+	args->new_fitseq = NULL;
+
+	seqwriter_set_number_of_outputs(n);
+	return 0;
+}
+
+int multi_save(struct generic_seq_args *args, int out_index, int in_index, fits *fit) {
+	struct multi_output_data *multi_args = (struct multi_output_data *) args->user;
+	struct _multi_split *multi_data = NULL;
+	// images are passed from the image_hook to the save in a list, because
+	// there are n, which is unsupported by the generic arguments
+#ifdef _OPENMP
+	omp_set_lock(&args->lock);
+#endif
+	GList *list = multi_args->processed_images;
+	while (list) {
+		if (((struct _multi_split *)list->data)->index == out_index) {
+			multi_data = list->data;
+			break;
+		}
+		list = g_list_next(multi_args->processed_images);
+	}
+	if (multi_data)
+		multi_args->processed_images = g_list_remove(multi_args->processed_images, multi_data);
+#ifdef _OPENMP
+	omp_unset_lock(&args->lock);
+#endif
+	if (!multi_data) {
+		siril_log_error(_("Image %d not found for writing\n"), in_index);
+		return 1;
+	}
+	int n = multi_args->n;
+	siril_log_debug("Multiple (%d) images to be saved (%d)\n", n, out_index);
+	for (int i = 0 ; i < n ; i++) {
+		if (multi_data->images[i]->naxes[0] == 0) {
+			siril_log_debug("empty data\n");
+			return 1;
+		}
+	}
+
+	int retval = 0;
+
+	if (args->force_ser_output || args->seq->type == SEQ_SER) {
+		for (int i = 0 ; i < n ; i++) {
+			retval |= ser_write_frame_from_fit(multi_args->new_ser[i], multi_data->images[i], out_index);
+		}
+		// the two fits are freed by the writing thread
+		if (!retval) {
+			/* special case because it's not done in the generic */
+			clearfits(fit);
+			free(fit);
+		}
+	} else if (args->force_fitseq_output || args->seq->type == SEQ_FITSEQ) {
+		for (int i = 0 ; i < n ; i++) {
+			retval |= fitseq_write_image(multi_args->new_fitseq[i], multi_data->images[i], out_index);
+		}
+		// the two fits are freed by the writing thread
+		if (!retval) {
+			/* special case because it's not done in the generic */
+			clearfits(fit);
+			free(fit);
+		}
+	} else {
+		for (int i = 0 ; i < n ; i++) {
+			char *dest = fit_sequence_get_image_filename_prefixed(args->seq, multi_args->prefixes[i], in_index);
+			retval |= savefits(dest, multi_data->images[i]);
+			free(dest);
+		}
+	}
+	gboolean tally_fitseq = FALSE, tally_ser = FALSE;
+	for (int i = 0 ; i < n ; i++) {
+		if (multi_args->new_fitseq[i])
+			tally_fitseq = TRUE;
+		if (multi_args->new_ser[i])
+			tally_ser = TRUE;
+	}
+	if (!tally_ser && !tally_fitseq) { // detect if there is a seqwriter
+		for (int i = 0 ; i < n ; i++) {
+			clearfits(multi_data->images[i]);
+			free(multi_data->images[i]);
+		}
+	}
+	free(multi_data->images);
+	free(multi_data);
+	return retval;
+}
+void free_multi_args(struct multi_output_data *multi_args) {
+	for (int i = 0 ; i < multi_args->n ; i++) {
+		g_free(multi_args->prefixes[i]);
+	}
+	free(multi_args->prefixes);
+	free(multi_args);
+}
+
+int multi_finalize(struct generic_seq_args *args) {
+	struct multi_output_data *multi_args = (struct multi_output_data *) args->user;
+	int n = multi_args->n;
+	int retval = 0;
+	for (int i = 0 ; i < n ; i++) {
+		args->new_ser = multi_args->new_ser[i];
+		args->new_fitseq = multi_args->new_fitseq[i];
+		retval |= seq_finalize_hook(args);
+		multi_args->new_ser[i] = NULL;
+		multi_args->new_fitseq[i] = NULL;
+	}
+	seqwriter_set_number_of_outputs(1);
+	free(multi_args->prefixes);
+	free(multi_args->new_ser);
+	free(multi_args->new_fitseq);
+	free(multi_args->user_data);
+	free(multi_args);
+	return retval;
+}
+
+/*****************************************************************************
+ *      P R O C E S S I N G      T H R E A D      M A N A G E M E N T        *
+ ****************************************************************************/
+
+/* wrapper for gdk_threads_add_idle that deactivates idle functions when
+ * running in script/console mode
+ * return 0 if idle was not added
+ */
+guint siril_add_idle(GSourceFunc idle_function, gpointer data) {
+	if (!com.script && !com.python_command && !com.headless)
+		return g_idle_add(idle_function, data);
+	return 0;
+}
+
+/* Must only ever be used for GTK updates. Do not call any functions that mess about
+ * with files using this idle, it can break python scripts */
+guint siril_add_pythonsafe_idle(GSourceFunc idle_function, gpointer data) {
+	if (!com.script && !com.headless)
+		return g_idle_add(idle_function, data);
+	return 0;
+}
+
+gboolean get_script_thread_run() {
+	/* we don't need mutex for this one because it's only checked by user
+	 * input, which is much slower than the function execution */
+	return com.script_thread != NULL;
+}
+
+void wait_for_script_thread() {
+	if (com.script_thread) {
+		g_thread_join(com.script_thread);
+		com.script_thread = NULL;
+	}
+}
+
+static void free_child(child_info *child) {
+	g_free(child->name);
+	g_date_time_unref(child->datetime);
+	g_free(child);
+}
+
+static void child_watch_cb(GPid pid, gint status, gpointer user_data) {
+#ifdef G_OS_WIN32
+    DWORD exit_code;
+    if (GetExitCodeProcess(pid, &exit_code)) {
+        if (exit_code == 0) {
+            siril_log_debug("Child process completed successfully\n");
+        } else {
+            siril_log_debug("Plate solver exited with code %lu\n", exit_code);
+        }
+    }
+    CloseHandle(pid);
+#else
+    // POSIX: manually reap the child
+    int wait_status;
+    pid_t result;
+
+    // Try to reap - if it fails with ECHILD, someone else already did
+    result = waitpid(pid, &wait_status, WNOHANG);
+
+    if (result == pid) {
+        // We successfully reaped it
+        if (WIFEXITED(wait_status)) {
+            int exit_status = WEXITSTATUS(wait_status);
+            if (exit_status == 0) {
+                siril_log_debug("Child process completed successfully\n");
+            } else {
+                siril_log_debug("Child process exited with status %d\n", exit_status);
+            }
+        } else if (WIFSIGNALED(wait_status)) {
+            siril_log_debug("Child process terminated by signal %d\n", WTERMSIG(wait_status));
+        }
+    } else if (result == 0) {
+        // Process hasn't exited yet (shouldn't happen)
+        siril_log_debug("Warning: child watch called but process still running\n");
+    } else if (result == -1 && errno == ECHILD) {
+        // Already reaped
+        siril_log_debug("Warning: child process already reaped\n");
+    } else {
+        siril_log_debug("Error waiting for child: %s\n", strerror(errno));
+    }
+    g_spawn_close_pid(pid);
+#endif
+    remove_child_from_children(pid);
+}
+
+gboolean add_child(GPid child_pid, int program, const gchar *name) {
+	// Add the callback to remove it on completion
+	if (program != EXT_PYTHON && program != INT_PROC_THREAD)
+		g_child_watch_add(child_pid, child_watch_cb, NULL);
+
+	child_info *child = g_malloc(sizeof(child_info));
+	if (!child) {
+		return FALSE;
+	}
+
+	child->name = g_strdup(name);
+	if (!child->name) {
+		g_free(child);
+		return FALSE;
+	}
+
+	child->datetime = g_date_time_new_now_local();
+	if (!child->datetime) {
+		g_free(child->name);
+		g_free(child);
+		return FALSE;
+	}
+	child->childpid = child_pid;
+	child->program = program;
+
+	child_mutex_lock();
+	com.children = g_slist_prepend(com.children, child);
+	child_mutex_unlock();
+
+	return TRUE;
+}
+
+// This must be called in the g_spawn on_exit callback to remove the defunct child from the list
+void remove_child_from_children(GPid pid) {
+	child_mutex_lock();
+	GSList *prev = NULL;
+	GSList *iter = com.children;
+
+	while (iter) {
+		child_info *child = (child_info*) iter->data;
+
+		if (!child) {
+			// Save next pointer before freeing
+			GSList *next = iter->next;
+
+			if (prev)
+				prev->next = next;
+			else
+				com.children = next;  // Don't forget to update head!
+
+			g_slist_free_1(iter);
+			iter = next;
+			continue;
+		}
+
+		if (child->childpid == pid) {
+			// Save next pointer before freeing
+			GSList *next = iter->next;
+
+			// Remove the node from the list
+			if (prev == NULL) {
+				com.children = next;
+			} else {
+				prev->next = next;
+			}
+
+			// Free the node and the child
+			g_slist_free_1(iter);
+			free_child(child);
+			siril_log_debug("Removed GPid %d from com.children\n", pid);
+			child_mutex_unlock();
+			return;
+		}
+
+		// Move to next node
+		prev = iter;
+		iter = iter->next;
+	}
+	child_mutex_unlock();
+}
+
+// kills external calls
+// if onexit is TRUE, also do some cleaning
+void kill_child_process(GPid pid, gboolean onexit) {
+	if (onexit)
+		printf("Making sure no child is left behind...\n");
+	// Find the correct child in the list
+	// We can safely iterate over the list without worrying about simultaneously adding
+	// to it from another thread as it would only ever be prepended, so the rest of the
+	// list will still be fine. This means we can have the mutex control for child
+	// removal in remove_child_from_children, which makes things considerably simpler.
+	GSList *iter = com.children;
+	gboolean success = FALSE;
+	while (iter) {
+		child_info *child = (child_info*) iter->data;
+		if (!child)
+			return;
+
+		GSList *next = iter->next;
+
+		if (child->childpid == pid || onexit) {
+			if (child->program == INT_PROC_THREAD) {
+				stop_processing_thread();
+			} else {
+				if (child->program == EXT_PYTHON) {
+#ifdef _WIN32
+					TerminateProcess((void *) child->childpid, 1);
+#else
+					kill((pid_t) child->childpid, SIGKILL);
+#endif
+					/* A Python script may be blocked in processcommand() on its
+					 * comm-worker thread waiting for a processing job (e.g. a
+					 * calibration) to finish.  Killing the Python process alone
+					 * does not abort that job, so the worker would never return
+					 * to its socket read to notice the dead client.  Cancel the
+					 * job so the worker unwinds, reaches the closed socket and
+					 * tears its connection down cleanly. */
+					if (child->program == EXT_PYTHON)
+						stop_processing_thread();
+				} else if (child->program == EXT_ASNET) {
+					FILE* fp = g_fopen("stop", "w");
+					if (fp != NULL)
+						fclose(fp);
+					if (onexit) {
+						g_usleep(1000);
+						if (g_unlink("stop"))
+							siril_log_debug("g_unlink() failed\n");
+						siril_log_debug("asnet has been stopped on exit\n");
+					}
+					stop_processing_thread(); // we stop the sequence worker as well
+				}
+				// No need to manually remove the child as this is done by child_watch_cb
+			}
+
+			siril_log_error(_("Process aborted by user\n"));
+			success = TRUE;
+			if (!onexit)
+				break;
+		}
+		iter = next;
+	}
+	// If we get here without success, no matching PID was found
+	if (!success && pid != (GPid) -1)
+		siril_log_error(_("Failed to find GPid %d, it may already have exited...\n"), pid);
+}
+
+static void check_if_child_is_python(gpointer data, gpointer user_data) {
+	// Cast the input pointers to their correct types
+	child_info *child = (child_info *)data;
+	if(!child) return;
+	gboolean *is_ok = (gboolean *)user_data;
+
+	// Convert name to lowercase for case-insensitive comparison
+	gchar *lowercase_name = g_ascii_strdown(child->name, -1);
+
+	// Check if the lowercased name contains "python"
+	if (g_strstr_len(lowercase_name, -1, "python") != NULL) {
+		// If "python" is found in the name, set is_ok to FALSE
+		*is_ok = FALSE;
+	}
+	// Free the lowercase string
+	g_free(lowercase_name);
+}
+
+void check_python_flag() {
+	siril_log_debug("checking python flag\n");
+	gboolean is_ok = TRUE;
+	child_mutex_lock();
+	g_slist_foreach(com.children, check_if_child_is_python, &is_ok);
+	child_mutex_unlock();
+	if (is_ok) {
+		com.python_script = FALSE;
+		siril_log_debug("com.python_script cleared\n");
+	}
+}
+
+static void kill_if_child_is_python(gpointer data, gpointer user_data) {
+	// Cast the input pointers to their correct types
+	child_info *child = (child_info *)data;
+
+	// Convert name to lowercase for case-insensitive comparison
+	gchar *lowercase_name = g_ascii_strdown(child->name, -1);
+
+	// Check if the lowercased name contains "python"
+	if (g_strstr_len(lowercase_name, -1, "python") != NULL) {
+		kill_child_process(child->childpid, FALSE);
+	}
+	// Free the lowercase string
+	g_free(lowercase_name);
+}
+
+void kill_all_python_scripts() {
+	g_slist_foreach(com.children, kill_if_child_is_python, NULL);
+}
+
+void on_processes_button_cancel_clicked(GtkButton *button, gpointer user_data) {
+	child_mutex_lock();
+	guint children = g_slist_length(com.children);
+	if (children > 1) {
+		child_mutex_unlock();
+		GPid pid = gui_iface.select_child_process(com.children);
+		kill_child_process(pid, FALSE);
+	} else if (children == 1) {
+		child_info *child = (child_info*) com.children->data;
+		GPid pid = child->childpid;
+		child_mutex_unlock();
+		kill_child_process(pid, FALSE);
+	} else {
+		child_mutex_unlock();
+		com.stop_script = TRUE;
+		stop_processing_thread();
+		wait_for_script_thread();
+	}
+
+	if (!com.headless) {
+		gui_iface.script_widgets_enable(TRUE);
+		gui_iface.set_progress(PROGRESS_RESET, PROGRESS_TEXT_RESET);
+	}
+}
+
+struct generic_seq_args *create_default_seqargs(sequence *seq) {
+	struct generic_seq_args *args = calloc(1, sizeof(struct generic_seq_args));
+	args->seq = seq;
+	args->filtering_criterion = seq_filter_all;
+	args->nb_filtered_images = seq->number;
+	args->stop_on_error = TRUE;
+	args->upscale_ratio = 1.0;
+	args->parallel = TRUE;
+	return args;
+}
+
+gpointer generic_sequence_metadata_worker(gpointer arg) {
+	struct generic_seq_metadata_args *args = (struct generic_seq_metadata_args *)arg;
+	struct timeval t_start, t_end;
+	gui_iface.set_progress(PROGRESS_RESET, NULL);
+	gettimeofday(&t_start, NULL);
+	int input_idx, frame, retval = 0;
+	int *index_mapping = NULL;
+
+	int nb_frames = compute_nb_filtered_images(args->seq, args->filtering_criterion, 1.0);
+	if (nb_frames <= 0) {
+		siril_log_error(_("No image selected for processing, aborting\n"));
+		retval = 1;
+		goto cleanup;
+	}
+
+	if (args->filtering_criterion) {
+		index_mapping = malloc(nb_frames * sizeof(int));
+		if (!index_mapping) {
+			PRINT_ALLOC_ERR;
+			retval = 1;
+			goto cleanup;
+		}
+		for (input_idx = 0, frame = 0; input_idx < args->seq->number; input_idx++) {
+			/* the third parameter, filtering_parameter, is not required here, so
+			 * we set an arbitrary value of 1.0. The only relevant filtering is
+			 * "by selection".
+			 */
+			if (!args->filtering_criterion(args->seq, input_idx, 1.0)) {
+				continue;
+			}
+			index_mapping[frame++] = input_idx;
+		}
+		if (frame != nb_frames) {
+			siril_log_error(_("Output index mapping failed (%d/%d).\n"), frame, nb_frames);
+			retval = 1;
+			goto cleanup;
+		}
+	}
+	if (args->seq->type == SEQ_FITSEQ && (!args->seq->fitseq_file || !args->seq->fitseq_file->fptr)) {
+		// List of extensions to check (both upper and lower case)
+		const char *extensions[] = {".fit", ".fits", ".fts", ".FIT", ".FITS", ".FTS"};
+		int num_extensions = 6;
+		const gchar *com_ext = get_com_ext(args->seq->fz);
+
+		retval = 1; // Default to fail status
+
+		// First, try com_ext (the expected extension)
+		gchar *seqfilename = g_strdup_printf("%s%s", args->seq->seqname, com_ext);
+		if (g_file_test(seqfilename, G_FILE_TEST_EXISTS)) {
+			retval = fitseq_open(seqfilename, args->seq->fitseq_file, 0);
+			g_free(seqfilename);
+			seqfilename = NULL;
+			if (!retval) goto after_fitseq_check;
+		}
+		g_free(seqfilename);
+
+		// If com_ext didn't match, try other extensions
+		for (int i = 0; i < num_extensions; i++) {
+			// Skip if this extension matches com_ext (already checked)
+			if (args->seq->fz) {
+				// For compressed files, check if extension + .fz matches com_ext
+				char temp_ext[20];
+				snprintf(temp_ext, 19, "%s.fz", extensions[i]);
+				if (strcmp(temp_ext, com_ext) == 0) continue;
+			} else {
+				// For uncompressed files, check if extension matches com_ext
+				if (strcmp(extensions[i], com_ext) == 0) continue;
+			}
+
+			if (args->seq->fz) {
+				seqfilename = g_strdup_printf("%s%s.fz", args->seq->seqname, extensions[i]);
+			} else {
+				seqfilename = g_strdup_printf("%s%s", args->seq->seqname, extensions[i]);
+			}
+
+			if (g_file_test(seqfilename, G_FILE_TEST_EXISTS)) {
+				retval = fitseq_open(seqfilename, args->seq->fitseq_file, 0);
+				g_free(seqfilename);
+				if (!retval) break;
+			} else {
+				g_free(seqfilename);
+			}
+		}
+
+after_fitseq_check:
+		if (retval) goto cleanup;
+	}
+	for (frame = 0; frame < nb_frames; frame++) {
+		if (index_mapping)
+			input_idx = index_mapping[frame];
+		else input_idx = frame;
+
+		fits fit = { 0 };
+		if (args->seq->type == SEQ_REGULAR && seq_open_image(args->seq, input_idx)) {
+			retval = 1;
+			goto cleanup;
+		} else if (args->seq->type == SEQ_FITSEQ) {
+			// Need to move to the correct HDU
+			fits_movabs_hdu(args->seq->fitseq_file->fptr, args->seq->fitseq_file->hdu_index[input_idx], NULL, &retval);
+			if (retval) {
+				siril_log_error(_("Error finding the HDU for frame %d\n"), input_idx);
+				goto cleanup;
+			}
+		}
+		if (args->seq->type == SEQ_REGULAR)
+			args->image_hook(args, args->seq->fptr[input_idx], input_idx);
+		else args->image_hook(args, args->seq->fitseq_file->fptr, input_idx);
+		if (args->seq->type == SEQ_REGULAR)
+			seq_close_image(args->seq, input_idx);
+		clearfits(&fit);
+	}
+cleanup:
+	if (args->seq->type == SEQ_FITSEQ) {
+		int status;
+		fits_movabs_hdu(args->seq->fitseq_file->fptr, args->seq->fitseq_file->hdu_index[0], NULL, &status);
+	}
+	gettimeofday(&t_end, NULL);
+	show_time(t_start, t_end);
+	if (!check_seq_is_comseq(args->seq))
+		free_sequence(args->seq, TRUE);
+	g_slist_free_full(args->keys, g_free);
+	g_free(args->header);
+	if (args->output_stream)
+		g_object_unref(args->output_stream);
+	if (index_mapping)
+		free(index_mapping);
+	free(args);
+	siril_add_idle(end_generic, NULL);
+	return GINT_TO_POINTER(retval);
+}
+
+/********** per-image threading **********/
+/* convention: call the variable threading if it can be MULTI_THREADED, call it
+ * threads if it contains the other values, so the number of threads.
+ * public functions should use threading, and use this function, private
+ * functions can use threads if their caller has done the job.
+ */
+int check_threading(threading_type *threads) {
+	if (*threads == MULTI_THREADED)
+		*threads = com.max_thread;
+	return *threads;
+}
+
+/* same as check_threading but also returns a number of threads adapted to a
+ * set size */
+int limit_threading(threading_type *threads, int min_iterations_per_thread, size_t total_iterations) {
+	if (*threads == MULTI_THREADED)
+		*threads = com.max_thread;
+	int max_chunks = total_iterations / min_iterations_per_thread;
+	if (max_chunks < 1)
+		max_chunks = 1;
+	if (max_chunks < *threads) {
+		siril_log_debug("limiting operation to %d threads (%d allowed)\n", max_chunks, *threads);
+		return max_chunks;
+	}
+	return *threads;
+}
+
+/* we could use several threads on a single image if there are less workers
+ * than available threads on the system, due to memory constraints.
+ * This computes the number of threads each worker can use, distributing
+ * max threads to all workers.
+ */
+int *compute_thread_distribution(int nb_workers, int max) {
+	int *threads = malloc(nb_workers * sizeof(int));
+	if (!threads) {
+		PRINT_ALLOC_ERR;
+		return NULL;
+	}
+	int base = max / nb_workers;
+	int rem = max % nb_workers;
+	siril_log_debug("distributing %d threads to %d workers\n", max, nb_workers);
+	for (int i = 0; i < nb_workers; i++) {
+		threads[i] = base;
+		if (rem > 0) {
+			threads[i]++;
+			rem--;
+		}
+		if (threads[i] == 0)
+			threads[i] = 1;
+		siril_log_debug("thread %d has %d subthreads\n", i, threads[i]);
+	}
+	return threads;
+}
+
+/* Image processing worker and hooks */
+
+/** Default memory check hook - ensures enough memory for mem_ratio * image size */
+static int default_img_mem_hook(struct generic_img_args *args) {
+	if (!args || !args->fit)
+		return 1;
+
+	gint64 required_mem = (gint64)(args->mem_ratio *
+		args->fit->rx * args->fit->ry * args->fit->naxes[2] *
+		(args->fit->type == DATA_FLOAT ? sizeof(float) : sizeof(WORD)));
+
+	gint64 available_mem = get_available_memory();
+
+	if (required_mem > available_mem) {
+		if (args->verbose)
+			siril_log_error(_("Not enough memory for operation: need %.1f MB, have %.1f MB\n"), (double)required_mem / BYTES_IN_A_MB, (double)available_mem / BYTES_IN_A_MB);
+		return 1;
+	}
+
+	if (args->verbose)
+		siril_log_debug("Memory check passed: need %.1f MB, have %.1f MB\n",
+			(double)required_mem / BYTES_IN_A_MB, (double)available_mem / BYTES_IN_A_MB);
+	return 0;
+}
+
+static int default_mask_mem_hook(struct generic_mask_args *args) {
+	if (!args || !args->fit)
+		return 1;
+
+	gint64 required_mem;
+	if (args->fit->mask) {
+		required_mem = (gint64)(args->mem_ratio *
+			args->fit->rx * args->fit->ry * (args->fit->mask->bitpix >> 3));
+	} else {
+		required_mem = (gint64) (args->mem_ratio * args->fit->rx * args->fit->ry * 4); // worst case
+	}
+
+	gint64 available_mem = get_available_memory();
+
+	if (required_mem > available_mem) {
+		if (args->verbose)
+			siril_log_error(_("Not enough memory for operation: need %.1f MB, have %.1f MB\n"), (double)required_mem / BYTES_IN_A_MB, (double)available_mem / BYTES_IN_A_MB);
+		return 1;
+	}
+
+	if (args->verbose)
+		siril_log_debug("Memory check passed: need %.1f MB, have %.1f MB\n",
+			(double)required_mem / BYTES_IN_A_MB, (double)available_mem / BYTES_IN_A_MB);
+	return 0;
+}
+
+/** Default idle function to end generic image processing */
+gboolean end_generic_image(gpointer p) {
+	struct generic_img_args *args = (struct generic_img_args*) p;
+	stop_processing_thread();
+	free_generic_img_args(args);
+	return FALSE;
+}
+
+void free_generic_mask_args(struct generic_mask_args *args) {
+	if (!args)
+		return;
+	if (args->user)
+		destroy_any_args(args->user);
+	free(args);
+}
+
+gboolean end_generic_mask(gpointer p) {
+	struct generic_mask_args *args = (struct generic_mask_args*) p;
+	stop_processing_thread();
+	gui_iface.on_mask_state_changed();
+	/* The mask worker modified the mask data and does not remap the display,
+	 * so the tinted image vports are stale: request the tint remap. */
+	gui_iface.queue_redraw_mask(TRUE);
+	free_generic_mask_args(args);
+	return FALSE;
+}
+
+gboolean end_generic_image_update_gfit(gpointer p) {
+	struct generic_img_args *args = (struct generic_img_args*) p;
+	stop_processing_thread();
+	gfit_modified_update_gui();
+	if (args->has_mask)
+		/* generic_image_worker already ran notify_gfit_data_modified() with
+		 * the final mask in place, so the tints are current: only the mask
+		 * vport buffer needs refreshing. */
+		gui_iface.queue_redraw_mask(FALSE);
+	free_generic_img_args(args);
+	return FALSE;
+}
+
+gboolean end_generic_image_reset_cursor(gpointer p) {
+	struct generic_img_args *args = (struct generic_img_args*) p;
+	stop_processing_thread();
+	free_generic_img_args(args);
+	gui_iface.set_busy(FALSE);
+	return FALSE;
+}
+
+/** Free generic_img_args structure */
+void free_generic_img_args(struct generic_img_args *args) {
+	if (!args)
+		return;
+	if (args->user)
+		destroy_any_args(args->user);
+	free(args);
+}
+
+FAST_MATH_PUSH
+static inline void blend_fits_with_mask(fits* fit, fits* orig) {
+	size_t npixels = fit->rx * fit->ry;
+	mask_t *mask = fit->mask;
+
+	if (!mask || !mask->data)
+		return;
+
+	uint8_t bitpix = mask->bitpix;
+
+	if (fit->type == DATA_USHORT) {
+
+		for (int chan = 0; chan < fit->naxes[2]; chan++) {
+			WORD *ocdata = orig->pdata[chan];
+			WORD *fcdata = fit->pdata[chan];
+
+			switch (bitpix) {
+
+			case 8: {
+				uint8_t * restrict m = (uint8_t*)mask->data;
+#ifdef _OPENMP
+#pragma omp parallel for simd num_threads(com.max_thread)
+#endif
+				for (size_t i = 0; i < npixels; i++) {
+					uint32_t temp =
+						fcdata[i] * m[i] +
+						ocdata[i] * (255 - m[i]);
+					fcdata[i] = (temp * 257) >> 16;
+				}
+				break;
+			}
+
+			case 16: {
+				uint16_t * restrict m = (uint16_t*)mask->data;
+#ifdef _OPENMP
+#pragma omp parallel for simd num_threads(com.max_thread)
+#endif
+				for (size_t i = 0; i < npixels; i++) {
+					uint32_t alpha = m[i];          // 0..65535
+					uint32_t temp =
+						fcdata[i] * alpha +
+						ocdata[i] * (65535 - alpha);
+					fcdata[i] = temp >> 16;         // exact /65535
+				}
+				break;
+			}
+
+			case 32: {
+				float * restrict m = (float*)mask->data;
+#ifdef _OPENMP
+#pragma omp parallel for simd num_threads(com.max_thread)
+#endif
+				for (size_t i = 0; i < npixels; i++) {
+					float alpha = m[i];
+					float origv = ocdata[i];
+					float blend = fcdata[i] - origv;
+					float out = origv + alpha * blend;
+					if (out < 0.f) out = 0.f;
+					if (out > 65535.f) out = 65535.f;
+					fcdata[i] = (WORD)(out + 0.5f);
+				}
+				break;
+			}
+
+			default:
+				return;
+			}
+		}
+
+	} else {
+
+		for (int chan = 0; chan < fit->naxes[2]; chan++) {
+			float *ocdata = orig->fpdata[chan];
+			float *fcdata = fit->fpdata[chan];
+
+			switch (bitpix) {
+
+			case 8: {
+				uint8_t * restrict m = (uint8_t*)mask->data;
+				const float scale = 1.0f / 255.0f;
+#ifdef _OPENMP
+#pragma omp parallel for simd num_threads(com.max_thread)
+#endif
+				for (size_t i = 0; i < npixels; i++) {
+					float alpha = m[i] * scale;
+					float origv = ocdata[i];
+					fcdata[i] = origv + alpha * (fcdata[i] - origv);
+				}
+				break;
+			}
+
+			case 16: {
+				uint16_t * restrict m = (uint16_t*)mask->data;
+				const float scale = 1.0f / 65535.0f;
+#ifdef _OPENMP
+#pragma omp parallel for simd num_threads(com.max_thread)
+#endif
+				for (size_t i = 0; i < npixels; i++) {
+					float alpha = m[i] * scale;
+					float origv = ocdata[i];
+					fcdata[i] = origv + alpha * (fcdata[i] - origv);
+				}
+				break;
+			}
+
+			case 32: {
+				float * restrict m = (float*)mask->data;
+#ifdef _OPENMP
+#pragma omp parallel for simd num_threads(com.max_thread)
+#endif
+				for (size_t i = 0; i < npixels; i++) {
+					float alpha = m[i];
+					float origv = ocdata[i];
+					fcdata[i] = origv + alpha * (fcdata[i] - origv);
+				}
+				break;
+			}
+
+			default:
+				return;
+			}
+		}
+	}
+}
+FAST_MATH_POP
+
+/** Main generic image worker function
+ * Works with a single image, optionally using multiple threads for processing
+ */
+gpointer generic_image_worker(gpointer p) {
+	struct generic_img_args *args = (struct generic_img_args *)p;
+	struct timeval t_start, t_end;
+
+	assert(args);
+	assert(args->fit);
+	/* Populate image_hook/log_hook/description/mem_ratio from args->op (if any)
+	 * before anything reads those fields. No-op for un-migrated sites. */
+	op_descriptor_fill_img_args(args);
+	assert(args->image_hook);
+
+	/* Stack copies of args fields — args is freed by the sync-idle at
+	 * the end of the function, so anything used past that point must be
+	 * a local. */
+	fits *argfit = args->fit;
+	gboolean argpreview = args->for_preview;
+	gboolean arg_skip_undo = args->skip_generic_undo;
+	gboolean arg_update_gfit = args->command_updates_gfit;
+	gboolean verbose = args->verbose || !args->for_preview;
+	gchar* desc = g_strdup(args->description);
+
+	/* Two processing strategies live in this one function:
+	 *
+	 *   Swap path (argfit == gfit) — the long-running image_hook works
+	 *   on a private copy (`orig`).  gfit is left untouched for the
+	 *   duration so the GUI can keep reading it; readers (motion
+	 *   handlers, ROI fills) hit the lock for ~µs only at the swap
+	 *   point.  After the hook, fits_swap_all_except_rwlock(gfit, orig)
+	 *   installs the result.  As a happy side effect, `orig` then
+	 *   holds the pre-modification image — exactly what
+	 *   undo_save_state() wants.  An aborted swap-path op leaves gfit
+	 *   untouched (no swap on retval).
+	 *
+	 *   Non-swap path (argfit == &gui.roi.fit or similar) — keep the
+	 *   in-place pattern.  Take args->fit's writer lock for the
+	 *   duration of the hook.  The lock isn't on gfit, so it doesn't
+	 *   block GTK main-thread readers.
+	 *
+	 * The 87-of-94 hook audit confirmed every image_hook operates only
+	 * on its `fit` parameter, so passing `orig` instead of gfit on the
+	 * swap path is safe. */
+	gboolean use_swap = (argfit == gfit);
+
+	fits *orig = NULL;        /* original backup + (swap path) hook
+	                           * working buffer.  After the swap it
+	                           * holds the pre-op image — feed to
+	                           * undo_save_state. */
+	fits *hook_fit = argfit;  /* what the hook receives.  For swap
+	                           * path becomes `orig`; non-swap stays
+	                           * args->fit. */
+	gchar *history = NULL;
+	gchar *summary = NULL;
+	gboolean undo_state = FALSE;
+
+	/* Suppress viewport redraws for any op that writes gfit, so partial
+	 * remap_index updates from background threads don't make it to the
+	 * screen.  Swap path: gfit only changes at the swap point, but
+	 * keeping the suppression spans that brief window cleanly. */
+	if (!com.script && !com.python_command && use_swap)
+		gui_iface.set_suppress_redraws(TRUE);
+
+	gui_iface.set_progress(PROGRESS_RESET, NULL);
+	gettimeofday(&t_start, NULL);
+	args->retval = 0;
+
+	g_rw_lock_reader_lock(&com.pref_rwlock);
+
+	if (use_swap) {
+		/* Swap path: snapshot gfit → orig under a brief reader lock,
+		 * then drop the lock.  The hook runs on `orig` with no gfit
+		 * lock held — readers on the GUI thread stay unblocked. */
+		orig = calloc(1, sizeof(fits));
+		if (!orig) {
+			PRINT_ALLOC_ERR;
+			args->retval = 1;
+			goto the_end;
+		}
+		g_rw_lock_reader_lock(&gfit->rwlock);
+		/* CP_DEEPCOPY gives the hook a fully independent snapshot,
+		 * including WCS — WCS-dependent hooks (e.g. SPCC/PCC) read it
+		 * via has_wcs(). A plain CP_COPYA copy would leave it NULL.
+		 * CP_DEEPCOPY omits CP_ALLOC, so OR it in: orig is freshly
+		 * calloc'd and its data buffer still needs allocating. */
+		int rc = copyfits(gfit, orig, CP_DEEPCOPY | CP_ALLOC, -1);
+		g_rw_lock_reader_unlock(&gfit->rwlock);
+		if (rc) {
+			siril_log_error(_("Failed to copy original image.\n"));
+			args->retval = 1;
+			goto the_end;
+		}
+		hook_fit = orig;
+	} else {
+		/* Non-swap path: writer-lock args->fit for the hook's
+		 * duration (legacy in-place pattern).  Allocate orig as a
+		 * pre-hook backup only when mask blending needs it — undo
+		 * doesn't apply here (undo_state requires argfit == gfit). */
+		g_rw_lock_writer_lock(&argfit->rwlock);
+		gboolean preview_using_mask = args->mask_aware && argfit->mask && argfit->mask_active;
+		if (preview_using_mask) {
+			orig = calloc(1, sizeof(fits));
+			if (!orig) {
+				PRINT_ALLOC_ERR;
+				args->retval = 1;
+				goto the_end;
+			}
+			if (copyfits(argfit, orig, CP_ALLOC | CP_FORMAT | CP_COPYA | CP_COPYMASK, -1)) {
+				siril_log_error(_("Failed to copy original image.\n"));
+				args->retval = 1;
+				goto the_end;
+			}
+		}
+	}
+
+	gboolean using_mask = args->mask_aware && hook_fit->mask && hook_fit->mask_active;
+
+	/* An unset (zero) max_threads means "use the whole machine"; callers only
+	 * set it when they want fewer. Resolve it here so the hook always receives
+	 * a usable positive count. */
+	if (args->max_threads < 1)
+		args->max_threads = com.max_thread;
+
+	// Memory check
+	if (args->mem_ratio > 0.0f) {
+		if (default_img_mem_hook(args)) {
+			args->retval = 1;
+			goto the_end;
+		}
+	}
+
+	// Output print of operation description
+	if (args->description && verbose) {
+		gchar *desc_pretty = g_strdup_printf(_("%s: processing%s...\n"), args->description, using_mask ? _(" (mask active)"): "");
+		siril_log_info(desc_pretty);
+		g_free(desc_pretty);
+	}
+
+	gui_iface.set_progress(0.1f, _("Processing image..."));
+
+	/* Run the image processing hook on hook_fit (orig on the swap path,
+	 * args->fit on the non-swap path). */
+	if (args->image_hook(args, hook_fit, args->max_threads)) {
+		siril_log_error(_("%s image processing failed.\n"), args->description);
+		args->retval = 1;
+	} else {
+		args->retval = 0;
+		// Blend according to the mask
+		if (using_mask) {
+			siril_log_debug("Applying mask blend...\n");
+			if (use_swap) {
+				/* hook_fit (orig) now has the processed result; the
+				 * "before" pixels live in gfit (still original since
+				 * the snapshot above).  Brief reader lock just for
+				 * the blend duration. */
+				g_rw_lock_reader_lock(&gfit->rwlock);
+				blend_fits_with_mask(hook_fit, gfit);
+				g_rw_lock_reader_unlock(&gfit->rwlock);
+			} else if (orig) {
+				/* On the non-swap path orig is the pre-hook backup, allocated
+				 * exactly when masking is active (preview_using_mask), which is
+				 * the same condition as using_mask since hook_fit == argfit
+				 * here - so orig is non-NULL. Guard explicitly to make that
+				 * invariant safe (and silence the static-analysis null deref). */
+				blend_fits_with_mask(hook_fit, orig);
+			}
+		}
+
+		// Generate the message used for undo label and HISTORY
+		history = args->log_hook ? args->log_hook(args->user, DETAILED): g_strdup(args->description);
+		/* Undo only applies on the swap path (argfit == gfit), not
+		 * when previewing or running from a script. */
+		undo_state = use_swap && !(args->skip_generic_undo || args->for_preview || com.script);
+		if (undo_state)
+			summary = args->log_hook ? args->log_hook(args->user, SUMMARY): g_strdup(args->description);
+	}
+
+the_end:;
+
+	int retval = args->retval;
+	/* Capture mask state from hook_fit (post-hook state).  On the swap
+	 * path this is what gfit will hold after the swap. */
+	args->has_mask = (hook_fit->mask != NULL);
+
+	/* Fallback HISTORY card — append to hook_fit so the entry rides
+	 * through the swap onto gfit (swap path), or lands directly on
+	 * args->fit (non-swap path).  Skipped when undo_save_state() will
+	 * persist its own log_hook entry, or when the caller has its own
+	 * skip_generic_undo flow. */
+	gboolean append_history_fallback =
+	    !retval && !(undo_state && orig) && !arg_skip_undo && arg_update_gfit;
+	if (append_history_fallback) {
+		hook_fit->history = g_slist_append(hook_fit->history, g_strdup(history));
+		update_fits_header(hook_fit);
+	}
+
+	/* Install the result + release locks.
+	 *
+	 * Swap path: a microsecond writer-lock window covers
+	 * fits_swap_all_except_rwlock — the only point at which gfit's
+	 * contents actually change.  On failure we skip the swap so an
+	 * aborted op leaves gfit pristine.  After the swap, `orig` holds
+	 * the pre-op image (perfect undo source).
+	 *
+	 * Non-swap path: just release the long-held writer lock on
+	 * args->fit.  notify_gfit_data_modified() below will take gfit's
+	 * writer lock briefly itself via copy_roi_into_gfit().
+	 *
+	 * The unlock-then-housekeeping ordering is also load-bearing for
+	 * deadlock avoidance: holding the writer lock across the
+	 * execute_idle_sync() further down would self-deadlock the main
+	 * thread (motion handlers take the reader lock), and the
+	 * notify→copy_roi_into_gfit chain would recursively acquire
+	 * gfit's writer lock on the swap path. */
+	if (use_swap) {
+		if (!retval) {
+			g_rw_lock_writer_lock(&gfit->rwlock);
+			fits_swap_all_except_rwlock(gfit, orig);
+			g_rw_lock_writer_unlock(&gfit->rwlock);
+		}
+	} else {
+		g_rw_lock_writer_unlock(&argfit->rwlock);
+	}
+	g_rw_lock_reader_unlock(&com.pref_rwlock);
+
+	/* Geometry hooks reframe the WCS of their private copy, so annotations
+	 * can only be reprojected once the swap has installed it in gfit.
+	 * After the swap, orig holds the pre-op image. */
+	if (use_swap && !retval && args->op && (args->op->flags & OP_GEOMETRY_CHANGING)
+			&& has_wcs(orig)) {
+		refresh_annotations(!has_wcs(gfit));
+	}
+
+	/* Carry out data updates (statistics, histograms, update Cairo
+	 * buffers in GUI mode).  Only invoke on success; on failure gfit
+	 * was not validly modified.  Runs outside the writer-lock window. */
+	if (!retval) {
+		notify_gfit_data_modified();
+	}
+
+	/* populate_roi() refreshes gui.roi.fit from the (now-updated) gfit
+	 * so the ROI preview reflects the result.  Only meaningful for the
+	 * swap path — non-swap ops worked on roi.fit directly and
+	 * re-populating from gfit would overwrite the result.
+	 * populate_roi() short-circuits if no ROI is selected. */
+	if (use_swap && !com.script && !com.python_command && !com.headless) {
+		gui_iface.populate_roi();
+	}
+
+	/* Cairo buffers are up to date; re-enable full viewport redraws so the
+	 * completion idle paints the updated image. */
+	gui_iface.set_suppress_redraws(FALSE);
+
+	// Cleanup / idles
+	if (args->command) {
+		if (com.headless) {
+			stop_processing_thread();
+			free_generic_img_args(args);
+		} else if (args->command_updates_gfit) {
+			// commands do not use custom idles and the generic ones must run synchronously
+			gui_iface.execute_idle_sync(end_generic_image_update_gfit, args);
+		} else {
+			gui_iface.execute_idle_sync(end_generic_image, args);
+		}
+	} else if (args->idle_function) {
+		siril_add_idle(args->idle_function, args);
+	} else {
+		siril_add_idle(end_generic_image_update_gfit, args);
+	}
+
+	// Everything below here must avoid using args as it will be cleared in the idle function
+	// (or headless path).
+	// We do other widget updates here after the idle has been added, so that we don't get
+	// early redraws
+
+	if (retval) {
+		gui_iface.set_progress(PROGRESS_RESET, _("Image processing failed. Check the log."));
+	} else {
+		gui_iface.set_progress(PROGRESS_DONE, _("Image processing succeeded."));
+	}
+
+	if (!argpreview && !retval)
+		siril_log_message("%s\n", history); // Log the full detailed description
+
+	if (!retval && undo_state && orig) {
+		/* On the swap path, `orig` now holds the pre-op image — the
+		 * swap above moved the original gfit content into it.  That's
+		 * exactly what undo_save_state wants to snapshot. */
+		undo_save_state(orig, summary);
+	}
+	if (verbose) {
+		siril_log_info(_("%s %s.\n"), desc, retval ? _("failed") : _("succeeded"));
+		gettimeofday(&t_end, NULL);
+		show_time(t_start, t_end);
+	}
+	// Clean up
+	g_free(summary); // free the message
+	g_free(history);
+	g_free(desc);
+	if (orig)
+		clearfits(orig);
+	free(orig);
+
+	return GINT_TO_POINTER(retval);
+}
+
+/* TODO: apply the same swap-on-completion treatment to generic_mask_worker
+ * that generic_image_worker now uses (commit 28ea0b5c7).  Today this worker
+ * holds args->fit->rwlock as a writer for the entire duration of the
+ * mask_hook — usually fast, but long-running mask ops would block GUI
+ * readers the same way image-hook ops used to.  The fix would mirror
+ * generic_image_worker: snapshot the fit (or just mask) into a private
+ * buffer, run the hook lock-free, briefly take the writer lock for a
+ * fits_swap_all_except_rwlock at the end.  Low priority while mask ops
+ * stay short. */
+gpointer generic_mask_worker(gpointer p) {
+	struct generic_mask_args *args = (struct generic_mask_args *)p;
+	struct timeval t_start, t_end;
+
+	assert(args);
+	assert(args->fit);
+	/* Populate mask_hook/log_hook/description/mem_ratio from args->op (if any). */
+	op_descriptor_fill_mask_args(args);
+	assert(args->mask_hook);
+
+	gboolean verbose = args->verbose;
+	gchar *history = NULL;
+	gboolean rwlocked = FALSE;
+
+	gui_iface.set_progress(PROGRESS_RESET, NULL);
+	gettimeofday(&t_start, NULL);
+	args->retval = 0;
+	g_rw_lock_reader_lock(&com.pref_rwlock);
+
+	// Set default max_threads if not specified
+	if (args->max_threads < 1)
+		args->max_threads = com.max_thread;
+
+	// Memory check
+	if (args->mem_ratio > 0.0f) {
+		if (default_mask_mem_hook(args)) {
+			args->retval = 1;
+			goto the_end;
+		}
+	}
+
+	// Output print of operation description
+	if (args->description && verbose) {
+		gchar *desc = g_strdup_printf(_("%s: processing mask...\n"), args->description);
+		siril_log_info(desc);
+		g_free(desc);
+	}
+
+	gui_iface.set_progress(0.1f, _("Processing mask..."));
+
+	g_rw_lock_writer_lock(&args->fit->rwlock);
+	rwlocked = TRUE;
+	if (args->fit == gfit && !args->command) {
+		gchar *undo_msg = args->log_hook ? args->log_hook(args->user, SUMMARY) : g_strdup(args->description);
+		undo_save_state(gfit, undo_msg);
+		g_free(undo_msg);
+	}
+	// Call the mask processing hook
+	if (args->mask_hook(args)) {
+		siril_log_error(_("%s mask processing failed.\n"), args->description);
+		args->retval = 1;
+	} else {
+		// Generate the message for HISTORY
+		history = args->log_hook ? args->log_hook(args->user, DETAILED) : g_strdup(args->description);
+		siril_log_message("%s\n", history);
+		g_free(history);
+
+		if (verbose) {
+			siril_log_info(_("%s succeeded.\n"), args->description);
+			gettimeofday(&t_end, NULL);
+			show_time(t_start, t_end);
+		}
+	}
+
+the_end:
+	if (args->retval) {
+		gui_iface.set_progress(PROGRESS_RESET, _("Mask processing failed. Check the log."));
+	} else {
+		gui_iface.set_progress(PROGRESS_DONE, _("Mask processing succeeded."));
+	}
+
+	int retval = args->retval;
+
+	if (args->mask_creation) {
+		set_mask_active(args->fit, TRUE);
+	}
+	if (rwlocked)
+		g_rw_lock_writer_unlock(&args->fit->rwlock);
+	g_rw_lock_reader_unlock(&com.pref_rwlock);
+
+	if (args->command) {
+		if (com.headless) {
+			stop_processing_thread();
+			free_generic_mask_args(args);
+		} else {
+			// commands do not use custom idles and must run synchronously
+			gui_iface.execute_idle_sync(end_generic_mask, args);
+		}
+	} else if (args->idle_function) {
+		siril_add_idle(args->idle_function, args);
+	} else {
+		siril_add_idle(end_generic_mask, args);
+	}
+
+	return GINT_TO_POINTER(retval);
+}

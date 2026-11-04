@@ -1,0 +1,29 @@
+INFO:astrostack.photometric_calib:Querying Gaia DR3: RA=337.4222, Dec=-20.8358, radius=2.1460 deg
+WARNING:astrostack.photometric_calib:Gaia query attempt 1 failed: Error 500:
+null
+WARNING:astrostack.photometric_calib:Gaia query attempt 2 failed: Error 500:
+null
+WARNING:astrostack.photometric_calib:Full-field Gaia query failed (Error 500:
+null) — chunking
+INFO:astroquery:Query finished.
+INFO:astroquery:Query finished.
+INFO:astroquery:Query finished.
+INFO:astroquery:Query finished.
+INFO:astroquery:Query finished.
+INFO:astroquery:Query finished.
+INFO:astroquery:Query finished.
+INFO:astrostack.photometric_calib:Gaia results cached to C:\Users\LENOVO\.astrostack\gaia_cache\gaia_337.4222_-20.8358_2.146_18.0.csv
+INFO:astrostack.photometric_calib:Retrieved 16469 Gaia stars
+The current archive release 3.15 contains two breaking changes. Please see https://www.cosmos.esa.int/web/gaia/news#GACSrelease315 for details. In case of questions or feedback, please consult the Gaia helpdesk at https://www.cosmos.esa.int/web/gaia/gaia-helpdesk.
+500 Error 500:
+null
+500 Error 500:
+null
+INFO: Query finished. [astroquery.utils.tap.core]
+INFO: Query finished. [astroquery.utils.tap.core]
+INFO: Query finished. [astroquery.utils.tap.core]
+INFO: Query finished. [astroquery.utils.tap.core]
+INFO: Query finished. [astroquery.utils.tap.core]
+INFO: Query finished. [astroquery.utils.tap.core]
+INFO: Query finished. [astroquery.utils.tap.core]
+NGC7293 mag18 cached: 16469

@@ -1,0 +1,865 @@
+# Siril Statistics Algorithms - Mathematical Formulas and Implementation
+
+This document contains the exact mathematical formulas and algorithms extracted from Siril source code for implementation in AstroStack.
+
+---
+
+## Table of Contents
+
+1. [MAD (Median Absolute Deviation)](#mad-median-absolute-deviation)
+2. [BiWeight Midvariance (BWMV)](#biweight-midvariance-bwmv)
+3. [IKSS Normalization](#ikss-normalization)
+4. [Standard Deviation](#standard-deviation)
+5. [Median Computation](#median-computation)
+6. [Trimmed Mean](#trimmed-mean)
+7. [Constants and Scaling Factors](#constants-and-scaling-factors)
+
+---
+
+## MAD (Median Absolute Deviation)
+
+### Mathematical Formula
+
+The MAD is defined as the median of the absolute deviations from the data's median:
+
+$$
+\text{MAD} = \text{median}(|X_i - \text{median}(X)|)
+$$
+
+For converting MAD to standard deviation scale (assuming Gaussian distribution):
+
+$$
+\sigma_{\text{MAD}} = \text{MAD} / 0.6745 = \text{MAD} \times 1.4826
+$$
+
+### Source Code Reference
+
+From `siril-master/src/algos/statistics_float.c` lines 74-100:
+
+```c
+/* For a univariate data set X1, X2, ..., Xn, the MAD is defined as the median
+ * of the absolute deviations from the data's median:
+ *  MAD = median (| Xi − median(X) |)
+ */
+double siril_stats_float_mad(const float *data, const size_t n, const double m, 
+                             threading_type threads, float *buffer) {
+    double mad;
+    const float median = (float)m;
+    float *tmp = buffer ? buffer : malloc(n * sizeof(float));
+    
+    // Compute absolute deviations
+    #pragma omp parallel for num_threads(threads) if(threads>1) schedule(static)
+    for (size_t i = 0; i < n; i++) {
+        tmp[i] = fabsf(data[i] - median);
+    }
+    
+    // Return median of absolute deviations
+    mad = histogram_median_float(tmp, n, threads);
+    if (!buffer) free(tmp);
+    return mad;
+}
+```
+
+### Pseudocode
+
+```python
+def compute_mad(data: np.ndarray, median: float = None) -> float:
+    """
+    Compute Median Absolute Deviation
+    
+    Args:
+        data: Input array of values
+        median: Pre-computed median (optional, computed if None)
+    
+    Returns:
+        MAD value (not scaled to sigma)
+    """
+    if median is None:
+        median = np.median(data)
+    
+    # Compute absolute deviations
+    deviations = np.abs(data - median)
+    
+    # Return median of deviations
+    return np.median(deviations)
+
+def mad_to_sigma(mad: float) -> float:
+    """Convert MAD to standard deviation scale"""
+    return mad * 1.4826  # or mad / 0.6745
+```
+
+### Implementation Notes
+
+1. **Constant 0.6745**: This is `Φ^(-1)(0.75)` where `Φ^(-1)` is the inverse cumulative distribution function of the standard normal distribution. For a normal distribution, `MAD ≈ 0.6745σ`.
+
+2. **Two-pass algorithm**: 
+   - First pass: Compute median
+   - Second pass: Compute absolute deviations
+   - Third pass: Find median of deviations
+
+3. **Memory requirement**: Requires temporary buffer of size `n` for deviations array
+
+4. **Thread safety**: Can be parallelized for computing absolute deviations
+
+5. **Constant used in Siril**:
+   - `MAD_NORM = 1.4826` (from wavelet_denoise.c line 38)
+   - Equivalent to `1 / 0.6744897501960817`
+
+---
+
+## BiWeight Midvariance (BWMV)
+
+### Mathematical Formula
+
+The BiWeight Midvariance is a robust estimator of scale that gives less weight to outliers:
+
+$$
+\text{BWMV} = \frac{n \sum_{i=1}^{n} a_i (x_i - M)^2 (1 - u_i^2)^4}{\left[\sum_{i=1}^{n} a_i (1 - u_i^2)(1 - 5u_i^2)\right]^2}
+$$
+
+Where:
+- $M$ = median of the data
+- $u_i = \frac{(x_i - M)}{9 \times \text{MAD}}$
+- $a_i = \begin{cases} 1 & \text{if } |u_i| < 1 \\ 0 & \text{otherwise} \end{cases}$
+
+### Source Code Reference
+
+From `siril-master/src/algos/statistics_float.c` lines 102-126:
+
+```c
+static double siril_stats_float_bwmv(const float* data, const size_t n,
+                                     const float mad, const float median, 
+                                     threading_type threads) {
+    double bwmv = 0.0;
+    double up = 0.0, down = 0.0;
+    
+    if (mad > 0.f) {
+        const float factor = 1.f / (9.f * mad);
+        
+        #pragma omp parallel for num_threads(threads) if(threads>1) \
+                schedule(static) reduction(+:up,down)
+        for (size_t i = 0; i < n; i++) {
+            const float i_med = data[i] - median;
+            
+            const float yi = i_med * factor;  // u_i
+            const float yi2 = fabsf(yi) < 1.f ? yi * yi : 1.f;
+            
+            // up = Σ (x_i - M)^2 * (1 - yi^2)^4
+            up += SQR(i_med * SQR(1 - yi2));
+            
+            // down = Σ (1 - yi^2) * (1 - 5*yi^2)
+            down += (1 - yi2) * (1 - 5 * yi2);
+        }
+        bwmv = down ? n * (up / (down * down)) : 0.0;
+    }
+    
+    return bwmv;
+}
+```
+
+### Pseudocode
+
+```python
+def compute_bwmv(data: np.ndarray, median: float, mad: float) -> float:
+    """
+    Compute BiWeight Midvariance
+    
+    Args:
+        data: Input array
+        median: Pre-computed median
+        mad: Pre-computed MAD
+    
+    Returns:
+        BiWeight Midvariance (scale^2, not sigma)
+    """
+    if mad <= 0:
+        return 0.0
+    
+    n = len(data)
+    
+    # Compute normalized deviations u_i = (x_i - M) / (9 * MAD)
+    u = (data - median) / (9.0 * mad)
+    
+    # Indicator: a_i = 1 if |u_i| < 1, else 0
+    mask = np.abs(u) < 1.0
+    
+    # Compute u_i^2 for valid points
+    u2 = np.where(mask, u * u, 1.0)
+    
+    # Numerator: sum of (x_i - M)^2 * (1 - u_i^2)^4 for valid points
+    deviations = data - median
+    term = (1 - u2) ** 2  # (1 - u_i^2)^2
+    numerator = np.sum(mask * (deviations ** 2) * (term ** 2))
+    
+    # Denominator: [sum of (1 - u_i^2) * (1 - 5*u_i^2) for valid points]^2
+    denominator_sum = np.sum(mask * (1 - u2) * (1 - 5 * u2))
+    
+    if denominator_sum == 0:
+        return 0.0
+    
+    bwmv = n * numerator / (denominator_sum ** 2)
+    return bwmv
+```
+
+### Implementation Notes
+
+1. **Tuning constant**: The constant 9 in the denominator of $u_i$ controls the outlier rejection threshold. Values with $|u_i| \geq 1$ are completely rejected.
+
+2. **Relationship to standard deviation**: BWMV is a variance-like measure. Take `sqrt(BWMV)` to get a scale parameter similar to standard deviation.
+
+3. **Outlier rejection**: Data points with $|x_i - M| \geq 9 \times \text{MAD}$ contribute zero weight
+
+4. **Requires MAD first**: MAD must be computed before BWMV
+
+5. **Edge case**: Returns 0 if MAD is 0 (constant data)
+
+---
+
+## IKSS Normalization
+
+### Mathematical Description
+
+IKSS (Iterative K-Sigma Clipping with Scale) is an iterative algorithm for robust location and scale estimation. It repeatedly:
+1. Clips outliers beyond k-sigma
+2. Recomputes location (median) and scale (sqrt(BWMV))
+3. Iterates until convergence
+
+### Full IKSS Algorithm (Commented Out in Siril)
+
+From `siril-master/src/algos/statistics_float.c` lines 148-196:
+
+```c
+#if 0
+int IKSS(float *data, size_t n, double *location, double *scale, 
+         gboolean multithread) {
+    size_t i, j;
+    double mad, s, s0, m;
+    float xlow, xhigh;
+    
+    quicksort_f(data, n);  // this sort is mandatory
+    i = 0;
+    j = n;
+    s0 = 1;
+    float *buffer = malloc(n * sizeof(float));
+    
+    for (;;) {
+        if (j - i < 1) {
+            *location = *scale = 0;
+            break;
+        }
+        
+        // Compute median and MAD
+        m = gsl_stats_float_median_from_sorted_data(data + i, 1, j - i);
+        mad = siril_stats_float_mad(data + i, j - i, m, multithread, buffer);
+        
+        if (mad == 0.0f) {
+            free(buffer);
+            return 1;
+        }
+        
+        // Compute scale from BWMV
+        s = sqrt(siril_stats_float_bwmv(data + i, j - i, mad, m, multithread));
+        
+        if (s < 2E-23) {
+            *location = m;
+            *scale = 0;
+            break;
+        }
+        
+        // Check convergence
+        if (((s0 - s) / s) < 10E-6) {
+            *location = m;
+            *scale = 0.991 * s;  // Correction factor
+            break;
+        }
+        
+        s0 = s;
+        
+        // Clip outliers beyond 4-sigma
+        xlow = m - 4 * s;
+        xhigh = m + 4 * s;
+        
+        while (data[i] < xlow) i++;
+        while (data[j - 1] > xhigh) j--;
+    }
+    
+    free(buffer);
+    return 0;
+}
+#endif
+```
+
+### IKSSlite Algorithm (Used in Siril)
+
+From `siril-master/src/algos/statistics_float.c` lines 198-228:
+
+```c
+int IKSSlite(float *data, size_t n, const float median, float mad, 
+             double *location, double *scale, threading_type threads) {
+    size_t i, kept;
+    float xlow, xhigh;
+    
+    // Single-pass 6-sigma clipping
+    xlow = median - 6.0 * mad;
+    xhigh = median + 6.0 * mad;
+    
+    kept = 0;
+    // Remove pixels outside of +/- 6*MAD from median
+    for (i = 0; i < n; i++) {
+        if ((data[i] >= xlow) && (data[i] <= xhigh)) {
+            if (i != kept) {
+                data[kept] = data[i];
+            }
+            kept++;
+        }
+    }
+    
+    if (kept == 0) return 1;
+    
+    // Recompute location and scale on clipped data
+    *location = histogram_median_float(data, kept, threads);
+    mad = siril_stats_float_mad(data, kept, *location, threads, NULL);
+    
+    if (mad == 0.0f) {
+        siril_log_error(_("MAD is null. Statistics cannot be computed.\n"));
+        return 1;
+    }
+    
+    *scale = sqrt(siril_stats_float_bwmv(data, kept, mad, *location, threads)) * 0.991;
+    /* 0.991 factor is to keep consistency with IKSS scale */
+    
+    return 0;
+}
+```
+
+### Pseudocode
+
+```python
+def ikss_lite(data: np.ndarray, median: float = None, mad: float = None) -> tuple:
+    """
+    IKSSlite: Single-pass robust location/scale estimation
+    
+    Args:
+        data: Input array (will be modified)
+        median: Pre-computed median (optional)
+        mad: Pre-computed MAD (optional)
+    
+    Returns:
+        (location, scale) tuple
+    """
+    # Initial estimates if not provided
+    if median is None:
+        median = np.median(data)
+    if mad is None:
+        mad = compute_mad(data, median)
+    
+    # 6-sigma clipping
+    xlow = median - 6.0 * mad
+    xhigh = median + 6.0 * mad
+    
+    # Keep only data within bounds
+    clipped_data = data[(data >= xlow) & (data <= xhigh)]
+    
+    if len(clipped_data) == 0:
+        raise ValueError("All data clipped")
+    
+    # Recompute on clipped data
+    location = np.median(clipped_data)
+    mad_clipped = compute_mad(clipped_data, location)
+    
+    if mad_clipped == 0:
+        raise ValueError("MAD is zero on clipped data")
+    
+    bwmv = compute_bwmv(clipped_data, location, mad_clipped)
+    scale = np.sqrt(bwmv) * 0.991  # Correction factor for IKSS consistency
+    
+    return location, scale
+
+
+def ikss_full(data: np.ndarray, max_iterations: int = 100) -> tuple:
+    """
+    Full iterative IKSS algorithm
+    
+    Args:
+        data: Input array (will be sorted and modified)
+        max_iterations: Maximum iterations
+    
+    Returns:
+        (location, scale) tuple
+    """
+    data = np.sort(data)  # Mandatory sort
+    
+    i = 0
+    j = len(data)
+    s0 = 1.0
+    
+    for iteration in range(max_iterations):
+        if j - i < 1:
+            return 0.0, 0.0
+        
+        # Compute median and MAD on current range
+        m = np.median(data[i:j])
+        mad = compute_mad(data[i:j], m)
+        
+        if mad == 0:
+            raise ValueError("MAD is zero")
+        
+        # Compute scale from BWMV
+        bwmv = compute_bwmv(data[i:j], m, mad)
+        s = np.sqrt(bwmv)
+        
+        if s < 2e-23:
+            return m, 0.0
+        
+        # Check convergence
+        if abs((s0 - s) / s) < 1e-6:
+            return m, 0.991 * s
+        
+        s0 = s
+        
+        # Clip 4-sigma outliers
+        xlow = m - 4.0 * s
+        xhigh = m + 4.0 * s
+        
+        # Update bounds
+        while i < j and data[i] < xlow:
+            i += 1
+        while j > i and data[j - 1] > xhigh:
+            j -= 1
+    
+    # Max iterations reached
+    return m, 0.991 * s
+```
+
+### Implementation Notes
+
+1. **Two versions**:
+   - **Full IKSS**: Iterative with 4-sigma clipping until convergence (commented out in Siril)
+   - **IKSSlite**: Single-pass with 6-sigma clipping (used in practice)
+
+2. **Convergence criterion**: `|(s_old - s_new) / s_new| < 1e-6`
+
+3. **Clipping threshold**: 
+   - Full IKSS: ±4σ per iteration
+   - IKSSlite: ±6 MAD (single pass)
+
+4. **Correction factor**: 0.991 applied to final scale for consistency
+
+5. **Mandatory sort**: Full IKSS requires sorted data; IKSSlite does not
+
+6. **Use case**: Normalization for stacking (see line 38: `STATS_NORM` includes `STATS_IKSS`)
+
+---
+
+## Standard Deviation
+
+### Mathematical Formula
+
+Population standard deviation with Bessel's correction (sample SD):
+
+$$
+\sigma = \sqrt{\frac{1}{N-1} \sum_{i=1}^{N} (x_i - \bar{x})^2}
+$$
+
+Where $\bar{x} = \frac{1}{N}\sum_{i=1}^{N} x_i$
+
+### Source Code Reference
+
+From `siril-master/src/algos/statistics.h` lines 84-108 (inline implementation):
+
+```c
+#define SIRIL_STATS_FLOAT_SD_SIMD_THRESHOLD 24
+
+static inline float siril_stats_float_sd(const float data[], const int N, float *m) {
+    double sum = 0.0, vsum = 0.0;
+    float mean;
+    
+    if (N < SIRIL_STATS_FLOAT_SD_SIMD_THRESHOLD) {
+        // Small arrays: plain loop (auto-vectorizable)
+        for (int i = 0; i < N; i++) 
+            sum += (double)data[i];
+        mean = (float)(sum / N);
+        
+        for (int i = 0; i < N; i++) {
+            float d = data[i] - mean;
+            vsum += (double)(d * d);
+        }
+    } else {
+        // Large arrays: explicit SIMD
+        #pragma omp simd reduction(+:sum)
+        for (int i = 0; i < N; i++) 
+            sum += (double)data[i];
+        mean = (float)(sum / N);
+        
+        #pragma omp simd reduction(+:vsum)
+        for (int i = 0; i < N; i++) {
+            float d = data[i] - mean;
+            vsum += (double)(d * d);
+        }
+    }
+    
+    if (m) *m = mean;
+    return sqrtf((float)(vsum / (N - 1)));
+}
+```
+
+### Pseudocode
+
+```python
+def compute_sd(data: np.ndarray) -> tuple:
+    """
+    Compute standard deviation with two-pass algorithm
+    
+    Args:
+        data: Input array
+    
+    Returns:
+        (mean, std_dev) tuple
+    """
+    n = len(data)
+    
+    # First pass: compute mean
+    mean = np.mean(data)
+    
+    # Second pass: compute variance
+    variance = np.sum((data - mean) ** 2) / (n - 1)
+    
+    std_dev = np.sqrt(variance)
+    
+    return mean, std_dev
+```
+
+### Implementation Notes
+
+1. **Two-pass algorithm**:
+   - First pass: Compute mean
+   - Second pass: Compute squared deviations
+
+2. **Bessel's correction**: Divide by `(N-1)` instead of `N` for unbiased estimator
+
+3. **Double precision accumulation**: Sum in `double` even for `float` data to avoid precision loss
+
+4. **SIMD optimization**: Use explicit SIMD directives for arrays ≥24 elements
+
+5. **Threshold tuning**: Value 24 was determined by profiling
+
+---
+
+## Median Computation
+
+### QuickSelect Algorithm (quickmedian)
+
+From `siril-master/src/algos/sorting.c` lines 237-270:
+
+```c
+double quickmedian_float(float *a, size_t n) {
+    // Use sorting network for small arrays (n < 9)
+    if (n < 9)
+        return sortnet_median_float(a, n);
+    
+    size_t k = n / 2;           // target index
+    size_t left = 0;
+    size_t right = n - 1;
+    
+    while (left < right) {
+        // Pivot selection
+        size_t pindex = (left + right) / 2;
+        float pivot = a[pindex];
+        
+        // Move pivot to right
+        a[pindex] = a[right];
+        a[right] = pivot;
+        
+        // Partition
+        for (size_t i = pindex = left; i < right; i++) {
+            if (a[i] < pivot) {
+                SWAP(a[pindex], a[i]);
+                pindex++;
+            }
+        }
+        
+        // Place pivot at final position
+        a[right] = a[pindex];
+        a[pindex] = pivot;
+        
+        // Narrow search range
+        if (pindex < k)
+            left = pindex + 1;
+        else
+            right = pindex;
+    }
+    
+    // Return median (average middle two for even n)
+    return (n % 2 == 0) ? ((double)a[k-1] + a[k]) / 2.0 : (double)a[k];
+}
+```
+
+### Histogram Median (for large arrays)
+
+Used for very large arrays where histogram binning is faster than sorting.
+
+From comment in `siril-master/src/algos/sorting.h` line 17:
+```
+/* Histogram median for very large array of unsigned short */
+```
+
+The histogram method:
+1. Builds a histogram of values
+2. Finds the bin containing the median
+3. More efficient for large `n` but approximate
+
+### Pseudocode
+
+```python
+def quickmedian(data: np.ndarray) -> float:
+    """
+    Quick median using quickselect algorithm
+    Modifies input array (partial sort)
+    
+    Args:
+        data: Input array (will be partially sorted)
+    
+    Returns:
+        Median value
+    """
+    n = len(data)
+    
+    # Use sorting network for small arrays
+    if n < 9:
+        return np.median(np.sort(data))
+    
+    k = n // 2
+    left = 0
+    right = n - 1
+    
+    while left < right:
+        # Choose pivot
+        pindex = (left + right) // 2
+        pivot = data[pindex]
+        
+        # Move pivot to end
+        data[pindex], data[right] = data[right], data[pindex]
+        
+        # Partition around pivot
+        store_index = left
+        for i in range(left, right):
+            if data[i] < pivot:
+                data[store_index], data[i] = data[i], data[store_index]
+                store_index += 1
+        
+        # Move pivot to final position
+        data[right], data[store_index] = data[store_index], data[right]
+        
+        # Adjust search range
+        if store_index < k:
+            left = store_index + 1
+        else:
+            right = store_index
+    
+    # Return median
+    if n % 2 == 0:
+        return (data[k-1] + data[k]) / 2.0
+    else:
+        return data[k]
+```
+
+### Implementation Notes
+
+1. **Hybrid approach**:
+   - Arrays < 9: Use sorting network (optimal comparisons)
+   - Arrays ≥ 9: Use quickselect
+   - Very large arrays: Use histogram method
+
+2. **In-place modification**: quickselect modifies the input array (partial sort)
+
+3. **Average complexity**: O(n) for quickselect vs O(n log n) for full sort
+
+4. **Even length arrays**: Average the two middle elements
+
+5. **Sorting networks**: Pre-computed optimal comparison sequences for n=2..9
+
+---
+
+## Trimmed Mean
+
+### Mathematical Formula
+
+Trimmed mean removes a percentage of extreme values before computing the mean:
+
+$$
+\bar{x}_{\text{trim}} = \frac{1}{n - 2k} \sum_{i=k+1}^{n-k} x_{(i)}
+$$
+
+Where:
+- $x_{(i)}$ are sorted values
+- $k = \lfloor \alpha \cdot n \rfloor$ (number to trim from each end)
+- $\alpha$ is the trim fraction (e.g., 0.1 for 10% trimmed mean)
+
+### Source Code Reference
+
+From `siril-master/src/algos/statistics_float.c` lines 128-146:
+
+```c
+float siril_stats_trmean_from_sorted_data(const float trim,
+        const float sorted_data[], const size_t stride, const size_t size) {
+    if (trim >= 0.5f) {
+        // 50%+ trimming = median
+        return (float)gsl_stats_float_median_from_sorted_data(
+                   sorted_data, stride, size);
+    } else {
+        size_t ilow = (size_t)floorf(trim * size);
+        size_t ihigh = size - ilow - 1;
+        float mean = 0.f;
+        float k = 0.f;
+        
+        /* compute mean of middle samples in [ilow,ihigh] */
+        for (size_t i = ilow; i <= ihigh; ++i) {
+            float delta = sorted_data[i * stride] - mean;
+            k += 1.f;
+            mean += delta / k;  // Welford's online algorithm
+        }
+        return mean;
+    }
+}
+```
+
+### Pseudocode
+
+```python
+def trimmed_mean(data: np.ndarray, trim_fraction: float = 0.1) -> float:
+    """
+    Compute trimmed mean (requires sorted data)
+    
+    Args:
+        data: Sorted input array
+        trim_fraction: Fraction to trim from each end (0.0 to 0.5)
+    
+    Returns:
+        Trimmed mean value
+    """
+    if trim_fraction >= 0.5:
+        # Trimming 50% or more is equivalent to median
+        return np.median(data)
+    
+    n = len(data)
+    k = int(np.floor(trim_fraction * n))
+    
+    # Trim k values from each end
+    ilow = k
+    ihigh = n - k - 1
+    
+    # Compute mean of middle values
+    if ihigh < ilow:
+        return 0.0
+    
+    return np.mean(data[ilow:ihigh+1])
+```
+
+### Implementation Notes
+
+1. **Requires sorted data**: Input must be pre-sorted
+
+2. **Special case**: trim ≥ 0.5 returns median
+
+3. **Welford's algorithm**: Uses numerically stable online mean computation
+
+4. **Stride parameter**: Allows computing from strided arrays (GSL convention)
+
+---
+
+## Constants and Scaling Factors
+
+### MAD to Sigma Conversion
+
+```c
+// From wavelet_denoise.c line 37-38
+/* 1 / 0.6744897501960817 — scales the MAD to a Gaussian standard deviation. */
+#define MAD_TO_SIGMA 1.482602218505602
+```
+
+Equivalent constant:
+```c
+#define MAD_NORM 1.4826  // Used in photometric_cc.c
+```
+
+The value `0.6744897501960817` is:
+$$
+\Phi^{-1}(0.75) = \text{qnorm}(0.75) \approx 0.6745
+$$
+
+Where $\Phi^{-1}$ is the inverse normal CDF.
+
+### IKSS Scale Factor
+
+```c
+*scale = 0.991 * s;  // Line 182, 225 in statistics_float.c
+/* 0.991 factor is to keep consistency with IKSS scale */
+```
+
+This empirical correction factor adjusts the BWMV-based scale to match the behavior of the iterative IKSS algorithm.
+
+### BiWeight Tuning Constant
+
+```c
+const float factor = 1.f / (9.f * mad);  // Line 108 in statistics_float.c
+```
+
+The constant 9 controls outlier rejection. Points with `|x - median| > 9*MAD` get zero weight.
+
+Common alternatives:
+- 6: More aggressive outlier rejection
+- 9: Siril default (balanced)
+- 12: More conservative
+
+### NULL_STATS Sentinel
+
+```c
+#define NULL_STATS -999999.0  // Line 24 in statistics.h
+```
+
+Used to mark uncomputed statistics in cached `imstats` structures.
+
+---
+
+## Summary Table
+
+| Statistic | Formula | Complexity | Robust? | Notes |
+|-----------|---------|------------|---------|-------|
+| Mean | $\bar{x} = \frac{1}{n}\sum x_i$ | O(n) | No | Sensitive to outliers |
+| Median | Middle value | O(n) avg | Yes | Uses quickselect |
+| MAD | median(\|$x_i - $median(x)\|) | O(n) | Yes | Requires 2 medians |
+| SD | $\sqrt{\frac{1}{n-1}\sum(x_i-\bar{x})^2}$ | O(n) | No | Two-pass algorithm |
+| BWMV | Complex weighted sum | O(n) | Yes | Requires MAD first |
+| IKSSlite | Iterative clip + BWMV | O(n) | Yes | Single 6σ clip |
+| Trimmed Mean | Mean of middle values | O(n log n) | Somewhat | Requires sort |
+
+---
+
+## References
+
+1. Siril source code: `siril-master/src/algos/statistics.c`
+2. Siril source code: `siril-master/src/algos/statistics_float.c`
+3. Siril source code: `siril-master/src/algos/sorting.c`
+4. Beers, Flynn & Gebhardt (1990) - BiWeight location and scale estimators
+5. Rousseeuw & Croux (1993) - MAD as robust scale estimator
+
+---
+
+## Implementation Checklist for AstroStack
+
+- [ ] Implement `compute_mad()` with MAD_NORM constant
+- [ ] Implement `compute_bwmv()` with tuning constant 9
+- [ ] Implement `ikss_lite()` for normalization
+- [ ] Implement optimized `compute_sd()` with SIMD hints
+- [ ] Implement `quickmedian()` with small-array optimization
+- [ ] Add `trimmed_mean()` for robust averaging
+- [ ] Create unit tests comparing against Siril reference values
+- [ ] Profile performance on large arrays (>1M pixels)
+- [ ] Document CUDA implementations for GPU acceleration
+
+---
+
+**Document Version**: 1.0  
+**Date**: 2026-10-26  
+**Author**: Algorithm Analyzer (REA Analysis)  
+**Source**: Siril master branch (latest)

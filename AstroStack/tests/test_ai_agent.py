@@ -11,11 +11,11 @@ from astrostack.ai.model_manager import ModelManager, ModelTask
 class TestImageAnalyzer:
     """Test image analysis"""
     
-    def test_empty_directory(self):
+    def test_empty_directory(self, tmp_path):
         """Test analysis of empty directory"""
         analyzer = ImageAnalyzer()
-        result = analyzer.analyze_dataset(Path("/tmp"))
-        
+        result = analyzer.analyze_dataset(tmp_path)
+
         assert result["n_files"] == 0
         assert result["has_lights"] is False
 

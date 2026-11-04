@@ -1,0 +1,3 @@
+D:\tapcode\AstroStack\reports\NGC7293_validation\../../src\astrostack\algorithms\statistics.py:31: UserWarning: Native astrostack_native module not available, using pure Python fallback
+  warnings.warn(
+OPTIMIZED 20-frame true-drizzle: 439s (21.94 s/frame), used 20  [truoc: 20.53 s/frame]

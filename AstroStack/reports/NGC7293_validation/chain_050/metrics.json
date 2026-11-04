@@ -1,0 +1,53 @@
+{
+  "chain": "50",
+  "n_input": 50,
+  "processed": 48,
+  "rejected": 2,
+  "rejection_reasons": {},
+  "wall_time_s": 62.9,
+  "s_per_frame": 1.26,
+  "auto_config": {
+    "stacking": "sigma_clip",
+    "registration": "star",
+    "quality_threshold": 7.0,
+    "warm_fraction": 0.5,
+    "cfa_split": false,
+    "palette": null,
+    "mode": "balanced"
+  },
+  "per_frame_quality": {
+    "mean": 8.38,
+    "median": 8.74,
+    "std": 0.73,
+    "min": 6.04,
+    "max": 9.07
+  },
+  "registration_shift_px": {
+    "n": 50,
+    "median_px": 60.579,
+    "p90_px": 83.783,
+    "max_px": 105.809
+  },
+  "stack_metrics": {
+    "quality_score": 9.57,
+    "fwhm_px": 2.768,
+    "snr": 4.74,
+    "star_count": 30,
+    "saturation_frac": 0.003208,
+    "background_adu": 1197.86,
+    "snr_p999_over_mad": 7.6
+  },
+  "channel_background_adu": {
+    "R": 1187.07,
+    "G": 1198.66,
+    "B": 1207.62
+  },
+  "channel_balance_vs_G": {
+    "R": 0.9903,
+    "G": 1.0,
+    "B": 1.0075
+  },
+  "warnings": [
+    "Canvas clipped to common overlap: 1998x3705 (from 2160x3840, offset 101,77)"
+  ]
+}

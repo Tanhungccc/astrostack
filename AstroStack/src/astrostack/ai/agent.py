@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import threading
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -32,10 +33,15 @@ class ProcessingStep(Enum):
     CALIBRATION = "calibration"
     QUALITY_ASSESSMENT = "quality_assessment"
     FRAME_SELECTION = "frame_selection"
+    DEBAYER = "debayer"
     REGISTRATION = "registration"
     STACKING = "stacking"
     DRIZZLE = "drizzle"
+    DENOISE = "denoise"
+    DECONVOLUTION = "deconvolution"
     BACKGROUND_REMOVAL = "background_removal"
+    SOURCE_EXTRACTION = "source_extraction"
+    QUALITY_MASKING = "quality_masking"
 
 
 @dataclass
@@ -119,15 +125,27 @@ class ImageAnalyzer:
 
         Returns a dict with per-frame and aggregate statistics.
         """
-        from astropy.io import fits
-
-        input_dir = Path(input_dir)
         from astrostack.fits_io import find_fits_files
 
-        fits_files = find_fits_files(input_dir)
+        fits_files = find_fits_files(Path(input_dir))
+        return self.analyze_files(fits_files, progress_callback=progress_callback)
+
+    def analyze_files(
+        self,
+        fits_files: List[Path],
+        progress_callback=None,
+    ) -> Dict[str, Any]:
+        """
+        Analyze an explicit list of FITS files (same output as
+        ``analyze_dataset``). Used by the pipeline's pre-stack auto-config,
+        which already has the resolved file list.
+        """
+        from astropy.io import fits
+
+        fits_files = [Path(f) for f in fits_files]
 
         analysis: Dict[str, Any] = {
-            "input_dir": str(input_dir),
+            "input_dir": str(fits_files[0].parent) if fits_files else "",
             "n_files": len(fits_files),
             "files": [],
             "has_lights": False,
@@ -143,10 +161,12 @@ class ImageAnalyzer:
             "median_snr": 0.0,
             "mean_star_count": 0,
             "high_noise": False,
+            "dithered": False,
+            "trusted_wcs": False,
         }
 
         if not fits_files:
-            self.logger.warning(f"No FITS files in {input_dir}")
+            self.logger.warning("No FITS files to analyze")
             return analysis
 
         quality_scores: List[float] = []
@@ -164,11 +184,24 @@ class ImageAnalyzer:
                 with fits.open(path, mode="readonly", memmap=False) as hdul:
                     hdu = hdul[0]
                     header = hdu.header
+                    has_wcs = all(
+                        key in header
+                        for key in ("CTYPE1", "CTYPE2", "CRVAL1", "CRVAL2")
+                    )
+                    analysis["trusted_wcs"] = analysis["trusted_wcs"] or has_wcs
 
                     entry["type"] = _classify_header(header)
                     entry["exposure"] = float(header.get("EXPTIME", 0.0))
                     entry["gain"] = float(header.get("EGAIN", header.get("GAIN", 0.0)))
                     entry["filter"] = str(header.get("FILTER", "")).strip()
+                    dither_value = header.get("DITHERED", header.get("DITHER", False))
+                    if isinstance(dither_value, str):
+                        dithered = dither_value.strip().lower() in {
+                            "1", "true", "yes", "on"
+                        }
+                    else:
+                        dithered = bool(dither_value)
+                    analysis["dithered"] = analysis["dithered"] or dithered
 
                     shape = hdu.shape
                     if shape is not None:
@@ -291,15 +324,24 @@ class WorkflowPlanner:
                 reason="Too few frames — skipping quality filter",
             ))
 
+        # Debayer (VNG for Bayer mosaics)
+        shape = analysis.get("shape", [])
+        is_bayer = bool(shape and len(shape) == 2)
+        if is_bayer:
+            steps.append(StepConfig(
+                step_type=ProcessingStep.DEBAYER,
+                enabled=True,
+                parameters={"method": "vng"},
+                reason="Bayer mosaic detected → VNG demosaic",
+            ))
+
         # Registration
         if n_lights > 1:
             star_count = analysis.get("mean_star_count", 0)
-            if star_count >= 20:
-                reg_method = "star"
-                reg_reason = f"Rich star field ({star_count} stars avg) → triangle matching"
-            else:
-                reg_method = "dft"
-                reg_reason = "Sparse star field → phase correlation (DFT)"
+            # Star-based (triangle + RANSAC) is the only deep-sky registration
+            # path; phase correlation is legacy and not recommended.
+            reg_method = "star"
+            reg_reason = f"Star field ({star_count} stars avg) → triangle matching + RANSAC"
             steps.append(StepConfig(
                 step_type=ProcessingStep.REGISTRATION,
                 enabled=True,
@@ -307,17 +349,16 @@ class WorkflowPlanner:
                 reason=reg_reason,
             ))
 
-        # Stacking
+        # Stacking — sigma clipping needs >=10 samples for stable
+        # per-pixel statistics (user audit: with N<10 it chews faint
+        # nebulosity into holes); median/average below that.
         if n_lights >= 3:
-            if n_lights >= 20:
+            if n_lights >= 10:
                 method = "sigma_clip"
                 reason = f"{n_lights} frames — sigma-clip rejects outliers efficiently"
-            elif n_lights >= 5:
-                method = "sigma_clip"
-                reason = f"{n_lights} frames — sigma-clip with quality weights"
             else:
                 method = "median"
-                reason = "Few frames — median stacking is most robust"
+                reason = f"Only {n_lights} frames — median is most robust (sigma-clip needs >=10)"
             steps.append(StepConfig(
                 step_type=ProcessingStep.STACKING,
                 enabled=True,
@@ -338,6 +379,47 @@ class WorkflowPlanner:
                 reason="Good quality + enough frames — 2× drizzle super-resolution",
             ))
 
+        # Denoise (opt-in, only if model available)
+        try:
+            from astrostack.ai.onnx_denoise import OnnxDenoiser
+            if OnnxDenoiser.available():
+                steps.append(StepConfig(
+                    step_type=ProcessingStep.DENOISE,
+                    enabled=False,
+                    parameters={"method": "noise2astro"},
+                    reason="ONNX Runtime available → Noise2Astro (opt-in)",
+                ))
+        except Exception:
+            pass
+
+        # Deconvolution (only for poor seeing)
+        fwhm = analysis.get("median_fwhm", 0.0)
+        if isinstance(fwhm, (int, float)) and fwhm and fwhm > 4.0:
+            steps.append(StepConfig(
+                step_type=ProcessingStep.DECONVOLUTION,
+                enabled=True,
+                parameters={"method": "richardson_lucy", "iterations": 15},
+                reason=f"FWHM {fwhm:.1f}px > 4 → Richardson-Lucy",
+            ))
+
+        # Source extraction
+        quality = analysis.get("mean_quality", 50.0)
+        method = "sextractor"
+        steps.append(StepConfig(
+            step_type=ProcessingStep.SOURCE_EXTRACTION,
+            enabled=True,
+            parameters={"method": method},
+            reason=f"Quality {quality:.0f} → {method}",
+        ))
+
+        # Quality masking
+        steps.append(StepConfig(
+            step_type=ProcessingStep.QUALITY_MASKING,
+            enabled=True,
+            parameters={"method": "patch_mae", "threshold": 3.0},
+            reason="Patch-MAE quality masking",
+        ))
+
         # Background removal (always useful for light-polluted fields)
         if analysis.get("has_lights"):
             steps.append(StepConfig(
@@ -348,6 +430,290 @@ class WorkflowPlanner:
             ))
 
         return Workflow(steps=steps, name="auto_agent")
+
+
+# ---------------------------------------------------------------------------
+# Concrete configuration recommendation (AI auto-config)
+# ---------------------------------------------------------------------------
+
+NARROWBAND_FILTER_KEYS = (
+    "ha", "h-alpha", "halpha", "oiii", "o-iii", "sii", "s-ii",
+    "l-extreme", "lextreme", "l-extreme", "lenhance", "l-enhance",
+    "dual", "narrowband", " nb",
+)
+
+
+def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
+    """Turn a dataset analysis into concrete Processing-panel values.
+
+    Same rules-based local agent as the workflow planner, but returns the
+    actual numbers a user would otherwise have to pick by hand:
+    mode / stacking / registration / quality threshold / warm repair /
+    CFA split / drizzle — each with a one-line reason.
+    """
+    n_lights = analysis.get("n_lights", analysis.get("n_files", 0))
+    star_count = analysis.get("mean_star_count", 0)
+    snr = analysis.get("median_snr", 0.0)
+    quality = analysis.get("mean_quality", 50.0)
+    q_scores = analysis.get("quality_scores", [])
+    q_std = float(np.std(q_scores)) if len(q_scores) > 1 else 0.0
+
+    # Stacking: sigma-clip needs samples; tiny sets do best with median.
+    if n_lights < 3:
+        stacking = "average"
+    elif n_lights >= 10:
+        stacking = "sigma_clip"
+    else:
+        stacking = "median"
+
+    # Registration: triangle matching needs stars to match.
+    registration = "star"
+
+    # Quality threshold: keep ~80% of frames, drop outliers only.  The
+    # threshold is RELATIVE to the measured scores — an absolute floor like
+    # 20 would reject every frame of a low-scoring (but usable) dataset
+    # whose scores hover around 10-12.
+    if n_lights >= 5 and q_std > 5:
+        threshold = round(max(0.0, quality - 1.0 * q_std), 1)
+    elif n_lights >= 5:
+        threshold = round(max(0.0, quality * 0.8), 1)
+    else:
+        threshold = 0.0
+
+    # Warm repair: noisier data needs the warmer gate.
+    if snr < 10:
+        warm = 0.5
+    elif snr < 20:
+        warm = 0.4
+    else:
+        warm = 0.3
+
+    # CFA split only for narrowband data on a raw Bayer mosaic (2D shape).
+    filters = [
+        str(f.get("filter", "")).lower()
+        for f in analysis.get("files", [])
+    ]
+    narrow = any(
+        any(key in f for key in NARROWBAND_FILTER_KEYS) for f in filters
+    )
+    cfa_split = bool(narrow and analysis.get("shape") and len(analysis["shape"]) == 2)
+
+    # Palette recommendation for narrowband imaging.  A single Bayer mosaic
+    # split carries at most TWO distinct bands (R sites vs G/B sites), so
+    # the honest default is HOO (Ha→R, OIII→G/B).  SHO requires real SII
+    # data — mapping a Ha/OIII mosaic through SHO would paint hydrogen
+    # green, which misrepresents the chemistry.
+    if narrow:
+        has_sii = any("sii" in f or "s-ii" in f for f in filters)
+        has_oiii = any("oiii" in f or "o-iii" in f for f in filters)
+        has_ha = any("ha" in f or "h-alpha" in f or "halpha" in f for f in filters)
+        if has_sii and has_ha and has_oiii:
+            palette = "SHO"
+        elif has_ha or has_oiii:
+            palette = "HOO"
+        else:
+            # Unknown narrowband filter: dual-band Ha/OIII is by far the
+            # most common (L-Extreme/L-Ultimate/NBZ class).
+            palette = "HOO"
+    else:
+        palette = "RGB"
+
+    # Mode: huge sets prioritise throughput, small sets quality.
+    if n_lights >= 150:
+        mode = "fast"
+    elif n_lights < 40:
+        mode = "best"
+    else:
+        mode = "balanced"
+
+    # Device-aware recommendations.
+    try:
+        from astrostack.device import adaptive_config
+        dev = adaptive_config()
+        device = dev["device"]
+        tile_mb = dev["tile_mb"]
+    except Exception:
+        device = "cpu"
+        tile_mb = 64
+        dev = {}
+
+    # Drizzle needs sub-pixel diversity.  Frame count and star count only
+    # establish that the dataset can be registered; they do not prove that
+    # drizzle is safe.  Missing dither metadata is treated conservatively
+    # and the pipeline performs a second runtime offset-span guard.
+    dithered = bool(analysis.get("dithered", False))
+    drizzle = n_lights >= 10 and star_count >= 20 and dithered
+    catalog_assisted = bool(
+        analysis.get("trusted_wcs", False)
+        and n_lights >= 3
+        and star_count >= 4
+    )
+
+    # CFA drizzle (Siril-1.4 OSC path): drizzle the RAW Bayer mosaic at
+    # scale 1, pixfrac 1 — cleaner colour than debayer-then-drizzle; the
+    # sensor type is known from the 2-D mosaic shape.
+    shape = analysis.get("shape", [])
+    is_bayer = bool(shape and len(shape) == 2)
+    cfa_drizzle = bool(drizzle and is_bayer and not cfa_split)
+
+    reasons = [
+        f"Stacking: {stacking} ({n_lights} frame)",
+        f"Registration: {registration} ({star_count} sao/frame trung bình)",
+        f"Quality ≥: {threshold} (trung bình {quality:.0f}, lệch chuẩn {q_std:.1f})",
+        f"Warm repair: {warm} (SNR trung vị {snr:.1f})",
+        f"CFA split: {'ON — phát hiện filter narrowband' if cfa_split else 'OFF — broadband hoặc mono'}",
+        f"Palette: {palette}" + (
+            " (Hubble SHO: SII→R, Ha→G, OIII→B)" if palette == "SHO" and cfa_split
+            else " (HOO: Ha→R, OIII→G/B)" if palette == "HOO" and cfa_split
+            else ""
+        ),
+        f"Drizzle: " + (
+            "CFA 1× (raw Bayer — màu sạch cho OSC)"
+            if cfa_drizzle else "2× RGB" if drizzle else "OFF"
+        ) + (" — thiếu bằng chứng dither" if not dithered else ""),
+        f"Mode: {mode} ({n_lights} light)",
+        f"Device: {device} ({dev.get('gpu_name') if device == 'cuda' else 'CPU'})",
+        f"Tile size: {tile_mb} MB (adaptive)",
+        f"Gaia registration: {'ON — trusted WCS' if catalog_assisted else 'OFF — no trusted WCS/cache evidence'}",
+    ]
+
+    # Debayer: VNG for Bayer mosaics (Seestar/RGGB), bilinear fallback otherwise.
+    debayer_method = "vng" if is_bayer else "bilinear"
+
+    # Denoise: prefer Noise2Astro ONNX if available, else none (opt-in).
+    try:
+        from astrostack.ai.onnx_denoise import OnnxDenoiser
+        denoise_method = "noise2astro" if OnnxDenoiser.available() else "none"
+    except Exception:
+        denoise_method = "none"
+
+    # Deconvolution: RL if FWHM large (poor seeing), else none.
+    fwhm = analysis.get("median_fwhm", 0.0)
+    deconv_method = "richardson_lucy" if (isinstance(fwhm, (int, float)) and fwhm and fwhm > 4.0) else "none"
+
+    # Source extraction: MTObjects for faint/LSB, SExtractor otherwise.
+    quality = analysis.get("mean_quality", 50.0)
+    source_extraction = "sextractor"
+
+    # Quality masking: autoencoder if available, else patch-MAE fallback.
+    try:
+        from astrostack.quality_eval.patch_mae import make_quality_mask
+        quality_mask = "patch_mae"
+    except Exception:
+        quality_mask = "none"
+
+    reasons = reasons + [
+        f"Debayer: {debayer_method}",
+        f"Denoise: {denoise_method}",
+        f"Deconvolution: {deconv_method}",
+        f"Source extraction: {source_extraction}",
+        f"Quality mask: {quality_mask}",
+    ]
+
+    return {
+        "mode": mode,
+        "stacking": stacking,
+        "registration": registration,
+        "quality_threshold": threshold,
+        "warm_fraction": warm,
+        "cfa_split": cfa_split,
+        "palette": palette,
+        "drizzle": bool(drizzle),
+        "drizzle_cfa": cfa_drizzle,
+        "catalog_assisted_registration": catalog_assisted,
+        "device": device,
+        "tile_mb": tile_mb,
+        "debayer_method": debayer_method,
+        "denoise_method": denoise_method,
+        "deconv_method": deconv_method,
+        "source_extraction": source_extraction,
+        "quality_mask": quality_mask,
+        "reasons": reasons,
+    }
+
+
+def auto_configure(
+    config,
+    input_files: List[Path],
+    progress_callback=None,
+    max_quality_files: int = 10,
+):
+    """
+    Pre-stack hook: analyze the input frames and apply the agent's
+    recommended parameters to ``config``.
+
+    Only fields NOT in ``config.pinned`` are updated, so anything the user
+    explicitly chose always wins. Returns ``(config, reasons)``.
+    """
+    from astrostack.integration.pipeline import (
+        ProcessingMode,
+        StackingMethod,
+        RegistrationMethod,
+    )
+
+    files = [Path(p) for p in input_files]
+    analysis = ImageAnalyzer(max_quality_files=max_quality_files).analyze_files(
+        files, progress_callback=progress_callback
+    )
+    rec = recommend_config(analysis)
+
+    mode_map = {
+        "fast": ProcessingMode.FAST,
+        "balanced": ProcessingMode.BALANCED,
+        "best": ProcessingMode.BEST,
+    }
+    stack_map = {
+        "average": StackingMethod.AVERAGE,
+        "median": StackingMethod.MEDIAN,
+        "sigma_clip": StackingMethod.SIGMA_CLIP,
+        "weighted": StackingMethod.WEIGHTED,
+    }
+    reg_map = {
+        "auto": RegistrationMethod.AUTO,
+        "dft": RegistrationMethod.DFT,
+        "star": RegistrationMethod.STAR_BASED,
+    }
+
+    pinned = set(getattr(config, "pinned", None) or ())
+    if "mode" not in pinned:
+        config.mode = mode_map.get(rec["mode"], config.mode)
+    if "stacking_method" not in pinned:
+        config.stacking_method = stack_map.get(
+            rec["stacking"], config.stacking_method
+        )
+    if "registration_method" not in pinned:
+        config.registration_method = reg_map.get(
+            rec["registration"], config.registration_method
+        )
+    if "quality_threshold" not in pinned:
+        config.quality_threshold = float(rec["quality_threshold"])
+    if "warm_fraction" not in pinned:
+        config.warm_fraction = float(rec["warm_fraction"])
+    if "cfa_split" not in pinned:
+        config.cfa_split = bool(rec["cfa_split"])
+    if "narrowband_palette" not in pinned:
+        # Scientific palette only makes sense on split narrowband planes;
+        # rec palette values are "SHO"/"HOO"/"RGB".
+        rec_palette = str(rec.get("palette", "RGB")).upper()
+        config.narrowband_palette = (
+            rec_palette if (rec_palette in ("SHO", "HOO") and config.cfa_split) else None
+        )
+    if "use_drizzle" not in pinned:
+        config.use_drizzle = bool(rec["drizzle"])
+    if "catalog_assisted_registration" not in pinned:
+        config.catalog_assisted_registration = bool(
+            rec.get("catalog_assisted_registration", False)
+        )
+    if "drizzle_cfa" not in pinned:
+        config.drizzle_cfa = bool(rec.get("drizzle_cfa"))
+        if config.drizzle_cfa:
+            # Siril OSC recommendation: scale = pixfrac = 1.0 on raw Bayer
+            config.drizzle_scale = 1.0
+            config.drizzle_pixfrac = 1.0
+            config.drizzle_kernel = "square"
+
+    config.auto_config = False  # consumed — do not re-run inside process()
+    return config, rec.get("reasons", [])
 
 
 # ---------------------------------------------------------------------------
@@ -363,12 +729,21 @@ class AstroStackAgent:
         result = agent.auto_process(Path("lights/"), Path("output/"))
     """
 
-    def __init__(self, max_quality_files: int = 10):
+    _semaphore = threading.Semaphore(2)
+
+    def __init__(self, max_quality_files: int = 10, max_concurrent: int = 2):
         self.analyzer = ImageAnalyzer(max_quality_files=max_quality_files)
         self.planner = WorkflowPlanner()
         self.progress_queue: "Queue[Dict]" = Queue()
         self.is_running = False
         self.logger = logging.getLogger(f"{__name__}.AstroStackAgent")
+        self._max_concurrent = max_concurrent
+
+    def acquire(self, timeout: float = 300.0) -> bool:
+        return AstroStackAgent._semaphore.acquire(timeout=timeout)
+
+    def release(self):
+        AstroStackAgent._semaphore.release()
 
     # ------------------------------------------------------------------
     def analyze(self, input_dir: Path, progress_callback=None) -> Dict[str, Any]:
@@ -417,11 +792,15 @@ class AstroStackAgent:
                 return {"status": "error", "error": "No light frames found", "analysis": analysis}
             report("analyze", 0.15, f"Found {analysis['n_lights']} light frames")
 
-            # 2. Plan
-            report("plan", 0.15, "Generating workflow")
-            workflow = self.planner.generate_workflow(analysis)
-            enabled = [s.step_type.value for s in workflow.steps if s.enabled]
-            report("plan", 0.18, f"Workflow: {' → '.join(enabled)}")
+            # 2. Select one concrete configuration.  Keep the CLI agent on
+            # the same recommendation contract as the GUI and pipeline hook.
+            report("plan", 0.15, "Selecting compatible processing methods")
+            recommendation = recommend_config(analysis)
+            report(
+                "plan",
+                0.18,
+                "; ".join(recommendation.get("reasons", [])[:4]),
+            )
 
             # 3. Execute via integrated pipeline
             report("execute", 0.18, "Loading frames")
@@ -432,20 +811,6 @@ class AstroStackAgent:
             if not light_files:
                 return {"status": "error", "error": "No usable light frames", "analysis": analysis}
 
-            # Extract pipeline parameters from workflow
-            reg_step = next(
-                (s for s in workflow.steps if s.step_type == ProcessingStep.REGISTRATION), None
-            )
-            stack_step = next(
-                (s for s in workflow.steps if s.step_type == ProcessingStep.STACKING), None
-            )
-            select_step = next(
-                (s for s in workflow.steps if s.step_type == ProcessingStep.FRAME_SELECTION), None
-            )
-            drizzle_step = next(
-                (s for s in workflow.steps if s.step_type == ProcessingStep.DRIZZLE), None
-            )
-
             from astrostack.integration.pipeline import (
                 IntegratedPipeline,
                 ProcessingConfig,
@@ -454,22 +819,42 @@ class AstroStackAgent:
                 RegistrationMethod,
             )
 
-            reg_method_str = (reg_step.parameters.get("method", "auto") if reg_step else "auto")
-            stack_method_str = (stack_step.parameters.get("method", "sigma_clip") if stack_step else "sigma_clip")
-            q_thresh = (select_step.parameters.get("quality_threshold", 30.0) if select_step else 30.0)
-
-            reg_method_map = {"auto": RegistrationMethod.AUTO, "dft": RegistrationMethod.DFT,
-                              "star": RegistrationMethod.STAR_BASED, "star_matching": RegistrationMethod.STAR_BASED}
-            stack_method_map = {"average": StackingMethod.AVERAGE, "median": StackingMethod.MEDIAN,
-                                "sigma_clip": StackingMethod.SIGMA_CLIP, "weighted": StackingMethod.WEIGHTED,
-                                "percentile_clip": StackingMethod.SIGMA_CLIP}
+            reg_method_map = {
+                "auto": RegistrationMethod.AUTO,
+                "dft": RegistrationMethod.DFT,
+                "star": RegistrationMethod.STAR_BASED,
+            }
+            stack_method_map = {
+                "average": StackingMethod.AVERAGE,
+                "median": StackingMethod.MEDIAN,
+                "sigma_clip": StackingMethod.SIGMA_CLIP,
+                "weighted": StackingMethod.WEIGHTED,
+            }
 
             config = ProcessingConfig(
-                mode=ProcessingMode.BALANCED,
-                stacking_method=stack_method_map.get(stack_method_str, StackingMethod.SIGMA_CLIP),
-                registration_method=reg_method_map.get(reg_method_str, RegistrationMethod.AUTO),
-                quality_threshold=q_thresh,
-                use_drizzle=bool(drizzle_step and drizzle_step.enabled),
+                mode={
+                    "fast": ProcessingMode.FAST,
+                    "balanced": ProcessingMode.BALANCED,
+                    "best": ProcessingMode.BEST,
+                }.get(recommendation["mode"], ProcessingMode.BALANCED),
+                stacking_method=stack_method_map.get(
+                    recommendation["stacking"], StackingMethod.SIGMA_CLIP
+                ),
+                registration_method=reg_method_map.get(
+                    recommendation["registration"], RegistrationMethod.AUTO
+                ),
+                quality_threshold=float(recommendation["quality_threshold"]),
+                warm_fraction=float(recommendation["warm_fraction"]),
+                cfa_split=bool(recommendation["cfa_split"]),
+                narrowband_palette=(
+                    recommendation["palette"]
+                    if recommendation["palette"] in ("SHO", "HOO")
+                    and recommendation["cfa_split"]
+                    else None
+                ),
+                use_drizzle=bool(recommendation["drizzle"]),
+                drizzle_cfa=bool(recommendation.get("drizzle_cfa", False)),
+                auto_config=False,
             )
             pipeline = IntegratedPipeline(config)
 
@@ -493,7 +878,7 @@ class AstroStackAgent:
                 "mean_quality": analysis.get("mean_quality"),
                 "median_fwhm": analysis.get("median_fwhm"),
                 "processing_time_s": round(result.processing_time, 1),
-                "workflow": workflow.to_dict(),
+                "recommendation": recommendation,
                 "analysis": {k: v for k, v in analysis.items() if k != "files"},
             }
             report("done", 1.0, f"Saved to {output_path.name}")

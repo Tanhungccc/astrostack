@@ -74,6 +74,7 @@ class CatalogLoader:
         self._messier: Optional[pd.DataFrame] = None
         self._ngc: Optional[pd.DataFrame] = None
         self._ic: Optional[pd.DataFrame] = None
+        self._openngc: Optional[pd.DataFrame] = None
         self._constellations: Optional[pd.DataFrame] = None
 
     def load_stars(self, mag_limit: float = 12.0) -> pd.DataFrame:
@@ -167,6 +168,17 @@ class CatalogLoader:
 
         return self._ic[self._ic['mag'] <= mag_limit].copy()
 
+    def load_openngc(self, mag_limit: float = 99.0) -> pd.DataFrame:
+        """Load OpenNGC-imported catalog (openngc.csv)."""
+        if self._openngc is None:
+            csv_path = self.data_dir / "openngc.csv"
+            if not csv_path.exists():
+                raise FileNotFoundError(f"OpenNGC catalog not found: {csv_path}")
+            df = pd.read_csv(csv_path)
+            df['alias'] = df['alias'].fillna('')
+            self._openngc = df
+        return self._openngc[self._openngc['mag'] <= mag_limit].copy()
+
     def get_star_records(self, mag_limit: float = 12.0) -> List[StarRecord]:
         """
         Get star catalog as structured records.
@@ -236,6 +248,23 @@ class CatalogLoader:
                 for _, row in df.iterrows()
             ])
 
+        if 'openngc' in catalogs:
+            try:
+                df = self.load_openngc(mag_limit)
+                records.extend([
+                    DSORecord(
+                        name=row['name'],
+                        ra=row['ra'],
+                        dec=row['dec'],
+                        diameter=row['diameter'],
+                        mag=row['mag'],
+                        alias=row['alias']
+                    )
+                    for _, row in df.iterrows()
+                ])
+            except FileNotFoundError:
+                pass
+
         if 'ic' in catalogs:
             df = self.load_ic(mag_limit)
             records.extend([
@@ -275,6 +304,8 @@ class CatalogLoader:
             df = self.load_messier()
         elif catalog_type == 'ngc':
             df = self.load_ngc(mag_limit)
+        elif catalog_type == 'openngc':
+            df = self.load_openngc(mag_limit)
         elif catalog_type == 'ic':
             df = self.load_ic(mag_limit)
         else:

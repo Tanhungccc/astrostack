@@ -1,0 +1,6 @@
+D:\tapcode\AstroStack\reports\NGC7293_validation\../../src\astrostack\algorithms\statistics.py:31: UserWarning: Native astrostack_native module not available, using pure Python fallback
+  warnings.warn(
+D:\tapcode\AstroStack\reports\NGC7293_validation\../../src\astrostack\stacking\drizzle.py:446: RuntimeWarning: invalid value encountered in divide
+  np.where(host(w) > 0, host(o) / host(w), np.nan)
+agent chain done 0s, used 48
+chosen: drizzle_cfa=True scale=1.0 pixfrac=1.0

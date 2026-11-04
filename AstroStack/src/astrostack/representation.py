@@ -19,6 +19,50 @@ class ImageLayout(str, Enum):
     CHANNELS_LAST = "channels-last"
 
 
+def normalize_image_layout(
+    image: np.ndarray,
+    *,
+    layout: ImageLayout | str = "auto",
+) -> tuple[np.ndarray, ImageLayout]:
+    """Validate a FITS-like array and return a canonical display layout.
+
+    FITS files in the wild use both ``(3, H, W)`` and ``(H, W, 3)`` RGB
+    layouts, and some writers leave a singleton plane around mono data.  A
+    singleton is never a spatial dimension, so it is removed before the
+    explicit 3-channel checks.  Ambiguous 3x3x3 arrays still require an
+    explicit layout rather than guessing.
+    """
+    array = np.asarray(image)
+    if array.ndim == 2:
+        return array.astype(np.float32, copy=False), ImageLayout.MONO
+    if array.ndim != 3:
+        raise ValueError(
+            f"Expected a 2D mono or 3D RGB image, got shape {array.shape}."
+        )
+    if array.shape[0] == 1:
+        return normalize_image_layout(array[0], layout="mono")
+    if array.shape[2] == 1:
+        return normalize_image_layout(array[..., 0], layout="mono")
+    if layout in (ImageLayout.CHANNELS_FIRST, "channels-first"):
+        if array.shape[0] != 3:
+            raise ValueError("Channels-first RGB images must have shape (3, H, W).")
+        return np.moveaxis(array, 0, -1).astype(np.float32, copy=False), ImageLayout.CHANNELS_LAST
+    if layout in (ImageLayout.CHANNELS_LAST, "channels-last"):
+        if array.shape[2] != 3:
+            raise ValueError("Channels-last RGB images must have shape (H, W, 3).")
+        return array.astype(np.float32, copy=False), ImageLayout.CHANNELS_LAST
+    first_is_rgb = array.shape[0] == 3
+    last_is_rgb = array.shape[2] == 3
+    if first_is_rgb and not last_is_rgb:
+        return np.moveaxis(array, 0, -1).astype(np.float32, copy=False), ImageLayout.CHANNELS_LAST
+    if last_is_rgb and not first_is_rgb:
+        return array.astype(np.float32, copy=False), ImageLayout.CHANNELS_LAST
+    raise ValueError(
+        "Ambiguous 3D image layout; pass layout='channels-first' or "
+        "layout='channels-last'."
+    )
+
+
 def to_channels_first(
     image: np.ndarray,
     *,
@@ -77,4 +121,10 @@ def convert_layout(
     raise ValueError(f"Unsupported target image layout: {target!r}.")
 
 
-__all__ = ["ImageLayout", "to_channels_first", "to_channels_last", "convert_layout"]
+__all__ = [
+    "ImageLayout",
+    "normalize_image_layout",
+    "to_channels_first",
+    "to_channels_last",
+    "convert_layout",
+]

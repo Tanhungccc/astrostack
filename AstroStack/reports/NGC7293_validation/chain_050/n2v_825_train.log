@@ -1,0 +1,129 @@
+INFO:astrostack.ai.n2v:N2V training on cuda
+D:\tapcode\AstroStack\src\astrostack\ai\n2v.py:128: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at C:\actions-runner\_work\pytorch\pytorch\pytorch\torch\csrc\autograd\generated\python_variable_methods.cpp:837.)
+  losses.append(float(loss))
+INFO:astrostack.ai.n2v:N2V iter 100/10000 loss 0.0074 (4s)
+INFO:astrostack.ai.n2v:N2V iter 200/10000 loss 0.0005 (7s)
+INFO:astrostack.ai.n2v:N2V iter 300/10000 loss 0.0001 (10s)
+INFO:astrostack.ai.n2v:N2V iter 400/10000 loss 0.0001 (13s)
+INFO:astrostack.ai.n2v:N2V iter 500/10000 loss 0.0001 (16s)
+INFO:astrostack.ai.n2v:N2V iter 600/10000 loss 0.0002 (19s)
+INFO:astrostack.ai.n2v:N2V iter 700/10000 loss 0.0001 (23s)
+INFO:astrostack.ai.n2v:N2V iter 800/10000 loss 0.0000 (26s)
+INFO:astrostack.ai.n2v:N2V iter 900/10000 loss 0.0001 (29s)
+INFO:astrostack.ai.n2v:N2V iter 1000/10000 loss 0.0000 (32s)
+INFO:astrostack.ai.n2v:N2V iter 1100/10000 loss 0.0001 (35s)
+INFO:astrostack.ai.n2v:N2V iter 1200/10000 loss 0.0001 (38s)
+INFO:astrostack.ai.n2v:N2V iter 1300/10000 loss 0.0001 (41s)
+INFO:astrostack.ai.n2v:N2V iter 1400/10000 loss 0.0000 (44s)
+INFO:astrostack.ai.n2v:N2V iter 1500/10000 loss 0.0000 (47s)
+INFO:astrostack.ai.n2v:N2V iter 1600/10000 loss 0.0001 (50s)
+INFO:astrostack.ai.n2v:N2V iter 1700/10000 loss 0.0000 (54s)
+INFO:astrostack.ai.n2v:N2V iter 1800/10000 loss 0.0000 (57s)
+INFO:astrostack.ai.n2v:N2V iter 1900/10000 loss 0.0000 (60s)
+INFO:astrostack.ai.n2v:N2V iter 2000/10000 loss 0.0000 (63s)
+INFO:astrostack.ai.n2v:N2V iter 2100/10000 loss 0.0000 (67s)
+INFO:astrostack.ai.n2v:N2V iter 2200/10000 loss 0.0001 (70s)
+INFO:astrostack.ai.n2v:N2V iter 2300/10000 loss 0.0000 (73s)
+INFO:astrostack.ai.n2v:N2V iter 2400/10000 loss 0.0000 (77s)
+INFO:astrostack.ai.n2v:N2V iter 2500/10000 loss 0.0000 (80s)
+INFO:astrostack.ai.n2v:N2V iter 2600/10000 loss 0.0001 (83s)
+INFO:astrostack.ai.n2v:N2V iter 2700/10000 loss 0.0000 (87s)
+INFO:astrostack.ai.n2v:N2V iter 2800/10000 loss 0.0000 (90s)
+INFO:astrostack.ai.n2v:N2V iter 2900/10000 loss 0.0001 (94s)
+INFO:astrostack.ai.n2v:N2V iter 3000/10000 loss 0.0000 (97s)
+INFO:astrostack.ai.n2v:N2V iter 3100/10000 loss 0.0000 (100s)
+INFO:astrostack.ai.n2v:N2V iter 3200/10000 loss 0.0000 (104s)
+INFO:astrostack.ai.n2v:N2V iter 3300/10000 loss 0.0000 (107s)
+INFO:astrostack.ai.n2v:N2V iter 3400/10000 loss 0.0001 (111s)
+INFO:astrostack.ai.n2v:N2V iter 3500/10000 loss 0.0000 (115s)
+INFO:astrostack.ai.n2v:N2V iter 3600/10000 loss 0.0001 (118s)
+INFO:astrostack.ai.n2v:N2V iter 3700/10000 loss 0.0001 (122s)
+INFO:astrostack.ai.n2v:N2V iter 3800/10000 loss 0.0002 (125s)
+INFO:astrostack.ai.n2v:N2V iter 3900/10000 loss 0.0000 (129s)
+INFO:astrostack.ai.n2v:N2V iter 4000/10000 loss 0.0000 (132s)
+INFO:astrostack.ai.n2v:N2V iter 4100/10000 loss 0.0001 (136s)
+INFO:astrostack.ai.n2v:N2V iter 4200/10000 loss 0.0000 (139s)
+INFO:astrostack.ai.n2v:N2V iter 4300/10000 loss 0.0001 (143s)
+INFO:astrostack.ai.n2v:N2V iter 4400/10000 loss 0.0000 (146s)
+INFO:astrostack.ai.n2v:N2V iter 4500/10000 loss 0.0004 (150s)
+INFO:astrostack.ai.n2v:N2V iter 4600/10000 loss 0.0001 (153s)
+INFO:astrostack.ai.n2v:N2V iter 4700/10000 loss 0.0001 (157s)
+INFO:astrostack.ai.n2v:N2V iter 4800/10000 loss 0.0001 (160s)
+INFO:astrostack.ai.n2v:N2V iter 4900/10000 loss 0.0000 (164s)
+INFO:astrostack.ai.n2v:N2V iter 5000/10000 loss 0.0001 (167s)
+INFO:astrostack.ai.n2v:N2V iter 5100/10000 loss 0.0001 (171s)
+INFO:astrostack.ai.n2v:N2V iter 5200/10000 loss 0.0001 (174s)
+INFO:astrostack.ai.n2v:N2V iter 5300/10000 loss 0.0000 (177s)
+INFO:astrostack.ai.n2v:N2V iter 5400/10000 loss 0.0000 (181s)
+INFO:astrostack.ai.n2v:N2V iter 5500/10000 loss 0.0001 (184s)
+INFO:astrostack.ai.n2v:N2V iter 5600/10000 loss 0.0001 (188s)
+INFO:astrostack.ai.n2v:N2V iter 5700/10000 loss 0.0001 (191s)
+INFO:astrostack.ai.n2v:N2V iter 5800/10000 loss 0.0000 (194s)
+INFO:astrostack.ai.n2v:N2V iter 5900/10000 loss 0.0002 (197s)
+INFO:astrostack.ai.n2v:N2V iter 6000/10000 loss 0.0000 (200s)
+INFO:astrostack.ai.n2v:N2V iter 6100/10000 loss 0.0000 (203s)
+INFO:astrostack.ai.n2v:N2V iter 6200/10000 loss 0.0000 (206s)
+INFO:astrostack.ai.n2v:N2V iter 6300/10000 loss 0.0004 (209s)
+INFO:astrostack.ai.n2v:N2V iter 6400/10000 loss 0.0001 (212s)
+INFO:astrostack.ai.n2v:N2V iter 6500/10000 loss 0.0001 (215s)
+INFO:astrostack.ai.n2v:N2V iter 6600/10000 loss 0.0003 (218s)
+INFO:astrostack.ai.n2v:N2V iter 6700/10000 loss 0.0000 (221s)
+INFO:astrostack.ai.n2v:N2V iter 6800/10000 loss 0.0001 (225s)
+INFO:astrostack.ai.n2v:N2V iter 6900/10000 loss 0.0004 (228s)
+INFO:astrostack.ai.n2v:N2V iter 7000/10000 loss 0.0000 (231s)
+INFO:astrostack.ai.n2v:N2V iter 7100/10000 loss 0.0000 (234s)
+INFO:astrostack.ai.n2v:N2V iter 7200/10000 loss 0.0002 (237s)
+INFO:astrostack.ai.n2v:N2V iter 7300/10000 loss 0.0001 (240s)
+INFO:astrostack.ai.n2v:N2V iter 7400/10000 loss 0.0001 (243s)
+INFO:astrostack.ai.n2v:N2V iter 7500/10000 loss 0.0000 (246s)
+INFO:astrostack.ai.n2v:N2V iter 7600/10000 loss 0.0001 (249s)
+INFO:astrostack.ai.n2v:N2V iter 7700/10000 loss 0.0000 (252s)
+INFO:astrostack.ai.n2v:N2V iter 7800/10000 loss 0.0000 (255s)
+INFO:astrostack.ai.n2v:N2V iter 7900/10000 loss 0.0001 (258s)
+INFO:astrostack.ai.n2v:N2V iter 8000/10000 loss 0.0000 (261s)
+INFO:astrostack.ai.n2v:N2V iter 8100/10000 loss 0.0000 (265s)
+INFO:astrostack.ai.n2v:N2V iter 8200/10000 loss 0.0000 (268s)
+INFO:astrostack.ai.n2v:N2V iter 8300/10000 loss 0.0000 (271s)
+INFO:astrostack.ai.n2v:N2V iter 8400/10000 loss 0.0000 (274s)
+INFO:astrostack.ai.n2v:N2V iter 8500/10000 loss 0.0002 (277s)
+INFO:astrostack.ai.n2v:N2V iter 8600/10000 loss 0.0001 (280s)
+INFO:astrostack.ai.n2v:N2V iter 8700/10000 loss 0.0000 (283s)
+INFO:astrostack.ai.n2v:N2V iter 8800/10000 loss 0.0000 (286s)
+INFO:astrostack.ai.n2v:N2V iter 8900/10000 loss 0.0001 (289s)
+INFO:astrostack.ai.n2v:N2V iter 9000/10000 loss 0.0000 (293s)
+INFO:astrostack.ai.n2v:N2V iter 9100/10000 loss 0.0001 (296s)
+INFO:astrostack.ai.n2v:N2V iter 9200/10000 loss 0.0000 (299s)
+INFO:astrostack.ai.n2v:N2V iter 9300/10000 loss 0.0001 (302s)
+INFO:astrostack.ai.n2v:N2V iter 9400/10000 loss 0.0000 (305s)
+INFO:astrostack.ai.n2v:N2V iter 9500/10000 loss 0.0001 (308s)
+INFO:astrostack.ai.n2v:N2V iter 9600/10000 loss 0.0000 (311s)
+INFO:astrostack.ai.n2v:N2V iter 9700/10000 loss 0.0001 (314s)
+INFO:astrostack.ai.n2v:N2V iter 9800/10000 loss 0.0001 (317s)
+INFO:astrostack.ai.n2v:N2V iter 9900/10000 loss 0.0000 (320s)
+INFO:astrostack.ai.n2v:N2V iter 10000/10000 loss 0.0002 (324s)
+D:\tapcode\AstroStack\src\astrostack\ai\n2v.py:142: UserWarning: # 'dynamic_axes' is not recommended when dynamo=True, and may lead to 'torch._dynamo.exc.UserError: Constraints violated.' Supply the 'dynamic_shapes' argument instead if export is unsuccessful.
+  torch.onnx.export(
+W1101 17:15:31.995000 19040 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::nms
+W1101 17:15:31.996000 19040 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::roi_align
+W1101 17:15:31.996000 19040 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::roi_pool
+W1101 17:15:31.996000 19040 site-packages\torch\onnx\_internal\exporter\_registration.py:110] torchvision is not installed. Skipping torchvision::deform_conv2d
+W1101 17:15:32.139000 19040 site-packages\torch\utils\flop_counter.py:29] triton not found; flop counting will not work for triton kernels
+C:\Users\LENOVO\AppData\Local\Programs\Python\Python310\lib\copyreg.py:101: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+INFO:onnx_ir.passes.common.unused_removal:No unused functions to remove
+INFO:onnx_ir.passes.common.unused_removal:Removed 65 unused nodes
+INFO:onnx_ir.passes.common.unused_removal:No unused functions to remove
+INFO:onnxscript.optimizer._constant_folding:Skipping constant folding for node 'node_conv2d' because it is graph input to preserve graph signature
+INFO:onnx_ir.passes.common.unused_removal:No unused functions to remove
+INFO:onnx_ir.passes._pass_infra:PassManager: No more graph changes detected after step 0
+INFO:astrostack.ai.n2v:N2V ONNX exported to reports\NGC7293_validation\chain_050\n2v_825.onnx
+[torch.onnx] Obtain model graph for `TinyUNet([...]` with `torch.export.export(..., strict=False)`...
+[torch.onnx] Obtain model graph for `TinyUNet([...]` with `torch.export.export(..., strict=False)`... ✅
+[torch.onnx] Run decompositions...
+[torch.onnx] Run decompositions... ✅
+[torch.onnx] Translate the graph into ONNX...
+[torch.onnx] Translate the graph into ONNX... ✅
+[torch.onnx] Optimize the ONNX graph...
+[torch.onnx] Optimize the ONNX graph... ✅
+reports\NGC7293_validation\chain_050\n2v_825.onnx
