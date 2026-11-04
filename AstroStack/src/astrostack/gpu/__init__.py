@@ -142,6 +142,17 @@ def _try_import() -> Any:
         count = cp.cuda.runtime.getDeviceCount()
         if count <= 0:
             raise RuntimeError("no CUDA device found")
+        # CuPy 12.x is only compatible with CUDA 12.x toolkits. If the only
+        # installed toolkit is newer (e.g. 13.4), kernel compilation can fail
+        # at runtime even though the module imports, so disable GPU there.
+        import glob as _glob
+
+        _toolkits = _glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.*")
+        if not _toolkits:
+            # Fall back to whatever CUDA_PATH points at; if it is 13.x, disable.
+            _cuda_path = os.environ.get("CUDA_PATH", "")
+            if "v13." in _cuda_path or "CUDA\\v13" in _cuda_path:
+                raise RuntimeError("CUDA 12.x toolkit not found (only 13.x present)")
         props = cp.cuda.runtime.getDeviceProperties(0)
         name = props["name"]
         if isinstance(name, bytes):
