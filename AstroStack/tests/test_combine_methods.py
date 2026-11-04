@@ -25,6 +25,8 @@ from astrostack.fits_stack import (
     _WeightedTileCombiner,
     _assert_tile_ownership,
     _compute_auto_weights,
+    _siril_gesd_critical_value,
+    _siril_gesd_rejection,
     _siril_mad_sigma_rejection,
     _stack_tile_shape,
     stack_fits,
@@ -946,3 +948,105 @@ def test_tile_ownership_detects_mis_sequenced() -> None:
     with pytest.raises(StackError, match="ownership violation"):
         # Grid second cell is (0, 30, 40, 80); index 2 with first cell.
         _assert_tile_ownership(2, 0, 30, 0, 40, (100, 60), 30, 40)
+
+
+# ---------------------------------------------------------------------------
+# GESD (Siril GESDT)
+# ---------------------------------------------------------------------------
+
+
+def test_gesd_critical_value_matches_gsl_formula() -> None:
+    # Spot-check against the Siril formula at median_and_mean.c:1437:
+    # t = t.ppf(1 - alpha/(2*size), size-2), lambda = (size-1)*t /
+    # (sqrt(size)*sqrt(size-2+t^2)).  size=20, alpha=0.05.
+    from scipy.stats import t as tdist
+
+    size, alpha = 20, 0.05
+    t_val = float(tdist.ppf(1.0 - alpha / (2.0 * size), size - 2))
+    expected = (size - 1) * t_val / (
+        (size ** 0.5) * (size - 2 + t_val ** 2) ** 0.5
+    )
+    assert _siril_gesd_critical_value(size, alpha) == pytest.approx(expected)
+
+
+def test_gesd_rejects_single_spike(tmp_path: Path) -> None:
+    # 20 frames: 19 at 10.0, one spike at 5000.  With sigma_low=0.25
+    # (max 5 outliers) and alpha=0.05, the spike fails the GESD test and
+    # is rejected.
+    rng = np.random.default_rng(3)
+    frames = rng.normal(10.0, 0.3, (20, 1)).astype(np.float32)
+    frames[3, 0] = 5000.0
+    combined, kept = _siril_gesd_rejection(frames, 0.25, 0.05)
+    assert combined[0] == pytest.approx(10.0, abs=0.2)
+    assert kept[0] == 19
+
+
+def test_gesd_keeps_mean_when_no_outlier(tmp_path: Path) -> None:
+    rng = np.random.default_rng(4)
+    frames = rng.normal(10.0, 0.5, (20, 1)).astype(np.float32)
+    combined, kept = _siril_gesd_rejection(frames, 0.25, 0.05)
+    assert kept[0] == 20
+    assert combined[0] == pytest.approx(10.0, abs=0.3)
+
+
+def test_gesd_equal_values_no_rejection(tmp_path: Path) -> None:
+    frames = np.full((20, 1), 10.0, dtype=np.float32)
+    combined, kept = _siril_gesd_rejection(frames, 0.25, 0.05)
+    assert kept[0] == 20
+    assert combined[0] == pytest.approx(10.0)
+
+
+def test_gesd_small_kept_returns_mean(tmp_path: Path) -> None:
+    # removed (zeros/NaN) >= max_outliers -> no rejection, plain mean.
+    frames = np.array([[0.0], [10.0], [10.0], [10.0]], dtype=np.float32)
+    combined, kept = _siril_gesd_rejection(frames, 0.5, 0.05)
+    assert kept[0] == 3
+    assert combined[0] == pytest.approx(10.0)
+
+
+def test_gesd_combiner_matches_direct_reference() -> None:
+    rng = np.random.default_rng(5)
+    frames = rng.normal(10.0, 0.4, (24, 3, 4)).astype(np.float32)
+    frames[2, 1, 1] = 8000.0
+    combiner = _SirilRejectionTileCombiner(
+        method="gesd", sigma_low=0.2, sigma_high=0.05
+    )
+    combined = combiner.run(
+        _frame_source(frames), shape=(3, 4), frame_count=24
+    )
+    reference, _kept = _siril_gesd_rejection(
+        frames.reshape(24, -1), 0.2, 0.05
+    )
+    np.testing.assert_allclose(combined, reference.reshape(3, 4), rtol=0, atol=0)
+
+
+def test_gesd_threshold_outside_unit_interval_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(StackError, match=r"\(0, 1\)"):
+        _SirilRejectionTileCombiner(
+            method="gesd", sigma_low=3.0, sigma_high=0.05
+        )
+    input_dir = tmp_path / "frames"
+    _write_flat_frames(input_dir, 12)
+    rc = _stack(input_dir, tmp_path / "gesd_bad.fits", "--combine", "gesd")
+    assert rc == 2
+    assert not (tmp_path / "gesd_bad.fits").exists()
+
+
+def test_gesd_cli_stacks_successfully(tmp_path: Path) -> None:
+    input_dir = tmp_path / "frames"
+    output = tmp_path / "gesd.fits"
+    _write_flat_frames(input_dir, 12)
+    rc = _stack(
+        input_dir,
+        output,
+        "--combine",
+        "gesd",
+        "--sigma-low",
+        "0.2",
+        "--sigma-high",
+        "0.05",
+    )
+    assert rc == 0
+    data, header = _read_output(output)
+    assert header["STACKMTH"] == "GESD"
+    assert np.isfinite(data).all()

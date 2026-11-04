@@ -134,6 +134,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "mad",
             "median-sigma",
             "percentile",
+            "gesd",
         ),
         default="mean",
         help=(
@@ -144,12 +145,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "combining (peak memory scales with frame count x tile size; "
             "--tile-mb accounts for it); weighted keeps streaming weighted "
             "sums and equals mean unless --quality-from supplies per-frame "
-            "scores. mad, median-sigma and percentile are Siril-exact "
-            "(stacking/rejection_float.c) and small-stack friendly: mad "
-            "uses --sigma-low/high as raw-MAD scales; median-sigma "
-            "replaces outliers with the running median; percentile uses "
-            "--sigma-low/high as fractions of the per-pixel median and "
-            "requires values in [0, 1] (Siril defaults 0.2/0.1). "
+            "scores. mad, median-sigma, percentile and gesd are "
+            "Siril-exact (stacking/rejection_float.c) and small-stack "
+            "friendly: mad uses --sigma-low/high as raw-MAD scales; "
+            "median-sigma replaces outliers with the running median; "
+            "percentile uses --sigma-low/high as fractions of the "
+            "per-pixel median and requires values in [0, 1] (Siril "
+            "defaults 0.2/0.1); gesd uses --sigma-low as the max outlier "
+            "fraction of the frame count and --sigma-high as the alpha "
+            "p-value (Siril defaults 0.1/0.05). "
             "weighted_sigma_clip exists only in the in-memory GUI "
             "pipeline: it needs a per-frame whole-image background "
             "baseline a tile stream cannot reproduce"

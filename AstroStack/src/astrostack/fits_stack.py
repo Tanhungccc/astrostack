@@ -128,7 +128,9 @@ _TILE_BUFFERING_COMBINE_METHODS = frozenset(
     {"winsorized-sigma", "median", "linear-fit", "mad", "median-sigma", "percentile", "gesd"}
 )
 # Siril-exact rejection methods handled by _SirilRejectionTileCombiner.
-_SIRIL_REJECTION_METHODS = frozenset({"mad", "median-sigma", "percentile"})
+_SIRIL_REJECTION_METHODS = frozenset(
+    {"mad", "median-sigma", "percentile", "gesd"}
+)
 # guards.precheck_stack_method classifies by the stacking package's
 # underscore-free names; map CLI dash names onto them.
 _PRECHECK_METHOD_NAMES = {
@@ -545,8 +547,120 @@ def _siril_percentile_rejection(
     return combined.astype(np.float32), kept
 
 
+def _siril_gesd_critical_value(size: int, alpha: float) -> float:
+    """Siril GESDT critical value, lambda_j (median_and_mean.c:1437-1446).
+
+    ``lambda_j = (size - 1) * t / (sqrt(size) * sqrt(size - 2 + t^2))``
+    with ``t = t_inv(1 - alpha / (2 * size), size - 2)`` — the inverse
+    Student-t CDF at ``p = 1 - alpha/(2*size)`` with ``size - 2`` degrees
+    of freedom (GSL ``gsl_cdf_tdist_Pinv``), mirrored by SciPy's
+    ``scipy.stats.t.ppf``.
+    """
+    from scipy.stats import t as _tdist
+
+    t_dist = float(_tdist.ppf(1.0 - alpha / (2.0 * size), size - 2))
+    numerator = (size - 1) * t_dist
+    denominator = math.sqrt(size) * math.sqrt(size - 2 + t_dist * t_dist)
+    return numerator / denominator
+
+
+def _siril_gesd_rejection(
+    values: np.ndarray, sigma_low: float, sigma_high: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Siril GESDT (generalized extreme Studentized deviate) rejection.
+
+    Faithful transcription of the ``GESDT`` branch of
+    ``apply_rejection_float`` (siril-master/src/stacking/rejection_float.c:
+    319-352) with the shared zero-sample removal (:135-154), the
+    ``grubbs_stat`` deviation test (:81-99), ``find_ESD_candidates``
+    (:102-120), ``check_G_values`` (median_and_mean.c:686) and
+    ``confirm_outliers`` (median_and_mean.c:690-710):
+
+    * NaN samples play the role of Siril's zero samples — they are
+      removed/compacted first (``removed`` count), and per-pixel counts
+      drive every later statistic.
+    * ``max_outliers = floor(frame_count * sigma_low)``; if
+      ``removed >= max_outliers`` nothing else is evaluated.
+    * Per iteration the most extreme remaining sample (max deviation from
+      the current mean in units of the sample standard deviation) is
+      compared against ``lambda`` at ``(frame_count, alpha=sigma_high)``;
+      candidates are only *recorded* while ``Gstat > lambda``.
+    * ``confirm_outliers``: if candidate ``i`` passes, *all* candidates
+      ``j <= i`` are rejected (cold = below the median, hot = above).
+
+    Returns (combined float32 (P,), kept count int64 (P,)).
+    """
+    n_frames, n_pixels = values.shape
+    combined = np.empty(n_pixels, dtype=np.float32)
+    kept_counts = np.empty(n_pixels, dtype=np.int64)
+    for col in range(n_pixels):
+        sample = values[:, col]
+        finite = np.isfinite(sample)
+        kept_vals = sample[finite]
+        kept_vals = kept_vals[kept_vals != 0.0]
+        kept = kept_vals.size
+        removed = n_frames - kept
+        if kept == 0:
+            combined[col] = np.nan
+            kept_counts[col] = 0
+            continue
+        max_outliers_base = int(math.floor(n_frames * sigma_low))
+        if removed >= max_outliers_base:
+            combined[col] = float(np.mean(kept_vals))
+            kept_counts[col] = kept
+            continue
+        max_outliers = max_outliers_base - removed
+
+        sorted_vals = np.sort(kept_vals)
+        perm = np.argsort(kept_vals)
+        size = kept
+        cold = 0
+        passed: list[int] = []
+        for _it in range(max_outliers):
+            if size <= 3:
+                break
+            active = sorted_vals[cold : cold + size]
+            avg = float(np.mean(active))
+            sd = float(np.std(active, ddof=1))
+            if not (sd > 0.0):
+                # Identical values: no meaningful outlier (div-by-zero in
+                # Siril's Gstat); stop before any spurious rejection.
+                break
+            dev_low = avg - float(active[0])
+            dev_high = float(active[-1]) - avg
+            if dev_high > dev_low:
+                local_idx = size - 1
+            else:
+                local_idx = 0
+            gstat = max(dev_low, dev_high) / sd
+            critical = _siril_gesd_critical_value(
+                n_frames - removed - len(passed), sigma_high
+            )
+            if not (gstat > critical):
+                break
+            passed.append(int(perm[cold + local_idx]))
+            if local_idx == 0:
+                cold += 1
+            size -= 1
+
+        rejected = np.zeros(kept, dtype=bool)
+        if passed:
+            rejected[passed] = True
+        survivors = kept_vals[~rejected]
+        if survivors.size:
+            combined[col] = float(np.mean(survivors))
+            kept_counts[col] = int(survivors.size)
+        else:
+            # Every kept sample rejected (only reachable for pathological
+            # data): fall back to the median of the original samples,
+            # matching Siril's kept==0 caller fallback.
+            combined[col] = float(np.median(kept_vals))
+            kept_counts[col] = 0
+    return combined, kept_counts
+
+
 class _SirilRejectionTileCombiner:
-    """Siril-exact per-tile rejection stacking (MAD / median-sigma / percentile).
+    """Siril-exact per-tile rejection stacking (MAD / median-sigma / percentile / GESD).
 
     Buffers every aligned frame of the tile in memory exactly like
     :class:`_MedianTileCombiner` (``frame_count × tile`` float32 samples)
@@ -586,6 +700,21 @@ class _SirilRejectionTileCombiner:
                         f"0.2 and 0.1); got {value}. Pass e.g. "
                         f"--sigma-low 0.2 --sigma-high 0.1 with --combine "
                         f"percentile."
+                    )
+        elif method == "gesd":
+            # Siril GESDT interprets the two thresholds as (low) the max
+            # outlier fraction of the frame count (sig[0]) and (high) the
+            # p-value alpha of the Student-t critical test (sig[1]); both
+            # are probabilities in (0, 1).
+            for name, value in (("low", sigma_low), ("high", sigma_high)):
+                if not 0.0 < float(value) < 1.0:
+                    raise StackError(
+                        f"GESD rejection {name} threshold must be a "
+                        f"probability in (0, 1): {name} is the max outlier "
+                        f"fraction (Siril default 0.1), high is the alpha "
+                        f"p-value (Siril default 0.05); got {value}. Pass "
+                        f"e.g. --sigma-low 0.1 --sigma-high 0.05 with "
+                        f"--combine gesd."
                     )
         self.sigma_low = float(sigma_low)
         self.sigma_high = float(sigma_high)
@@ -634,77 +763,15 @@ class _SirilRejectionTileCombiner:
             combined, _kept = _siril_median_sigma_rejection(
                 flat, self.sigma_low, self.sigma_high
             )
-        else:
+        elif self.method == "percentile":
             combined, _kept = _siril_percentile_rejection(
                 flat, self.sigma_low, self.sigma_high
             )
-        return combined.reshape(shape)
-
-
-class _GesdTileCombiner:
-    """Simplified GESD-style rejection combiner (buffers all frames)."""
-
-    def __init__(self, *, max_outliers: int | None = None, sigma: float = 3.0) -> None:
-        self.max_outliers = max_outliers
-        self.sigma = float(sigma)
-
-    def run(
-        self,
-        frame_tiles,
-        *,
-        shape: tuple[int, ...],
-        frame_count: int | None = None,
-    ) -> np.ndarray:
-        if frame_count is None or frame_count < 1:
-            raise StackError("GESD stacking requires at least one frame.")
-        try:
-            frames = np.empty((frame_count, *shape), dtype=np.float32)
-        except MemoryError as exc:
-            raise StackError("Insufficient memory for GESD tile.") from exc
-        received = 0
-        for index, frame in enumerate(frame_tiles()):
-            if index >= frame_count:
-                raise StackError("Frame-tile source returned more frames than expected.")
-            frames[index] = np.asarray(frame, dtype=np.float32)
-            received += 1
-        if received != frame_count:
-            raise StackError(
-                f"Frame-tile source returned {received} frames; expected {frame_count}."
+        else:
+            combined, _kept = _siril_gesd_rejection(
+                flat, self.sigma_low, self.sigma_high
             )
-        if frame_count == 1:
-            return frames[0].copy()
-        # Per-pixel iterative removal of the most extreme sample while
-        # its deviation exceeds sigma * std of the remaining set.
-        keep = np.ones(frame_count, dtype=bool)
-        max_outliers = self.max_outliers if self.max_outliers is not None else max(1, frame_count // 2)
-        for _ in range(max_outliers):
-            current = frames[keep]
-            n = current.shape[0]
-            if n <= 2:
-                break
-            mean = np.nanmean(current, axis=0)
-            std = np.nanstd(current, axis=0, ddof=1)
-            std = np.where(std == 0, 1.0, std)
-            # most extreme index among kept
-            z = np.abs((frames - mean[None, ...]) / std[None, ...])
-            # only consider kept frames
-            z = np.where(keep[:, None] if frames.ndim == 2 else keep.reshape((-1,) + (1,) * (frames.ndim - 1)), z, -1.0)
-            # find flat index of max z over kept
-            flat = z.reshape(frame_count, -1)
-            max_flat_idx = np.argmax(flat, axis=0)  # per pixel not global; need per-pixel removal impossible with one outlier per iteration globally
-            # Simplified: remove globally worst single frame (max total z)
-            total_z = z.reshape(frame_count, -1).sum(axis=1)
-            # don't remove if no kept? 
-            worst = int(np.argmax(total_z))
-            if not keep[worst]:
-                break
-            # check threshold: if worst z max <= sigma, stop
-            worst_z = float(np.nanmax(z[worst]))
-            if not np.isfinite(worst_z) or worst_z <= self.sigma:
-                break
-            keep[worst] = False
-        result = np.nanmean(frames[keep], axis=0)
-        return np.asarray(result, dtype=np.float32)
+        return combined.reshape(shape)
 
 
 def _make_tile_combiner(
@@ -749,8 +816,6 @@ def _make_tile_combiner(
         return _SirilRejectionTileCombiner(
             method=method, sigma_low=sigma_low, sigma_high=sigma_high
         )
-    if method == "gesd":
-        return _GesdTileCombiner(sigma=sigma_low)
     raise StackError(f"Unsupported tile stack method: {method!r}.")
 
 
