@@ -163,6 +163,42 @@ def _validate_combiner_frame(frame: np.ndarray, shape: tuple[int, ...]) -> None:
         )
 
 
+def _assert_tile_ownership(
+    tile_index: int,
+    y_start: int,
+    y_end: int,
+    x_start: int,
+    x_end: int,
+    shape: tuple[int, int],
+    rows_per_tile: int,
+    columns_per_tile: int,
+) -> None:
+    """Assert a sequential tile lies exactly inside its grid cell.
+
+    Guards against a caller producing overlapped, out-of-bounds or
+    mis-sequenced tile regions (which would double-count or drop pixels
+    in the disk-backed result map).  Raises :class:`StackError` on any
+    violation.
+    """
+    image_h, image_w = shape
+    n_cols = max(1, (image_w + columns_per_tile - 1) // columns_per_tile)
+    expected_row = (tile_index - 1) // n_cols
+    expected_col = (tile_index - 1) % n_cols
+    expected = (
+        min(image_h, expected_row * rows_per_tile),
+        min(image_h, (expected_row + 1) * rows_per_tile),
+        min(image_w, expected_col * columns_per_tile),
+        min(image_w, (expected_col + 1) * columns_per_tile),
+    )
+    actual = (y_start, y_end, x_start, x_end)
+    if actual != expected:
+        raise StackError(
+            f"Tile {tile_index} ownership violation: region {actual} "
+            f"does not match grid cell {expected} "
+            f"(grid {rows_per_tile}x{columns_per_tile}, image {shape})."
+        )
+
+
 class _MedianTileCombiner:
     """Exact per-tile median combination.
 
@@ -2837,6 +2873,16 @@ def stack_fits(
         ):
             if tile_index <= completed_tiles:
                 continue
+            _assert_tile_ownership(
+                tile_index,
+                tile_y_start,
+                tile_y_end,
+                x_start,
+                x_end,
+                stack_shape,
+                rows_per_tile,
+                columns_per_tile,
+            )
             tile_saturation_counts = {path: 0 for path in paths}
             chunk_rows = tile_y_end - tile_y_start
             halvings = 0

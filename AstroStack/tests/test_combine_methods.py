@@ -23,6 +23,7 @@ from astrostack.fits_stack import (
     _MedianTileCombiner,
     _SirilRejectionTileCombiner,
     _WeightedTileCombiner,
+    _assert_tile_ownership,
     _compute_auto_weights,
     _siril_mad_sigma_rejection,
     _stack_tile_shape,
@@ -906,3 +907,42 @@ def test_weight_auto_cli_writes_telemetry(tmp_path: Path) -> None:
     assert auto_events[0]["n_frames"] == 4
     assert "scores" in auto_events[0]
     assert "clip_percentile" in auto_events[0]
+
+
+# ---------------------------------------------------------------------------
+# Tile-ownership assertion
+# ---------------------------------------------------------------------------
+
+
+def test_tile_ownership_accepts_regular_grid() -> None:
+    # 100x60 image, 40x30 tiles -> grid 2 cols x 2 rows, 4 tiles
+    # (the tile-bounds generator iterates x then y, so tiles go row-major).
+    for idx, (y0, y1, x0, x1) in enumerate(
+        (
+            (0, 30, 0, 40),
+            (0, 30, 40, 60),
+            (30, 60, 0, 40),
+            (30, 60, 40, 60),
+        ),
+        start=1,
+    ):
+        _assert_tile_ownership(
+            idx, y0, y1, x0, x1, (100, 60), 30, 40
+        )
+
+
+def test_tile_ownership_detects_overlapped_cell() -> None:
+    with pytest.raises(StackError, match="ownership violation"):
+        # Same tile index 1 but x-range overlapping the next column.
+        _assert_tile_ownership(1, 0, 30, 20, 60, (100, 60), 30, 40)
+
+
+def test_tile_ownership_detects_out_of_bounds() -> None:
+    with pytest.raises(StackError, match="ownership violation"):
+        _assert_tile_ownership(1, 0, 30, 0, 80, (100, 60), 30, 40)
+
+
+def test_tile_ownership_detects_mis_sequenced() -> None:
+    with pytest.raises(StackError, match="ownership violation"):
+        # Grid second cell is (0, 30, 40, 80); index 2 with first cell.
+        _assert_tile_ownership(2, 0, 30, 0, 40, (100, 60), 30, 40)
