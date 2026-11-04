@@ -54,6 +54,21 @@ def _register_cuda_dlls() -> None:
     user_site = site.getusersitepackages() if hasattr(site, "getusersitepackages") else None
     if user_site:
         roots.append(Path(user_site))
+    # torch ships a complete CUDA 12.x runtime; register its lib dir so CuPy
+    # can find cufft/cudart even when the system CUDA toolkit is newer.
+    try:
+        import torch
+
+        torch_lib = Path(torch.__file__).resolve().parent / "lib"
+        if torch_lib.is_dir():
+            roots.append(torch_lib)
+    except Exception:
+        pass
+    # Common pip torch install location fallback.
+    for site_root in list(roots):
+        candidate = site_root / "torch" / "lib"
+        if candidate.is_dir() and candidate not in roots:
+            roots.append(candidate)
 
     patterns = (
         "nvidia/*/bin",
@@ -77,6 +92,18 @@ def _register_cuda_dlls() -> None:
                     os.environ.setdefault("CUDA_PATH", str(pkg_dir))
                 else:
                     os.environ.setdefault("CUDA_PATH", str(pkg_dir))
+    # Register torch's bundled CUDA runtime directly (it contains cufft/cudart
+    # DLLs that cupy-cuda12x needs when the system toolkit is newer).
+    for root in roots:
+        if root.name == "lib" and (root / "libcudart").exists() is False:
+            # best-effort: register any lib dir that looks like a CUDA runtime
+            pass
+        if root.name == "lib":
+            try:
+                os.add_dll_directory(str(root))
+            except (AttributeError, OSError):
+                pass
+            os.environ["PATH"] = str(root) + os.pathsep + os.environ.get("PATH", "")
 
 
 def estimate_memory_cap_bytes(tile_mb: int, total_mb: float, headroom_mb: int = 256) -> int:
