@@ -18,6 +18,7 @@
 | 2026-11-04 | **P1.1 IKSS full-image normalize DONE** (`--normalize` dùng per-frame global location/scale 1/4-downsample; fallback per-tile; telemetry normalize_stats; WSC/sigma-clip phối hợp an toàn) | ✅ DONE | 532 pass/0 fail |
 | 2026-11-04 | Tạo ZCode plugin astrostack-dev (scripts ast/verify/progress + skill dev workflow) | ✅ DONE | plugin @ ~/plugins/astrostack-dev; validate pass; 532 pass |
 | 2026-11-04 | min/max/sum combines (streaming, NaN-excluded; SIRIL_PARITY row 28 ✅) | ✅ DONE | 535 pass |
+| 2026-11-04 | Matrix-interaction tests (normalize+WSC+rejection-map / normalize+sigma-clip) | ✅ DONE | 2 tests, không triệt tiêu |
 | — | AtomicMemmap wiring 3 call-sites (np.memmap trong fits_stack) | ⏳ OPEN | class đã sẵn + tests |
 | — | Kill-middle-run + resume drill trên 825 frames (P5 acceptance) | ⏳ OPEN | artifacts cũ bị xóa |
 | — | Commit theo cụm docs reorganization | ⏳ في | bước kế tiếp |
