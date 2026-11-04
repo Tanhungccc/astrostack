@@ -503,7 +503,7 @@ def test_tile_sizing_bounds_buffered_methods() -> None:
         frame_count=500,
         robust=True,
     )
-    assert tile_height * tile_width <= (64 * 1024 * 1024) // (500 * 64)
+    assert tile_height * tile_width <= (64 * 1024 * 1024) // (500 * 6)
 
     # And a degenerate budget must fail loudly instead of allocating.
     with pytest.raises(StackError, match="buffered-frame working data"):

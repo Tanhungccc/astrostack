@@ -147,6 +147,124 @@ def optimal_tile_mb(info: Dict[str, Any] = None) -> int:
     return tile
 
 
+def _free_vram_mb() -> float:
+    """Currently free VRAM in MiB, 0.0 when no CUDA device is usable.
+
+    Prefers the shared :mod:`astrostack.gpu` probe (which honours the
+    ASTROSTACK_GPU toggle and DLL discovery) and falls back to a direct
+    CuPy ``mem_get_info`` query.
+    """
+    try:
+        from astrostack.gpu import free_memory_mb
+
+        queried = float(free_memory_mb() or 0.0)
+        if queried > 0:
+            return queried
+    except Exception:
+        pass
+    try:
+        import cupy as cp
+
+        free, _total = cp.cuda.Device().mem_get_info()
+        return max(0.0, float(free) / (1024.0 * 1024.0))
+    except Exception:
+        return 0.0
+
+
+def _free_ram_mb(info: Dict[str, Any] = None) -> float:
+    """Currently available host RAM in MiB, 0.0 when it cannot be measured."""
+    try:
+        import psutil
+
+        return max(0.0, float(psutil.virtual_memory().available) / (1024.0 * 1024.0))
+    except Exception:
+        pass
+    if info:
+        # Only the total is known without psutil; assume half is usable.
+        total = float(info.get("ram_mb", 0) or 0)
+        if total > 0:
+            return total * 0.5
+    return 0.0
+
+
+# Working-set weight of each pipeline stage, in multiples of the tile
+# accumulator itself.  The 90% memory target is divided by the summed
+# weight so the whole working set — not just the accumulator — fits.
+#
+# - wsc / sigma / median: robust combiners buffer one sample per frame
+#   (float32 cube + rejection mask; bytes_per_sample 8 on CUDA / 6 on CPU
+#   in ``_stack_tile_shape``).  The exact factor scales with frame count,
+#   which is unknown at auto-tune time, so a conservative 2x stand-in is
+#   used (``_stack_tile_shape`` still shrinks tiles by frame count).
+# - drizzle: two float64 output buffers of tile * scale**2 pixels
+#   (scale defaults to 2.0 -> 2 * 8 bytes / 4-byte nominal sample *
+#   scale**2 = 4 * scale**2 = 16x the tile).
+# - cfa: debayer expands one mosaic sample to three colour channels.
+# - register: warp coordinate maps and the resampled frame temporary.
+_STAGE_WEIGHTS: Dict[str, float] = {
+    "wsc": 2.0,
+    "sigma": 2.0,
+    "median": 2.0,
+    "drizzle": 4.0 * 2.0 * 2.0,  # 2 buffers * scale**2 (scale=2) * 8B/4B
+    "cfa": 2.0,
+    "register": 1.0,
+}
+
+_TILE_MB_MIN = 64
+_TILE_MB_MAX = 2048
+
+
+def calculate_optimal_tile_size(
+    image_shape: tuple[int, int] | None,
+    pipeline_stages,
+    info: Dict[str, Any] = None,
+) -> int:
+    """Size the tile in MiB to use ~90% of the currently free memory.
+
+    Probes free VRAM (CuPy) and free RAM (psutil), both fully guarded, and
+    targets 90% of whichever pool is usable (VRAM when a CUDA device is
+    present, otherwise system RAM; 1024 MiB assumed when neither probe
+    works).  The target is divided by the summed working-set weight of
+    *pipeline_stages* — stage names from {"wsc", "sigma", "median",
+    "drizzle", "cfa", "register"}; unknown names are ignored — so every
+    buffer the current pipeline keeps live fits inside the target, then
+    the result is clamped to [64, 2048] MiB.
+
+    ``image_shape`` (H, W) is accepted for per-frame footprint accounting
+    and validated when given; the tile clamp already bounds the useful
+    size, so it does not further shrink the result.
+    """
+    if image_shape is not None:
+        try:
+            height, width = (int(image_shape[0]), int(image_shape[1]))
+        except (TypeError, ValueError, IndexError) as exc:
+            raise ValueError(
+                "image_shape must be a (height, width) pair, got "
+                f"{image_shape!r}."
+            ) from exc
+        if height <= 0 or width <= 0:
+            raise ValueError(
+                "image_shape must be positive, got "
+                f"{(height, width)!r}."
+            )
+    stages = {str(name) for name in (pipeline_stages or ())}
+    weight = 1.0
+    for name, stage_weight in _STAGE_WEIGHTS.items():
+        if name in stages:
+            weight += stage_weight
+
+    vram_free_mb = _free_vram_mb()
+    if vram_free_mb > 0:
+        available_mb = vram_free_mb
+    else:
+        available_mb = _free_ram_mb(info)
+    if available_mb <= 0:
+        available_mb = 1024.0
+
+    target_mb = 0.90 * available_mb / weight
+    return max(_TILE_MB_MIN, min(_TILE_MB_MAX, int(target_mb)))
+
+
 def optimal_threads(info: Dict[str, Any] = None) -> int:
     """Thread count for CPU processing (cores - 1, minimum 1).
 
@@ -184,6 +302,7 @@ __all__ = [
     "prefer_gpu",
     "best_device",
     "optimal_tile_mb",
+    "calculate_optimal_tile_size",
     "optimal_threads",
     "adaptive_config",
 ]

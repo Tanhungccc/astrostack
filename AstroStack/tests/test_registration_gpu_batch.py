@@ -1,0 +1,365 @@
+"""GPU batch registration prepass (fast path) tests.
+
+Covers the ``--register`` prepass GPU fast path in
+``fits_stack._estimate_registrations``:
+
+- the device prep (``registration_gpu.prepare_registration_luminance``)
+  reproduces the CPU per-frame recipe (``convert_pattern_to_grbg`` ->
+  ``cosmetic_correction(sigma=8)`` -> ``grbg_green_superpixels``), including
+  the saturation validity mask;
+- batched GPU registration recovers synthetic even shifts (applied with
+  ``cv2.warpAffine`` on the scene behind a GRBG mosaic) within +/-1 sensor
+  pixel of truth and agrees with the CPU fallback within +/-1 superpixel;
+- forcing a GPU failure (monkeypatched prep or correlation) keeps the CPU
+  fallback returning the same estimates;
+- the VRAM-aware batch sizing stays bounded and degrades to 1 on small caps.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from astropy.io import fits
+
+import astrostack.gpu.registration_gpu as registration_gpu
+import astrostack.fits_stack as fits_stack_module
+from astrostack.cfa import (
+    convert_pattern_to_grbg,
+    grbg_green_superpixels,
+)
+from astrostack.cosmetic import cosmetic_correction
+from astrostack.fits_stack import _estimate_registrations
+from astrostack.gpu import gpu_available
+
+requires_gpu = pytest.mark.skipif(
+    not gpu_available(), reason="CUDA/CuPy unavailable"
+)
+
+
+# ---------------------------------------------------------------------------
+# Synthetic data helpers
+# ---------------------------------------------------------------------------
+
+def _star_scene(shape: tuple[int, int]) -> np.ndarray:
+    """Deterministic sky: gradient plus a dense jittered grid of pixel-scale
+    stars.  Every frame shares this sky (only the FOV shifts), like real
+    dithered exposures."""
+    rng = np.random.default_rng(1000)
+    height, width = shape
+    yy, xx = np.mgrid[0:height, 0:width]
+    scene = 500.0 + 0.04 * xx + 0.02 * yy
+    for gy in range(96, height - 96, 128):
+        for gx in range(96, width - 96, 160):
+            sx = gx + int(rng.integers(-40, 41))
+            sy = gy + int(rng.integers(-40, 41))
+            amp = float(rng.uniform(300.0, 1500.0))
+            sigma = float(rng.uniform(2.5, 4.5))
+            scene += amp * np.exp(
+                -((xx - sx) ** 2 + (yy - sy) ** 2) / (2.0 * sigma**2)
+            )
+    return scene.astype(np.float32)
+
+
+def _make_grbg_mosaic(
+    padded_scene: np.ndarray,
+    shape: tuple[int, int],
+    seed: int,
+    dx: float = 0.0,
+    dy: float = 0.0,
+) -> np.ndarray:
+    """GRBG mosaic of the shared sky shifted by (dx, dy); ``seed`` varies only
+    the per-exposure read noise (the star field must be common to all
+    frames)."""
+    height, width = shape
+    matrix = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
+    shifted = cv2.warpAffine(
+        padded_scene, matrix, (width + 16, height + 16), flags=cv2.INTER_LINEAR
+    )
+    rng = np.random.default_rng(seed + 5000)
+    mosaic = shifted[8 : 8 + height, 8 : 8 + width].astype(np.float32)
+    mosaic += rng.normal(0.0, 5.0, size=mosaic.shape).astype(np.float32)
+    # Definite single-site hot pixels: the cosmetic stage must remove these
+    # before the superpixel average, exactly like the CPU prepass does.
+    mosaic[37, 51] = 60000.0
+    mosaic[201, 99] = 55000.0
+    return mosaic
+
+
+def _make_rggb_mosaic(shape: tuple[int, int], seed: int) -> np.ndarray:
+    """Raw mosaic in RGGB order (exercises the device pattern conversion)."""
+    padded_scene = _star_scene((shape[0] + 16, shape[1] + 16))
+    grbg = _make_grbg_mosaic(padded_scene, shape, seed)
+    # Site swap GRBG -> RGGB: R moves to (0,0), B to (1,1).
+    rggb = np.empty_like(grbg)
+    rggb[0::2, 0::2] = grbg[0::2, 1::2]  # R
+    rggb[0::2, 1::2] = grbg[0::2, 0::2]  # G
+    rggb[1::2, 0::2] = grbg[1::2, 1::2]  # G
+    rggb[1::2, 1::2] = grbg[1::2, 0::2]  # B
+    return rggb
+
+
+def _write_frame(path: Path, data: np.ndarray, bayer: str = "GRBG") -> None:
+    hdu = fits.PrimaryHDU(data=np.clip(np.asarray(data), 0, 65535).astype(np.uint16))
+    hdu.header["BAYERPAT"] = bayer
+    hdu.writeto(path)
+
+
+def _make_frames(
+    directory: Path,
+    shifts: list[tuple[float, float]],
+    shape: tuple[int, int] = (1024, 2048),
+) -> list[Path]:
+    """Write one FITS set for the given shifts (sky built once)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    padded_scene = _star_scene((shape[0] + 16, shape[1] + 16))
+    paths = []
+    for index, (dx, dy) in enumerate(shifts):
+        path = directory / f"frame_{index}.fits"
+        _write_frame(
+            path, _make_grbg_mosaic(padded_scene, shape, 1000 + index, dx=dx, dy=dy)
+        )
+        paths.append(path)
+    return paths
+
+
+@pytest.fixture(scope="module")
+def five_frames(tmp_path_factory: pytest.TempPathFactory) -> list[Path]:
+    return _make_frames(
+        tmp_path_factory.mktemp("frames5"), [(0.0, 0.0)] + _SHIFTS
+    )
+
+
+@pytest.fixture(scope="module")
+def three_frames(tmp_path_factory: pytest.TempPathFactory) -> list[Path]:
+    return _make_frames(
+        tmp_path_factory.mktemp("frames3"),
+        [(0.0, 0.0), (4.0, -2.0), (-6.0, 6.0)],
+    )
+
+
+def _cpu_read_green(mosaic: np.ndarray, pattern: str) -> np.ndarray:
+    """The exact CPU recipe of the registration prepass read."""
+    grbg = convert_pattern_to_grbg(mosaic, pattern)
+    corrected, _ = cosmetic_correction(grbg, sigma=8.0)
+    return grbg_green_superpixels(corrected)
+
+
+# ---------------------------------------------------------------------------
+# Device prep vs CPU recipe
+# ---------------------------------------------------------------------------
+
+@requires_gpu
+def test_prepare_registration_luminance_matches_cpu_read_green() -> None:
+    shape = (256, 512)
+    mosaics = [_make_rggb_mosaic(shape, 10 + i) for i in range(3)]
+
+    gpu_luminance = registration_gpu.prepare_registration_luminance(
+        mosaics, patterns=["RGGB"] * 3
+    )
+    cpu_luminance = np.stack(
+        [_cpu_read_green(mosaic, "RGGB") for mosaic in mosaics], axis=0
+    )
+
+    assert gpu_luminance.shape == (3, shape[0] // 2, shape[1] // 2)
+    np.testing.assert_array_equal(
+        np.isfinite(gpu_luminance), np.isfinite(cpu_luminance)
+    )
+    np.testing.assert_allclose(
+        gpu_luminance, cpu_luminance, rtol=1e-4, atol=1e-2, equal_nan=True
+    )
+
+
+@requires_gpu
+def test_prepare_registration_luminance_saturation_mask_matches_cpu() -> None:
+    shape = (256, 512)
+    padded_scene = _star_scene((shape[0] + 16, shape[1] + 16))
+    mosaics = [_make_grbg_mosaic(padded_scene, shape, 40 + i) for i in range(2)]
+    # Between the sky level and the star cores: bright cores drop out of the
+    # valid mask on both paths.
+    limit = 1400.0
+
+    gpu_luminance = registration_gpu.prepare_registration_luminance(
+        mosaics,
+        patterns=["GRBG"] * 2,
+        saturation_limits=[limit] * 2,
+    )
+    cpu_luminance = []
+    for mosaic in mosaics:
+        grbg = convert_pattern_to_grbg(mosaic, "GRBG")
+        corrected, _ = cosmetic_correction(grbg, sigma=8.0)
+        valid = np.isfinite(corrected) & (corrected < limit)
+        cpu_luminance.append(grbg_green_superpixels(corrected, valid))
+
+    np.testing.assert_array_equal(
+        np.isfinite(gpu_luminance),
+        np.isfinite(np.stack(cpu_luminance, axis=0)),
+    )
+    np.testing.assert_allclose(
+        gpu_luminance,
+        np.stack(cpu_luminance, axis=0),
+        rtol=1e-4,
+        atol=1e-2,
+        equal_nan=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# End-to-end estimates through _estimate_registrations
+# ---------------------------------------------------------------------------
+
+_SHAPES = (1024, 2048)  # 2_097_152 pixels: passes the >=2 MP GPU gate
+_SHIFTS = [(4.0, -2.0), (-6.0, 6.0), (8.0, -4.0), (2.0, 10.0)]
+
+
+def _run_estimates(paths: list[Path], *, use_gpu: bool):
+    return _estimate_registrations(
+        paths,
+        _SHAPES,
+        model="translation",
+        saturation_limits={},
+        cfa_patterns={path: "GRBG" for path in paths},
+        warm_fraction=0.0,
+        workers=2,
+        use_gpu=use_gpu,
+    )
+
+
+@requires_gpu
+def test_gpu_batch_registration_recovers_known_shifts(
+    five_frames: list[Path],
+) -> None:
+    paths = five_frames
+
+    gpu_estimates = _run_estimates(paths, use_gpu=True)
+
+    assert len(gpu_estimates) == len(paths)
+    assert gpu_estimates[0].method == "IDENTITY"
+    assert gpu_estimates[0].dx == 0.0 and gpu_estimates[0].dy == 0.0
+    for estimate, (dx, dy) in zip(gpu_estimates[1:], _SHIFTS):
+        assert estimate.method == "PHASE"
+        assert estimate.response > 0
+        # dx/dy are superpixel units: truth is (dx/2, dy/2).  +/-1 sensor
+        # pixel == +/-0.5 superpixels (downsampled-peak refinement tolerance).
+        assert estimate.dx * 2.0 == pytest.approx(dx, abs=1.0), estimate
+        assert estimate.dy * 2.0 == pytest.approx(dy, abs=1.0), estimate
+
+
+@requires_gpu
+def test_gpu_batch_registration_matches_cpu_fallback(
+    five_frames: list[Path],
+) -> None:
+    paths = five_frames
+
+    gpu_estimates = _run_estimates(paths, use_gpu=True)
+    cpu_estimates = _run_estimates(paths, use_gpu=False)
+
+    for gpu_estimate, cpu_estimate in zip(gpu_estimates[1:], cpu_estimates[1:]):
+        assert gpu_estimate.method == cpu_estimate.method == "PHASE"
+        assert abs(gpu_estimate.dx - cpu_estimate.dx) <= 1.0
+        assert abs(gpu_estimate.dy - cpu_estimate.dy) <= 1.0
+
+
+@requires_gpu
+def test_gpu_batch_registration_handles_multiple_batches(
+    five_frames: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = five_frames
+    monkeypatch.setattr(
+        registration_gpu, "registration_batch_size", lambda shape, **_: 2
+    )
+
+    gpu_estimates = _run_estimates(paths, use_gpu=True)
+
+    # 4 pending frames in batches of 2 -> two correlation rounds, all results.
+    assert len(gpu_estimates) == len(paths)
+    for estimate, (dx, dy) in zip(gpu_estimates[1:], _SHIFTS):
+        assert estimate.method == "PHASE"
+        assert estimate.dx * 2.0 == pytest.approx(dx, abs=1.0), estimate
+        assert estimate.dy * 2.0 == pytest.approx(dy, abs=1.0), estimate
+
+
+# ---------------------------------------------------------------------------
+# GPU failure -> CPU fallback
+# ---------------------------------------------------------------------------
+
+def _assert_fallback_matches_cpu(
+    paths: list[Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    gpu_estimates = _run_estimates(paths, use_gpu=True)
+    cpu_estimates = _run_estimates(paths, use_gpu=False)
+    assert len(gpu_estimates) == len(cpu_estimates)
+    for gpu_estimate, cpu_estimate in zip(gpu_estimates, cpu_estimates):
+        assert gpu_estimate.dx == cpu_estimate.dx
+        assert gpu_estimate.dy == cpu_estimate.dy
+        assert gpu_estimate.response == cpu_estimate.response
+        assert gpu_estimate.method == cpu_estimate.method
+    captured = capsys.readouterr()
+    assert "falling back to CPU registration" in captured.err
+
+
+def test_gpu_prep_failure_falls_back_to_cpu(
+    three_frames: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def broken_prep(*args, **kwargs):
+        raise RuntimeError("simulated device prep failure")
+
+    monkeypatch.setattr(registration_gpu, "prepare_registration_luminance", broken_prep)
+    _assert_fallback_matches_cpu(three_frames, capsys)
+
+
+def test_gpu_correlation_failure_falls_back_to_cpu(
+    three_frames: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def broken_correlation(*args, **kwargs):
+        raise RuntimeError("simulated cuFFT failure")
+
+    monkeypatch.setattr(registration_gpu, "phase_translation_batch", broken_correlation)
+    _assert_fallback_matches_cpu(three_frames, capsys)
+
+
+# ---------------------------------------------------------------------------
+# Edge cases
+# ---------------------------------------------------------------------------
+
+@requires_gpu
+def test_fully_masked_luminance_degrades_to_zero_shift() -> None:
+    shape = (256, 512)
+    padded_scene = _star_scene((shape[0] + 16, shape[1] + 16))
+    mosaic = _make_grbg_mosaic(padded_scene, shape, 77)
+    reference = registration_gpu.prepare_registration_luminance(
+        [mosaic], patterns=["GRBG"]
+    )[0]
+    # A saturation limit below every pixel masks the whole frame; the
+    # correlation must answer a zero shift with zero confidence instead of
+    # raising or returning NaN.
+    moving = registration_gpu.prepare_registration_luminance(
+        [mosaic], patterns=["GRBG"], saturation_limits=[1.0]
+    )[0]
+
+    translations = registration_gpu.phase_translation_batch(reference, [moving])
+
+    assert len(translations) == 1
+    dx, dy, response = translations[0]
+    assert (dx, dy, response) == (0.0, 0.0, 0.0)
+
+
+@requires_gpu
+def test_registration_batch_size_stays_bounded() -> None:
+    cp = registration_gpu.get_cupy()
+    pool = cp.get_default_memory_pool()
+    original_limit = pool.get_limit()
+    try:
+        # Default sizing is bounded by max_batch.
+        assert 1 <= registration_gpu.registration_batch_size((512, 512)) <= 8
+        # A tiny pool cap forces a single frame at a time for big mosaics.
+        pool.set_limit(64 * 1024 * 1024)
+        assert registration_gpu.registration_batch_size((4096, 4096)) == 1
+    finally:
+        pool.set_limit(original_limit)

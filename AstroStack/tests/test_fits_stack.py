@@ -384,7 +384,7 @@ def test_winsorized_sigma_uses_exact_medians_and_two_dimensional_tiles(
     from astrostack.fits_stack import _stack_tile_shape
 
     tile_height, tile_width = _stack_tile_shape(
-        (54, 54),
+        (540, 540),
         None,
         1,
         CpuBackend(),
@@ -392,9 +392,9 @@ def test_winsorized_sigma_uses_exact_medians_and_two_dimensional_tiles(
         frame_count=6,
         robust=True,
     )
-    assert tile_height < 54
-    assert tile_width == 54
-    assert tile_height * tile_width * 6 * 64 <= 1024 * 1024
+    assert tile_height < 540
+    assert tile_width == 540
+    assert tile_height * tile_width * 6 * 6 <= 1024 * 1024
 
     narrow_height, narrow_width = _stack_tile_shape(
         (54, 54),
@@ -402,12 +402,12 @@ def test_winsorized_sigma_uses_exact_medians_and_two_dimensional_tiles(
         1,
         CpuBackend(),
         channels=1,
-        frame_count=1000,
+        frame_count=100000,
         robust=True,
     )
     assert narrow_height == 1
     assert narrow_width < 54
-    assert narrow_height * narrow_width * 1000 * 64 <= 1024 * 1024
+    assert narrow_height * narrow_width * 100000 * 6 <= 1024 * 1024
 
     if device == "cuda":
         _cuda_usable_or_skip()

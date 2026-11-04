@@ -2032,7 +2032,15 @@ def _estimate_registrations(
             return grbg_green_superpixels(mosaic, valid)
         return grbg_green_superpixels(mosaic)
 
-    reference = read_green(paths[0])
+    reference_cache: list[np.ndarray] = []
+
+    def get_reference() -> np.ndarray:
+        # Read and prep the reference only when a CPU estimate needs it: the
+        # GPU fast path prepares the reference on the device instead.
+        if not reference_cache:
+            reference_cache.append(read_green(paths[0]))
+        return reference_cache[0]
+
     estimates = [
         RegistrationEstimate(
             source_map=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
@@ -2044,6 +2052,7 @@ def _estimate_registrations(
     ]
     def estimate_path(path: Path) -> tuple[Path, RegistrationEstimate]:
         moving = read_green(path)
+        reference = get_reference()
         if model == "similarity":
             estimate = estimate_similarity(
                 reference,
@@ -2072,13 +2081,39 @@ def _estimate_registrations(
     results: list[tuple[Path, RegistrationEstimate]] | None = None
     if use_gpu and model == "translation" and pending and shape[0] * shape[1] >= 2_000_000:
         try:
-            from astrostack.gpu.registration_gpu import phase_translation_batch
+            from astrostack.gpu.registration_gpu import (
+                phase_translation_batch,
+                prepare_registration_luminance,
+                registration_batch_size,
+            )
 
-            reference_prepared = read_green(paths[0])
-            # cuFFT keeps several full-size complex work arrays alive.  Sixteen
-            # 4K green superpixel frames can exceed the VRAM budget even though
-            # the later fused tile batches fit comfortably.
-            batch_size = 4
+            def read_mosaic(path: Path) -> np.ndarray:
+                return _read_image(path, shape)
+
+            def prep_luminance(
+                frame_paths: list[Path], mosaics: list[np.ndarray]
+            ) -> np.ndarray:
+                return prepare_registration_luminance(
+                    mosaics,
+                    patterns=[cfa_patterns[path] for path in frame_paths],
+                    saturation_limits=[
+                        saturation_limits.get(path) for path in frame_paths
+                    ],
+                    warm_fraction=warm_fraction,
+                )
+
+            # Fast path: batch-read the raw mosaics through the shared FITS
+            # handle budget, upload each batch once, and run pattern
+            # conversion + cosmetic repair + green-superpixel averaging on the
+            # device.  Only the quarter-sample luminance reaches the host for
+            # the (unchanged) batched cuFFT correlation, so the per-frame CPU
+            # convert/cosmetic/superpixel work that dominated this phase is
+            # gone.  Batch size adapts to free VRAM; the CPU prep path below
+            # remains the fallback for any GPU failure.
+            batch_size = registration_batch_size(shape)
+            reference_prepared = prep_luminance(
+                [paths[0]], [read_mosaic(paths[0])]
+            )[0]
             gpu_results = []
             for start in range(0, len(pending), batch_size):
                 batch_paths = pending[start:start + batch_size]
@@ -2086,10 +2121,13 @@ def _estimate_registrations(
                     with ThreadPoolExecutor(
                         max_workers=min(workers, len(batch_paths))
                     ) as executor:
-                        batch_images = list(executor.map(read_green, batch_paths))
+                        batch_mosaics = list(executor.map(read_mosaic, batch_paths))
                 else:
-                    batch_images = [read_green(path) for path in batch_paths]
-                translations = phase_translation_batch(reference_prepared, batch_images)
+                    batch_mosaics = [read_mosaic(path) for path in batch_paths]
+                translations = phase_translation_batch(
+                    reference_prepared,
+                    prep_luminance(batch_paths, batch_mosaics),
+                )
                 gpu_results.extend(
                     (
                         path,
@@ -2116,6 +2154,7 @@ def _estimate_registrations(
             )
     if results is None:
         if pending:
+            reference = get_reference()
             if workers > 1:
                 with ThreadPoolExecutor(max_workers=workers) as executor:
                     results = list(executor.map(estimate_path, pending))
@@ -2692,7 +2731,13 @@ def _stack_tile_shape(
     budget = tile_mb * 1024 * 1024
     if isinstance(backend, CudaBackend):
         budget = min(budget, max(1, backend.available_memory() // 2))
-    bytes_per_sample = 96 if isinstance(backend, CudaBackend) else 64
+    # Working set per buffered sample (robust combiners hold a float32 frame
+    # cube plus a bool rejection mask; float64 accumulation temporaries are
+    # per-pixel, not per-frame).  The historical 96/64-byte figures were
+    # ~15x too conservative: with hundreds of frames they shrank tiles to a
+    # single row, multiplying file-open and read overhead by the tile count
+    # (measured: 11,520 one-row tiles for a 412-frame drizzle run).
+    bytes_per_sample = 8 if isinstance(backend, CudaBackend) else 6
     pixels = budget // max(1, frame_count * bytes_per_sample * channels)
     if pixels < 1:
         raise StackError(
@@ -3012,6 +3057,20 @@ def stack_fits(
             raise StackError(f"{kind.capitalize()} master does not exist: {path}")
     if dark_bias_subtracted and masters["dark"] is None:
         raise StackError("--dark-bias-subtracted requires a dark master.")
+    if drizzle and cfa_split:
+        # Smart routing: super-pixel planes cannot feed the drizzle
+        # resampler (drizzle consumes full-resolution registered frames),
+        # so run the registered debayer path transparently instead of
+        # aborting the run.
+        print(
+            "astrostack: notice: --cfa-split is incompatible with "
+            "--drizzle; routing to full-resolution registered debayer "
+            "path (VNG-equivalent linear)",
+            file=sys.stderr,
+            flush=True,
+        )
+        register_grbg = True
+        cfa_split = False
     if registration_model not in {"translation", "similarity"}:
         raise StackError(
             "Registration model must be 'translation' or 'similarity'."
@@ -3023,10 +3082,6 @@ def stack_fits(
             raise StackError(
                 "--drizzle requires --register-grbg so per-frame "
                 "registration shifts can be derived."
-            )
-        if cfa_split:
-            raise StackError(
-                "--drizzle is not supported with --cfa-split."
             )
         if not math.isfinite(drizzle_scale) or drizzle_scale <= 0:
             raise StackError("--drizzle-scale must be finite and positive.")
@@ -3614,6 +3669,16 @@ def stack_fits(
         ]
     )
     _phases["phase_registration_s"] = time.perf_counter() - _t_reg
+    # Release the CuPy pool cache the registration pre-pass may have filled
+    # (device-side cosmetic/debayer batches): cached blocks count against
+    # device-free, so tile sizing below would see ~0 free VRAM and shrink
+    # to absurd budgets (observed: available_memory() 91 MB after a 150-frame
+    # registered pre-pass, ~0 on larger sets -> "cannot hold one pixel").
+    try:
+        if isinstance(backend, CudaBackend):
+            backend._cp.get_default_memory_pool().free_all_blocks()
+    except Exception:
+        pass
     jobs = list(zip(paths, registrations, patterns))
     _telemetry(
         {

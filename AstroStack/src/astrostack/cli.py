@@ -138,10 +138,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="parallel CPU frame workers; 0 selects a bounded safe default",
     )
     stack_parser.add_argument(
-        "--tile-mb", type=int, default=None,
+        "--tile-mb", type=_tile_mb_arg, default=None,
         help=(
-            "approximate memory budget per tile in MiB "
-            "(default: auto from device probe)"
+            "approximate memory budget per tile in MiB, or 'auto' to size "
+            "the tile from 90% of currently free VRAM/RAM minus the "
+            "selected pipeline's buffers "
+            "(without the flag: auto from device probe)"
         ),
     )
     stack_parser.add_argument(
@@ -607,6 +609,52 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _tile_mb_arg(value: str) -> int | str:
+    """Parse ``--tile-mb``: a non-negative integer or the literal ``auto``."""
+    if str(value).strip().lower() == "auto":
+        return "auto"
+    try:
+        tile_mb = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "--tile-mb must be a non-negative integer or 'auto'"
+        ) from None
+    if tile_mb < 0:
+        raise argparse.ArgumentTypeError(
+            "--tile-mb must be a non-negative integer or 'auto'"
+        )
+    return tile_mb
+
+
+def _infer_pipeline_stages(args: argparse.Namespace) -> list[str]:
+    """Map the selected stack flags onto device.py pipeline-stage names.
+
+    Mirrors the routing in ``fits_stack.stack_fits``: ``--cfa-split`` with
+    ``--drizzle`` runs the full-resolution registered debayer path, so the
+    super-pixel (``cfa``) stage is dropped and ``register`` is present.
+    """
+    stages: list[str] = []
+    if args.combine in {
+        "weighted_sigma_clip", "winsorized-sigma", "median", "linear-fit",
+        "gesd", "mad", "median-sigma", "percentile",
+    }:
+        stages.append("wsc")
+    if args.register_grbg or (args.cfa_split and args.drizzle):
+        stages.append("register")
+    if args.drizzle:
+        stages.append("drizzle")
+    if args.cfa_split and not args.drizzle:
+        stages.append("cfa")
+    return stages
+
+
+def _resolve_auto_tile_mb(args: argparse.Namespace) -> int:
+    """Resolve ``--tile-mb auto`` to a concrete tile size in MiB."""
+    from astrostack import device as _device
+
+    return _device.calculate_optimal_tile_size(None, _infer_pipeline_stages(args))
+
+
 def _optimize_threads():
     """Maximize CPU throughput for non-GPU machines."""
     import os
@@ -630,12 +678,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "stack":
             input_paths = discover_fits_files(args.input_dir)
             print(f"Found {len(input_paths)} FITS frames.", flush=True)
+            tile_mb = args.tile_mb
+            if tile_mb == "auto":
+                tile_mb = _resolve_auto_tile_mb(args)
+                available_gb = tile_mb / 0.9 / 1024
+                print(
+                    f"Auto-tuning tile size to {tile_mb} MB (Using 90% of "
+                    f"{available_gb:.2f} GB Available VRAM)",
+                    flush=True,
+                )
             stack_fits(
                 input_paths,
                 args.output,
                 device=args.device,
                 workers=args.workers,
-                tile_mb=args.tile_mb,
+                tile_mb=tile_mb,
                 tile_rows=args.tile_rows,
                 bias_path=args.bias,
                 dark_path=args.dark,
