@@ -215,6 +215,9 @@ _STACK_COMBINE_METHODS = (
     "median-sigma",
     "percentile",
     "gesd",
+    "min",
+    "max",
+    "sum",
 )
 # Methods that are statistically meaningless below 3 frames; guards
 # .precheck_stack_method demotes them to "median" (CLI path only).
@@ -1315,6 +1318,54 @@ class _WinsorizedRejectionTileCombiner:
         return result
 
 
+class _MinMaxSumTileCombiner:
+    """Streaming min / max / sum combination (no frame buffering).
+
+    ``min``/``max`` use ``np.fmin``/``np.fmax`` so non-finite samples are
+    skipped (NaN-excluded convention).  ``sum`` accumulates raw finite
+    values (non-finite treated as 0), matching Siril's ``sum`` stacking.
+    """
+
+    def __init__(self, mode: str) -> None:
+        if mode not in {"min", "max", "sum"}:
+            raise StackError(f"Unsupported extreme combiner mode: {mode!r}.")
+        self.mode = mode
+
+    def run(
+        self,
+        frame_tiles: Callable[[], Iterable[np.ndarray]],
+        *,
+        shape: tuple[int, ...],
+        frame_count: int | None = None,
+        rejection_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        out: np.ndarray | None = None
+        received = 0
+        for frame in frame_tiles():
+            value = np.asarray(frame, dtype=np.float32)
+            _validate_combiner_frame(value, shape)
+            if out is None:
+                if self.mode == "sum":
+                    out = np.where(
+                        np.isfinite(value), value, 0.0
+                    ).astype(np.float32)
+                else:
+                    out = value.copy()
+            elif self.mode == "min":
+                np.fmin(out, value, out=out)
+            elif self.mode == "max":
+                np.fmax(out, value, out=out)
+            else:  # "sum"
+                finite = np.isfinite(value)
+                np.add(out, np.where(finite, value, 0.0), out=out)
+            received += 1
+        if received == 0:
+            raise StackError(
+                f"{self.mode} stacking requires at least one frame."
+            )
+        return out
+
+
 def _make_tile_combiner(
     *,
     backend: CpuBackend | CudaBackend,
@@ -1384,6 +1435,8 @@ def _make_tile_combiner(
         return _SirilRejectionTileCombiner(
             method=method, sigma_low=sigma_low, sigma_high=sigma_high
         )
+    if method in {"min", "max", "sum"}:
+        return _MinMaxSumTileCombiner(mode=method)
     raise StackError(f"Unsupported tile stack method: {method!r}.")
 
 
@@ -3400,6 +3453,9 @@ def stack_fits(
         "median-sigma": "MEDSIGMA",
         "percentile": "PCTCLIP",
         "gesd": "GESD",
+        "min": "MIN",
+        "max": "MAX",
+        "sum": "SUM",
     }
     if drizzle:
         header["STACKMTH"] = ("DRIZZLE", "Stack combination method")

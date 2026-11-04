@@ -68,7 +68,7 @@ Status: cross-check produced 2026-11-04. Companion to
 | 25 | Winsorized sigma clipping | 1.2 | ✅ | `src/astrostack/cli.py:130` (`--combine winsorized-sigma`), `src/astrostack/stacking/winsorized.py` | Huber-style winsorize, vectorized. |
 | 26 | Linear fit clipping | 1.2 | ✅ | `src/astrostack/cli.py:130` (`--combine linear-fit`), `src/astrostack/stacking/linear_fit_rejection.py` | Identical math class to Siril's Linear Fit Clipping [ConejeroPI]. |
 | 27 | MAD / median-sigma / percentile / GESD rejection | 1.2 | ✅ | `src/astrostack/fits_stack.py` `_SirilRejectionTileCombiner` (`--combine mad\|median-sigma\|percentile\|gesd`, CLI `cli.py:126`) | All four Siril-exact (transcribed from `siril-master/src/stacking/rejection_float.c` + `median_and_mean.c:686-710,1437-1446` with per-line citations; verified on CUDA). GESD uses `--sigma-low` (outlier fraction) + `--sigma-high` (alpha), critical values via Student-t inverse CDF. |
-| 28 | Pixel max/min, sum stacking | 1.2 | ❌ | — | Niche use (planetary trails, Venn sums). |
+| 28 | Pixel max/min, sum stacking | 1.2 | ✅ | `src/astrostack/fits_stack.py` `_MinMaxSumTileCombiner` (`--combine min\|max\|sum`) | Streaming np.fmin/fmax (NaN-excluded) and finite-sum; no buffering. |
 | 29 | Weighted stacking (weights: nb stars, weighted FWHM, noise, nb images) | 1.2 | ✅ | `src/astrostack/cli.py` (`--combine weighted`, `--weight auto\|uniform`, `--weight-auto-clip`), `src/astrostack/fits_stack.py` (`_compute_auto_weights`, header `WHTSRC`/`WHCLIP`), `src/astrostack/stacking/weighted.py`, `outlier_safe_weights` guard | Auto weights score nbstars × FWHM × SNR on a center crop, median-normalize and ±5-MAD clamp, with an optional percentile clip that zeroes weak frames; `--quality-from` still accepts precomputed scores. Siril-style `-weight=wfwhm` equivalent (gap P1.2 closed 2026-11-04). |
 | 30 | Input normalization (additive, multiplicative, +scaling) | 1.2 | ✅ | `src/astrostack/fits_stack.py` `_estimate_frame_normalization`/`_apply_frame_normalization` (`--normalize add\|mul\|addscale\|mulscale`) | Global full-image per-frame location/scale (median + 1.4826·MAD, IKSS-style) on 1/4-downsampled reads; per-tile stats only as fallback. Verified with sigma-clip and weighted_sigma_clip (no cancellation). |
 | 31 | Frame quality filters (FWHM/round/bkg/nbstars/quality thresholds) | 1.2 | 🟡 | quality threshold + `quality-dir` ranking (`cli_advanced.py:544`), corrupt rejection | No roundness/background filter flags on the stack command. |
@@ -156,7 +156,7 @@ Status: cross-check produced 2026-11-04. Companion to
 
 ### Count
 
-**87 rows: ✅ 24 · 🟡 25 · ❌ 21 · ➕ 17** (➕ rows are capabilities Siril
+**87 rows: ✅ 25 · 🟡 25 · ❌ 20 · ➕ 17** (➕ rows are capabilities Siril
 does not have).
 
 ---

@@ -24,6 +24,7 @@ from astrostack.fits_stack import (
     _SirilRejectionTileCombiner,
     _WeightedTileCombiner,
     _assert_tile_ownership,
+    _MinMaxSumTileCombiner,
     _compute_auto_weights,
     _siril_gesd_critical_value,
     _siril_gesd_rejection,
@@ -1050,3 +1051,59 @@ def test_gesd_cli_stacks_successfully(tmp_path: Path) -> None:
     data, header = _read_output(output)
     assert header["STACKMTH"] == "GESD"
     assert np.isfinite(data).all()
+
+
+# ---------------------------------------------------------------------------
+# min / max / sum stacking
+# ---------------------------------------------------------------------------
+
+
+def test_min_max_sum_combiners_match_numpy_reference() -> None:
+    frames = [
+        np.array([[1.0, 5.0], [3.0, 9.0]], dtype=np.float32),
+        np.array([[4.0, 2.0], [0.0, 7.0]], dtype=np.float32),
+        np.array([[2.0, 8.0], [6.0, 1.0]], dtype=np.float32),
+    ]
+    cube = np.stack(frames)
+    for mode, ref in (
+        ("min", np.nanmin(cube, axis=0)),
+        ("max", np.nanmax(cube, axis=0)),
+        ("sum", np.nansum(cube, axis=0)),
+    ):
+        out = _MinMaxSumTileCombiner(mode).run(
+            _frame_source(frames), shape=(2, 2), frame_count=3
+        )
+        np.testing.assert_allclose(out, ref, rtol=0, atol=0)
+
+
+def test_min_max_sum_skip_non_finite() -> None:
+    frames = [
+        np.array([[1.0, np.nan], [3.0, 5.0]], dtype=np.float32),
+        np.array([[4.0, 2.0], [np.nan, 7.0]], dtype=np.float32),
+    ]
+    mn = _MinMaxSumTileCombiner("min").run(
+        _frame_source(frames), shape=(2, 2), frame_count=2
+    )
+    assert mn[0, 1] == 2.0  # NaN skipped
+    assert mn[1, 0] == 3.0
+    mx = _MinMaxSumTileCombiner("max").run(
+        _frame_source(frames), shape=(2, 2), frame_count=2
+    )
+    assert mx[0, 1] == 2.0
+    sm = _MinMaxSumTileCombiner("sum").run(
+        _frame_source(frames), shape=(2, 2), frame_count=2
+    )
+    assert sm[0, 1] == 2.0  # NaN treated as 0
+    assert sm[1, 0] == 3.0
+
+
+def test_min_max_sum_cli_stacks_successfully(tmp_path: Path) -> None:
+    input_dir = tmp_path / "frames"
+    _write_flat_frames(input_dir, 5)
+    for mode, card in (("min", "MIN"), ("max", "MAX"), ("sum", "SUM")):
+        output = tmp_path / f"{mode}.fits"
+        rc = _stack(input_dir, output, "--combine", mode)
+        assert rc == 0
+        data, header = _read_output(output)
+        assert header["STACKMTH"] == card
+        assert np.isfinite(data).all()

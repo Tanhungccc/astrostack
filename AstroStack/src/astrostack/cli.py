@@ -136,6 +136,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "median-sigma",
             "percentile",
             "gesd",
+            "min",
+            "max",
+            "sum",
         ),
         default="mean",
         help=(
@@ -159,7 +162,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "requires values in [0, 1] (Siril defaults 0.2/0.1); gesd "
             "uses --sigma-low as the max outlier fraction of the frame "
             "count and --sigma-high as the alpha p-value (Siril defaults "
-            "0.1/0.05)"
+            "0.1/0.05); min/max/sum are streaming extremes (no rejection)"
         ),
     )
     stack_parser.add_argument(
