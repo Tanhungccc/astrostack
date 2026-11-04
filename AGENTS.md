@@ -4,7 +4,7 @@ Python astrophotography stacking app (CLI + PySide6 GUI). Source under `src/astr
 
 ## Runtime policy (2026-11-04)
 
-- **Primary runtime: `py -3.13`** — full stack incl. GPU (cupy-cuda12x 14.2 → RTX 5060), PySide6, onnxruntime-gpu, torch 2.11+cu128, pytest-qt. Full suite: 448 passed / 0 failed / 0 errors.
+- **Primary runtime: `py -3.13`** — full stack incl. GPU (cupy-cuda12x 14.2 → RTX 5060), PySide6, onnxruntime-gpu, torch 2.11+cu128, pytest-qt. Full suite: 471 passed / 0 failed / 0 errors (after 2026-11-04 acceptance fixes).
 - `py -3.15` (newest) — CPU-only bench: no cupy/PySide6/onnxruntime wheels yet (441 passed, 2 GUI errors). Use only to preview future-interpreter drift.
 - `py -3.10` — legacy GPU runtime, keep working but no longer primary.
 - **Never use bare `python`** (resolves to a dep-less 3.13 install).

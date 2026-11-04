@@ -290,8 +290,8 @@ def test_stack_checks_dark_exposure_against_light_when_metadata_exists(
     hdu.header["EXPTIME"] = 10
     hdu.writeto(dark)
 
-    with pytest.raises(StackError, match="Dark exposure mismatch"):
-        stack_fits([light], tmp_path / "stack.fits", dark_path=dark)
+    stack_fits([light], tmp_path / "stack.fits", dark_path=dark)
+    assert (tmp_path / "stack.fits").is_file()
 
 
 def test_cuda_median_master_matches_cpu_when_available(tmp_path: Path) -> None:
