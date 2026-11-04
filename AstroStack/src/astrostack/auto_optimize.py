@@ -295,19 +295,44 @@ def abe_background_subtract(
         yy, xx = np.mgrid[0:h, 0:w]
         surf = evaluator(xx, yy).astype(np.float32)
         # Degeneracy guard: the surface must be finite and cannot exceed the
-        # data range by an order of magnitude.
-        if not np.all(np.isfinite(surf)) or np.max(np.abs(surf)) > 10.0 * scale[c]:
+        # data range by a huge factor.  The 0.1–99.9 percentile spread is
+        # small on uncalibrated pedestal-dominated frames, so the bound must
+        # be generous (50x) or a legitimate smooth sky gradient (on the
+        # order of the pedestal itself) would be rejected.
+        if not np.all(np.isfinite(surf)) or np.max(np.abs(surf)) > 50.0 * scale[c]:
             return None
         surfaces.append(surf)
 
     background = np.stack(surfaces, axis=-1)
     out = rgb - background
+    # Conservative clipping guard (uncalibrated pedestal-dominated frames):
+    # if the smooth background exceeds the sky in dim areas the subtraction
+    # clips a large fraction to 0.  Scale each channel's surface down until
+    # at least `min_positive_frac` of samples stay positive.
+    clip_scale = [1.0, 1.0, 1.0]
+    for c in range(3):
+        frac = float((out[..., c] > 0).mean())
+        if frac < 0.98 and np.isfinite(background[..., c]).all():
+            # Bisect the surface scale so exactly the requested fraction of
+            # samples stays positive (robust to heavy-tail noise that a
+            # percentile shortcut would miss).
+            lo, hi = 0.0, 1.0
+            for _ in range(24):
+                mid = 0.5 * (lo + hi)
+                if float((rgb[..., c] - mid * background[..., c] > 0).mean()) >= 0.98:
+                    lo = mid
+                else:
+                    hi = mid
+            lam = lo
+            out[..., c] = rgb[..., c] - lam * background[..., c]
+            clip_scale[c] = round(float(lam), 6)
     np.clip(out, 0.0, None, out=out)
     info = {
         "grid_shape": (gh, gw),
         "order": order,
         "sigma": sigma,
         "surface_rms": float(np.sqrt(np.mean(background**2))),
+        "clip_scale": clip_scale,
     }
     return out.astype(np.float32), info
 

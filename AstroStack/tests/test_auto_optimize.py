@@ -188,3 +188,20 @@ def test_auto_optimize_all_nan_master_does_not_abort(tmp_path):
     assert out.exists()
     assert result["steps"]["aiope4"] in ("ok", "fallback", "skip")
     assert out.stat().st_size > 0
+
+
+def test_abe_clip_guard_keeps_98_percent_positive():
+    """ABE must not over-subtract: on an uncalibrated pedestal-dominated
+    gradient frame the surface is scaled down until >=98% samples stay
+    positive (no mass clipping at 0)."""
+    from astrostack.auto_optimize import abe_background_subtract
+
+    h, w = 64, 64
+    yy, xx = np.mgrid[0:h, 0:w]
+    bg = 1200.0 + 0.5 * xx + 0.3 * yy  # smooth pedestal + gradient
+    rng = np.random.default_rng(3)
+    rgb = (bg[..., None] + rng.normal(0, 3, (h, w, 3))).astype(np.float32)
+    out, info = abe_background_subtract(rgb)
+    frac = float((out > 0).mean())
+    assert frac >= 0.98, f"frac positive {frac:.3f} < 0.98"
+    assert all(0.0 <= s <= 1.0 for s in info["clip_scale"])
