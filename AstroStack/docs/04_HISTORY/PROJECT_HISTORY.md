@@ -2,9 +2,9 @@
 
 Consolidated from the root status reports (`FINAL_REPORT.md`, `PHASE1_COMPLETION_REPORT.md`,
 `PHASE2_*`, `PHASE3_GPU_COMPLETE.md`, `PROJECT_DASHBOARD.md`, `STATUS.md`,
-`BUG_INVESTIGATION_2026-11-02.md`, `docs/AUDIT_*.md`, `docs/PHASE4_CELESTIAL_DATABASE.md`,
+`docs/04_HISTORY/BUG_INVESTIGATION_2026-11-02.md`, `docs/05_AUDITS/`, `docs/06_CELESTIAL/PHASE4_CELESTIAL_DATABASE.md`,
 `integration_summary.md`). Those one-off reports are superseded by this file.
-For current architecture see `docs/ARCHITECTURE_MATSIX.md`; for operations see `docs/OPERATIONS.md`.
+For current architecture see `docs/01_ARCHITECTURE/ARCHITECTURE_MATSIX.md`; for operations see `docs/02_OPERATIONS/OPERATIONS.md`.
 
 ## 1. Project at a glance
 
@@ -42,13 +42,13 @@ timeline
 | Phase | Date | Delivered | Size / tests | Report of record |
 |---|---|---|---|---|
 | 1 — Foundation | 2026-10-26 | Siril statistics ported: MAD, MAD-sigma (x1.4826), BiWeight Midvariance (c=9), IKSS-lite/full, SIMD std dev. C library + CUDA kernels + pybind11 bindings + CMake (SM 89). Python `algorithms/statistics.py` with native fallback. AI agent framework (`ai/agent.py`, `ai/model_manager.py`), PySide6 GUI skeleton, 3 build targets | ~7,867 lines, 67+ tests | `FINAL_REPORT.md`, `PHASE1_COMPLETION_REPORT.md`, `STATUS.md` |
-| 2a — Quality | 2026-10-27 | Moffat + Gaussian PSF fitting (auto-select by R²), LoG star detection, FWHM, quality score 0–100 (`src/astrostack/quality/`) | ~1,200 lines, 29 tests | `docs/phase2a_quality_estimation.md` |
+| 2a — Quality | 2026-10-27 | Moffat + Gaussian PSF fitting (auto-select by R²), LoG star detection, FWHM, quality score 0–100 (`src/astrostack/quality/`) | ~1,200 lines, 29 tests | `docs/archive/PHASE2A_QUALITY_ESTIMATION.md (archive)` |
 | 2b — Registration | 2026-10-27 | DFT phase correlation (Hann window, parabolic sub-pixel), star triangle matching + RANSAC affine, Brown-Conrady distortion (k1/k2/p1/p2), auto/hybrid pipeline (`src/astrostack/registration/`) | ~1,800 lines, 27 tests | `PHASE2B_REGISTRATION_COMPLETE.md` |
 | 2c — Stacking | 2026-10-27 | Sigma rejection (MAD-based), median, quality-weighted (power-law), drizzle (Fruchter & Hook 2002), orchestration pipeline (`src/astrostack/stacking/`) | ~1,400 lines, 27 tests | `PHASE2C_COMPLETION.md` |
-| 2d — Integration | 2026-10-27 | `integration/pipeline.py` (IntegratedPipeline, FAST/BALANCED/BEST modes, `quick_stack()`), `cli_advanced.py` (stack/quality/register/calibrate/info), `docs/SETUP_GUIDE.md` | ~900 lines | `PHASE2_FINAL_REPORT.md`, `PROJECT_DASHBOARD.md` |
+| 2d — Integration | 2026-10-27 | `integration/pipeline.py` (IntegratedPipeline, FAST/BALANCED/BEST modes, `quick_stack()`), `cli_advanced.py` (stack/quality/register/calibrate/info), `docs/02_OPERATIONS/OPERATIONS.md §9` | ~900 lines | `PHASE2_FINAL_REPORT.md`, `PROJECT_DASHBOARD.md` |
 | 3 — GPU acceleration | 2026-10-28 | CUDA kernels for quality estimation and registration (cuFFT Hann→R2C→correlate→parabolic, triangle hash, cuRAND RANSAC, texture warp), `use_gpu` plumbing, `--gpu/--no-gpu`, batch sizing = floor(6000 MB / frame / 2.0) capped 100, `examples/gpu_benchmark.py`. **Stacking kernels never built; native extension never compiled/verified** — all speedup numbers in that report are targets, not measurements | ~2,150 lines CUDA | `PHASE3_GPU_COMPLETE.md` (header states "IMPLEMENTED, NOT HARDWARE-VERIFIED") |
-| 4 — Celestial | 2026-10-28 | Triangle-hash plate solving + PCC + annotation design against Siril catalogs. Current verified scope: catalog query + bounded local triangle/RANSAC TAN-WCS solver (`celestial/`); blind all-sky solving, CUDA catalog acceleration, annotation drawing not verified | design doc | `docs/PHASE4_CELESTIAL_DATABASE.md` |
-| Correctness era | 2026-11-01 → 11-03 | Siril-parity audit A1–A15 (suite 219 → 245), color-pipeline audit, 104-finding bug investigation, fix batches, guards layer + hardware dispatcher + telemetry ("Wave 1"), color-calibrate CLI wired end-to-end (200 tests at that point) | suite grew to 333+ tests | `docs/AUDIT_IMAGE_PROCESSING.md`, `docs/AUDIT_COLOR_PIPELINE.md`, `BUG_INVESTIGATION_2026-11-02.md`, `integration_summary.md` |
+| 4 — Celestial | 2026-10-28 | Triangle-hash plate solving + PCC + annotation design against Siril catalogs. Current verified scope: catalog query + bounded local triangle/RANSAC TAN-WCS solver (`celestial/`); blind all-sky solving, CUDA catalog acceleration, annotation drawing not verified | design doc | `docs/06_CELESTIAL/PHASE4_CELESTIAL_DATABASE.md` |
+| Correctness era | 2026-11-01 → 11-03 | Siril-parity audit A1–A15 (suite 219 → 245), color-pipeline audit, 104-finding bug investigation, fix batches, guards layer + hardware dispatcher + telemetry ("Wave 1"), color-calibrate CLI wired end-to-end (200 tests at that point) | suite grew to 333+ tests | `docs/05_AUDITS/AUDIT_IMAGE_PROCESSING.md`, `docs/05_AUDITS/AUDIT_COLOR_PIPELINE.md`, `docs/04_HISTORY/BUG_INVESTIGATION_2026-11-02.md`, `integration_summary.md` |
 
 ### Beyond the reports (verified current state, 2026-11-04)
 
@@ -63,9 +63,9 @@ timeline
 
 ## 3. Difficulties encountered & how they were solved
 
-Format: problem → root cause → fix → status. Sources: `BUG_INVESTIGATION_2026-11-02.md`
-(104 findings: 4 P0, 18 P1, 30 P2, 52 P3), `docs/AUDIT_IMAGE_PROCESSING.md` (A1–A15),
-`docs/AUDIT_COLOR_PIPELINE.md`, `AGENTS.md`, `docs/ARCHITECTURE_MATSIX.md`.
+Format: problem → root cause → fix → status. Sources: `docs/04_HISTORY/BUG_INVESTIGATION_2026-11-02.md`
+(104 findings: 4 P0, 18 P1, 30 P2, 52 P3), `docs/05_AUDITS/AUDIT_IMAGE_PROCESSING.md` (A1–A15),
+`docs/05_AUDITS/AUDIT_COLOR_PIPELINE.md`, `AGENTS.md`, `docs/01_ARCHITECTURE/ARCHITECTURE_MATSIX.md`.
 
 ### 3.1 The registration triple-bug (the "59 px mystery")
 

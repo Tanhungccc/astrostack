@@ -240,8 +240,8 @@ liệu bằng script độc lập, rồi sửa đúng nguyên nhân (không nớ
 | 6 | Xoá hai file rỗng 0 byte | `calibration_matcher.py`, `test_calibration_matcher.py` |
 | 7 | Viết lại README theo API hiện tại: DFT đã bỏ (`ValueError`), translation/similarity ở `astrostack.cfa` | `src/astrostack/registration/README.md` |
 | 8 | Bỏ import/assert DFT đã xoá, chạy lại OK | `tmp_check/smoke3.py` |
-| 9 | Tài liệu hoá `--weight uniform\|auto` + `--weight-auto-clip`, sửa row `--combine`/`--quality-from` | `docs/OPERATIONS.md` |
-| 10 | Row 29 🟡 → ✅, P1.2 → **DONE 2026-11-04** | `docs/SIRIL_PARITY.md` |
+| 9 | Tài liệu hoá `--weight uniform\|auto` + `--weight-auto-clip`, sửa row `--combine`/`--quality-from` | `docs/02_OPERATIONS/OPERATIONS.md` |
+| 10 | Row 29 🟡 → ✅, P1.2 → **DONE 2026-11-04** | `docs/03_PARITY/SIRIL_PARITY.md` |
 | 11 | Docstring ghi rõ chưa wire vào pipeline (tránh sửa nhầm bản copy) | `src/astrostack/chroma_clean.py` |
 
 ### 5.3 Trạng thái sau sửa

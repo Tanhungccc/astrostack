@@ -4,7 +4,7 @@ How AstroStack is operated day to day: the end-to-end pipeline, every CLI comman
 quick-start, GPU controls, telemetry, and the module map. Flag lists reflect
 `src/astrostack/cli.py` and `src/astrostack/cli_advanced.py` as of 2026-11-04.
 Deep architecture (three-matrix model, dispatcher internals, guards, interaction matrix):
-`docs/ARCHITECTURE_MATSIX.md`. Siril algorithm-by-algorithm parity: `docs/SIRIL_PARITY.md`.
+`docs/01_ARCHITECTURE/ARCHITECTURE_MATSIX.md`. Siril algorithm-by-algorithm parity: `docs/03_PARITY/SIRIL_PARITY.md`.
 
 ## 1. End-to-end flow
 
@@ -209,7 +209,7 @@ compatible NVIDIA driver; the native `astrostack_native` extension is optional a
 Each out-of-core stack appends one JSON object per decision to
 `<output_dir>/.astrostack-telemetry.jsonl` (best-effort, never fails a run): `dispatch`
 (device/tile/workers/vram), `frames_rejected` (count + first 20 file:reason), `oom_fallback`
-(attempt/tile/device), `done` (elapsed_s). Post-mortem recipes: see `docs/ARCHITECTURE_MATSIX.md`
+(attempt/tile/device), `done` (elapsed_s). Post-mortem recipes: see `docs/01_ARCHITECTURE/ARCHITECTURE_MATSIX.md`
 §4 (grep dispatch for what actually ran; escalating oom_fallback attempts mean VRAM was tight;
 `device: "cpu"` on the last one means a mid-run CPU finish).
 
@@ -259,7 +259,17 @@ smoke test and gotchas live in `AGENTS.md` (repo root of the workspace).
 
 ## 8. Where to read next
 
-- `docs/ARCHITECTURE_MATSIX.md` — the three-matrix pipeline model, hardware dispatcher, guards +
+- `docs/01_ARCHITECTURE/ARCHITECTURE_MATSIX.md` — the three-matrix pipeline model, hardware dispatcher, guards +
   chaos checks, telemetry schema, stage interaction matrix, known limitations.
-- `docs/SIRIL_PARITY.md` — algorithm-by-algorithm parity status against the vendored Siril source.
-- `docs/PROJECT_HISTORY.md` — build timeline, solved battles, decision log.
+- `docs/03_PARITY/SIRIL_PARITY.md` — algorithm-by-algorithm parity status against the vendored Siril source.
+- `docs/04_HISTORY/PROJECT_HISTORY.md` — build timeline, solved battles, decision log.
+
+## 9. Development environment / native build (condensed)
+
+For native build details (C++/pybind11/CMake, CUDA kernel build), see the
+archived `docs/archive/PHASE2_FINAL_REPORT.md` document; the optional
+`astrostack_native` extension is NOT required — all kernels fall back to
+CuPy or pure-NumPy automatically (`gpu.backend_status()` reports native vs
+CuPy). Quick checks: cl.exe + cmake from the VS x64 Native Tools prompt;
+pybind11 found under site-packages\pybind11\share\cmake.
+

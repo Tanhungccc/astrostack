@@ -260,7 +260,7 @@ Use it to predict why a combination underperforms before blaming a bug.
   runtime currently run on `py -3.10` (project floor is `requires-python
   >= 3.10`). CLI-only, CPU-only stacks work on newer interpreters.
 * **C++/native extension is optional** — `astrostack_native` (see
-  `docs/cpp_backend_pseudocode.md`) is never required: `gpu.backend_status()`
+  `docs/07_ALGORITHMS/cpp_backend_pseudocode.md`) is never required: `gpu.backend_status()`
   reports it separately from the CuPy path and the selected backend is
   `cupy` when available, CPU otherwise. Its absence only costs the native
   kernels, never correctness.

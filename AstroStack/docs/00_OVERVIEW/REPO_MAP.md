@@ -3,8 +3,8 @@
 > Trạng thái tại **2026-11-04** (sau hậu kiểm §5 của `BUG_INVESTIGATION_2026-11-02.md`).
 > Đây là bản đồ tra cứu nhanh: cây thư mục, luồng dữ liệu, module nào đã nối (Green) /
 > đứt gãy (Red), 3 rủi ro lớn nhất, kế hoạch định tuyến và đối chiếu Siril.
-> Kiến trúc chi tiết: `docs/ARCHITECTURE_MATSIX.md`. Vận hành/CLI: `docs/OPERATIONS.md`.
-> Lịch sử & bài học: `docs/PROJECT_HISTORY.md`. Parity: `docs/SIRIL_PARITY.md`.
+> Kiến trúc chi tiết: `docs/01_ARCHITECTURE/ARCHITECTURE_MATSIX.md`. Vận hành/CLI: `docs/02_OPERATIONS/OPERATIONS.md`.
+> Lịch sử & bài học: `docs/04_HISTORY/PROJECT_HISTORY.md`. Parity: `docs/03_PARITY/SIRIL_PARITY.md`.
 
 ## 1. Cây thư mục (chỉ phần còn dùng)
 
@@ -184,7 +184,7 @@ vượt 90% cap mà vẫn tăng, phát telemetry `{"event": "gpu_pool", …}`. K
 
 | Việc | Chi tiết |
 |---|---|
-| Archive báo cáo một-lần | 11 file root (`FINAL_REPORT.md`, `PHASE*.md`, `PROJECT_DASHBOARD.md`, `STATUS.md`, `integration_summary.md`, `ARCHITECTURE.md`) → `docs/archive/`; nội dung đã được tổng hợp trong `docs/PROJECT_HISTORY.md` |
+| Archive báo cáo một-lần | 11 file root (`FINAL_REPORT.md`, `PHASE*.md`, `PROJECT_DASHBOARD.md`, `STATUS.md`, `integration_summary.md`, `ARCHITECTURE.md`) → `docs/archive/`; nội dung đã được tổng hợp trong `docs/04_HISTORY/PROJECT_HISTORY.md` |
 | Ảnh artifact | 6 PNG root (~44 MB) → `reports/artifacts/` |
 | Scratch | xoá `tmp_check/` (script smoke đã được thay bằng test thật) |
 | Giữ nguyên (có lý do) | `dist/` (3.7 GB build output, gitignored), `ab_milkyway/` (dữ liệu thí nghiệm), `reports/` (bằng chứng), `siril-master/` (tham chiếu), `scripts/proto_*` (prototype có ghi chú) |
