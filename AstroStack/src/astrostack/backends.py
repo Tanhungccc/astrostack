@@ -350,6 +350,25 @@ class CudaBackend:
                 "ensure a compatible NVIDIA CUDA runtime is available."
             ) from exc
 
+        # CUDA 13.x headers need C++17 under NVRTC; ensure the compile
+        # entry point carries the flag before any kernel is JIT-compiled
+        # (idempotent; no-op when already patched or not applicable).
+        try:
+            from astrostack.gpu import _patch_nvrtc_cxx17, _probe_cupy_kernel
+
+            _patch_nvrtc_cxx17(cp)
+            probe_reason = _probe_cupy_kernel(cp)
+            if probe_reason is not None:
+                raise BackendError(
+                    "CUDA backend unusable: " + probe_reason
+                )
+        except BackendError:
+            raise
+        except Exception:
+            # Probing must never break backend construction unless the
+            # probe itself already diagnosed a hard incompatibility.
+            pass
+
         try:
             device_count = cp.cuda.runtime.getDeviceCount()
         except cp.cuda.runtime.CUDARuntimeError as exc:

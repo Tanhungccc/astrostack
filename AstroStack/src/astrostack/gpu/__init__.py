@@ -120,6 +120,104 @@ def estimate_memory_cap_bytes(tile_mb: int, total_mb: float, headroom_mb: int = 
     return min(int(total_bytes * 0.90), estimate_bytes)
 
 
+def _patch_nvrtc_cxx17(cp) -> None:
+    """Ensure NVRTC compiles with C++17 (idempotent).
+
+    CUDA 13.x ships ``cuda_fp4/6/8.hpp`` headers that fail to parse under
+    NVRTC's default C++11 dialect (``error: this declaration has no storage
+    class or type specifier``).  CuPy exposes no knob for the ``-std``
+    flag, so we wrap the NVRTC program compile entry point and inject
+    ``--std=c++17`` when no std flag is present.  Harmless on toolkits
+    where the default dialect is fine; the wrapper is installed once per
+    process.
+    """
+    try:
+        from cupy.cuda.compiler import _NVRTCProgram
+    except ImportError:
+        return
+    if getattr(_NVRTCProgram, "_astrostack_cxx17_patched", False):
+        return
+    _original = _NVRTCProgram.compile
+
+    _CXX17_FLAG = "--std=c++17"
+    # CUB (cccl) pulls in cuda_fp4/6/8.hpp, which fail to parse under
+    # NVRTC on CUDA 13.x (the headers only decorate host/device functions
+    # when __CUDACC__ is defined, which NVRTC never is).  CuPy ships
+    # CUB_DISABLE_BF16_SUPPORT but not the FP4/6/8 equivalents, so disable
+    # them explicitly — AstroStack never uses FP4/6/8 device math.
+    _CUB_FP_DISABLE = (
+        "-DCUB_DISABLE_FP8_SUPPORT",
+        "-DCUB_DISABLE_FP6_SUPPORT",
+        "-DCUB_DISABLE_FP4_SUPPORT",
+    )
+
+    def _compile_with_cxx17(self, options=(), log_stream=None):
+        opts = tuple(options)
+        if not any(str(o).startswith("--std=c") for o in opts):
+            opts = (_CXX17_FLAG,) + opts
+        if not any("CUB_DISABLE_FP" in str(o) for o in opts):
+            opts = opts + _CUB_FP_DISABLE
+        return _original(self, opts, log_stream)
+
+    _NVRTCProgram.compile = _compile_with_cxx17
+    _NVRTCProgram._astrostack_cxx17_patched = True
+    logger.info("Patched CuPy NVRTC to compile with --std=c++17")
+
+
+def _probe_cupy_kernel(cp) -> str | None:
+    """Return None when CuPy can compile+run kernels, else a reason.
+
+    CuPy 12.x wheels require a CUDA 12.x toolkit: if only a newer toolkit
+    (e.g. 13.4) is installed, importing cupy succeeds but kernel compilation
+    fails at runtime with a CompileException.  Version sniffing is brittle
+    (cupy-cuda13x wheels exist too, and work with 13.x toolkits), so the
+    honest probe is to compile and run a tiny elementwise kernel once.  The
+    compiled kernel lands in CuPy's on-disk cache, so later full stacks pay
+    the compile cost only once per unique kernel.
+
+    CUDA 13.x additionally breaks NVRTC compilation of CUB-style kernels
+    that pull in ``cuda_fp4/6/8.hpp`` (those headers decorate host/device
+    functions only when ``__CUDACC__`` is defined, which NVRTC never is).
+    Probe that case explicitly too so the app disables GPU with a clear
+    reason instead of crashing mid-stack on a later kernel compile.
+    """
+    try:
+        x = cp.array([1.0, 2.0], dtype=cp.float32)
+        y = cp.empty_like(x)
+        z = x + y  # triggers JIT compilation of an elementwise kernel
+        cp.cuda.Stream.null.synchronize()
+        if not z.any():
+            raise RuntimeError("kernel returned non-finite/empty result")
+        del x, y, z
+        cp.get_default_memory_pool().free_all_blocks()
+    except Exception as exc:  # CompileException, CUDARuntimeError, ...
+        return f"CuPy kernel probe failed: {exc}"
+    # FP-header probe: catches the CUDA 13.x + NVRTC header bug.
+    try:
+        import glob as _glob
+        from cupy.cuda.compiler import _NVRTCProgram
+
+        cu_includes = _glob.glob(
+            r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*\include"
+        )
+        if cu_includes:
+            src = (
+                "#include <cuda_fp8.h>\n"
+                "__global__ void _astrostack_probe(float* a) {"
+                " a[threadIdx.x] += 1.0f; }"
+            )
+            program = _NVRTCProgram(src, "_astrostack_probe")
+            program.compile(
+                ("--std=c++17", f"-I{cu_includes[0]}")
+            )
+        return None
+    except Exception as exc:  # CompileException / NVRTCError
+        return (
+            "CuPy FP-header kernel probe failed (CUDA 13.x NVRTC headers "
+            f"incompatible with CuPy): {exc}"
+        )
+
+
 def _try_import() -> Any:
     """Import CuPy lazily, once. Returns the module or None."""
     global _cp, _device_info, _import_error, _import_tried
@@ -142,17 +240,17 @@ def _try_import() -> Any:
         count = cp.cuda.runtime.getDeviceCount()
         if count <= 0:
             raise RuntimeError("no CUDA device found")
-        # CuPy 12.x is only compatible with CUDA 12.x toolkits. If the only
-        # installed toolkit is newer (e.g. 13.4), kernel compilation can fail
-        # at runtime even though the module imports, so disable GPU there.
-        import glob as _glob
-
-        _toolkits = _glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.*")
-        if not _toolkits:
-            # Fall back to whatever CUDA_PATH points at; if it is 13.x, disable.
-            _cuda_path = os.environ.get("CUDA_PATH", "")
-            if "v13." in _cuda_path or "CUDA\\v13" in _cuda_path:
-                raise RuntimeError("CUDA 12.x toolkit not found (only 13.x present)")
+        # CUDA 13.x headers need C++17; apply the NVRTC patch before the
+        # probe so the probe runs under the same dialect as later kernels.
+        _patch_nvrtc_cxx17(cp)
+        # CuPy wheels must be able to *compile* kernels for the installed
+        # toolkit.  A 12.x wheel with only a 13.x toolkit imports fine but
+        # fails at compile time; rather than sniff versions, probe a tiny
+        # kernel.  This also covers cupy-cuda13x wheels on 13.x toolkits,
+        # which are valid and must keep working.
+        kernel_reason = _probe_cupy_kernel(cp)
+        if kernel_reason is not None:
+            raise RuntimeError(kernel_reason)
         props = cp.cuda.runtime.getDeviceProperties(0)
         name = props["name"]
         if isinstance(name, bytes):

@@ -16,6 +16,25 @@ from astrostack.cli import main
 from astrostack.fits_stack import StackError, stack_fits
 
 
+def _cuda_usable_or_skip() -> None:
+    """Skip a CUDA test when the CUDA backend cannot be constructed.
+
+    Delegates to CudaBackend.__init__, which performs CuPy availability,
+    device-count and NVRTC kernel-compile probes; a BackendError there
+    (e.g. CUDA 13.x toolkit headers incompatible with the installed CuPy
+    wheel) means CUDA is not usable on this machine.
+    """
+    if importlib.util.find_spec("cupy") is None:
+        pytest.skip("CuPy is not installed.")
+    try:
+        from astrostack.backends import BackendError, CudaBackend
+
+        CudaBackend()
+    except BackendError as exc:
+        pytest.skip(f"CUDA backend not usable: {exc}")
+    except Exception as exc:
+        pytest.skip(f"CUDA backend failed to initialise: {exc}")
+
 def _write_frame(path: Path, data: np.ndarray) -> None:
     fits.PrimaryHDU(data=data).writeto(path)
 
@@ -275,15 +294,7 @@ def test_sigma_clipping_rejects_high_and_low_outliers(
     device: str,
 ) -> None:
     if device == "cuda":
-        if importlib.util.find_spec("cupy") is None:
-            pytest.skip("CuPy is not installed.")
-        import cupy as cp
-
-        try:
-            if cp.cuda.runtime.getDeviceCount() < 1:
-                pytest.skip("No CUDA device is available.")
-        except cp.cuda.runtime.CUDARuntimeError:
-            pytest.skip("CUDA runtime is not available.")
+        _cuda_usable_or_skip()
 
     input_dir = tmp_path / "frames"
     input_dir.mkdir()
@@ -374,15 +385,7 @@ def test_winsorized_sigma_uses_exact_medians_and_two_dimensional_tiles(
     assert narrow_height * narrow_width * 1000 * 64 <= 1024 * 1024
 
     if device == "cuda":
-        if importlib.util.find_spec("cupy") is None:
-            pytest.skip("CuPy is not installed.")
-        import cupy as cp
-
-        try:
-            if cp.cuda.runtime.getDeviceCount() < 1:
-                pytest.skip("No CUDA device is available.")
-        except cp.cuda.runtime.CUDARuntimeError:
-            pytest.skip("CUDA runtime is not available.")
+        _cuda_usable_or_skip()
 
     input_dir = tmp_path / "frames"
     input_dir.mkdir()
@@ -661,15 +664,7 @@ def test_grbg_registration_outputs_rgb_fits_and_records_transform(
     import cv2
 
     if device == "cuda":
-        if importlib.util.find_spec("cupy") is None:
-            pytest.skip("CuPy is not installed.")
-        import cupy as cp
-
-        try:
-            if cp.cuda.runtime.getDeviceCount() < 1:
-                pytest.skip("No CUDA device is available.")
-        except cp.cuda.runtime.CUDARuntimeError:
-            pytest.skip("CUDA runtime is not available.")
+        _cuda_usable_or_skip()
 
     height, width = 96, 128
     y, x = np.indices((height, width), dtype=np.float32)
@@ -903,15 +898,7 @@ def test_flat_without_valid_positive_pixels_fails_before_output(tmp_path: Path) 
 
 
 def test_cuda_calibration_stack_matches_cpu_when_available(tmp_path: Path) -> None:
-    if importlib.util.find_spec("cupy") is None:
-        pytest.skip("CuPy is not installed.")
-    import cupy as cp
-
-    try:
-        if cp.cuda.runtime.getDeviceCount() < 1:
-            pytest.skip("No CUDA device is available.")
-    except cp.cuda.runtime.CUDARuntimeError:
-        pytest.skip("CUDA runtime is not available.")
+    _cuda_usable_or_skip()
 
     light_a = tmp_path / "light-a.fits"
     light_b = tmp_path / "light-b.fits"

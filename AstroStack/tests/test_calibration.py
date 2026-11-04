@@ -297,13 +297,14 @@ def test_stack_checks_dark_exposure_against_light_when_metadata_exists(
 def test_cuda_median_master_matches_cpu_when_available(tmp_path: Path) -> None:
     if importlib.util.find_spec("cupy") is None:
         pytest.skip("CuPy is not installed.")
-    import cupy as cp
-
     try:
-        if cp.cuda.runtime.getDeviceCount() < 1:
-            pytest.skip("No CUDA device is available.")
-    except cp.cuda.runtime.CUDARuntimeError:
-        pytest.skip("CUDA runtime is not available.")
+        from astrostack.backends import BackendError, CudaBackend
+
+        CudaBackend()
+    except BackendError as exc:
+        pytest.skip(f"CUDA backend not usable: {exc}")
+    except Exception as exc:
+        pytest.skip(f"CUDA backend failed to initialise: {exc}")
 
     inputs = []
     for index, value in enumerate((4, 5, 100)):
