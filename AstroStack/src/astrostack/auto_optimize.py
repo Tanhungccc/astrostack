@@ -253,6 +253,12 @@ def abe_background_subtract(
     h, w = rgb.shape[:2]
     gh = max(2, min(int(grid_shape[0]), h))
     gw = max(2, min(int(grid_shape[1]), w))
+    # Degenerate input (e.g. an all-NaN master): percentiles over an empty
+    # finite set raise inside numpy — report None so the caller's fallback
+    # (global median subtraction) handles it instead of aborting.
+    for c in range(3):
+        if np.isfinite(rgb[..., c]).sum() < 64:
+            return None
     ys = np.linspace(0, h, gh + 1).astype(int)
     xs = np.linspace(0, w, gw + 1).astype(int)
 
@@ -345,7 +351,10 @@ def smart_stretch(
     L = luminance(rgb)
     finite = L[np.isfinite(L)]
     if finite.size < 64:
-        raise ValueError("Smart stretch: not enough finite pixels")
+        # Degenerate / all-NaN master: no usable histogram to derive limits
+        # from — keep the pre-stretch image untouched instead of aborting
+        # the whole pipeline (caller records the step as a fallback).
+        return np.asarray(rgb, dtype=np.float32).copy()
 
     lo = float(np.percentile(finite, shadows_percentile))
     hi = float(np.percentile(finite, highlights_percentile))

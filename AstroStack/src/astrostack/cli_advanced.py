@@ -519,36 +519,59 @@ def cmd_spcc(args):
         data = np.asarray(hdul[0].data, dtype=np.float32)
         header = hdul[0].header
     # normalize to channels-last (H, W, 3)
-    if data.ndim == 3 and data.shape[0] == 3:
+    if data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3:
         rgb = np.transpose(data, (1, 2, 0))
-    else:
+    elif data.ndim == 3 and data.shape[-1] == 3:
         rgb = data
+    else:
+        rgb = None
+    if rgb is None:
+        _save_fits(data, out, {"SPCC": "SKIPPED"})
+        print(f"SPCC skipped: input is not RGB (mono/other layout); output unchanged -> {out}")
+        return 0
+
     # WCS from header
     wcs = None
     try:
         from astropy.wcs import WCS
         wcs = WCS(header)
-        if not getattr(wcs, "is_celestial", False):
+        # A stacked RGB FITS is a 3-axis cube whose WCS usually describes only
+        # the 2 sky axes — for such cubes `is_celestial` is False even though
+        # the sky axes are valid.  Accept when the celestial axes exist and
+        # slice them out (photometry needs the 2-D mapping).
+        if wcs is not None and wcs.pixel_n_dim >= 2 and wcs.has_celestial:
+            if wcs.pixel_n_dim > 2:
+                wcs = wcs.sub([1, 2])
+        else:
             wcs = None
     except Exception:
         wcs = None
     if wcs is None:
-        print("No WCS in header; attempting local plate solve...", flush=True)
-        try:
-            from astrostack.gui.main_window import AstroStackMainWindow
-        except Exception:
-            pass
-        # fallback: use GUI solve if available; else skip
         print("SPCC requires WCS. Run plate solve first.", file=sys.stderr)
         return 1
-    res = photometric_color_calibration(rgb, wcs)
-    out_img = res.calibrated_rgb if hasattr(res, "calibrated_rgb") else rgb
+
+    try:
+        res = photometric_color_calibration(rgb, wcs)
+    except Exception as exc:
+        logger.warning("SPCC calibration failed (%s); writing input unchanged", exc)
+        _save_fits(data, out, {"SPCC": "SKIPPED"})
+        print(f"SPCC skipped: calibration failed ({exc}); output unchanged -> {out}")
+        return 0
+
+    # PhotometricCalibrationResult stores the calibrated image in .rgb
+    # (calibrated_rgb does not exist — reading it silently wrote the input
+    # unchanged while stamping APPLIED).
+    out_img = np.asarray(res.rgb, dtype=np.float32)
+    applied = out_img.shape == rgb.shape and bool(np.max(np.abs(out_img - rgb)) > 0)
+    if not applied:
+        _save_fits(data, out, {"SPCC": "SKIPPED"})
+        print(f"SPCC skipped: calibration produced no change; output unchanged -> {out}")
+        return 0
     # save channels-first
     if out_img.ndim == 3 and out_img.shape[2] == 3:
         out_img = np.transpose(out_img, (2, 0, 1))
-    from astrostack.cli_advanced import _save_fits
-    _save_fits(out_img.astype(np.float32), out, {"SPCC": "APPLIED"})
-    print(f"SPCC applied -> {out}")
+    _save_fits(out_img, out, {"SPCC": "APPLIED"})
+    print(f"SPCC applied ({res.method}, {res.n_matches} matches) -> {out}")
     return 0
 
 def main(argv=None):

@@ -139,10 +139,16 @@ def _estimate_frame_normalization(
             data = _read_tile(path, 0, shape[0])
         except Exception:
             return np.array([np.nan]), np.array([np.nan])
+        # True 1/4-downsampled read: sample every 4th pixel of the FULL
+        # frame (global IKSS sampling — never per-tile), cutting the stats
+        # compute 16x while still capturing whole-frame sky gradient /
+        # transparency offsets.
         if data.ndim == 3:
-            flat = data.reshape(data.shape[0], -1)
+            sub = data[:, ::4, ::4]
+            flat = sub.reshape(sub.shape[0], -1)
         else:
-            flat = data.reshape(1, -1)
+            sub = data[::4, ::4]
+            flat = sub.reshape(1, -1)
         loc, scl = [], []
         for channel in flat:
             finite = channel[np.isfinite(channel)]
@@ -192,18 +198,23 @@ def _apply_frame_normalization(
     ref_loc = locations[0]
     ref_scl = scales[0]
     for index, tile in enumerate(tiles):
-        arr = np.asarray(tile, dtype=np.float32).copy()
+        # In-place on the freshly yielded frame tile (never shared with any
+        # other consumer); avoids a full-frame copy per frame (~5.5 GB for
+        # 825 frames at 3840x2160x3).
+        arr = np.asarray(tile, dtype=np.float32)
         loc_i = locations[index]
         scl_i = scales[index]
         if arr.ndim == 3 and np.ndim(loc_i) == 1:
             loc_i = loc_i[:, None, None]
             scl_i = scl_i[:, None, None]
         if mode == "add":
-            arr = arr + (ref_loc - loc_i)
+            arr += (ref_loc - loc_i)
         elif mode == "addscale":
-            arr = (arr - loc_i) * (ref_scl / scl_i) + ref_loc
+            arr -= loc_i
+            arr *= (ref_scl / scl_i)
+            arr += ref_loc
         else:  # "mul" | "mulscale"
-            arr = arr * (ref_scl / scl_i)
+            arr *= (ref_scl / scl_i)
         yield arr
 
 
@@ -1840,6 +1851,33 @@ def _is_out_of_memory(exc: BaseException) -> bool:
     return "out of memory" in str(exc).lower()
 
 
+def _is_programming_error(exc: BaseException) -> bool:
+    """True when ``exc`` denotes a bug or invalid input, not a backend failure.
+
+    These always propagate: retrying them on another backend cannot help,
+    and silently swallowing them would hide real errors.  Everything else
+    raised while a CUDA backend is active is treated as a backend failure
+    and degrades to the CPU path.
+    """
+    return isinstance(
+        exc,
+        (
+            StackError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+            ArithmeticError,
+            EOFError,
+            LookupError,
+            UnicodeError,
+            NotImplementedError,
+            AssertionError,
+        ),
+    )
+
+
 _FRAME_REJECTION_FINITE_FRACTION = 0.95
 _FRAME_REJECTION_SAMPLE_TARGET = 1_000_000
 _FRAME_REJECTION_MIN_PIXELS = 1024
@@ -2031,46 +2069,60 @@ def _estimate_registrations(
         return path, estimate
 
     pending = paths[1:]
+    results: list[tuple[Path, RegistrationEstimate]] | None = None
     if use_gpu and model == "translation" and pending and shape[0] * shape[1] >= 2_000_000:
-        from astrostack.gpu.registration_gpu import phase_translation_batch
+        try:
+            from astrostack.gpu.registration_gpu import phase_translation_batch
 
-        reference_prepared = read_green(paths[0])
-        # cuFFT keeps several full-size complex work arrays alive.  Sixteen
-        # 4K green superpixel frames can exceed the VRAM budget even though
-        # the later fused tile batches fit comfortably.
-        batch_size = 4
-        results = []
-        for start in range(0, len(pending), batch_size):
-            batch_paths = pending[start:start + batch_size]
-            if workers > 1:
-                with ThreadPoolExecutor(
-                    max_workers=min(workers, len(batch_paths))
-                ) as executor:
-                    batch_images = list(executor.map(read_green, batch_paths))
-            else:
-                batch_images = [read_green(path) for path in batch_paths]
-            translations = phase_translation_batch(reference_prepared, batch_images)
-            results.extend(
-                (
-                    path,
-                    RegistrationEstimate(
-                        source_map=(
-                            (1.0, 0.0, dx * 2.0),
-                            (0.0, 1.0, dy * 2.0),
+            reference_prepared = read_green(paths[0])
+            # cuFFT keeps several full-size complex work arrays alive.  Sixteen
+            # 4K green superpixel frames can exceed the VRAM budget even though
+            # the later fused tile batches fit comfortably.
+            batch_size = 4
+            gpu_results = []
+            for start in range(0, len(pending), batch_size):
+                batch_paths = pending[start:start + batch_size]
+                if workers > 1:
+                    with ThreadPoolExecutor(
+                        max_workers=min(workers, len(batch_paths))
+                    ) as executor:
+                        batch_images = list(executor.map(read_green, batch_paths))
+                else:
+                    batch_images = [read_green(path) for path in batch_paths]
+                translations = phase_translation_batch(reference_prepared, batch_images)
+                gpu_results.extend(
+                    (
+                        path,
+                        RegistrationEstimate(
+                            source_map=(
+                                (1.0, 0.0, dx * 2.0),
+                                (0.0, 1.0, dy * 2.0),
+                            ),
+                            response=response,
+                            method="PHASE",
+                            dx=dx,
+                            dy=dy,
                         ),
-                        response=response,
-                        method="PHASE",
-                        dx=dx,
-                        dy=dy,
-                    ),
+                    )
+                    for path, (dx, dy, response) in zip(batch_paths, translations)
                 )
-                for path, (dx, dy, response) in zip(batch_paths, translations)
+            results = gpu_results
+        except Exception as exc:
+            print(
+                f"astrostack: GPU phase registration failed ({exc}); "
+                "falling back to CPU registration.",
+                file=sys.stderr,
+                flush=True,
             )
-    elif workers > 1 and pending:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            results = list(executor.map(estimate_path, pending))
-    else:
-        results = [estimate_path(path) for path in pending]
+    if results is None:
+        if pending:
+            if workers > 1:
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    results = list(executor.map(estimate_path, pending))
+            else:
+                results = [estimate_path(path) for path in pending]
+        else:
+            results = []
     for path, estimate in results:
         estimates.append(estimate)
         print(
@@ -4563,6 +4615,7 @@ def stack_fits(
                 active_saturation_counts = band_counts
                 need_mask_buffer = mask_generating or combine == "weighted_sigma_clip"
                 band_mask = None
+                mask2d = None
                 if need_mask_buffer:
                     if register_grbg or cfa_split:
                         band_mask = np.zeros(
@@ -4606,10 +4659,66 @@ def stack_fits(
                             {"event": "gpu_pool", "tile": tile_index, **pool_stats},
                             output_path,
                         )
+                    if band_mask is not None:
+                        mask2d = (
+                            band_mask.any(axis=-1)
+                            if band_mask.ndim == 4
+                            else band_mask
+                        )
+                        if mask_generating and mask_map is not None:
+                            mask_map[:, y_start:y_end, x_start:x_end] = (
+                                mask2d.astype(np.uint8)
+                            )
+                    if drizzle:
+                        block = _drizzle_tile(
+                            region=(y_start, y_end, x_start, x_end),
+                            jobs=jobs,
+                            shape=shape,
+                            backend=backend,
+                            masters=masters,
+                            dark_bias_subtracted=dark_bias_subtracted,
+                            flat_mean=flat_mean,
+                            reject_saturated=reject_saturated,
+                            saturation_limits=saturation_limits,
+                            warm_fraction=warm_fraction,
+                            dark_scale=dark_scale,
+                            frame_weights=(
+                                frame_weights
+                                if combine in {"weighted", "weighted_sigma_clip"}
+                                else None
+                            ),
+                            rejection_map=mask_map,
+                            scale=drizzle_scale,
+                            pixfrac=drizzle_pixfrac,
+                        )
+                        band_ky0 = int(math.floor(y_start * drizzle_scale + 0.5))
+                        band_ky1 = int(math.floor(y_end * drizzle_scale + 0.5))
+                        band_kx0 = int(math.floor(x_start * drizzle_scale + 0.5))
+                        band_kx1 = int(math.floor(x_end * drizzle_scale + 0.5))
+                        result_map[:, band_ky0:band_ky1, band_kx0:band_kx1] = block
+                    elif register_grbg or cfa_split:
+                        result_map[:, y_start:y_end, x_start:x_end] = np.moveaxis(
+                            stacked_tile, -1, 0
+                        )
+                    else:
+                        result_map[y_start:y_end, x_start:x_end] = stacked_tile
+                    result_map.flush()
+                    if mask_map is not None and mask_generating:
+                        mask_map.flush()
                 except Exception as exc:
-                    if not _is_out_of_memory(exc):
-                        raise
-                    if (
+                    is_oom = _is_out_of_memory(exc)
+                    if not is_oom:
+                        # A non-OOM failure while the CUDA backend is active
+                        # (kernel compile error, transient device failure,
+                        # ...) degrades to the CPU backend; a programming or
+                        # user-input error still propagates.
+                        if (
+                            _is_programming_error(exc)
+                            or cpu_fallback
+                            or device != "cuda"
+                        ):
+                            raise
+                    elif (
                         not cpu_fallback
                         and halvings < _OOM_MAX_HALVINGS
                         and (y_end - y_start) > 1
@@ -4634,15 +4743,25 @@ def stack_fits(
                         continue
                     if cpu_fallback or device != "cuda":
                         raise
-                    print(
-                        "astrostack: CUDA out of memory; falling back to the "
-                        "CPU backend for the remaining stack.",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                    if is_oom:
+                        print(
+                            "astrostack: CUDA out of memory; falling back to "
+                            "the CPU backend for the remaining stack.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        fallback_event = "oom_fallback"
+                    else:
+                        print(
+                            "astrostack: CUDA backend failure; falling back "
+                            "to the CPU backend for the remaining stack.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        fallback_event = "gpu_fallback"
                     _telemetry(
                         {
-                            "event": "oom_fallback",
+                            "event": fallback_event,
                             "attempt": halvings + 1,
                             "tile_mb": int(tile_mb),
                             "device": "cpu",
@@ -4670,55 +4789,11 @@ def stack_fits(
                     chunk_rows = tile_y_end - tile_y_start
                     halvings = 0
                     continue
+                if band_mask is not None and combine == "weighted_sigma_clip":
+                    wsc_rejected_total += int(mask2d.sum())
+                    wsc_total_samples += int(mask2d.size)
                 for frame_path, count in band_counts.items():
                     tile_saturation_counts[frame_path] += count
-                if band_mask is not None:
-                    mask2d = (
-                        band_mask.any(axis=-1) if band_mask.ndim == 4 else band_mask
-                    )
-                    if mask_generating:
-                        mask_map[:, y_start:y_end, x_start:x_end] = mask2d.astype(
-                            np.uint8
-                        )
-                    if combine == "weighted_sigma_clip":
-                        wsc_rejected_total += int(mask2d.sum())
-                        wsc_total_samples += int(mask2d.size)
-                if drizzle:
-                    block = _drizzle_tile(
-                        region=(y_start, y_end, x_start, x_end),
-                        jobs=jobs,
-                        shape=shape,
-                        backend=backend,
-                        masters=masters,
-                        dark_bias_subtracted=dark_bias_subtracted,
-                        flat_mean=flat_mean,
-                        reject_saturated=reject_saturated,
-                        saturation_limits=saturation_limits,
-                        warm_fraction=warm_fraction,
-                        dark_scale=dark_scale,
-                        frame_weights=(
-                            frame_weights
-                            if combine in {"weighted", "weighted_sigma_clip"}
-                            else None
-                        ),
-                        rejection_map=mask_map,
-                        scale=drizzle_scale,
-                        pixfrac=drizzle_pixfrac,
-                    )
-                    band_ky0 = int(math.floor(y_start * drizzle_scale + 0.5))
-                    band_ky1 = int(math.floor(y_end * drizzle_scale + 0.5))
-                    band_kx0 = int(math.floor(x_start * drizzle_scale + 0.5))
-                    band_kx1 = int(math.floor(x_end * drizzle_scale + 0.5))
-                    result_map[:, band_ky0:band_ky1, band_kx0:band_kx1] = block
-                elif register_grbg or cfa_split:
-                    result_map[:, y_start:y_end, x_start:x_end] = np.moveaxis(
-                        stacked_tile, -1, 0
-                    )
-                else:
-                    result_map[y_start:y_end, x_start:x_end] = stacked_tile
-                result_map.flush()
-                if mask_map is not None and mask_generating:
-                    mask_map.flush()
                 sub_y_start = y_end
             saturation_pixels.append(sum(tile_saturation_counts.values()))
             _write_checkpoint(

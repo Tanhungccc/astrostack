@@ -763,89 +763,103 @@ class IntegratedPipeline:
         self._artifact_stats["temporal_rejected_samples"] += int(mask.sum())
         return out
 
+    def _ensure_supported_registration(self):
+        """Return the effective registration method, fixing unimplemented picks.
+
+        DFT/phase registration was removed from the registration backends.
+        It used to fall through to a silent ``(0, 0)`` shift — stacking the
+        whole session misaligned while reporting success.  It now falls back
+        to star-based (RANSAC) registration with an explicit note; any other
+        unknown method is a hard error.
+        """
+        method = self.config.registration_method
+        if method in (RegistrationMethod.STAR_BASED, RegistrationMethod.AUTO):
+            return method, None
+        if method == RegistrationMethod.DFT:
+            note = (
+                "registration: DFT method is not implemented — "
+                "used star-based (RANSAC)"
+            )
+            self._fallback_reasons.append(note)
+            self.logger.warning(
+                "DFT registration is disabled; using star-based registration."
+            )
+            # Normalize once so per-frame calls never re-append the note.
+            self.config.registration_method = RegistrationMethod.STAR_BASED
+            return RegistrationMethod.STAR_BASED, note
+        raise ValueError(
+            f"Registration method {method!r} is not implemented; "
+            "use star-based or auto registration."
+        )
+
     def _estimate_shift(
         self,
         ref: np.ndarray,
         mov: np.ndarray,
         use_gpu: bool,
     ) -> tuple[Tuple[float, float], Optional[np.ndarray]]:
+        self._ensure_supported_registration()
         try:
-            if self.config.registration_method in (
-                RegistrationMethod.STAR_BASED,
-                RegistrationMethod.AUTO,
-            ):
-                from astrostack.registration import register_images
+            from astrostack.registration import register_images
 
-                result = register_images(
-                    ref,
-                    mov,
-                    method="star",
-                    downscale_for_estimation=(
-                        1 if getattr(self, "_catalog_reference_pixels", None) is not None
-                        else 4
-                    ),
-                    return_matrix=True,
-                    catalog_pixels=getattr(self, "_catalog_reference_pixels", None),
-                )
-                if (
-                    self.config.registration_method in (
-                        RegistrationMethod.STAR_BASED,
-                        RegistrationMethod.AUTO,
-                    )
-                    and getattr(result.method, "value", str(result.method)).lower() != "star"
-                ):
-                    raise ValueError("Star/RANSAC registration did not produce a reliable match")
-                dx, dy = result.translation
-                h, w = ref.shape[:2]
-                # Sanity check; on failure try DFT fallback.
-                try:
-                    if not __import__("numpy").isfinite((dx, dy)).all():
-                        raise ValueError("non-finite")
-                    if abs(float(dx)) > 0.8 * w or abs(float(dy)) > 0.8 * h:
-                        raise ValueError("implausible shift")
-                    if getattr(result, "confidence", 1.0) < 0.05:
-                        raise ValueError("low confidence")
-                    if result.transform_matrix is not None:
-                        m = __import__("numpy").asarray(result.transform_matrix, dtype=float)
-                        if m.shape == (3, 3):
-                            linear = m[:2, :2]
-                            rot = float(__import__("numpy").degrees(__import__("numpy").arctan2(linear[1, 0], linear[0, 0])))
-                            scale = float(__import__("numpy").sqrt(max(__import__("numpy").linalg.det(linear), 0.0)))
-                            # Two-tier plausibility gate.  Tracking drift between
-                            # frames is a fraction of a degree and ~unity scale;
-                            # garbage triangle matches produce large rotations
-                            # with FEW consistent stars.  Real field rotation
-                            # (long unguided sessions) is confirmed by many
-                            # matched star pairs at sub-pixel residual, so it is
-                            # accepted when the consensus is strong.
-                            meta = result.metadata or {}
-                            n_inl = int(meta.get("n_inliers", 0))
-                            resid = meta.get("median_residual_px")
-                            resid = float(resid) if resid is not None else float("inf")
-                            if abs(rot) > 15.0 or scale < 0.90 or scale > 1.10:
-                                raise ValueError("implausible transform")
-                            if abs(rot) > 2.0 or scale < 0.97 or scale > 1.03:
-                                # beyond tracking-drift: require strong consensus
-                                # (tier-2 thresholds per the rotation-gate design;
-                                # the previous copy of tier-1's condition made this
-                                # block unreachable for moderate rotations)
-                                if n_inl < 10 or resid > 0.5:
-                                    raise ValueError(
-                                        "implausible transform (weak consensus for "
-                                        f"rotation {rot:.2f} deg, {n_inl} inliers)"
-                                    )
-                except ValueError:
-                    raise ValueError("Registration did not produce a reliable match")
-                return (float(dx), float(dy)), result.transform_matrix
-            raise ValueError("DFT registration is disabled; use star-based registration.")
+            result = register_images(
+                ref,
+                mov,
+                method="star",
+                downscale_for_estimation=(
+                    1 if getattr(self, "_catalog_reference_pixels", None) is not None
+                    else 4
+                ),
+                return_matrix=True,
+                catalog_pixels=getattr(self, "_catalog_reference_pixels", None),
+            )
+            if getattr(result.method, "value", str(result.method)).lower() != "star":
+                raise ValueError("Star/RANSAC registration did not produce a reliable match")
+            dx, dy = result.translation
+            h, w = ref.shape[:2]
+            # Sanity check against implausible transforms.
+            try:
+                if not __import__("numpy").isfinite((dx, dy)).all():
+                    raise ValueError("non-finite")
+                if abs(float(dx)) > 0.8 * w or abs(float(dy)) > 0.8 * h:
+                    raise ValueError("implausible shift")
+                if getattr(result, "confidence", 1.0) < 0.05:
+                    raise ValueError("low confidence")
+                if result.transform_matrix is not None:
+                    m = __import__("numpy").asarray(result.transform_matrix, dtype=float)
+                    if m.shape == (3, 3):
+                        linear = m[:2, :2]
+                        rot = float(__import__("numpy").degrees(__import__("numpy").arctan2(linear[1, 0], linear[0, 0])))
+                        scale = float(__import__("numpy").sqrt(max(__import__("numpy").linalg.det(linear), 0.0)))
+                        # Two-tier plausibility gate.  Tracking drift between
+                        # frames is a fraction of a degree and ~unity scale;
+                        # garbage triangle matches produce large rotations
+                        # with FEW consistent stars.  Real field rotation
+                        # (long unguided sessions) is confirmed by many
+                        # matched star pairs at sub-pixel residual, so it is
+                        # accepted when the consensus is strong.
+                        meta = result.metadata or {}
+                        n_inl = int(meta.get("n_inliers", 0))
+                        resid = meta.get("median_residual_px")
+                        resid = float(resid) if resid is not None else float("inf")
+                        if abs(rot) > 15.0 or scale < 0.90 or scale > 1.10:
+                            raise ValueError("implausible transform")
+                        if abs(rot) > 2.0 or scale < 0.97 or scale > 1.03:
+                            # beyond tracking-drift: require strong consensus
+                            # (tier-2 thresholds per the rotation-gate design;
+                            # the previous copy of tier-1's condition made this
+                            # block unreachable for moderate rotations)
+                            if n_inl < 10 or resid > 0.5:
+                                raise ValueError(
+                                    "implausible transform (weak consensus for "
+                                    f"rotation {rot:.2f} deg, {n_inl} inliers)"
+                                )
+            except ValueError:
+                raise ValueError("Registration did not produce a reliable match")
+            return (float(dx), float(dy)), result.transform_matrix
         except Exception as exc:
             self.logger.warning("Registration failed: %s", exc)
-            if self.config.registration_method in (
-                RegistrationMethod.STAR_BASED,
-                RegistrationMethod.AUTO,
-            ):
-                raise
-            return (0.0, 0.0), None
+            raise
 
     def _prepare_catalog_registration(self, reference: np.ndarray) -> None:
         """Prepare a local Gaia pixel prior for the reference frame.
@@ -1098,6 +1112,13 @@ class IntegratedPipeline:
         selected_metas = [metas[i] for i in selected]
         quality_list = [m.quality_score for m in selected_metas]
         warnings: List[str] = []
+        # DFT backend was removed — normalize to star-based so a residual DFT
+        # request cannot silently stack misaligned; any other unknown method
+        # is rejected loudly.
+        reg_method, reg_note = self._ensure_supported_registration()
+        if reg_note is not None:
+            warnings.append(reg_note)
+        self.config.registration_method = reg_method
 
         stacked = self._run_stacking(selected_metas, quality_list, masters, report, warnings)
         _free_gpu_pool()
@@ -2214,7 +2235,9 @@ def quick_stack(
 
     if mode == ProcessingMode.FAST:
         config.stacking_method = StackingMethod.AVERAGE
-        config.registration_method = RegistrationMethod.DFT
+        # DFT/phase registration was removed; AUTO routes to star-based
+        # (RANSAC) with 4x downscale for estimation speed.
+        config.registration_method = RegistrationMethod.AUTO
         config.quality_threshold = 30.0
     elif mode == ProcessingMode.BEST:
         config.stacking_method = StackingMethod.SIGMA_CLIP

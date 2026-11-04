@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AstroStack — Sơ đồ kiến trúc 3D</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#0b1020; color:#e6e9f2; font-family: "Segoe UI", system-ui, sans-serif; }
+  #info { position:fixed; top:12px; left:12px; z-index:10; background:rgba(15,20,40,0.75); padding:10px 14px; border-radius:10px; backdrop-filter: blur(6px); max-width:420px; font-size:13px; line-height:1.4; }
+  #info h1 { margin:0 0 6px; font-size:16px; }
+  #info p { margin:4px 0; opacity:0.85; }
+  #controls { position:fixed; bottom:12px; left:12px; z-index:10; display:flex; gap:8px; flex-wrap:wrap; }
+  button { background:#1e2a4a; color:#e6e9f2; border:1px solid #3a4a7a; padding:6px 12px; border-radius:8px; cursor:pointer; font-size:12px; }
+  button:hover { background:#2a3a6a; }
+  button.active { background:#4a6aff; border-color:#4a6aff; }
+  #legend { position:fixed; top:12px; right:12px; z-index:10; background:rgba(15,20,40,0.75); padding:10px 14px; border-radius:10px; font-size:12px; }
+  .legend-row { display:flex; align-items:center; gap:8px; margin:3px 0; }
+  .dot { width:12px; height:12px; border-radius:3px; display:inline-block; }
+  #tooltip { position:fixed; pointer-events:none; background:rgba(10,14,30,0.9); color:#fff; padding:6px 10px; border-radius:6px; font-size:12px; display:none; z-index:20; max-width:300px; }
+  #labels { position:absolute; top:0; left:0; width:100%; height:100%; pointer-events:none; }
+</style>
+</head>
+<body>
+<div id="info">
+  <h1>AstroStack — Sơ đồ kiến trúc 3D</h1>
+  <p>Chuột trái: xoay · Bánh xe: zoom · Chuột phải: pan · Double-click node: focus.</p>
+  <p id="modeText">Chế độ: Luồng dữ liệu (Flow)</p>
+</div>
+<div id="controls">
+  <button id="btnFlow" class="active">Luồng dữ liệu</button>
+  <button id="btnModules">Module tree</button>
+  <button id="btnMatrix">Ma trận backend</button>
+  <button id="btnAuto">Auto-rotate: OFF</button>
+  <button id="btnReset">Reset view</button>
+</div>
+<div id="legend"></div>
+<div id="tooltip"></div>
+<div id="labels"></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b1020);
+scene.fog = new THREE.Fog(0x0b1020, 40, 90);
+
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth/window.innerHeight, 0.1, 500);
+camera.position.set(0, 18, 38);
+
+const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+document.body.appendChild(renderer.domElement);
+
+const labelRenderer = new CSS2DRenderer();
+labelRenderer.setSize(window.innerWidth, window.innerHeight);
+labelRenderer.domElement.id = 'labels';
+document.body.appendChild(labelRenderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 8;
+controls.maxDistance = 120;
+
+// Lighting
+scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+const dir = new THREE.DirectionalLight(0xffffff, 0.9);
+dir.position.set(20,40,30);
+scene.add(dir);
+const rim = new THREE.PointLight(0x4a6aff, 1.2, 80);
+rim.position.set(-20,10,-20);
+scene.add(rim);
+
+// Grid floor
+const grid = new THREE.GridHelper(80, 40, 0x2a3a6a, 0x1a2244);
+grid.position.y = -12;
+scene.add(grid);
+
+// ---------- helpers ----------
+const nodeGroups = []; // groups of {mesh, label, data}
+let currentMode = 'flow';
+let autoRotate = false;
+
+function makeLabel(text, color='#fff', size=12){
+  const div = document.createElement('div');
+  div.textContent = text;
+  div.style.cssText = `color:${color};font-size:${size}px;font-weight:600;background:rgba(10,14,30,0.7);padding:3px 7px;border-radius:5px;border:1px solid rgba(255,255,255,0.15);white-space:nowrap;`;
+  return div;
+}
+
+function makeNode(x,y,z, w,h,d, color, label, info){
+  const geo = new THREE.BoxGeometry(w,h,d);
+  const mat = new THREE.MeshStandardMaterial({ color, metalness:0.25, roughness:0.55, emissive:color, emissiveIntensity:0.15 });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(x,y,z);
+  mesh.userData = { info, label };
+  scene.add(mesh);
+  // edge outline
+  const edges = new THREE.EdgesGeometry(geo);
+  const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color:0xffffff, opacity:0.25, transparent:true }));
+  line.position.copy(mesh.position);
+  scene.add(line);
+  // label
+  const div = makeLabel(label, '#fff', 11);
+  const lbl = new CSS2DObject(div);
+  lbl.position.set(x, y + h/2 + 1.2, z);
+  scene.add(lbl);
+  nodeGroups.push({mesh, line, label:lbl, info, originalPos:new THREE.Vector3(x,y,z)});
+  return mesh;
+}
+
+function makeSphere(x,y,z,r,color,label,info){
+  const geo = new THREE.SphereGeometry(r,24,24);
+  const mat = new THREE.MeshStandardMaterial({ color, metalness:0.3, roughness:0.4, emissive:color, emissiveIntensity:0.2 });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(x,y,z);
+  mesh.userData = { info, label };
+  scene.add(mesh);
+  const div = makeLabel(label, '#fff', 10);
+  const lbl = new CSS2DObject(div);
+  lbl.position.set(x, y + r + 1.0, z);
+  scene.add(lbl);
+  nodeGroups.push({mesh, label:lbl, info, originalPos:new THREE.Vector3(x,y,z)});
+  return mesh;
+}
+
+function makeEdge(a,b, color=0x6a8cff, dashed=false){
+  const points = [a.clone(), b.clone()];
+  // curved via midpoint lift
+  const mid = a.clone().add(b).multiplyScalar(0.5);
+  mid.y += Math.abs(a.x-b.x)*0.05 + 1.5;
+  const curve = new THREE.QuadraticBezierCurve3(a, mid, b);
+  const pts = curve.getPoints(24);
+  const geo = new THREE.BufferGeometry().setFromPoints(pts);
+  const mat = dashed
+    ? new THREE.LineDashedMaterial({ color, dashSize:0.6, gapSize:0.4, opacity:0.7, transparent:true })
+    : new THREE.LineBasicMaterial({ color, opacity:0.75, transparent:true });
+  const line = new THREE.Line(geo, mat);
+  if(dashed) line.computeLineDistances();
+  scene.add(line);
+  return line;
+}
+
+function makePlane(x,y,z, w,h, color, opacity=0.08, label){
+  const geo = new THREE.PlaneGeometry(w,h);
+  const mat = new THREE.MeshBasicMaterial({ color, transparent:true, opacity, side:THREE.DoubleSide });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(x,y,z);
+  scene.add(mesh);
+  if(label){
+    const div = document.createElement('div');
+    div.textContent = label;
+    div.style.cssText = 'color:rgba(255,255,255,0.5);font-size:13px;font-weight:700;letter-spacing:1px;';
+    const lbl = new CSS2DObject(div);
+    lbl.position.set(x, y + h/2 + 0.5, z);
+    scene.add(lbl);
+  }
+  return mesh;
+}
+
+// ---------- Flow mode ----------
+const flowObjects = [];
+function buildFlow(){
+  clearScene();
+  // stage columns
+  const stages = [
+    {name:'INPUT', x:-16, color:0x3dd68c},
+    {name:'PRE-FLIGHT (CPU)', x:-8, color:0xffc857},
+    {name:'TILE STACKING (GPU/CPU)', x:0, color:0xff6b6b},
+    {name:'POST-PROCESS', x:8, color:0x9b6bff},
+    {name:'OUTPUT', x:16, color:0x4a9eff},
+  ];
+  stages.forEach(s=>{
+    makePlane(s.x, 0, 0, 6, 26, s.color, 0.06, s.name);
+  });
+
+  // nodes per stage
+  const nodes = {
+    INPUT: [
+      {t:'Directory FITS', i:'paths'},
+      {t:'Calibration masters\nbias/dark/flat', i:'masters'},
+      {t:'Metadata\nCFA/exp/quality', i:'meta'},
+    ],
+    PRE: [
+      {t:'inspect_inputs', i:'frame filter'},
+      {t:'Rejection scan', i:'outliers'},
+      {t:'Auto-weight', i:'--weight auto'},
+      {t:'IKSS normalize', i:'--normalize'},
+      {t:'Registration est.', i:'translation/similarity'},
+    ],
+    TILE: [
+      {t:'load tile\n_cached_read_tile', i:'host crop'},
+      {t:'Calibrate batch', i:'bias/dark/flat'},
+      {t:'Cosmetic GPU batch', i:'_cosmetic_gpu_batch_core'},
+      {t:'Split/remap CFA', i:'cfa-split | register-grbg'},
+      {t:'Combine', i:'mean/median/sigma-clip/...'},
+      {t:'Rejection-map sidecar', i:'+ _rej.fits'},
+      {t:'Drizzle', i:'GPU kernel / CPU'},
+    ],
+    POST: [
+      {t:'Auto-Crop', i:''},
+      {t:'ABE background', i:''},
+      {t:'Photometric calib', i:''},
+      {t:'Smart stretch/MTF', i:''},
+      {t:'Denoise/RL deconv', i:''},
+      {t:'Star removal', i:'--star-removal'},
+    ],
+    OUT: [
+      {t:'Master linear .fits', i:''},
+      {t:'_AI_optimized.fits', i:''},
+      {t:'JPG/PNG preview', i:''},
+      {t:'Telemetry .jsonl', i:''},
+      {t:'Rejection maps FITS', i:''},
+    ],
+  };
+
+  const stageX = {INPUT:-16, PRE:-8, TILE:0, POST:8, OUT:16};
+  const stageColor = {INPUT:0x3dd68c, PRE:0xffc857, TILE:0xff6b6b, POST:0x9b6bff, OUT:0x4a9eff};
+  const pos = {};
+  Object.keys(nodes).forEach(sk=>{
+    const list = nodes[sk];
+    const total = list.length;
+    list.forEach((n, idx)=>{
+      const y = (idx - (total-1)/2)*2.6;
+      const m = makeNode(stageX[sk], y, 0, 4.6, 1.1, 1.6, stageColor[sk], n.t, n.i);
+      pos[sk+'_'+idx] = m.position.clone();
+      flowObjects.push(m);
+    });
+  });
+
+  // edges: sequential within stage (vertical) + cross stage main flow
+  // INPUT all -> PRE inspect (first)
+  for(let i=0;i<nodes.INPUT.length;i++){
+    makeEdge(pos['INPUT_'+i], pos['PRE_0'], 0x3dd68c);
+  }
+  // PRE sequential
+  for(let i=0;i<nodes.PRE.length-1;i++){
+    makeEdge(pos['PRE_'+i], pos['PRE_'+(i+1)], 0xffc857);
+  }
+  // PRE -> TILE load
+  for(let i=0;i<nodes.PRE.length;i++){
+    makeEdge(pos['PRE_'+i], pos['TILE_0'], 0xffc857, true);
+  }
+  // TILE sequential
+  for(let i=0;i<nodes.TILE.length-1;i++){
+    makeEdge(pos['TILE_'+i], pos['TILE_'+(i+1)], 0xff6b6b);
+  }
+  // TILE -> POST (first) and OUT direct
+  makeEdge(pos['TILE_6'], pos['POST_0'], 0xff6b6b);
+  makeEdge(pos['TILE_5'], pos['OUT_4'], 0xff6b6b, true);
+  // POST sequential
+  for(let i=0;i<nodes.POST.length-1;i++){
+    makeEdge(pos['POST_'+i], pos['POST_'+(i+1)], 0x9b6bff);
+  }
+  // POST -> OUT
+  for(let i=0;i<nodes.POST.length;i++){
+    makeEdge(pos['POST_'+i], pos['OUT_0'], 0x9b6bff, true);
+  }
+  // PRE -> OUT (telemetry) dashed
+  makeEdge(pos['PRE_1'], pos['OUT_3'], 0xffc857, true);
+  // INPUT metadata not needed
+
+  // legend
+  setLegend([
+    ['INPUT','#3dd68c'],
+    ['PRE-FLIGHT','#ffc857'],
+    ['TILE STACKING','#ff6b6b'],
+    ['POST-PROCESS','#9b6bff'],
+    ['OUTPUT','#4a9eff'],
+  ]);
+}
+
+// ---------- Modules mode ----------
+function buildModules(){
+  clearScene();
+  // central root
+  const root = makeSphere(0,4,0,1.9,0xffffff,'astrostack','root module');
+
+  const groups = [
+    {name:'fits_stack.py', color:0x4a9eff, items:['stack_fits','_stack_tile_shape','aligned_frame_tiles','calibrate_batch','_cached_read_tile','_estimate_frame_normalization','_compute_auto_weights','_prepare_aligned_planes/tile']},
+    {name:'backends.py', color:0xff6b6b, items:['CpuBackend','CudaBackend','calibrate_batch_device','fused_grbg_batch','remap_rgb','median/WSC','create_backend']},
+    {name:'device.py / gpu', color:0xffc857, items:['detect_device','adaptive_config','memory pool cap','NVRTC patch']},
+    {name:'cfa.py', color:0x3dd68c, items:['split_cfa_planes','convert_pattern_to_grbg','debayer_any_pattern']},
+    {name:'fits_io.py', color:0x3dd68c, items:['read_tile','detect_cfa_pattern','integer_saturation_limit']},
+    {name:'cosmology/stacking', color:0x9b6bff, items:['drizzle.py','linear_fit_rejection.py','weighted_sigma_clip','gesd']},
+    {name:'algorithms', color:0x9b6bff, items:['statistics','wavelet/RL/ghost/transient','patch-mae/deblend-pais','lucky']},
+    {name:'postprocess', color:0xff8c42, items:['export.py MTF','stretch.py','background (ABE)','photometric_calib.py','star_removal.py']},
+    {name:'auto_optimize.py', color:0xff8c42, items:['auto_crop/abe/calib/stretch/deconv']},
+    {name:'integration/pipeline.py', color:0x6ad4ff, items:['GUI in-memory pipeline']},
+    {name:'gui', color:0x6ad4ff, items:['main_window.py','workflow_panel.py','ai_tweaks.py']},
+    {name:'cli.py / cli_advanced.py', color:0xaaaaaa, items:[]},
+    {name:'guards.py', color:0xaaaaaa, items:[]},
+    {name:'atomic_memmap.py', color:0xaaaaaa, items:[]},
+  ];
+
+  const R = 17;
+  groups.forEach((g, gi)=>{
+    const ang = (gi/groups.length)*Math.PI*2;
+    const gx = Math.cos(ang)*R;
+    const gz = Math.sin(ang)*R;
+    const gy = 0;
+    const gm = makeSphere(gx,gy,gz,1.0,g.color,g.name,g.name);
+    // curved branch root->module
+    const mid = new THREE.Vector3((0+gx)/2, 6, (0+gz)/2);
+    const curve = new THREE.QuadraticBezierCurve3(new THREE.Vector3(0,4,0), mid, new THREE.Vector3(gx,gy,gz));
+    const pts = curve.getPoints(30);
+    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+    const line = new THREE.Line(geo, new THREE.LineBasicMaterial({color:g.color, opacity:0.85, transparent:true, linewidth:2}));
+    scene.add(line);
+
+    // items arranged in a fan below/outside the module
+    const n = g.items.length;
+    g.items.forEach((it, ii)=>{
+      const spread = (ii - (n-1)/2) * 0.42;
+      const a = ang + spread;
+      const r = R + 4.5;
+      const ix = Math.cos(a)*r;
+      const iz = Math.sin(a)*r;
+      const iy = -2.2 - Math.abs(ii - (n-1)/2)*1.05;
+      const m = makeNode(ix, iy, iz, 3.6, 0.65, 1.1, g.color, it, g.name);
+      // curved branch module->item
+      const m1 = new THREE.Vector3(gx,gy,gz);
+      const m2 = new THREE.Vector3(ix,iy,iz);
+      const mid2 = m1.clone().add(m2).multiplyScalar(0.5);
+      mid2.y += 1.2;
+      const curve2 = new THREE.QuadraticBezierCurve3(m1, mid2, m2);
+      const pts2 = curve2.getPoints(20);
+      const geo2 = new THREE.BufferGeometry().setFromPoints(pts2);
+      const line2 = new THREE.Line(geo2, new THREE.LineBasicMaterial({color:g.color, opacity:0.5, transparent:true}));
+      scene.add(line2);
+    });
+  });
+
+  // base ring
+  const ringGeo = new THREE.RingGeometry(R-1, R+1, 64);
+  const ringMat = new THREE.MeshBasicMaterial({color:0xffffff, transparent:true, opacity:0.06, side:THREE.DoubleSide});
+  const ring = new THREE.Mesh(ringGeo, ringMat);
+  ring.rotation.x = Math.PI/2;
+  ring.position.y = -0.5;
+  scene.add(ring);
+
+  setLegend(groups.map(g=>[g.name,'#'+g.color.toString(16).padStart(6,'0')]));
+}
+
+// ---------- Matrix mode ----------
+function buildMatrix(){
+  clearScene();
+  // Backend matrix: rows = functions, cols = CPU/CUDA/Fallback
+  const rows = [
+    'Calibrate (batch)','Cosmetic correction','CFA split','Registration (translation)','Combine mean/median/sigma-clip','WSC','GESD/MAD/percentile','Drizzle','Stretch/export',
+  ];
+  const cols = ['CPU','CUDA (CuPy)','Fallback'];
+  const colColor = [0x3dd68c, 0xff6b6b, 0xffc857];
+  // values: 0 none, 1 supported, 2 partial
+  const vals = [
+    [1,1,1],[1,1,1],[1,2,0],[1,2,2],[1,1,1],[1,1,1],[1,0,0],[1,1,1],[1,0,0],
+  ];
+  // 3D bar chart
+  const startX=-12, startZ=-6;
+  const cellW=2.6, cellD=2.6;
+  // simpler: grid
+  // header row
+  const headerY = 8;
+  // z labels (functions) along Z
+  rows.forEach((r,ri)=>{
+    // label on left
+    const div = document.createElement('div');
+    div.textContent = r;
+    div.style.cssText='color:#fff;font-size:10px;background:rgba(10,14,30,0.6);padding:2px 6px;border-radius:4px;white-space:nowrap;';
+    const lbl = new CSS2DObject(div);
+    lbl.position.set(startX-4, 0, startZ + ri*cellD);
+    scene.add(lbl);
+  });
+  cols.forEach((c,ci)=>{
+    const div = document.createElement('div');
+    div.textContent = c;
+    div.style.cssText='color:#fff;font-size:11px;font-weight:700;background:rgba(10,14,30,0.6);padding:2px 6px;border-radius:4px;';
+    const lbl = new CSS2DObject(div);
+    lbl.position.set(startX + ci*cellW, headerY, startZ - cellD);
+    scene.add(lbl);
+  });
+
+  rows.forEach((r,ri)=>{
+    cols.forEach((c,ci)=>{
+      const v = vals[ri][ci];
+      const h = v===1? 4 : v===2? 2 : 0.3;
+      const color = v===1? colColor[ci] : v===2? 0x888888 : 0x333333;
+      const x = startX + ci*cellW;
+      const z = startZ + ri*cellD;
+      const y = h/2 - 6;
+      const geo = new THREE.BoxGeometry(cellW*0.85, h, cellD*0.85);
+      const mat = new THREE.MeshStandardMaterial({ color, metalness:0.2, roughness:0.5, emissive:color, emissiveIntensity:0.12 });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(x,y,z);
+      mesh.userData = { info: r+' / '+c, label: v===1?'✅':v===2?'⚠️':'—' };
+      scene.add(mesh);
+      const edges = new THREE.EdgesGeometry(geo);
+      const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({color:0xffffff,opacity:0.2,transparent:true}));
+      line.position.copy(mesh.position);
+      scene.add(line);
+      nodeGroups.push({mesh, line, info:mesh.userData.info, originalPos:mesh.position.clone()});
+    });
+  });
+
+  // second matrix: combine × mode as a separate block on the right
+  const c2startX = 12;
+  const combines = ['mean','median','sigma-clip','winsorized-sigma','weighted','weighted_sigma_clip','linear-fit','mad/median-sigma/percentile','gesd','min/max/sum'];
+  const modes = ['Streaming','Rejection-map','Drizzle','Normalize','GPU'];
+  // all ✅ except noted
+  const bad = {
+    'weighted':['Rejection-map:⚠️'],
+    'linear-fit':['GPU:❌'],
+    'mad/median-sigma/percentile':['GPU:❌'],
+    'gesd':['GPU:❌'],
+  };
+  // header
+  modes.forEach((m,mi)=>{
+    const div=document.createElement('div'); div.textContent=m;
+    div.style.cssText='color:#fff;font-size:10px;font-weight:700;background:rgba(10,14,30,0.6);padding:2px 6px;border-radius:4px;';
+    const lbl=new CSS2DObject(div);
+    lbl.position.set(c2startX + mi*2.2, 8, startZ - 2.6);
+    scene.add(lbl);
+  });
+  combines.forEach((cb,ri)=>{
+    const div=document.createElement('div'); div.textContent=cb;
+    div.style.cssText='color:#fff;font-size:9px;background:rgba(10,14,30,0.6);padding:2px 6px;border-radius:4px;white-space:nowrap;';
+    const lbl=new CSS2DObject(div);
+    lbl.position.set(c2startX-2.6, 0, startZ + ri*2.2);
+    scene.add(lbl);
+    modes.forEach((md,mi)=>{
+      let v=1;
+      const b = bad[cb];
+      if(b){ for(const s of b){ if(s.startsWith(md+':')){ v = s.includes('⚠️')?2:0; } } }
+      const h = v===1?3 : v===2?1.5 : 0.3;
+      const color = v===1?0x4a9eff : v===2?0xffc857 : 0x555555;
+      const x = c2startX + mi*2.2;
+      const z = startZ + ri*2.2;
+      const y = h/2 - 6;
+      const geo = new THREE.BoxGeometry(1.9,h,1.9);
+      const mat = new THREE.MeshStandardMaterial({color,metalness:0.2,roughness:0.5,emissive:color,emissiveIntensity:0.12});
+      const mesh = new THREE.Mesh(geo,mat);
+      mesh.position.set(x,y,z);
+      mesh.userData={info:cb+' / '+md, label:v===1?'✅':v===2?'⚠️':'❌'};
+      scene.add(mesh);
+      const edges=new THREE.EdgesGeometry(geo);
+      const line=new THREE.LineSegments(edges,new THREE.LineBasicMaterial({color:0xffffff,opacity:0.15,transparent:true}));
+      line.position.copy(mesh.position); scene.add(line);
+      nodeGroups.push({mesh,line,info:mesh.userData.info,originalPos:mesh.position.clone()});
+    });
+  });
+
+  setLegend([['✅ hỗ trợ','#4a9eff'],['⚠️ một phần','#ffc857'],['❌ không','#555555']]);
+}
+
+function clearScene(){
+  scene.rotation.set(0,0,0);
+  // remove all non-light/grid objects
+  const keep = new Set();
+  scene.traverse(o=>{
+    if(o===grid) keep.add(o);
+  });
+  const toRemove = [];
+  scene.children.forEach(c=>{
+    if(c===grid) return;
+    if(c.isLight) return;
+    toRemove.push(c);
+  });
+  toRemove.forEach(c=>scene.remove(c));
+  // dispose not critical
+  nodeGroups.length = 0;
+}
+
+function setLegend(items){
+  const el = document.getElementById('legend');
+  el.innerHTML = items.map(([n,c])=>`<div class="legend-row"><span class="dot" style="background:${c}"></span>${n}</div>`).join('');
+}
+
+// ---------- interaction ----------
+const raycaster = new THREE.Raycaster();
+const mouse = new THREE.Vector2();
+const tooltip = document.getElementById('tooltip');
+window.addEventListener('mousemove', (e)=>{
+  mouse.x = (e.clientX/window.innerWidth)*2-1;
+  mouse.y = -(e.clientY/window.innerHeight)*2+1;
+  raycaster.setFromCamera(mouse, camera);
+  const meshes = nodeGroups.map(n=>n.mesh).filter(Boolean);
+  const hits = raycaster.intersectObjects(meshes, false);
+  if(hits.length){
+    const m = hits[0].object;
+    const d = nodeGroups.find(n=>n.mesh===m);
+    tooltip.style.display='block';
+    tooltip.style.left=(e.clientX+14)+'px';
+    tooltip.style.top=(e.clientY+14)+'px';
+    tooltip.innerHTML = `<b>${m.userData.label||''}</b><br/><span style="opacity:.7">${m.userData.info||''}</span>`;
+  } else {
+    tooltip.style.display='none';
+  }
+});
+window.addEventListener('dblclick', (e)=>{
+  mouse.x=(e.clientX/window.innerWidth)*2-1;
+  mouse.y=-(e.clientY/window.innerHeight)*2+1;
+  raycaster.setFromCamera(mouse,camera);
+  const meshes=nodeGroups.map(n=>n.mesh).filter(Boolean);
+  const hits=raycaster.intersectObjects(meshes,false);
+  if(hits.length){
+    const m=hits[0].object;
+    controls.target.copy(m.position);
+  }
+});
+
+// mode switching
+function switchMode(mode){
+  currentMode=mode;
+  document.getElementById('modeText').textContent = 'Chế độ: '+
+    (mode==='flow'?'Luồng dữ liệu (Flow)':mode==='modules'?'Cây module (Mindmap)':'Ma trận backend');
+  document.querySelectorAll('#controls button').forEach(b=>b.classList.remove('active'));
+  if(mode==='flow') document.getElementById('btnFlow').classList.add('active');
+  if(mode==='modules') document.getElementById('btnModules').classList.add('active');
+  if(mode==='matrix') document.getElementById('btnMatrix').classList.add('active');
+  if(mode==='flow') buildFlow();
+  else if(mode==='modules') buildModules();
+  else buildMatrix();
+}
+document.getElementById('btnFlow').onclick=()=>switchMode('flow');
+document.getElementById('btnModules').onclick=()=>switchMode('modules');
+document.getElementById('btnMatrix').onclick=()=>switchMode('matrix');
+const autoBtn=document.getElementById('btnAuto');
+autoBtn.onclick=()=>{ autoRotate=!autoRotate; autoBtn.textContent='Auto-rotate: '+(autoRotate?'ON':'OFF'); };
+document.getElementById('btnReset').onclick=()=>{ camera.position.set(0,18,38); controls.target.set(0,0,0); };
+
+window.addEventListener('resize',()=>{
+  camera.aspect=window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth,window.innerHeight);
+  labelRenderer.setSize(window.innerWidth,window.innerHeight);
+});
+
+// init
+buildFlow();
+
+let t=0;
+function animate(){
+  requestAnimationFrame(animate);
+  if(autoRotate) scene.rotation.y += 0.003;
+  controls.update();
+  renderer.render(scene,camera);
+  labelRenderer.render(scene,camera);
+}
+animate();
+</script>
+</body>
+</html>

@@ -482,6 +482,66 @@ class AIEnhanceWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class OnnxDenoiseWorker(QThread):
+    """Background thread: run the ONNX Noise2Astro denoiser on a stacked
+    FITS — the same backend as the pipeline finish chain (luma-only N2V
+    keeps chroma intact).  Writes ``<stem>_denoised.fits`` next to the
+    input; the input file is never modified."""
+
+    finished_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, input_path: Path, parent=None):
+        super().__init__(parent)
+        self._input_path = Path(input_path)
+
+    def run(self):
+        try:
+            from astropy.io import fits as _fits
+            from astrostack.ai.onnx_denoise import try_create_denoiser
+
+            denoiser = try_create_denoiser()
+            if denoiser is None:
+                raise RuntimeError(
+                    "Không tìm thấy model ONNX (N2V). Đặt model trong "
+                    "~/.astrostack/models hoặc biến ASTROSTACK_DENOISE_MODEL."
+                )
+            with _fits.open(self._input_path, mode="readonly", memmap=False) as hdul:
+                data = np.asarray(hdul[0].data, dtype=np.float32)
+                header = hdul[0].header.copy()
+            channels_first = (
+                data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
+            )
+            work = np.moveaxis(data, 0, -1) if channels_first else data
+            if work.ndim != 3 or work.shape[2] != 3:
+                raise ValueError("AI denoise needs an RGB image (H, W, 3)")
+            # Mirror the finish chain: sidecar scale + luma-only N2V.
+            import json as _json
+
+            sidecar = Path(denoiser.model_path).with_suffix(".json")
+            scale = 1.0
+            if sidecar.exists():
+                try:
+                    scale = float(_json.loads(sidecar.read_text())["scale"])
+                except Exception:
+                    scale = 1.0
+            out = denoiser.denoise_tiled(
+                work, tile=512, overlap=32, scale=scale, mode="luma"
+            )
+            out = np.asarray(out, dtype=np.float32)
+            if channels_first:
+                out = np.moveaxis(out, -1, 0)
+            out_path = self._input_path.with_name(
+                f"{self._input_path.stem}_denoised.fits"
+            )
+            hdu = _fits.PrimaryHDU(data=out, header=header)
+            hdu.header["AIDENOISE"] = ("ONNX-N2V", "AI denoise (ONNX)")
+            hdu.writeto(out_path, overwrite=True)
+            self.finished_ok.emit(out_path)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class AutoConfigWorker(QThread):
     """Run the local AI analyzer + recommend_config off the UI thread."""
 
@@ -877,7 +937,10 @@ class ProcessingPanel(QWidget):
         form.addRow("Stacking:", self.stack_combo)
 
         self.reg_combo = QComboBox()
-        self.reg_combo.addItems(["auto", "dft", "star"])
+        # DFT/phase registration was removed from the backend; only auto and
+        # star-based (RANSAC) are offered (selecting a disabled method used
+        # to stack misaligned while reporting success).
+        self.reg_combo.addItems(["auto", "star"])
         self.reg_combo.setCurrentText("star")
         form.addRow("Registration:", self.reg_combo)
 
@@ -2091,6 +2154,12 @@ class AstroStackMainWindow(QMainWindow):
         self.workflow.buttons["gaia"].clicked.connect(self._download_gaia_field)
         self.workflow.buttons["ai"].clicked.connect(self._start_ai_enhance)
         self.workflow.buttons["ai_tweaks"].clicked.connect(self._show_ai_tweaks)
+        # Color Calibrate → post-stack colour calibration backend (same as the
+        # Post-process panel); AI Denoise → ONNX N2V worker.  The remaining
+        # steps (debayer/align/deconv) have no backend in this version and are
+        # disabled in the workflow panel itself.
+        self.workflow.buttons["color"].clicked.connect(self._run_workflow_color)
+        self.workflow.buttons["denoise"].clicked.connect(self._run_workflow_denoise)
         self.preview.view.starSizeRequested.connect(self._on_star_size_click)
 
     # ---- AI auto-config ---------------------------------------------------
@@ -2297,6 +2366,86 @@ class AstroStackMainWindow(QMainWindow):
         except Exception:
             logger.debug("offline plate solve failed", exc_info=True)
         return None, None
+
+    def _run_workflow_color(self):
+        """Workflow step 5: colour-calibrate the stacked result (star WB or
+        Gaia PCC — the same backend the Post-process panel uses)."""
+        source = self.preview._current_path
+        if source is None or not Path(source).exists():
+            QMessageBox.information(
+                self,
+                "Colour Calibration",
+                "No stacked result loaded. Run the stack pipeline first.",
+            )
+            return
+        method = self.post_panel.current_config().get("color_method", "none")
+        if method == "none":
+            method = "star-wb"  # workflow step always calibrates (offline default)
+        self.statusBar().showMessage(f"Colour calibration ({method}) ...")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            from astrostack.color_calib import apply_post_colour
+
+            wcs, plate_rms = (
+                self._current_wcs_with_rms(source)
+                if method == "pcc"
+                else (None, None)
+            )
+            output, used = apply_post_colour(
+                source, source, method=method, wcs=wcs,
+                plate_rms_arcsec=plate_rms, overwrite=True,
+            )
+            self.log.append(f"Colour calibration: {used}")
+            self.statusBar().showMessage(
+                f"Colour calibration ({used}) written: {Path(output).name}", 6000
+            )
+            self.preview.show_fits(output)
+        except Exception as exc:
+            logger.error("Colour calibration failed", exc_info=True)
+            QMessageBox.critical(self, "Colour calibration", str(exc))
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _run_workflow_denoise(self):
+        """Workflow step 6: AI denoise (ONNX N2V) on the stacked result."""
+        source = self.preview._current_path
+        if source is None or not Path(source).exists():
+            QMessageBox.information(
+                self,
+                "AI Denoise",
+                "No stacked result loaded. Run the stack pipeline first.",
+            )
+            return
+        worker = getattr(self, "_denoise_worker", None)
+        if worker is not None and worker.isRunning():
+            return
+        self.workflow.buttons["denoise"].setEnabled(False)
+        self.statusBar().showMessage("AI denoise (ONNX) running …")
+        worker = OnnxDenoiseWorker(source, self)
+        self._denoise_worker = worker
+        worker.finished_ok.connect(self._on_denoise_done)
+        worker.failed.connect(self._on_denoise_failed)
+        worker.start()
+
+    @Slot(object)
+    def _on_denoise_done(self, result_path: Path):
+        self.workflow.buttons["denoise"].setEnabled(True)
+        self.log.append(f"AI denoise (ONNX) → {result_path}")
+        self.preview.show_fits(result_path)
+        QApplication.processEvents()
+        array = self.preview.get_linear_array()
+        if array is not None:
+            self.histogram.update_histogram(array)
+        self.statusBar().showMessage(
+            f"AI denoise written: {result_path.name}", 6000
+        )
+
+    @Slot(str)
+    def _on_denoise_failed(self, message: str):
+        self.workflow.buttons["denoise"].setEnabled(True)
+        self.statusBar().showMessage("AI denoise failed", 6000)
+        self.log.append(f"AI denoise error:\n{message}")
+        QMessageBox.critical(self, "AI denoise", message)
 
     @Slot()
     def _run_optics_qa(self):
@@ -2606,7 +2755,7 @@ class AstroStackMainWindow(QMainWindow):
             "AstroStack v0.1.0\n\n"
             "AI-Powered Astronomical Image Processor\n\n"
             "Quality scoring (FWHM · SNR · saturation)\n"
-            "DFT & star-based registration\n"
+            "Star-based registration (RANSAC)\n"
             "Sigma-clip / median / weighted stacking\n\n"
             "Built with PySide6, NumPy, Astropy, SciPy, OpenCV",
         )

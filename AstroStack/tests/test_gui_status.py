@@ -231,3 +231,117 @@ def test_ai_tweaks_button_noop_without_result(qtbot, monkeypatch):
     assert len(calls) == 1
     assert started == []
     assert not hasattr(w, "_ai_worker")
+
+
+# ---------------------------------------------------------------------------
+# Registration method choices (DFT removed) and workflow button wiring
+# ---------------------------------------------------------------------------
+
+def test_registration_combo_excludes_dft(qtbot):
+    """F1: the removed DFT registration method must not be selectable."""
+    w = _make_window(qtbot)
+
+    items = [
+        w.processing.reg_combo.itemText(i)
+        for i in range(w.processing.reg_combo.count())
+    ]
+    assert "dft" not in items
+    assert {"auto", "star"} <= set(items)
+
+
+def test_workflow_buttons_all_wired_or_disabled(qtbot, monkeypatch):
+    """Every enabled workflow button must have a connected handler; buttons
+    for unimplemented steps are disabled with an explanatory tooltip.
+
+    PySide6 keeps no public API to list a signal's Python connections
+    (``QObject.receivers`` counts C++ receivers only and returns 0 here), so
+    the enabled set is asserted against the known wired wiring, and the two
+    newly wired steps are additionally exercised end-to-end via click()."""
+    import astrostack.gui.main_window as main_window
+
+    w = _make_window(qtbot)
+
+    # Disabled: no backend feature in this version (never an enabled button
+    # that does nothing).  Everything else must be wired.
+    for key, btn in w.workflow.buttons.items():
+        if key in ("debayer", "align", "deconv"):
+            assert not btn.isEnabled(), key
+            assert btn.toolTip(), key
+        else:
+            assert btn.isEnabled(), key
+
+    expected_wired = {
+        "open", "stack", "solve", "tilt", "star_size", "aberration",
+        "gaia", "ai", "ai_tweaks", "color", "denoise",
+    }
+    for key, btn in w.workflow.buttons.items():
+        if btn.isEnabled():
+            assert key in expected_wired, f"enabled button without handler: {key}"
+
+    # The two newly wired steps must dispatch to their handlers (guarded by
+    # an info dialog when no stacked result is loaded).
+    info_calls = []
+    monkeypatch.setattr(
+        main_window.QMessageBox, "information",
+        lambda *a, **k: info_calls.append(a),
+    )
+    w.workflow.buttons["color"].click()
+    assert len(info_calls) == 1, "color button must dispatch to its handler"
+    w.workflow.buttons["denoise"].click()
+    assert len(info_calls) == 2, "denoise button must dispatch to its handler"
+
+
+def test_pipeline_raises_on_unknown_registration_method():
+    """F1: unimplemented/unknown registration methods must fail loudly, never
+    silently return a (0, 0) shift."""
+    import numpy as np
+
+    from astrostack.integration.pipeline import (
+        IntegratedPipeline,
+        ProcessingConfig,
+    )
+
+    pipe = IntegratedPipeline(ProcessingConfig(registration_method="bogus"))
+    ref = np.zeros((64, 64), dtype=np.float32)
+    with pytest.raises(ValueError, match="(?i)bogus"):
+        pipe._estimate_shift(ref, ref.copy(), False)
+
+
+def test_pipeline_dft_falls_back_to_star_registration(monkeypatch):
+    """F1: DFT is unimplemented — the pipeline must route through star-based
+    (RANSAC) registration and return the real measured shift, never a silent
+    (0, 0)."""
+    import numpy as np
+    from types import SimpleNamespace
+
+    from astrostack import registration as registration_mod
+    from astrostack.integration.pipeline import (
+        IntegratedPipeline,
+        ProcessingConfig,
+        RegistrationMethod,
+    )
+
+    calls = []
+
+    def fake_register_images(ref, mov, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            translation=(1.5, -0.5),
+            confidence=0.9,
+            transform_matrix=None,
+            method="star",
+            metadata={},
+        )
+
+    monkeypatch.setattr(registration_mod, "register_images", fake_register_images)
+
+    pipe = IntegratedPipeline(
+        ProcessingConfig(registration_method=RegistrationMethod.DFT)
+    )
+    ref = np.zeros((64, 64), dtype=np.float32)
+    shift, matrix = pipe._estimate_shift(ref, ref.copy(), False)
+
+    assert calls, "DFT must fall back through star registration"
+    assert shift == (1.5, -0.5)
+    assert matrix is None
+    assert any("DFT" in r for r in pipe._fallback_reasons)

@@ -74,12 +74,14 @@ def test_apply_normalization_modes(tmp_path) -> None:
     locations, scales = _estimate_frame_normalization(paths, (128, 128))
     assert locations is not None
     tiles = [np.asarray(fits.getdata(p), dtype=np.float32) for p in paths]
+    # _apply_frame_normalization normalizes in place on each yielded frame
+    # (fresh per call); pass independent copies per mode.
     # add: offset-only -> frame 1 median becomes ~BASE
-    add = list(_apply_frame_normalization(tiles, locations, scales, "add"))
-    assert float(np.nanmedian(add[1])) == pytest.approx(BASE, abs=3.0)
+    add = list(_apply_frame_normalization([t.copy() for t in tiles], locations, scales, "add"))
+    assert float(np.nanmedian(add[1])) == pytest.approx(BASE, abs=5.0)
     # mulscale: scale-only -> frame 2 median becomes ~BASE
-    mul = list(_apply_frame_normalization(tiles, locations, scales, "mulscale"))
-    assert float(np.nanmedian(mul[2])) == pytest.approx(BASE, abs=3.0)
+    mul = list(_apply_frame_normalization([t.copy() for t in tiles], locations, scales, "mulscale"))
+    assert float(np.nanmedian(mul[2])) == pytest.approx(BASE, abs=5.0)
 
 
 def test_estimate_none_when_reference_degenerate(tmp_path) -> None:

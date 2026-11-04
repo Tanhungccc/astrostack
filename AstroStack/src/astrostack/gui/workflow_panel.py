@@ -40,6 +40,13 @@ class WorkflowPanel(QWidget):
             self.buttons[key] = btn
             layout.addWidget(btn)
 
+        # Steps with no backend feature in this version are visibly disabled —
+        # never leave an enabled button that does nothing.
+        for key in ("debayer", "align", "deconv"):
+            btn = self.buttons[key]
+            btn.setEnabled(False)
+            btn.setToolTip("Chưa có trong phiên bản này")
+
         # Secondary action for the AI step: manual tuning of the parameters
         # the AI chose (opens AiTweaksDialog from the main window).
         tweaks_btn = QPushButton("🛠 Manual Tweaks…")

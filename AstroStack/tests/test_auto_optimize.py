@@ -163,3 +163,28 @@ def test_cli_optimize_smoke(master, tmp_path):
     assert out2.is_file()
     with fits.open(out2) as hdul:
         assert hdul[0].header["AIOPE5"] == "skip"
+
+
+def test_smart_stretch_all_nan_returns_input_unchanged():
+    """G4: a degenerate (all-NaN) master must not abort the pipeline; the
+    stretch step keeps the pre-stretch image untouched."""
+    from astrostack.auto_optimize import smart_stretch
+
+    nan_img = np.full((3, 16, 16), np.nan, dtype=np.float32)
+    out = smart_stretch(nan_img)
+    np.testing.assert_array_equal(out, nan_img)
+
+
+def test_auto_optimize_all_nan_master_does_not_abort(tmp_path):
+    """End-to-end: an all-NaN master still completes, writing an output file
+    and marking the stretch step as a fallback."""
+    import astrostack.auto_optimize as ao
+    from pathlib import Path
+
+    inp = tmp_path / "master.fits"
+    fits.PrimaryHDU(data=np.full((3, 32, 32), np.nan, dtype=np.float32)).writeto(inp)
+    result = ao.auto_optimize(inp, tmp_path)
+    out = Path(result["output_path"])
+    assert out.exists()
+    assert result["steps"]["aiope4"] in ("ok", "fallback", "skip")
+    assert out.stat().st_size > 0
