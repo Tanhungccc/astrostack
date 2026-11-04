@@ -15,10 +15,10 @@
 | 2026-11-04 | **GESD Siril-exact** (`--combine gesd`, Student-t critical values, delete old simplified combiner) | ✅ DONE | commit `c2dd7a5`; suite 490 pass |
 | 2026-11-04 | Reorganize docs/ into tree (00-07 + archive) + PROGRESS.md | ✅ DONE | trong commit docs |
 | 2026-11-04 | **Wave 3 DONE**: wire orphan modules (ghost/transient/wavelet/patch-mae/deblend-PAIS/lucky/RL-TV) + weighted_sigma_clip CLI + rejection maps + drizzle CLI | ✅ DONE | commit `dc2f953`; suite **526 pass/0 fail** |
-| — | IKSS per-frame normalize (Siril `-norm=addscale` full-image) | ⏳ OPEN | sau Wave 3 |
+| 2026-11-04 | **P1.1 IKSS full-image normalize DONE** (`--normalize` dùng per-frame global location/scale 1/4-downsample; fallback per-tile; telemetry normalize_stats; WSC/sigma-clip phối hợp an toàn) | ✅ DONE | 532 pass/0 fail |
 | — | AtomicMemmap wiring 3 call-sites (np.memmap trong fits_stack) | ⏳ OPEN | class đã sẵn + tests |
 | — | Kill-middle-run + resume drill trên 825 frames (P5 acceptance) | ⏳ OPEN | artifacts cũ bị xóa |
 | — | Commit theo cụm docs reorganization | ⏳ في | bước kế tiếp |
 
 ## Baseline suite
-- py -3.13: **526 passed / 0 failed / 1 skipped** (GPU enabled, cupy-cuda12x 14.2.0)
+- py -3.13: **532 passed / 0 failed / 1 skipped** (GPU enabled)

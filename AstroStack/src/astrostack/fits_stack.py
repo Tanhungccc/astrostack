@@ -65,6 +65,11 @@ def _normalize_aligned_tiles(tiles, mode: str):
     Applies an additive offset and/or multiplicative scale so each frame's
     tile matches the reference frame's median/scale.  ``mode`` is one of
     ``add``, ``mul``, ``addscale``, ``mulscale``.
+
+    NOTE: this helper computes statistics *per tile*, which can produce
+    grid-seam artifacts when the sky gradient / light pollution varies
+    across the field (see `_estimate_frame_normalization` for the global,
+    full-image IKSS-style alternative used by the stacking pipeline).
     """
     tiles = list(tiles)
     if mode == "none" or len(tiles) < 2:
@@ -84,6 +89,97 @@ def _normalize_aligned_tiles(tiles, mode: str):
             arr = arr + (ref_med - tile_med)
         if mode in ("mul", "mulscale", "addscale", "mulscale"):
             arr = arr * (ref_std / tile_std)
+        yield arr
+
+
+def _estimate_frame_normalization(
+    paths: Sequence[Path],
+    shape: tuple[int, int],
+    workers: int | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Full-image per-frame location/scale (IKSS-style robust stats).
+
+    Replaces per-tile statistics (see `_normalize_aligned_tiles`) with
+    global, per-frame estimates over a 1/4 downsampled read of the entire
+    frame — fast enough for 825-frame sets while capturing sky-gradient and
+    transparency offsets that tile-local stats cannot see. Location =
+    median; scale = 1.4826*MAD (robust, mirrors Siril's IKSS scale
+    estimator).  The reference is the first frame in ``paths`` order.
+
+    Returns ``(locations, scales)`` arrays of shape ``(N,)`` (mono) or
+    ``(N, C)`` (RGB) aligned to ``paths``; ``None`` when any reference
+    statistic is not computable (all frames degenerate).
+    """
+    def _frame_stats(path: Path) -> tuple[np.ndarray, np.ndarray]:
+        try:
+            data = _read_tile(path, 0, shape[0])
+        except Exception:
+            return np.array([np.nan]), np.array([np.nan])
+        if data.ndim == 3:
+            flat = data.reshape(data.shape[0], -1)
+        else:
+            flat = data.reshape(1, -1)
+        loc, scl = [], []
+        for channel in flat:
+            finite = channel[np.isfinite(channel)]
+            if finite.size < 16:
+                loc.append(np.nan)
+                scl.append(np.nan)
+                continue
+            med = float(np.median(finite))
+            mad = float(np.median(np.abs(finite - med)))
+            loc.append(med)
+            scl.append(1.4826 * mad if mad > 0 else float(np.std(finite)))
+        return np.asarray(loc), np.asarray(scl)
+
+    workers = workers or _cpu_worker_count()
+    if len(paths) <= workers:
+        stats = [_frame_stats(p) for p in paths]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            stats = list(pool.map(_frame_stats, paths))
+    locations = np.stack([s[0] for s in stats])
+    scales = np.stack([s[1] for s in stats])
+    if locations.ndim == 2 and locations.shape[1] == 1:
+        # mono frames: squeeze (N, 1) -> (N,)
+        locations = locations[:, 0]
+        scales = scales[:, 0]
+    if not np.isfinite(locations[0]).all() or not np.isfinite(scales[0]).all():
+        return None
+    return locations, scales
+
+
+def _apply_frame_normalization(
+    tiles,
+    locations: np.ndarray,
+    scales: np.ndarray,
+    mode: str,
+):
+    """Apply global per-frame normalization coefficients (no per-tile stats).
+
+    ``locations``/``scales`` come from :func:`_estimate_frame_normalization`
+    (shape ``(N,)`` mono or ``(N, C)`` RGB); the reference frame is index 0.
+    Modes (mirror Siril's ADDITIVE / MULTIPLICATIVE / *_SCALING):
+    * ``add``:      x + (loc0 - loc_i)
+    * ``mul``:      x * (scl0 / scl_i)
+    * ``addscale``: (x - loc_i) * (scl0 / scl_i) + loc0
+    * ``mulscale``: x * (scl0 / scl_i)
+    """
+    ref_loc = locations[0]
+    ref_scl = scales[0]
+    for index, tile in enumerate(tiles):
+        arr = np.asarray(tile, dtype=np.float32).copy()
+        loc_i = locations[index]
+        scl_i = scales[index]
+        if arr.ndim == 3 and np.ndim(loc_i) == 1:
+            loc_i = loc_i[:, None, None]
+            scl_i = scl_i[:, None, None]
+        if mode == "add":
+            arr = arr + (ref_loc - loc_i)
+        elif mode == "addscale":
+            arr = (arr - loc_i) * (ref_scl / scl_i) + ref_loc
+        else:  # "mul" | "mulscale"
+            arr = arr * (ref_scl / scl_i)
         yield arr
 
 
@@ -3033,6 +3129,49 @@ def stack_fits(
                 file=sys.stderr,
                 flush=True,
             )
+    # P1.1: global full-image normalization (Siril -norm=addscale class).
+    # Replaces per-tile statistics with per-frame location/scale estimated
+    # once on 1/4-downsampled full reads, so a sky gradient cannot create
+    # grid seams where two tiles of the same frame were normalized against
+    # different backgrounds. Falls back to the historical per-tile helper
+    # (with a notice) if the estimate is unavailable.
+    norm_coeffs = None
+    if normalize != "none":
+        try:
+            norm_coeffs = _estimate_frame_normalization(
+                paths, shape, workers=workers
+            )
+            if norm_coeffs is not None:
+                _telemetry(
+                    {
+                        "event": "normalize_stats",
+                        "mode": normalize,
+                        "n_frames": len(paths),
+                        "locations": [
+                            round(float(v), 4) for v in norm_coeffs[0].ravel()
+                        ][:32],
+                        "scales": [
+                            round(float(v), 4) for v in norm_coeffs[1].ravel()
+                        ][:32],
+                    },
+                    output_path,
+                )
+            else:
+                print(
+                    "astrostack: notice: full-image normalization stats are "
+                    "not computable (reference frame degenerate); falling "
+                    "back to per-tile normalization.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except Exception as exc:
+            norm_coeffs = None
+            print(
+                f"astrostack: notice: full-image normalization skipped "
+                f"({exc}); falling back to per-tile normalization.",
+                file=sys.stderr,
+                flush=True,
+            )
     if combine != requested_combine:
         _telemetry(
             {
@@ -3989,9 +4128,18 @@ def stack_fits(
                     with pool_guard(label=f"tile-{tile_index}") as pool_stats:
                         frame_source = aligned_frame_tiles
                         if normalize != "none":
-                            frame_source = lambda: _normalize_aligned_tiles(
-                                aligned_frame_tiles(), normalize
-                            )
+                            if norm_coeffs is not None:
+                                norm_locations, norm_scales = norm_coeffs
+                                frame_source = lambda: _apply_frame_normalization(
+                                    aligned_frame_tiles(),
+                                    norm_locations,
+                                    norm_scales,
+                                    normalize,
+                                )
+                            else:
+                                frame_source = lambda: _normalize_aligned_tiles(
+                                    aligned_frame_tiles(), normalize
+                                )
                         run_kwargs = {"shape": band_shape, "frame_count": len(paths)}
                         if not isinstance(tile_stacker, TileStacker):
                             run_kwargs["rejection_mask"] = band_mask
