@@ -1,3 +1,0 @@
-{"ts": "2026-11-04T05:48:08.465768+00:00", "event": "dispatch", "device": "cuda", "tile_mb": 64, "workers": 31, "vram_free_mb": 512}
-{"ts": "2026-11-04T05:56:45.839923+00:00", "event": "dispatch", "device": "cuda", "tile_mb": 64, "workers": 31, "vram_free_mb": 512}
-{"ts": "2026-11-04T06:02:07.197146+00:00", "event": "dispatch", "device": "cuda", "tile_mb": 64, "workers": 31, "vram_free_mb": 512}
