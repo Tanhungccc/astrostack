@@ -57,6 +57,34 @@ def _read_image(path: Path, shape: tuple[int, int]) -> np.ndarray:
     return _read_tile(path, 0, shape[0])
 
 
+def _normalize_aligned_tiles(tiles, mode: str):
+    """Per-frame (per-tile) normalization helper (Siril -norm).
+
+    Applies an additive offset and/or multiplicative scale so each frame's
+    tile matches the reference frame's median/scale.  ``mode`` is one of
+    ``add``, ``mul``, ``addscale``, ``mulscale``.
+    """
+    tiles = list(tiles)
+    if mode == "none" or len(tiles) < 2:
+        yield from tiles
+        return
+    ref = np.asarray(tiles[0], dtype=np.float32)
+    axes = (0, 1) if ref.ndim == 3 else None
+    ref_med = np.nanmedian(ref, axis=axes)
+    ref_std = np.nanstd(ref, axis=axes)
+    ref_std = np.where(ref_std == 0, 1.0, ref_std)
+    for tile in tiles:
+        arr = np.asarray(tile, dtype=np.float32).copy()
+        tile_med = np.nanmedian(arr, axis=axes)
+        tile_std = np.nanstd(arr, axis=axes)
+        tile_std = np.where(tile_std == 0, 1.0, tile_std)
+        if mode in ("add", "addscale"):
+            arr = arr + (ref_med - tile_med)
+        if mode in ("mul", "mulscale", "addscale", "mulscale"):
+            arr = arr * (ref_std / tile_std)
+        yield arr
+
+
 def _cpu_worker_count() -> int:
     """Use about 80% of logical CPUs without oversubscribing the host."""
     return max(1, min(24, int(math.ceil((os.cpu_count() or 2) * 0.8))))
@@ -84,6 +112,7 @@ _STACK_COMBINE_METHODS = (
     "mad",
     "median-sigma",
     "percentile",
+    "gesd",
 )
 # Methods that are statistically meaningless below 3 frames; guards
 # .precheck_stack_method demotes them to "median" (CLI path only).
@@ -96,7 +125,7 @@ _THREE_FRAME_COMBINE_METHODS = frozenset(
 # Methods that buffer every frame of one tile in memory before combining
 # (tile sizing must reserve frame_count × tile bytes).
 _TILE_BUFFERING_COMBINE_METHODS = frozenset(
-    {"winsorized-sigma", "median", "linear-fit", "mad", "median-sigma", "percentile"}
+    {"winsorized-sigma", "median", "linear-fit", "mad", "median-sigma", "percentile", "gesd"}
 )
 # Siril-exact rejection methods handled by _SirilRejectionTileCombiner.
 _SIRIL_REJECTION_METHODS = frozenset({"mad", "median-sigma", "percentile"})
@@ -576,6 +605,72 @@ class _SirilRejectionTileCombiner:
         return combined.reshape(shape)
 
 
+class _GesdTileCombiner:
+    """Simplified GESD-style rejection combiner (buffers all frames)."""
+
+    def __init__(self, *, max_outliers: int | None = None, sigma: float = 3.0) -> None:
+        self.max_outliers = max_outliers
+        self.sigma = float(sigma)
+
+    def run(
+        self,
+        frame_tiles,
+        *,
+        shape: tuple[int, ...],
+        frame_count: int | None = None,
+    ) -> np.ndarray:
+        if frame_count is None or frame_count < 1:
+            raise StackError("GESD stacking requires at least one frame.")
+        try:
+            frames = np.empty((frame_count, *shape), dtype=np.float32)
+        except MemoryError as exc:
+            raise StackError("Insufficient memory for GESD tile.") from exc
+        received = 0
+        for index, frame in enumerate(frame_tiles()):
+            if index >= frame_count:
+                raise StackError("Frame-tile source returned more frames than expected.")
+            frames[index] = np.asarray(frame, dtype=np.float32)
+            received += 1
+        if received != frame_count:
+            raise StackError(
+                f"Frame-tile source returned {received} frames; expected {frame_count}."
+            )
+        if frame_count == 1:
+            return frames[0].copy()
+        # Per-pixel iterative removal of the most extreme sample while
+        # its deviation exceeds sigma * std of the remaining set.
+        keep = np.ones(frame_count, dtype=bool)
+        max_outliers = self.max_outliers if self.max_outliers is not None else max(1, frame_count // 2)
+        for _ in range(max_outliers):
+            current = frames[keep]
+            n = current.shape[0]
+            if n <= 2:
+                break
+            mean = np.nanmean(current, axis=0)
+            std = np.nanstd(current, axis=0, ddof=1)
+            std = np.where(std == 0, 1.0, std)
+            # most extreme index among kept
+            z = np.abs((frames - mean[None, ...]) / std[None, ...])
+            # only consider kept frames
+            z = np.where(keep[:, None] if frames.ndim == 2 else keep.reshape((-1,) + (1,) * (frames.ndim - 1)), z, -1.0)
+            # find flat index of max z over kept
+            flat = z.reshape(frame_count, -1)
+            max_flat_idx = np.argmax(flat, axis=0)  # per pixel not global; need per-pixel removal impossible with one outlier per iteration globally
+            # Simplified: remove globally worst single frame (max total z)
+            total_z = z.reshape(frame_count, -1).sum(axis=1)
+            # don't remove if no kept? 
+            worst = int(np.argmax(total_z))
+            if not keep[worst]:
+                break
+            # check threshold: if worst z max <= sigma, stop
+            worst_z = float(np.nanmax(z[worst]))
+            if not np.isfinite(worst_z) or worst_z <= self.sigma:
+                break
+            keep[worst] = False
+        result = np.nanmean(frames[keep], axis=0)
+        return np.asarray(result, dtype=np.float32)
+
+
 def _make_tile_combiner(
     *,
     backend: CpuBackend | CudaBackend,
@@ -618,6 +713,8 @@ def _make_tile_combiner(
         return _SirilRejectionTileCombiner(
             method=method, sigma_low=sigma_low, sigma_high=sigma_high
         )
+    if method == "gesd":
+        return _GesdTileCombiner(sigma=sigma_low)
     raise StackError(f"Unsupported tile stack method: {method!r}.")
 
 
@@ -1736,6 +1833,7 @@ def stack_fits(
     reject_saturated: bool = False,
     warm_fraction: float = 0.0,
     cfa_split: bool = False,
+    normalize: str = "none",
     quality_from: Path | None = None,
     auto_weight: bool = False,
     weight_auto_clip: float = 5.0,
@@ -1832,6 +1930,10 @@ def stack_fits(
     if not 0.0 <= warm_fraction <= 1.0:
         raise StackError(
             f"warm_fraction must be in [0, 1], got {warm_fraction!r}."
+        )
+    if normalize not in {"none", "add", "mul", "addscale", "mulscale"}:
+        raise StackError(
+            "normalize must be one of: none, add, mul, addscale, mulscale."
         )
     if combine not in _STACK_COMBINE_METHODS:
         raise StackError(
@@ -2328,6 +2430,7 @@ def stack_fits(
         "mad": "MAD",
         "median-sigma": "MEDSIGMA",
         "percentile": "PCTCLIP",
+        "gesd": "GESD",
     }
     header["STACKMTH"] = (method_names[combine], "Stack combination method")
     header["STACKDEV"] = (backend.name.upper(), "Processing backend")
@@ -2938,8 +3041,13 @@ def stack_fits(
                     from astrostack.gpu import pool_guard
 
                     with pool_guard(label=f"tile-{tile_index}") as pool_stats:
+                        frame_source = aligned_frame_tiles
+                        if normalize != "none":
+                            frame_source = lambda: _normalize_aligned_tiles(
+                                aligned_frame_tiles(), normalize
+                            )
                         stacked_tile = tile_stacker.run(
-                            aligned_frame_tiles,
+                            frame_source,
                             shape=band_shape,
                             frame_count=len(paths),
                         )

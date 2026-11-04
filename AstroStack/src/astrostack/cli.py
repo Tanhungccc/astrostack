@@ -248,6 +248,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--resume", action="store_true",
         help="resume a compatible interrupted stack from its last completed tile",
     )
+    stack_parser.add_argument(
+        "--normalize",
+        choices=("none", "add", "mul", "addscale", "mulscale"),
+        default="none",
+        help="per-frame normalization mode (Siril -norm): none (default), add, mul, addscale, mulscale",
+    )
 
     postprocess_parser = commands.add_parser(
         "postprocess",
@@ -443,6 +449,7 @@ def main(argv: list[str] | None = None) -> int:
                 reject_saturated=args.reject_saturated,
                 warm_fraction=args.warm_fraction,
                 cfa_split=args.cfa_split,
+                normalize=args.normalize,
                 overwrite=args.overwrite,
                 resume=args.resume,
             )
