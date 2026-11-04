@@ -3179,7 +3179,20 @@ def stack_fits(
         )
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    # Pre-dispatch wall-time phases (benchmark telemetry). Each entry stays
+    # 0.0 when its phase did not run; a timer is started at the phase
+    # boundary and stopped immediately after the phase's work.
+    _phases: dict[str, float] = {
+        "phase_inspect_s": 0.0,
+        "phase_filter_s": 0.0,
+        "phase_weights_s": 0.0,
+        "phase_normalize_s": 0.0,
+        "phase_registration_s": 0.0,
+        "phase_setup_s": 0.0,
+    }
+    _t_inspect = time.perf_counter()
     shape, header = inspect_inputs(paths, calibration_paths)
+    _phases["phase_inspect_s"] = time.perf_counter() - _t_inspect
     if register_grbg and (shape[0] % 2 or shape[1] % 2):
         raise StackError("GRBG registration requires even image width and height.")
     if cfa_split and (shape[0] % 2 or shape[1] % 2):
@@ -3257,6 +3270,7 @@ def stack_fits(
             filter_round_max, filter_bkg_min, filter_bkg_max,
         )
     ):
+        _t_filter = time.perf_counter()
         try:
             from astrostack.quality.analyzer import analyze_fits_quality
 
@@ -3302,11 +3316,13 @@ def stack_fits(
             raise
         except Exception as exc:
             print(f"astrostack: frame filtering skipped: {exc}", file=sys.stderr, flush=True)
+        _phases["phase_filter_s"] = time.perf_counter() - _t_filter
     # P1.4: the full-image normalization pre-pass and the auto-weight pre-pass
     # are independent CPU/I-O passes over the same frame set — run them
     # concurrently so one full read of the set is hidden behind the other.
     _norm_future = None
     if normalize != "none":
+        _t_norm = time.perf_counter()
         try:
             _norm_pool = ThreadPoolExecutor(max_workers=1)
             _norm_future = _norm_pool.submit(
@@ -3321,9 +3337,11 @@ def stack_fits(
             # normalize + MAD-clamp, and optionally zero the weakest frames
             # via a percentile clip.  Runs on the CPU pool; I/O is bounded
             # by the same _OpenFitsLimiter as the rest of the stack.
+            _t_weights = time.perf_counter()
             frame_weights, auto_raw_scores = _compute_auto_weights(
                 paths, shape, clip_percentile=weight_auto_clip
             )
+            _phases["phase_weights_s"] = time.perf_counter() - _t_weights
             weight_source = "auto"
             n_zeroed = int((frame_weights == 0.0).sum())
             print(
@@ -3401,6 +3419,11 @@ def stack_fits(
             )
     if _norm_future is not None:
         _norm_pool.shutdown(wait=True)
+    if normalize != "none":
+        # Wall time spans submission -> result collection, so when the
+        # auto-weight pre-pass runs concurrently it overlaps phase_weights_s;
+        # both are honest wall times (they do not sum to serialized cost).
+        _phases["phase_normalize_s"] = time.perf_counter() - _t_norm
     if combine != requested_combine:
         _telemetry(
             {
@@ -3448,6 +3471,7 @@ def stack_fits(
     explicit_device = device
     device_info: dict | None = None
     tile_mb_auto = tile_mb is None
+    _t_setup = time.perf_counter()
     if device == "auto":
         from astrostack.device import detect_device
 
@@ -3504,6 +3528,52 @@ def stack_fits(
             file=sys.stderr,
             flush=True,
         )
+    _phases["phase_setup_s"] = time.perf_counter() - _t_setup
+    registration_workers = (
+        _cpu_worker_count()
+        if workers == 1 and device == "cuda"
+        else workers
+    )
+    _t_reg = time.perf_counter()
+    registrations = (
+        _estimate_registrations(
+            paths,
+            shape,
+            model=registration_model,
+            saturation_limits=saturation_limits if reject_saturated else {},
+            cfa_patterns={
+                path: pattern for path, pattern in zip(paths, patterns)
+                if pattern is not None
+            },
+            warm_fraction=warm_fraction,
+            workers=min(registration_workers, 8),
+            use_gpu=isinstance(backend, CudaBackend),
+        )
+        if register_grbg
+        else [
+            RegistrationEstimate(
+                source_map=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+                response=1.0,
+                method="IDENTITY",
+                dx=0.0,
+                dy=0.0,
+            )
+            for _ in paths
+        ]
+    )
+    _phases["phase_registration_s"] = time.perf_counter() - _t_reg
+    jobs = list(zip(paths, registrations, patterns))
+    _telemetry(
+        {
+            "event": "phases",
+            "n_frames": len(paths),
+            "n_jobs": len(jobs),
+            "method": combine,
+            "device": device,
+            **_phases,
+        },
+        output_path,
+    )
     _telemetry(
         {
             "event": "dispatch",
@@ -3513,11 +3583,6 @@ def stack_fits(
             "vram_free_mb": vram_free_mb,
         },
         output_path,
-    )
-    registration_workers = (
-        _cpu_worker_count()
-        if workers == 1 and device == "cuda"
-        else workers
     )
     stack_shape = (shape[0] // 2, shape[1] // 2) if cfa_split else shape
     if rejection_map is not None and not (
@@ -3551,32 +3616,6 @@ def stack_fits(
             robust=combine in _TILE_BUFFERING_COMBINE_METHODS
             or (mask_generating and combine in {"sigma-clip", "winsorized-sigma"}),
         )
-    registrations = (
-        _estimate_registrations(
-            paths,
-            shape,
-            model=registration_model,
-            saturation_limits=saturation_limits if reject_saturated else {},
-            cfa_patterns={
-                path: pattern for path, pattern in zip(paths, patterns)
-                if pattern is not None
-            },
-            warm_fraction=warm_fraction,
-            workers=min(registration_workers, 8),
-            use_gpu=isinstance(backend, CudaBackend),
-        )
-        if register_grbg
-        else [
-            RegistrationEstimate(
-                source_map=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
-                response=1.0,
-                method="IDENTITY",
-                dx=0.0,
-                dy=0.0,
-            )
-            for _ in paths
-        ]
-    )
     if drizzle:
         drizzle_out_h = int(math.floor(stack_shape[0] * drizzle_scale + 0.5))
         drizzle_out_w = int(math.floor(stack_shape[1] * drizzle_scale + 0.5))
@@ -4110,7 +4149,6 @@ def stack_fits(
             frame_weights=frame_weights,
             record_rejection=mask_generating,
         )
-        jobs = list(zip(paths, registrations, patterns))
         wsc_rejected_total = 0
         wsc_total_samples = 0
         tile_bounds = (
