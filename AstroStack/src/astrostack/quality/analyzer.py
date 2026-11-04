@@ -31,6 +31,7 @@ class QualityReport:
     median_ellipticity: float | None
     center_ra_deg: float | None
     center_dec_deg: float | None
+    patch_mae: dict | None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -44,6 +45,67 @@ class _PatchMeasurements:
     source_count: int
     fwhm_values: tuple[float, ...]
     ellipticity_values: tuple[float, ...]
+
+
+def _luminance_sampled(
+    hdu: fits.PrimaryHDU,
+    shape: tuple[int, ...],
+    step: int,
+) -> np.ndarray:
+    """Luminance of a strided (bounded) read of the image.
+
+    Mirrors ``_luminance`` weights for a 3-plane RGB or plain 2D HDU.
+    """
+    if len(shape) == 2:
+        return np.asarray(hdu.section[::step, ::step]).astype(np.float32)
+    r = np.asarray(hdu.section[0, ::step, ::step]).astype(np.float32)
+    g = np.asarray(hdu.section[1, ::step, ::step]).astype(np.float32)
+    b = np.asarray(hdu.section[2, ::step, ::step]).astype(np.float32)
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b).astype(np.float32)
+
+
+def _patch_mae_summary(
+    hdu: fits.PrimaryHDU,
+    shape: tuple[int, ...],
+    *,
+    max_dim: int = 1024,
+) -> dict | None:
+    """Per-patch MAE statistics of a Gaussian-reconstructed luminance.
+
+    Reports ``mean`` / ``p95`` of the per-patch MAE map and the fraction of
+    image pixels flagged by the quality mask (``mask_coverage``).  The
+    reconstruction is the ``simple_reconstruct`` fallback; when the model
+    reconstruction is unavailable the MAE still quantifies local deviation
+    from a smooth scene (defects, gradients, artifacts).  NaN pixels are
+    filled with the global robust level before scoring; a fully non-finite
+    image returns None.
+    """
+    height, width = shape[-2:]
+    step = max(1, (max(height, width) + max_dim - 1) // max_dim)
+    lum = _luminance_sampled(hdu, shape, step)
+    finite = np.isfinite(lum)
+    if not finite.any():
+        return None
+    img = np.where(finite, lum, float(np.median(lum[finite]))).astype(np.float32)
+
+    from astrostack.quality_eval.patch_mae import (
+        make_quality_mask,
+        patch_mae_score,
+        simple_reconstruct,
+    )
+
+    reconstructed = simple_reconstruct(img, sigma=2.0)
+    score = patch_mae_score(img, reconstructed)
+    if score.size == 0:
+        return {"mean": None, "p95": None, "mask_coverage": 0.0, "map_shape": [0, 0]}
+    finite_scores = score[np.isfinite(score)]
+    mask = make_quality_mask(img, reconstructed)
+    return {
+        "mean": float(np.mean(finite_scores)) if finite_scores.size else 0.0,
+        "p95": float(np.percentile(finite_scores, 95)) if finite_scores.size else 0.0,
+        "mask_coverage": float(mask.sum()) / float(mask.size) if mask.size else 0.0,
+        "map_shape": [int(score.shape[0]), int(score.shape[1])],
+    }
 
 
 def _sample_starts(length: int, patch_size: int) -> tuple[int, ...]:
@@ -304,6 +366,7 @@ def analyze_fits_quality(
                 hdu.header,
                 (height, width),
             )
+            patch_mae = _patch_mae_summary(hdu, shape)
 
             return QualityReport(
                 path=str(source),
@@ -330,6 +393,7 @@ def analyze_fits_quality(
                 ),
                 center_ra_deg=ra_degrees,
                 center_dec_deg=dec_degrees,
+                patch_mae=patch_mae,
             )
     except StackError:
         raise

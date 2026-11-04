@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from astrostack.fits_io import open_fits
 
+import json
 import math
 import os
+import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import cv2
@@ -544,6 +547,231 @@ def epf_denoise(
     return out.astype(np.float32)
 
 
+def _telemetry(event: dict, output_path: Path | str | None) -> None:
+    """Append one JSON telemetry line beside the output (best-effort).
+
+    Telemetry must never fail post-processing: any error opening or writing
+    the log is swallowed (same contract as the stacking telemetry line).
+    """
+    try:
+        record = {"ts": datetime.now(timezone.utc).isoformat(), **event}
+        directory = (
+            Path(output_path).parent if output_path is not None else Path.cwd()
+        )
+        log_path = directory / ".astrostack-telemetry.jsonl"
+        with log_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _probe_luminance(
+    hdu: fits.PrimaryHDU,
+    shape: tuple[int, ...],
+    step: int,
+) -> np.ndarray:
+    """Read a (possibly strided) luminance view of an RGB FITS HDU.
+
+    Returns ``(H', W')`` float32 (``H' = ceil(H / step)``), matching the
+    Rec.709 weights used elsewhere in the codebase.  Strided reads keep the
+    probe memory-bounded for mask computation on large stacks.
+    """
+    height, width = shape[-2:]
+    if len(shape) == 2:
+        value = np.asarray(hdu.section[::step, ::step]).astype(np.float32)
+    else:
+        r = np.asarray(hdu.section[0, ::step, ::step]).astype(np.float32)
+        g = np.asarray(hdu.section[1, ::step, ::step]).astype(np.float32)
+        b = np.asarray(hdu.section[2, ::step, ::step]).astype(np.float32)
+        value = (0.2126 * r + 0.7152 * g + 0.0722 * b).astype(np.float32)
+    # Diagnostic call-site guard: the caller allocated the section with
+    # matching steps, so the probe cannot be empty.
+    if value.size == 0:
+        raise StackError("Could not read a luminance probe from the FITS image.")
+    return np.ascontiguousarray(value)
+
+
+def _grow_ghost_mask(
+    seed: np.ndarray,
+    lum: np.ndarray,
+    *,
+    mad_scale: float = 4.0,
+    max_iterations: int = 5000,
+) -> np.ndarray:
+    """Grow the analytic ghost seed over the contiguous elevated region.
+
+    The analytic ``ray_tracing_mask`` percentile seed only flags the
+    brightest nucleus; the scattered-light halo around it is what actually
+    needs filling.  This grows the seed along 8-connectivity into pixels
+    that exceed a robust threshold (median + ``mad_scale`` x MAD of the
+    currently unmasked pixels), a the visible ghost extent is covered
+    without ever reaching disjoint bright objects (stars) elsewhere in the
+    frame.  Returns a bool mask of the input shape.
+    """
+    seed_bool = np.asarray(seed, dtype=bool)
+    finite = np.isfinite(lum)
+    vals = lum[finite & ~seed_bool]
+    if vals.size == 0:
+        return seed_bool
+    background = float(np.median(vals))
+    mad = float(1.4826 * np.median(np.abs(vals - background)))
+    threshold = background + max(mad_scale * mad, 1e-6)
+    candidate = finite & (lum > threshold)
+    grown = seed_bool.copy()
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    iterations = 0
+    while iterations < max_iterations:
+        dilated = cv2.dilate(
+            grown.astype(np.uint8), kernel
+        ).astype(bool)
+        new_pixels = dilated & ~grown & candidate
+        if not new_pixels.any():
+            break
+        grown |= new_pixels
+        iterations += 1
+    return grown
+
+
+def _compute_ghost_mask(
+    hdu: fits.PrimaryHDU,
+    shape: tuple[int, ...],
+    *,
+    max_dim: int = 2048,
+) -> tuple[np.ndarray, dict]:
+    """Mask ghost/scattered-light regions (DeepGhostDetector or ray fallback).
+
+    Tries the ONNX DeepGhostDetector when ``ASTROSTACK_GHOST_MODEL`` points
+    at an existing model file; otherwise falls back to the analytic
+    ``ray_tracing_mask`` bright-star radial model and prints a notice.  The
+    mask is computed on a strided luminance probe (bounded memory), closed
+    to cover the halo, and returned at probe resolution; the caller
+    upscales per tile.  Returns ``(mask_uint8, meta)``.
+    """
+    height, width = shape[-2:]
+    step = max(1, (max(height, width) + max_dim - 1) // max_dim)
+    lum = _probe_luminance(hdu, shape, step)
+    finite = np.isfinite(lum)
+    if not finite.any():
+        raise StackError("Ghost masking needs at least one finite pixel.")
+    lum = np.where(finite, lum, float(np.median(lum[finite]))).astype(np.float32)
+
+    from astrostack.artifacts.deepghost import DeepGhostDetector, ray_tracing_mask
+
+    model_path = os.environ.get("ASTROSTACK_GHOST_MODEL") or ""
+    detector = DeepGhostDetector(model_path) if model_path else None
+    if detector is not None and detector.session is not None:
+        detections = detector.detect(lum)
+        mask = np.zeros(lum.shape, dtype=bool)
+        for detection_mask, _class_id, _score in detections:
+            mask |= detection_mask
+        method = "DEEP"
+    else:
+        print(
+            "astrostack: notice: DeepGhostDetector model weights not found "
+            f"(ASTROSTACK_GHOST_MODEL={'set' if model_path else 'unset'}); "
+            "using analytic ray_tracing_mask ghost fallback.",
+            file=sys.stderr,
+            flush=True,
+        )
+        mask = ray_tracing_mask(lum) > 0
+        method = "RAYTRACE"
+    mask = _grow_ghost_mask(mask, lum)
+    return mask.astype(np.uint8), {
+        "method": method,
+        "step": step,
+        "probe_shape": [int(lum.shape[0]), int(lum.shape[1])],
+        "coverage": float(mask.mean()) if mask.size else 0.0,
+    }
+
+
+def _compute_transient_mask(
+    hdu: fits.PrimaryHDU,
+    shape: tuple[int, ...],
+) -> tuple[np.ndarray, dict]:
+    """Mask cosmic rays and satellite/trail artifacts (full-resolution view).
+
+    Transient artifacts are single pixels or thin lines, so this probe runs
+    at native resolution (``step=1``) — downsampling would alias trails
+    away.  Returns ``(mask_bool, meta)``.
+    """
+    lum = _probe_luminance(hdu, shape, 1)
+    from astrostack.artifacts.transient import detect_transient_artifacts
+
+    mask, counts = detect_transient_artifacts(lum)
+    return mask, {
+        "coverage": float(mask.mean()) if mask.size else 0.0,
+        **counts,
+    }
+
+
+def _fill_masked_with_local_background(
+    image: np.ndarray,
+    mask: np.ndarray,
+    *,
+    kernel: int = 7,
+) -> np.ndarray:
+    """Fill masked pixels with a robust local-background estimate.
+
+    Returns a NEW array; the input is never modified.  For every masked
+    pixel the fill substitutes the median of a small neighborhood around its
+    nearest *unmasked* pixel (Euclidean distance transform), so interior
+    values come from the closest real sky rather than from extrapolation or
+    a constant placeholder.  NaN pixels outside the mask are preserved.
+    """
+    img = np.asarray(image, dtype=np.float32).copy()
+    m = np.asarray(mask, dtype=bool) & np.isfinite(img)
+    if not m.any():
+        return img
+    valid = np.isfinite(img)
+    fill_value = float(np.median(img[valid])) if valid.any() else 0.0
+    work = np.where(valid, img, fill_value).astype(np.float32)
+    if not (~m).any():
+        # Entire plane masked: one robust background level is the only
+        # information available (documented degenerate case).
+        img[:] = fill_value
+        return img
+    from scipy import ndimage
+
+    med = ndimage.median_filter(work, size=max(3, int(kernel) | 1))
+    # scipy >= 1.18 treats ZERO as the distance-transform feature set; older
+    # releases treat non-zero values as features.  Probe once and pick the
+    # polarity that makes "unmasked" the feature set.
+    probe = np.zeros((3, 3), dtype=np.float32)
+    probe[1, 1] = 1.0
+    if ndimage.distance_transform_edt(probe)[1, 1] == 0.0:
+        features = np.where(m, 0.0, 1.0).astype(np.float32)
+    else:
+        features = np.where(m, 1.0, 0.0).astype(np.float32)
+    _, indices = ndimage.distance_transform_edt(features, return_indices=True)
+    ys, xs = np.where(m)
+    img[m] = med[indices[0][ys, xs], indices[1][ys, xs]]
+    return img
+
+
+def _wavelet_denoise_plane(plane: np.ndarray) -> np.ndarray:
+    """NaN-safe wavelet denoise of one 2D plane (negative starlet layers)."""
+    from astrostack.wavelets import wavelet_denoise
+
+    valid = np.isfinite(plane)
+    if not valid.any():
+        return plane.copy()
+    fill = float(np.nanmedian(plane))
+    work = np.where(valid, plane, fill).astype(np.float32)
+    out = wavelet_denoise(work)
+    return np.where(valid, out, np.nan).astype(np.float32)
+
+
+def _epf_denoise_plane(plane: np.ndarray) -> np.ndarray:
+    """NaN-safe edge-preserving (bilateral) denoise of one 2D plane."""
+    valid = np.isfinite(plane)
+    if not valid.any():
+        return plane.copy()
+    fill = float(np.nanmedian(plane))
+    work = np.where(valid, plane, fill).astype(np.float32)
+    out = epf_denoise(work)
+    return np.where(valid, out, np.nan).astype(np.float32)
+
+
 def process_background_and_noise(
     input_path: Path,
     output_path: Path,
@@ -551,6 +779,9 @@ def process_background_and_noise(
     tile_mb: int = 128,
     overwrite: bool = False,
     denoise: bool = False,
+    denoise_mode: str | None = None,
+    ghost_mask: bool = False,
+    transient_mask: bool = False,
     background_model: str = "low-order",
     rbf_smooth: float = 0.0,
 ) -> None:
@@ -564,6 +795,17 @@ def process_background_and_noise(
     (``denoise=True``) is a lossy, non-invertible step that changes the noise
     statistics later sigma-clipping assumes, so it is opt-in (A13); the
     header records which path was taken.
+
+    ``ghost_mask`` / ``transient_mask`` mask scattered-light/ghost and
+    cosmic-ray/trail regions and fill them with a robust local background
+    before the background/denoise step (never modifying the input FITS); the
+    header records ``GHSTMASK`` / ``TRNSMASK`` and a telemetry line is
+    appended beside the output.
+
+    ``denoise_mode`` (with ``denoise=True``) selects the denoise algorithm:
+    ``None`` keeps the legacy star-masked soft-threshold exactly as before,
+    ``"nlm"`` / ``"epf"`` / ``"wavelet"`` delegate to Non-Local Means,
+    bilateral, and starlet-wavelet denoise respectively.
     """
     source = Path(input_path).resolve()
     output = Path(output_path).resolve()
@@ -573,6 +815,13 @@ def process_background_and_noise(
         raise StackError("Post-processing output must not overwrite the input FITS.")
     if tile_mb < 1:
         raise StackError("--tile-mb must be at least 1.")
+    if denoise_mode is not None and not denoise:
+        raise StackError("--denoise-mode requires --denoise.")
+    if denoise_mode not in (None, "nlm", "epf", "wavelet"):
+        raise StackError(
+            f"Unknown denoise mode {denoise_mode!r}; "
+            "expected 'nlm', 'epf' or 'wavelet'."
+        )
     if output.exists() and not overwrite:
         raise StackError(
             f"Output already exists: {output}. Use --overwrite to replace it."
@@ -596,6 +845,28 @@ def process_background_and_noise(
                     "expected 'low-order' or 'rbf'."
                 )
             _, height, width = shape
+            ghost_small: np.ndarray | None = None
+            ghost_meta: dict | None = None
+            transient_full: np.ndarray | None = None
+            transient_meta: dict | None = None
+            if ghost_mask:
+                ghost_small, ghost_meta = _compute_ghost_mask(hdu, shape)
+                print(
+                    f"astrostack: ghost mask ({ghost_meta['method']}): "
+                    f"{ghost_meta['coverage']:.2%} of probe pixels.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if transient_mask:
+                transient_full, transient_meta = _compute_transient_mask(hdu, shape)
+                print(
+                    "astrostack: transient mask: "
+                    f"{transient_meta['cosmic_ray_candidates']} cosmic-ray "
+                    f"candidates, {transient_meta['trail_candidates']} trail "
+                    f"candidates ({transient_meta['coverage']:.2%} of pixels).",
+                    file=sys.stderr,
+                    flush=True,
+                )
             coefficients: list = []
             noise_sigmas: list[float] = []
             for channel in range(3):
@@ -697,6 +968,40 @@ def process_background_and_noise(
                             read_x_start,
                             read_x_end,
                         )
+                        artifact_tile: np.ndarray | None = None
+                        if ghost_small is not None:
+                            gstep = max(1, int(ghost_meta["step"]))
+                            gy0 = read_start // gstep
+                            gy1 = min(
+                                ghost_small.shape[0],
+                                (read_end - 1) // gstep + 1,
+                            )
+                            gx0 = read_x_start // gstep
+                            gx1 = min(
+                                ghost_small.shape[1],
+                                (read_x_end - 1) // gstep + 1,
+                            )
+                            ghost_patch = ghost_small[gy0:gy1, gx0:gx1]
+                            ghost_big = cv2.resize(
+                                ghost_patch.astype(np.float32),
+                                (read_x_end - read_x_start,
+                                 read_end - read_start),
+                                interpolation=cv2.INTER_NEAREST,
+                            )
+                            artifact_tile = ghost_big > 0.5
+                        if transient_full is not None:
+                            transient_patch = transient_full[
+                                read_start:read_end, read_x_start:read_x_end
+                            ]
+                            artifact_tile = (
+                                transient_patch
+                                if artifact_tile is None
+                                else artifact_tile | transient_patch
+                            )
+                        if artifact_tile is not None and artifact_tile.any():
+                            image = _fill_masked_with_local_background(
+                                image, artifact_tile
+                            )
                         y_coordinates = (
                             np.arange(read_start, read_end, dtype=np.float32)
                             / max(height - 1, 1)
@@ -757,38 +1062,53 @@ def process_background_and_noise(
                             corrected = image - surface
                         finite = np.isfinite(corrected)
                         if denoise:
-                            valid_weights = cv2.GaussianBlur(
-                                finite.astype(np.float32),
-                                (0, 0),
-                                sigmaX=1.0,
-                            )
-                            smoothed_values = cv2.GaussianBlur(
-                                np.where(finite, corrected, 0.0).astype(np.float32),
-                                (0, 0),
-                                sigmaX=1.0,
-                            )
-                            smooth = np.zeros_like(corrected)
-                            np.divide(
-                                smoothed_values,
-                                valid_weights,
-                                out=smooth,
-                                where=valid_weights > 0,
-                            )
-                            detail = corrected - smooth
-                            star_seed = (
-                                finite
-                                & (np.abs(detail) >= max(4.0 * noise_sigma, 1e-12))
-                            ).astype(np.uint8)
-                            star_mask = cv2.dilate(
-                                star_seed,
-                                np.ones((7, 7), dtype=np.uint8),
-                            ).astype(bool)
-                            shrunk_detail = np.sign(detail) * np.maximum(
-                                np.abs(detail) - 0.5 * noise_sigma,
-                                0.0,
-                            )
-                            processed = smooth + shrunk_detail
-                            processed[star_mask] = corrected[star_mask]
+                            if denoise_mode is None:
+                                # Legacy star-masked soft-threshold (unchanged
+                                # default behavior; A13).
+                                valid_weights = cv2.GaussianBlur(
+                                    finite.astype(np.float32),
+                                    (0, 0),
+                                    sigmaX=1.0,
+                                )
+                                smoothed_values = cv2.GaussianBlur(
+                                    np.where(finite, corrected, 0.0).astype(np.float32),
+                                    (0, 0),
+                                    sigmaX=1.0,
+                                )
+                                smooth = np.zeros_like(corrected)
+                                np.divide(
+                                    smoothed_values,
+                                    valid_weights,
+                                    out=smooth,
+                                    where=valid_weights > 0,
+                                )
+                                detail = corrected - smooth
+                                star_seed = (
+                                    finite
+                                    & (np.abs(detail) >= max(4.0 * noise_sigma, 1e-12))
+                                ).astype(np.uint8)
+                                star_mask = cv2.dilate(
+                                    star_seed,
+                                    np.ones((7, 7), dtype=np.uint8),
+                                ).astype(bool)
+                                shrunk_detail = np.sign(detail) * np.maximum(
+                                    np.abs(detail) - 0.5 * noise_sigma,
+                                    0.0,
+                                )
+                                processed = smooth + shrunk_detail
+                                processed[star_mask] = corrected[star_mask]
+                            elif denoise_mode == "nlm":
+                                processed = nlmeans_denoise(corrected)
+                            elif denoise_mode == "epf":
+                                processed = _epf_denoise_plane(corrected)
+                            else:  # wavelet
+                                processed = _wavelet_denoise_plane(corrected)
+                            processed[~finite] = np.nan
+                            if not np.all(np.isfinite(processed[finite])):
+                                raise StackError(
+                                    f"Denoise mode {denoise_mode!r} produced "
+                                    "non-finite output pixels."
+                                )
                         else:
                             # Default: only the background surface is removed.
                             # Soft-thresholding faint detail changes the noise
@@ -829,10 +1149,26 @@ def process_background_and_noise(
                         model_name,
                         "Robust low-order background removed",
                     )
-                header["NOISEMTH"] = (
-                    ("SOFTSHRK", "Background detail shrinkage")
-                    if denoise
-                    else ("NONE", "Noise left untouched (denoise=False)")
+                if denoise and denoise_mode is None:
+                    header["NOISEMTH"] = ("SOFTSHRK", "Background detail shrinkage")
+                elif denoise_mode == "nlm":
+                    header["NOISEMTH"] = ("NLM", "Non-local means denoise")
+                elif denoise_mode == "epf":
+                    header["NOISEMTH"] = ("EPF", "Edge-preserving bilateral denoise")
+                elif denoise_mode == "wavelet":
+                    header["NOISEMTH"] = ("WAVELET", "Starlet wavelet denoise")
+                else:
+                    header["NOISEMTH"] = (
+                        "NONE",
+                        "Noise left untouched (denoise=False)",
+                    )
+                header["GHSTMASK"] = (
+                    ghost_meta["method"] if ghost_meta is not None else "NONE",
+                    "Ghost/scattered-light mask applied before background step",
+                )
+                header["TRNSMASK"] = (
+                    "YES" if transient_meta is not None else "NONE",
+                    "Transient (cosmic-ray/trail) mask applied before background step",
                 )
                 for channel, (coefficient, noise_sigma) in enumerate(
                     zip(coefficients, noise_sigmas),
@@ -880,14 +1216,44 @@ def process_background_and_noise(
                     "AstroStack subtracted a robust fitted linear or quadratic "
                     "background surface while preserving the channel center level."
                 )
-                header.add_history(
-                    "AstroStack softly shrank low-amplitude high-frequency "
-                    "detail outside detected star masks; no generative model "
-                    "was used."
-                    if denoise
-                    else "AstroStack left per-pixel noise untouched "
-                    "(denoise=False); only the background surface was removed."
-                )
+                if denoise:
+                    history_noise = {
+                        None: (
+                            "AstroStack softly shrank low-amplitude "
+                            "high-frequency detail outside detected star "
+                            "masks; no generative model was used."
+                        ),
+                        "nlm": (
+                            "AstroStack denoised with non-local means; "
+                            "edge content was preserved."
+                        ),
+                        "epf": (
+                            "AstroStack denoised with an edge-preserving "
+                            "bilateral filter."
+                        ),
+                        "wavelet": (
+                            "AstroStack denoised in starlet-wavelet space "
+                            "(negative small-scale layers attenuated)."
+                        ),
+                    }[denoise_mode]
+                else:
+                    history_noise = (
+                        "AstroStack left per-pixel noise untouched "
+                        "(denoise=False); only the background surface was removed."
+                    )
+                header.add_history(history_noise)
+                if ghost_meta is not None:
+                    header.add_history(
+                        "AstroStack masked ghost/scattered-light regions "
+                        f"({ghost_meta['method']}) and filled them with a "
+                        "robust local background before background removal."
+                    )
+                if transient_meta is not None:
+                    header.add_history(
+                        "AstroStack masked transient artifacts (cosmic rays, "
+                        "trails) and filled them with a robust local "
+                        "background before background removal."
+                    )
                 output_hdu = fits.PrimaryHDU(data=output_map, header=header)
                 output_hdu.writeto(staged_path, overwrite=True, checksum=True)
                 del output_hdu
@@ -898,6 +1264,25 @@ def process_background_and_noise(
                 else:
                     os.link(staged_path, output)
                     staged_path.unlink()
+                _telemetry(
+                    {
+                        "event": "postprocess_complete",
+                        "denoise": bool(denoise),
+                        "denoise_mode": denoise_mode,
+                        "ghost_mask": None if ghost_meta is None else {
+                            "method": ghost_meta["method"],
+                            "coverage": ghost_meta["coverage"],
+                        },
+                        "transient_mask": None if transient_meta is None else {
+                            "coverage": transient_meta["coverage"],
+                            "cosmic_ray_candidates": transient_meta[
+                                "cosmic_ray_candidates"
+                            ],
+                            "trail_candidates": transient_meta["trail_candidates"],
+                        },
+                    },
+                    output,
+                )
             finally:
                 if output_map is not None:
                     output_map._mmap.close()

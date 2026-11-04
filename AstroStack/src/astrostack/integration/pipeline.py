@@ -114,6 +114,15 @@ class ProcessingConfig:
     # Opt-in until a trusted WCS is available.  A blind local plate solve can
     # produce a plausible-looking match on synthetic/noisy fields.
     catalog_assisted_registration: bool = False
+    # ── Wave-3 orphan-module wiring (deblend / lucky / RL) ──────────────────
+    # All optional and OFF by default; enabled through the same config dict
+    # the GUI passes: {"deblend": bool, "lucky_fraction": float|None,
+    # "rl_iters": int|None} plus the two tuning fields below.
+    deblend: bool = False
+    deblend_min_distance: int = 5  # watershed marker separation (px)
+    lucky_fraction: Optional[float] = None  # None = off; 0 < f < 1 selects top f
+    rl_iters: Optional[int] = None  # None = off; Richardson-Lucy iterations 1..200
+    rl_psf_size: int = 15  # RL Gaussian PSF size (odd, 3..61)
 
 
 @dataclass
@@ -430,6 +439,102 @@ def stack_image_arrays(
     quality_scores = weights if weights is not None else [50.0] * len(frames)
     result = pipeline.stack_arrays(frames, quality_scores=quality_scores)
     return result.stacked_image
+
+
+# ── Wave-3: improved Richardson-Lucy (deconvolution/rl_deconv.py) ────────────
+# The orphan module ships a plain fixed-iteration RL.  These helpers are the
+# documented improvement over it: total-variation-aware damping plus an early
+# stop on residual convergence.  Pure numpy, used by the pipeline hook below.
+_RL_ITERS_MIN, _RL_ITERS_MAX = 1, 200
+_RL_PSF_MIN, _RL_PSF_MAX = 3, 61
+
+
+def _rl_tv_term(image: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    """Discrete divergence of the normalized gradient (TV regularizer)."""
+    gx = np.gradient(image, axis=1)
+    gy = np.gradient(image, axis=0)
+    norm = np.sqrt(gx * gx + gy * gy) + eps
+    return np.gradient(gx / norm, axis=1) + np.gradient(gy / norm, axis=0)
+
+
+def improved_rl_deconvolution(
+    rgb: np.ndarray,
+    iterations: int = 15,
+    psf_size: int = 15,
+    tv_damping: float = 0.08,
+    chunk: int = 3,
+    tol: float = 0.005,
+):
+    """Richardson-Lucy with TV-aware damping and residual early stop.
+
+    Improvement over the plain ``apply_rl_deconvolution`` (rl_deconv.py):
+
+      * early stop on residual convergence — RL runs in small chunks and
+        stops once the data-fidelity residual improves by less than
+        ``tol`` across a chunk, truncating the late iterations that mostly
+        amplify noise (plain RL always runs the full fixed iteration count);
+      * total-variation-aware damping — after each chunk a multiplicative
+        TV step ``exp(-tv_damping * div(grad/|grad|))`` suppresses the
+        ringing / checkerboard pattern that plain RL grows around bright
+        stars.
+
+    Pure numpy, O(pixels) per iteration.  ``iterations`` is clamped to
+    1..200 and ``psf_size`` to an odd value in 3..61 (defensive; callers
+    that want strict validation should check before calling).  Accepts
+    channels-last RGB ``(H,W,3)`` or grayscale ``(H,W)``; returns the same
+    layout plus the number of iterations actually run (max across channels).
+    """
+    from astrostack.deconvolution.rl_deconv import _gaussian_psf
+    from scipy import ndimage
+
+    iterations = int(np.clip(int(iterations), _RL_ITERS_MIN, _RL_ITERS_MAX))
+    psf_size = int(psf_size)
+    if psf_size % 2 == 0:
+        psf_size += 1
+    psf_size = int(np.clip(psf_size, _RL_PSF_MIN, _RL_PSF_MAX))
+
+    arr = np.asarray(rgb, dtype=np.float32)
+    mono = arr.ndim == 2
+    if mono:
+        arr = arr[..., None]
+    if arr.ndim != 3:
+        raise ValueError("Expected (H,W) or (H,W,C) image")
+
+    psf = _gaussian_psf(psf_size)
+    psf_mirror = psf[::-1, ::-1]
+    out = np.zeros_like(arr, dtype=np.float32)
+    used_max = 0
+    for c in range(arr.shape[2]):
+        img = arr[..., c].astype(np.float64)
+        estimate = np.full_like(img, max(float(img.mean()), 1e-6))
+        resid0 = float(
+            np.linalg.norm(img - ndimage.convolve(estimate, psf, mode="reflect"))
+        )
+        prev_resid = resid0
+        used = 0
+        for it in range(iterations):
+            conv = ndimage.convolve(estimate, psf, mode="reflect")
+            conv = np.where(conv <= 0, 1e-12, conv)
+            estimate *= ndimage.convolve(img / conv, psf_mirror, mode="reflect")
+            estimate = np.clip(estimate, 0, None)
+            used = it + 1
+            if used % chunk == 0:
+                # TV-aware damping: lose the ringing RL just accumulated.
+                damp = tv_damping * _rl_tv_term(estimate)
+                estimate *= np.exp(-np.clip(damp, -0.25, 0.25))
+                estimate = np.clip(estimate, 0, None)
+                resid = float(
+                    np.linalg.norm(
+                        img - ndimage.convolve(estimate, psf, mode="reflect")
+                    )
+                )
+                rel = (prev_resid - resid) / max(resid0, 1e-12)
+                prev_resid = resid
+                if it + 1 >= chunk and rel < tol:
+                    break
+        used_max = max(used_max, used)
+        out[..., c] = estimate.astype(np.float32)
+    return (out[..., 0] if mono else out), used_max
 
 
 class IntegratedPipeline:
@@ -1075,6 +1180,96 @@ class IntegratedPipeline:
             except Exception as exc:
                 self.logger.warning("Color calibration failed: %s", exc)
 
+        # ── Wave-3 wired modules (deblend / RL), all OFF by default ────────────
+        # RL deconvolution runs first (it sharpens); deblending then sees
+        # sharper peaks.  Both are guarded so a failure never corrupts the
+        # stack: RL reverts to the input on non-finite output and deblending
+        # only adds an auxiliary FITS + telemetry.
+        rl_info = None
+        if self.config.rl_iters is not None:
+            report("RL deconvolution (TV-damped)", 0.965)
+            try:
+                improved, used = improved_rl_deconvolution(
+                    stacked,
+                    iterations=self.config.rl_iters,
+                    psf_size=self.config.rl_psf_size,
+                )
+                if np.all(np.isfinite(improved)):
+                    stacked = improved
+                    rl_info = {
+                        "requested": int(self.config.rl_iters),
+                        "iterations_used": int(used),
+                        "psf_size": int(self.config.rl_psf_size),
+                    }
+                else:
+                    msg = (
+                        "RL deconvolution produced non-finite output; kept "
+                        "the original stack"
+                    )
+                    warnings.append(msg)
+                    self.logger.warning(msg)
+            except Exception as exc:
+                msg = f"RL deconvolution failed ({exc}); kept the original stack"
+                warnings.append(msg)
+                self.logger.warning(msg, exc_info=True)
+
+        deblend_info = None
+        if self.config.deblend:
+            report("Deblending (PAIS partial attribution)", 0.97)
+            try:
+                from astrostack.deblending.pais import (
+                    watershed_deblend,
+                    partial_attribution_masks,
+                )
+
+                lum = stacked[..., 1] if stacked.ndim == 3 else stacked
+                seg = watershed_deblend(
+                    lum, min_distance=max(1, int(self.config.deblend_min_distance)),
+                )
+                labels, _ = np.unique(seg, return_counts=True)
+                src_labels = labels[labels != 0]
+                # Full per-source attribution masks are h*w*n_sources; cap the
+                # source count used for the (expensive) mask pass.
+                MAX_ATTR_SOURCES = 24
+                sources = []
+                for lab in src_labels[:MAX_ATTR_SOURCES]:
+                    ys, xs = np.nonzero(seg == lab)
+                    if ys.size:
+                        sources.append(
+                            (int(round(float(ys.mean()))), int(round(float(xs.mean()))))
+                        )
+                max_attr = 0.0
+                if sources:
+                    _, masks = partial_attribution_masks(lum, sources, n_nearest=3)
+                    max_attr = float(masks.max(axis=-1).mean())
+                deblend_info = {
+                    "sources": int(len(src_labels)),
+                    "pixels_labeled": int(np.count_nonzero(seg)),
+                    "max_attribution": float(max_attr),
+                }
+                if output_path:
+                    sources_path = Path(output_path).with_name(
+                        Path(output_path).stem + "_sources.fits"
+                    )
+                    _save_image(
+                        seg.astype(np.int32),
+                        sources_path,
+                        {
+                            "DEBLND": (1, "PAIS watershed deblending"),
+                            "NDBSRC": (
+                                int(len(src_labels)), "number of deblended sources",
+                            ),
+                        },
+                    )
+                self.logger.info(
+                    "Deblend: %d sources, %d px labeled",
+                    len(src_labels), int(np.count_nonzero(seg)),
+                )
+            except Exception as exc:
+                msg = f"Deblend failed ({exc}); continuing without segmentation"
+                warnings.append(msg)
+                self.logger.warning(msg, exc_info=True)
+
         if output_path:
             report("Saving", 0.99)
             self._save_result(
@@ -1114,6 +1309,12 @@ class IntegratedPipeline:
                 "export_format": self.config.export_format,
                 "drizzle_scale": self.config.drizzle_scale,
                 "auto_finish": str(finish_path) if finish_path else None,
+                "deblend": deblend_info,
+                "rl_deconv": rl_info,
+                "lucky": (
+                    {"fraction": float(self.config.lucky_fraction)}
+                    if self.config.lucky_fraction is not None else None
+                ),
                 "catalog_assisted_registration": bool(
                     getattr(self.config, "catalog_assisted_registration", False)
                 ),
@@ -1155,7 +1356,103 @@ class IntegratedPipeline:
         return result
 
     # -- stacking strategies ------------------------------------------------
+    def _score_sharpness(self, frame: np.ndarray) -> float:
+        """Laplacian-variance sharpness of a prepared frame, NaN-safe."""
+        from astrostack.denoise.lucky_imaging import sharpness
+
+        img = np.asarray(frame, dtype=np.float32)
+        if not np.all(np.isfinite(img)):
+            fill = float(np.nanmedian(img)) if img.size else 0.0
+            img = np.where(np.isfinite(img), img, fill)
+        return sharpness(img)
+
+    def _stack_lucky(self, metas, quality, masters, report, warnings):
+        """Lucky imaging: keep the sharpest fraction, then mean-stack.
+
+        Replaces the plain weighted/mean combination when the config asks
+        for it.  Two streaming passes over the registered (warped) frames
+        keep memory flat: pass 1 scores every frame (scalars only), pass 2
+        averages the selected ones with a NaN-aware mean (transient-artifact
+        pixels are masked to NaN upstream).
+        """
+        fraction = self.config.lucky_fraction
+        n = len(metas)
+        if fraction is None or not (0.0 < fraction < 1.0) or n < 2:
+            reasons = []
+            if fraction is not None and fraction >= 1.0:
+                reasons.append("fraction >= 1 means 'keep every frame'")
+            elif fraction is not None and fraction <= 0.0:
+                reasons.append("fraction must be > 0")
+            if n < 2:
+                reasons.append("fewer than 2 frames to select from")
+            msg = (
+                "Lucky imaging: " + "; ".join(reasons)
+                + "; falling back to the plain combination"
+            )
+            warnings.append(msg)
+            self.logger.warning(msg)
+            return None
+
+        # Pass 1: score every warped frame (keeps only scalars).
+        scores = np.empty(n, dtype=np.float64)
+        for i, frame in enumerate(self._iter_warped_prefetched(metas, masters)):
+            report(f"Lucky imaging scoring {i + 1}/{n}", 0.55 + 0.05 * (i / n))
+            scores[i] = self._score_sharpness(frame)
+            del frame
+        k = max(1, min(n, int(round(n * fraction))))
+        thr = float(np.partition(scores, n - k)[n - k])
+        keep = np.flatnonzero(scores >= thr)
+        if len(keep) > k:  # ties at the boundary → keep the k highest
+            keep = np.sort(np.argpartition(scores, n - k)[n - k:])
+        keep_set = set(int(i) for i in keep)
+        if len(keep_set) == n:
+            msg = (
+                "Lucky imaging: all frames scored equally; falling back to "
+                "the plain combination"
+            )
+            warnings.append(msg)
+            self.logger.warning(msg)
+            return None
+        warnings.append(
+            f"Lucky imaging: kept {len(keep_set)}/{n} sharpest frames "
+            f"(top {100 * fraction:.0f}%)"
+        )
+
+        # Pass 2: NaN-aware mean of the selected frames.
+        acc = None
+        cnt = None
+        for i, frame in enumerate(self._iter_warped_prefetched(metas, masters)):
+            report(f"Lucky imaging pass 2 {i + 1}/{n}", 0.6 + 0.25 * ((i + 1) / n))
+            if i in keep_set:
+                f = np.asarray(frame, dtype=np.float32)
+                valid = np.isfinite(f)
+                f = np.where(valid, f, 0.0)
+                if acc is None:
+                    acc = np.zeros_like(f)
+                    cnt = np.zeros_like(f, dtype=np.float32)
+                acc += f
+                cnt += valid.astype(np.float32)
+            del frame
+        if acc is None:
+            return None
+        out = (acc / np.maximum(cnt, 1.0)).astype(np.float32)
+        out[cnt <= 0] = 0.0
+        self._ref_frame_shape = out.shape[:2]
+        self.logger.info(
+            "Lucky imaging: kept %d/%d frames (top %.0f%%)",
+            len(keep_set), n, 100 * fraction,
+        )
+        return out
+
     def _run_stacking(self, metas, quality, masters, report, warnings) -> np.ndarray:
+        # Lucky imaging replaces the plain weighted/mean combination; on
+        # fallback (invalid/edge cases) processing continues with the
+        # configured method below.
+        if self.config.lucky_fraction is not None:
+            lucky = self._stack_lucky(metas, quality, masters, report, warnings)
+            if lucky is not None:
+                return lucky
+
         method = self.config.stacking_method
         n = len(metas)
 
@@ -1859,6 +2156,19 @@ class IntegratedPipeline:
         }
         if self.config.narrowband_palette:
             header["PALETTE"] = str(self.config.narrowband_palette).upper()
+        if self.config.deblend:
+            header["DEBLND"] = (1, "PAIS watershed deblending (see *_sources.fits)")
+        if self.config.rl_iters is not None:
+            header["RLITER"] = (
+                int(self.config.rl_iters), "Richardson-Lucy iterations (TV-damped)",
+            )
+            header["RLPSF"] = (
+                int(self.config.rl_psf_size), "RL Gaussian PSF size",
+            )
+        if self.config.lucky_fraction is not None:
+            header["LUCKYF"] = (
+                float(self.config.lucky_fraction), "Lucky imaging top fraction",
+            )
         if clip is not None:
             header["CLIPX"] = (clip[0], "Canvas clip: x offset on reference")
             header["CLIPY"] = (clip[1], "Canvas clip: y offset on reference")

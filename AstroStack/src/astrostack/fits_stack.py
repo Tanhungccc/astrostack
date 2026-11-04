@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 from astropy.io import fits
 
+from astrostack.atomic_memmap import AtomicMemmap
 from astrostack.backends import BackendError, CpuBackend, CudaBackend, create_backend
 
 try:  # Older backend modules may predate the dedicated CUDA OOM class.
@@ -50,6 +51,7 @@ from astrostack.pipeline import (
     TileStacker,
 )
 from astrostack.color_calib import color_calibrate
+from astrostack.stacking.drizzle import DrizzleResampler, _fill_empty_weight
 from astrostack.stacking.linear_fit_rejection import linear_fit_rejection_stack
 
 
@@ -96,18 +98,22 @@ def _cpu_worker_count() -> int:
 from astrostack.fits_io import OPEN_FITS_LIMIT as _OPEN_FITS_LIMIT, open_fits
 
 # Out-of-core combination methods. "mean", "sigma-clip" and
-# "winsorized-sigma" keep their historical TileStacker streaming behaviour;
-# "median", "weighted", "linear-fit" and the Siril rejection methods
-# ("mad", "median-sigma", "percentile") are wired through the tile combiners
-# below. weighted_sigma_clip stays an in-memory (GUI pipeline) method: its
-# math needs a per-frame whole-image background baseline, which a tile
-# stream cannot reproduce without changing the estimator.
+# "winsorized-sigma" keep their historical TileStacker streaming behaviour
+# (unless a rejection-map sidecar is requested — then buffered host-side
+# combiners with identical math record the per-sample rejection decisions);
+# "median", "weighted", "weighted_sigma_clip", "linear-fit" and the Siril
+# rejection methods ("mad", "median-sigma", "percentile") are wired through
+# the tile combiners below. weighted_sigma_clip is the tile version of the
+# GUI pipeline's method: per-pixel median + MAD build the acceptance mask
+# (no whole-image baseline needed), survivors combine with per-frame
+# quality weights (--weight auto / --quality-from).
 _STACK_COMBINE_METHODS = (
     "mean",
     "median",
     "sigma-clip",
     "winsorized-sigma",
     "weighted",
+    "weighted_sigma_clip",
     "linear-fit",
     "mad",
     "median-sigma",
@@ -120,23 +126,33 @@ _STACK_COMBINE_METHODS = (
 # (Siril docs) is small stacks, and Siril enforces no minimum frame count
 # for them — the rejection math degrades gracefully on its own.
 _THREE_FRAME_COMBINE_METHODS = frozenset(
-    {"sigma-clip", "winsorized-sigma", "linear-fit"}
+    {"sigma-clip", "winsorized-sigma", "weighted_sigma_clip", "linear-fit"}
 )
 # Methods that buffer every frame of one tile in memory before combining
 # (tile sizing must reserve frame_count × tile bytes).
 _TILE_BUFFERING_COMBINE_METHODS = frozenset(
-    {"winsorized-sigma", "median", "linear-fit", "mad", "median-sigma", "percentile", "gesd"}
+    {
+        "winsorized-sigma",
+        "median",
+        "weighted_sigma_clip",
+        "linear-fit",
+        "mad",
+        "median-sigma",
+        "percentile",
+        "gesd",
+    }
 )
 # Siril-exact rejection methods handled by _SirilRejectionTileCombiner.
 _SIRIL_REJECTION_METHODS = frozenset(
     {"mad", "median-sigma", "percentile", "gesd"}
 )
-# guards.precheck_stack_method classifies by the stacking package's
+# hosts.precheck_stack_method classifies by the stacking package's
 # underscore-free names; map CLI dash names onto them.
 _PRECHECK_METHOD_NAMES = {
     "sigma-clip": "sigma_clip",
     "winsorized-sigma": "winsorized_sigma",
     "linear-fit": "linear_fit",
+    "weighted_sigma_clip": "weighted_sigma_clip",
 }
 
 
@@ -221,6 +237,7 @@ class _MedianTileCombiner:
         *,
         shape: tuple[int, ...],
         frame_count: int | None = None,
+        rejection_mask: np.ndarray | None = None,
     ) -> np.ndarray:
         if frame_count is None or frame_count < 1:
             raise StackError("Median stacking requires at least one frame.")
@@ -267,6 +284,7 @@ class _WeightedTileCombiner:
         *,
         shape: tuple[int, ...],
         frame_count: int | None = None,
+        rejection_mask: np.ndarray | None = None,
     ) -> np.ndarray:
         if frame_count is None or frame_count < 1:
             raise StackError("Weighted stacking requires at least one frame.")
@@ -300,6 +318,68 @@ class _WeightedTileCombiner:
         return result.astype(np.float32)
 
 
+def _linear_fit_rejection_with_mask(
+    frames: np.ndarray, sigma: float = 3.0, iterations: int = 5
+) -> tuple[np.ndarray, np.ndarray]:
+    """Linear-fit rejection mirroring ``linear_fit_rejection_stack``.
+
+    Returns ``(combined, mask)`` where ``mask`` (bool (N, H, W[, C])) marks
+    the finite samples that the iterative fit rejected (the complement of
+    the final inlier set). The combined image uses the exact arithmetic of
+    ``linear_fit_rejection_stack``; the mask is produced in the same pass,
+    never by recomputing the rejection afterwards.
+    """
+    frames = np.asarray(frames)
+    squeeze = frames.ndim == 3
+    if squeeze:
+        frames = frames[:, :, :, None]
+    if frames.dtype != np.float32:
+        frames = frames.astype(np.float32)
+    n = frames.shape[0]
+    y = frames.reshape(n, -1, frames.shape[-1])
+    p, c = y.shape[1], y.shape[2]
+
+    x = np.arange(n, dtype=np.float32)
+    inl = np.isfinite(y)
+
+    x_c = x - x.mean()
+
+    for _ in range(iterations):
+        cnt = inl.sum(axis=0)  # (P, C)
+        ok = cnt >= 2
+        cnt_safe = np.maximum(cnt, 1)
+        ym = np.where(inl, y, 0.0).sum(axis=0) / cnt_safe
+        xim = np.where(inl, x[:, None, None], 0.0).sum(axis=0) / cnt_safe
+        xc3 = x_c[:, None, None]
+        sxy = ((xc3 * (y - ym[None])) * inl).sum(axis=0)
+        sxx = (inl * (xc3 * xc3)).sum(axis=0)
+        slope = np.where(ok, sxy / np.maximum(sxx, 1e-12), 0.0)
+        intercept = ym - slope * xim
+        model = slope[None] * x[:, None, None] + intercept[None]  # (N,P,C)
+        resid = np.where(inl, y - model, np.inf)
+        sd = np.sqrt(
+            np.where(inl, resid * resid, 0.0).sum(axis=0) / cnt_safe
+        ) + 1e-12
+        new_inl = inl & (np.abs(resid) < sigma * sd)
+        if np.array_equal(new_inl, inl):
+            break
+        inl = new_inl
+
+    cnt = inl.sum(axis=0)
+    with np.errstate(invalid="ignore"):
+        out = np.where(cnt > 0,
+                       np.where(inl, y, 0.0).sum(axis=0) / np.maximum(cnt, 1),
+                       np.nan)
+    out = out.reshape(frames.shape[1], frames.shape[2], frames.shape[3])
+    if squeeze:
+        out = out[..., 0]
+    mask = ~inl & np.isfinite(y)
+    mask = mask.reshape(n, frames.shape[1], frames.shape[2], frames.shape[3])
+    if squeeze:
+        mask = mask[..., 0]
+    return out.astype(np.float32), mask
+
+
 class _LinearFitTileCombiner:
     """Siril-style linear-fit rejection, exact per tile.
 
@@ -320,6 +400,7 @@ class _LinearFitTileCombiner:
         *,
         shape: tuple[int, ...],
         frame_count: int | None = None,
+        rejection_mask: np.ndarray | None = None,
     ) -> np.ndarray:
         if frame_count is None or frame_count < 3:
             raise StackError(
@@ -346,6 +427,12 @@ class _LinearFitTileCombiner:
                 f"Frame-tile source returned {received} frames; "
                 f"expected {frame_count}."
             )
+        if rejection_mask is not None:
+            combined, mask = _linear_fit_rejection_with_mask(
+                frames, sigma=self.sigma, iterations=self.iterations
+            )
+            rejection_mask[...] = mask
+            return combined
         return linear_fit_rejection_stack(
             frames, sigma=self.sigma, iterations=self.iterations
         )
@@ -379,9 +466,16 @@ def _siril_nan_sample_sd(values: np.ndarray) -> np.ndarray:
 
 
 def _siril_mad_sigma_rejection(
-    values: np.ndarray, sigma_low: float, sigma_high: float
+    values: np.ndarray,
+    sigma_low: float,
+    sigma_high: float,
+    out_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Siril MAD or sigma clipping on a (N, P) sample cube; NaN = excluded.
+
+    ``out_mask``, when given (bool (N, P)), is filled with the per-sample
+    rejection decisions (True = rejected in some pass) without recomputing
+    any statistic — the mask is the cumulative ``reject`` set.
 
     Faithful transcription of the ``SIGMA``/``MAD`` branch of
     ``apply_rejection_float`` (siril-master/src/stacking/rejection_float.c:192-227)
@@ -438,6 +532,8 @@ def _siril_mad_sigma_rejection(
         # Reject the first `budget` failing samples per column in frame order.
         failing_rank = np.cumsum(failing, axis=0)
         reject = failing & (failing_rank <= budget) & ~zero_median
+        if out_mask is not None:
+            out_mask |= reject
         rejected_this_pass = reject.sum(axis=0)
         if not rejected_this_pass.any():
             break
@@ -462,9 +558,15 @@ def _siril_mad_sigma_rejection(
 
 
 def _siril_median_sigma_rejection(
-    values: np.ndarray, sigma_low: float, sigma_high: float
+    values: np.ndarray,
+    sigma_low: float,
+    sigma_high: float,
+    out_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Siril median sigma clipping on a (N, P) sample cube; NaN = excluded.
+
+    ``out_mask``, when given (bool (N, P)), records the samples whose
+    value was replaced by the running median (the outlier flag).
 
     Faithful transcription of the ``SIGMEDIAN`` branch
     (siril-master/src/stacking/rejection_float.c:228-240): rejected samples
@@ -495,6 +597,8 @@ def _siril_median_sigma_rejection(
         low = (median - work) > sd * np.float32(sigma_low)
         high = (work - median) > sd * np.float32(sigma_high)
         replace = finite & (low | high) & (count >= 2)
+        if out_mask is not None:
+            out_mask |= replace
         if not replace.any():
             break
         work[replace] = np.broadcast_to(median, work.shape)[replace]
@@ -509,9 +613,15 @@ def _siril_median_sigma_rejection(
 
 
 def _siril_percentile_rejection(
-    values: np.ndarray, plow: float, phigh: float
+    values: np.ndarray,
+    plow: float,
+    phigh: float,
+    out_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Siril percentile clipping on a (N, P) sample cube; NaN = excluded.
+
+    ``out_mask``, when given (bool (N, P)), records the rejected finite
+    samples (the complement of ``surviving`` over finite samples).
 
     Faithful transcription of ``percentile_clipping``
     (siril-master/src/stacking/rejection_float.c:32-45) driven by the
@@ -530,10 +640,13 @@ def _siril_percentile_rejection(
     """
     median = _nan_column_median(values)
     finite = np.isfinite(values)
-    surviving = finite & ~(
+    failing = (
         ((median - values) > median * np.float32(plow))
         | ((values - median) > median * np.float32(phigh))
     )
+    if out_mask is not None:
+        out_mask |= finite & failing
+    surviving = finite & ~failing
     kept = surviving.sum(axis=0)
     combined = np.divide(
         np.sum(values, axis=0, dtype=np.float64, where=surviving),
@@ -565,9 +678,16 @@ def _siril_gesd_critical_value(size: int, alpha: float) -> float:
 
 
 def _siril_gesd_rejection(
-    values: np.ndarray, sigma_low: float, sigma_high: float
+    values: np.ndarray,
+    sigma_low: float,
+    sigma_high: float,
+    out_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Siril GESDT (generalized extreme Studentized deviate) rejection.
+
+    ``out_mask``, when given (bool (N, P)), records the confirmed outlier
+    samples (the ``rejected`` set per column, mapped back to original
+    sample indices).
 
     Faithful transcription of the ``GESDT`` branch of
     ``apply_rejection_float`` (siril-master/src/stacking/rejection_float.c:
@@ -596,8 +716,10 @@ def _siril_gesd_rejection(
     for col in range(n_pixels):
         sample = values[:, col]
         finite = np.isfinite(sample)
+        finite_indices = np.flatnonzero(finite)
         kept_vals = sample[finite]
         kept_vals = kept_vals[kept_vals != 0.0]
+        kept_indices = finite_indices[np.flatnonzero(sample[finite] != 0.0)]
         kept = kept_vals.size
         removed = n_frames - kept
         if kept == 0:
@@ -646,6 +768,8 @@ def _siril_gesd_rejection(
         rejected = np.zeros(kept, dtype=bool)
         if passed:
             rejected[passed] = True
+        if out_mask is not None and rejected.any():
+            out_mask[col, kept_indices[rejected]] = True
         survivors = kept_vals[~rejected]
         if survivors.size:
             combined[col] = float(np.mean(survivors))
@@ -725,6 +849,7 @@ class _SirilRejectionTileCombiner:
         *,
         shape: tuple[int, ...],
         frame_count: int | None = None,
+        rejection_mask: np.ndarray | None = None,
     ) -> np.ndarray:
         if frame_count is None or frame_count < 1:
             raise StackError(
@@ -755,23 +880,343 @@ class _SirilRejectionTileCombiner:
             # Documented degenerate case: a single frame stacks to itself.
             return frames[0].copy()
         flat = frames.reshape(frame_count, -1)
+        out_mask = (
+            rejection_mask.reshape(frame_count, -1)
+            if rejection_mask is not None
+            else None
+        )
         if self.method == "mad":
             combined, _kept = _siril_mad_sigma_rejection(
-                flat, self.sigma_low, self.sigma_high
+                flat, self.sigma_low, self.sigma_high, out_mask=out_mask
             )
         elif self.method == "median-sigma":
             combined, _kept = _siril_median_sigma_rejection(
-                flat, self.sigma_low, self.sigma_high
+                flat, self.sigma_low, self.sigma_high, out_mask=out_mask
             )
         elif self.method == "percentile":
             combined, _kept = _siril_percentile_rejection(
-                flat, self.sigma_low, self.sigma_high
+                flat, self.sigma_low, self.sigma_high, out_mask=out_mask
             )
         else:
             combined, _kept = _siril_gesd_rejection(
-                flat, self.sigma_low, self.sigma_high
+                flat, self.sigma_low, self.sigma_high, out_mask=out_mask
             )
         return combined.reshape(shape)
+
+
+class _WeightedSigmaClipTileCombiner:
+    """Per-tile weighted sigma clipping (GUI-pipeline method, tiled).
+
+    Buffers the tile's frame cube exactly like :class:`_MedianTileCombiner`,
+    builds a per-pixel acceptance mask from robust statistics (median + MAD,
+    the same estimator the in-memory pipeline uses — no whole-image baseline
+    is required), then combines the surviving samples with a per-frame
+    weighted mean. Crisp (high-weight) frames dominate the survivors while
+    outlier samples are rejected. ``--weight auto`` / ``--quality-from``
+    supply the per-frame weights; when every weight is zero (or a pixel has
+    no accepted survivor) the combiner falls back to the plain survivor mean
+    so the output stays finite.
+    """
+
+    def __init__(
+        self,
+        *,
+        sigma_low: float,
+        sigma_high: float,
+        frame_weights: np.ndarray,
+    ) -> None:
+        self.sigma_low = float(sigma_low)
+        self.sigma_high = float(sigma_high)
+        self.frame_weights = np.asarray(frame_weights, dtype=np.float64)
+        self.rejected_samples = 0
+        self.total_samples = 0
+
+    def run(
+        self,
+        frame_tiles: Callable[[], Iterable[np.ndarray]],
+        *,
+        shape: tuple[int, ...],
+        frame_count: int | None = None,
+        rejection_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if frame_count is None or frame_count < 3:
+            raise StackError(
+                "Weighted sigma clipping requires at least 3 frames."
+            )
+        if self.frame_weights.shape != (frame_count,):
+            raise StackError(
+                f"Weighted sigma clipping needs {frame_count} per-frame "
+                f"weights; got {self.frame_weights.size}."
+            )
+        try:
+            frames = np.empty((frame_count, *shape), dtype=np.float32)
+        except MemoryError as exc:
+            raise StackError(
+                "Insufficient host memory for a weighted-sigma-clip tile; "
+                "reduce --tile-mb or choose another combination method."
+            ) from exc
+        received = 0
+        for index, frame in enumerate(frame_tiles()):
+            if index >= frame_count:
+                raise StackError(
+                    "Frame-tile source returned more frames than expected."
+                )
+            _validate_combiner_frame(frame, shape)
+            frames[index] = frame
+            received += 1
+        if received != frame_count:
+            raise StackError(
+                f"Frame-tile source returned {received} frames; "
+                f"expected {frame_count}."
+            )
+        flat = frames.reshape(frame_count, -1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            median = np.nanmedian(flat, axis=0)
+            mad = 1.4826 * np.nanmedian(np.abs(flat - median), axis=0)
+        scale = np.maximum(mad, 1e-6)
+        accepted = np.isfinite(flat) & (
+            (flat >= median - self.sigma_low * scale)
+            & (flat <= median + self.sigma_high * scale)
+        )
+        w = self.frame_weights[:, None]
+        wsum = np.where(accepted, w, 0.0).sum(axis=0)
+        vsum = np.where(accepted, flat * w, 0.0).sum(axis=0)
+        kept = accepted.sum(axis=0)
+        survivor_mean = np.divide(
+            np.where(accepted, flat, 0.0).sum(axis=0),
+            np.maximum(kept, 1),
+            out=np.full(flat.shape[1], np.nan, dtype=np.float64),
+            where=kept > 0,
+        )
+        combined = np.divide(
+            vsum,
+            np.maximum(wsum, 1e-12),
+            out=np.full(flat.shape[1], np.nan, dtype=np.float64),
+            where=wsum > 0,
+        )
+        combined = np.where(wsum > 0, combined, survivor_mean)
+        rejected = np.isfinite(flat) & ~accepted
+        if rejection_mask is not None:
+            rejection_mask[...] = rejected.reshape(rejection_mask.shape)
+        self.rejected_samples += int(rejected.sum())
+        self.total_samples += int(flat.size)
+        return combined.reshape(shape).astype(np.float32)
+
+
+class _SigmaClipRejectionTileCombiner:
+    """Buffered host-side sigma-clip combiner that records the rejection mask.
+
+    Only used when a rejection-map sidecar is requested for ``sigma-clip``
+    (the historical streaming :class:`TileStacker` path cannot expose
+    per-sample rejection decisions). The arithmetic mirrors the CPU backend's
+    moment accumulator exactly: per pass every frame's finite samples are
+    kept only when inside ``center ± sigma*spread`` of the previous pass's
+    mean/std; the final image is the survivor mean after the last pass. The
+    mask accumulates the samples a pass clipped out.
+    """
+
+    def __init__(
+        self,
+        *,
+        sigma_low: float,
+        sigma_high: float,
+        iterations: int,
+    ) -> None:
+        self.sigma_low = float(sigma_low)
+        self.sigma_high = float(sigma_high)
+        self.iterations = int(iterations)
+
+    def run(
+        self,
+        frame_tiles: Callable[[], Iterable[np.ndarray]],
+        *,
+        shape: tuple[int, ...],
+        frame_count: int | None = None,
+        rejection_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if frame_count is None or frame_count < 1:
+            raise StackError("Sigma clipping requires at least one frame.")
+        try:
+            frames = np.empty((frame_count, *shape), dtype=np.float32)
+        except MemoryError as exc:
+            raise StackError(
+                "Insufficient host memory for a sigma-clip tile; reduce "
+                "--tile-mb or choose another combination method."
+            ) from exc
+        received = 0
+        for index, frame in enumerate(frame_tiles()):
+            if index >= frame_count:
+                raise StackError(
+                    "Frame-tile source returned more frames than expected."
+                )
+            _validate_combiner_frame(frame, shape)
+            frames[index] = frame
+            received += 1
+        if received != frame_count:
+            raise StackError(
+                f"Frame-tile source returned {received} frames; "
+                f"expected {frame_count}."
+            )
+        mask = (
+            np.zeros((frame_count, *shape), dtype=bool)
+            if rejection_mask is not None
+            else None
+        )
+        total = np.zeros(shape, dtype=np.float64)
+        square_total = np.zeros(shape, dtype=np.float64)
+        count = np.zeros(shape, dtype=np.uint32)
+        center: np.ndarray | None = None
+        spread: np.ndarray | None = None
+        for _iteration in range(self.iterations + 1):
+            total[...] = 0.0
+            square_total[...] = 0.0
+            count[...] = 0
+            for index in range(frame_count):
+                frame = frames[index]
+                valid = np.isfinite(frame)
+                if center is not None and spread is not None:
+                    can_clip = np.isfinite(center) & np.isfinite(spread)
+                    lower = center - self.sigma_low * spread
+                    upper = center + self.sigma_high * spread
+                    if mask is not None:
+                        mask[index] |= (
+                            valid & can_clip & ((frame < lower) | (frame > upper))
+                        )
+                    valid &= ~can_clip | ((frame >= lower) & (frame <= upper))
+                values = frame.astype(np.float64, copy=False)
+                np.add(total, values, out=total, where=valid)
+                np.add(square_total, values * values, out=square_total, where=valid)
+                np.add(count, valid, out=count, casting="unsafe")
+            ok = count > 0
+            safe_count = np.where(ok, count, 1)
+            mean = np.full(shape, np.nan, dtype=np.float64)
+            np.divide(total, safe_count, out=mean, where=ok)
+            variance = np.full(shape, np.nan, dtype=np.float64)
+            np.divide(square_total, safe_count, out=variance, where=ok)
+            variance -= mean * mean
+            np.maximum(variance, 0, out=variance, where=ok)
+            spread = np.sqrt(variance)
+            center = mean
+        if rejection_mask is not None:
+            rejection_mask[...] = mask
+        return center.astype(np.float32)
+
+
+class _WinsorizedRejectionTileCombiner:
+    """Buffered host-side winsorized-sigma combiner that records the mask.
+
+    Only used when a rejection-map sidecar is requested for
+    ``winsorized-sigma``. The arithmetic mirrors ``_winsorized_sigma_stack``
+    in backends.py exactly (median-centered sigma refinement with the
+    1.5-sigma winsorization clip and 1.134 correction). Winsorization
+    replaces outlier samples instead of removing them, so the recorded mask
+    marks every sample whose value the winsorization clipped (the outlier
+    flag), which is what a downstream drizzle should skip.
+    """
+
+    def __init__(self, *, sigma_low: float, sigma_high: float) -> None:
+        self.sigma_low = float(sigma_low)
+        self.sigma_high = float(sigma_high)
+
+    def run(
+        self,
+        frame_tiles: Callable[[], Iterable[np.ndarray]],
+        *,
+        shape: tuple[int, ...],
+        frame_count: int | None = None,
+        rejection_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if frame_count is None or frame_count < 3:
+            raise StackError(
+                "Winsorized sigma clipping requires at least 3 frames."
+            )
+        try:
+            frames = np.empty((frame_count, *shape), dtype=np.float32)
+        except MemoryError as exc:
+            raise StackError(
+                "Insufficient host memory for a winsorized tile; reduce "
+                "--tile-mb or choose another combination method."
+            ) from exc
+        received = 0
+        for index, frame in enumerate(frame_tiles()):
+            if index >= frame_count:
+                raise StackError(
+                    "Frame-tile source returned more frames than expected."
+                )
+            _validate_combiner_frame(frame, shape)
+            frames[index] = frame
+            received += 1
+        if received != frame_count:
+            raise StackError(
+                f"Frame-tile source returned {received} frames; "
+                f"expected {frame_count}."
+            )
+        samples = frames.astype(np.float32, copy=True)
+        samples[~np.isfinite(samples)] = np.nan
+        sample_count = np.sum(np.isfinite(samples), axis=0)
+        enough_samples = sample_count >= 3
+        mask = (
+            np.zeros((frame_count, *shape), dtype=bool)
+            if rejection_mask is not None
+            else None
+        )
+
+        def estimate_sigma(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            center = np.nanmedian(values, axis=0)
+            sigma = np.nanstd(values, axis=0, ddof=1, dtype=np.float64)
+            winsorized = values.copy()
+            active = enough_samples & np.isfinite(sigma)
+            for _ in range(1000):
+                lower = center - 1.5 * sigma
+                upper = center + 1.5 * sigma
+                if mask is not None:
+                    mask[
+                        np.isfinite(winsorized)
+                        & ((winsorized < lower) | (winsorized > upper))
+                    ] = True
+                np.clip(winsorized, lower, upper, out=winsorized)
+                updated = 1.134 * np.nanstd(
+                    winsorized, axis=0, ddof=1, dtype=np.float64
+                )
+                finite_pair = np.isfinite(sigma) & np.isfinite(updated)
+                converged = ~active | (
+                    finite_pair
+                    & (np.abs(updated - sigma) <= np.abs(sigma) * 0.0005)
+                )
+                sigma = np.where(active, updated, sigma)
+                active &= ~converged
+                if not bool(np.any(active)):
+                    break
+            return center, sigma
+
+        for _ in range(frames.shape[0] + 1):
+            center, spread = estimate_sigma(samples)
+            valid = np.isfinite(samples)
+            reject = valid & (
+                (samples < center - self.sigma_low * spread)
+                | (samples > center + self.sigma_high * spread)
+            )
+            reject_count = np.sum(reject, axis=0)
+            remaining = np.sum(valid, axis=0) - reject_count
+            can_reject = enough_samples & (remaining >= 5)
+            changed = reject & can_reject
+            if not bool(np.any(changed)):
+                break
+            samples[changed] = np.nan
+        else:
+            raise StackError(
+                "Winsorized sigma rejection did not stabilize within the "
+                "frame count."
+            )
+        count = np.sum(np.isfinite(samples), axis=0)
+        total = np.nansum(samples, axis=0, dtype=np.float64)
+        valid_out = count >= 3
+        mean = total / np.maximum(count, 1)
+        result = np.where(valid_out, mean, np.nan).astype(np.float32)
+        if rejection_mask is not None:
+            rejection_mask[...] = mask
+        return result
 
 
 def _make_tile_combiner(
@@ -782,19 +1227,36 @@ def _make_tile_combiner(
     sigma_high: float,
     sigma_iterations: int,
     frame_weights: np.ndarray | None,
+    record_rejection: bool = False,
 ) -> (
     TileStacker
     | _MedianTileCombiner
     | _WeightedTileCombiner
+    | _WeightedSigmaClipTileCombiner
     | _LinearFitTileCombiner
     | _SirilRejectionTileCombiner
+    | _SigmaClipRejectionTileCombiner
+    | _WinsorizedRejectionTileCombiner
 ):
     """Build the tile accumulator for *method*.
 
     The three historical methods keep the unchanged TileStacker streaming
-    behaviour; the newly wired methods use the combiners above.
+    behaviour; the newly wired methods use the combiners above. When
+    ``record_rejection`` is set, the streaming ``sigma-clip`` /
+    ``winsorized-sigma`` paths switch to buffered host-side combiners that
+    mirror the backend math and also produce the per-sample rejection mask.
     """
     if method in {"mean", "sigma-clip", "winsorized-sigma"}:
+        if record_rejection and method == "sigma-clip":
+            return _SigmaClipRejectionTileCombiner(
+                sigma_low=sigma_low,
+                sigma_high=sigma_high,
+                iterations=sigma_iterations,
+            )
+        if record_rejection and method == "winsorized-sigma":
+            return _WinsorizedRejectionTileCombiner(
+                sigma_low=sigma_low, sigma_high=sigma_high
+            )
         return TileStacker(
             backend=backend,
             method=method,
@@ -808,6 +1270,16 @@ def _make_tile_combiner(
         if frame_weights is None:
             raise StackError("Weighted stacking requires per-frame weights.")
         return _WeightedTileCombiner(frame_weights=frame_weights)
+    if method == "weighted_sigma_clip":
+        if frame_weights is None:
+            raise StackError(
+                "Weighted sigma clipping requires per-frame weights."
+            )
+        return _WeightedSigmaClipTileCombiner(
+            sigma_low=sigma_low,
+            sigma_high=sigma_high,
+            frame_weights=frame_weights,
+        )
     if method == "linear-fit":
         return _LinearFitTileCombiner(
             sigma=sigma_low, iterations=sigma_iterations
@@ -817,6 +1289,119 @@ def _make_tile_combiner(
             method=method, sigma_low=sigma_low, sigma_high=sigma_high
         )
     raise StackError(f"Unsupported tile stack method: {method!r}.")
+
+
+def _drizzle_tile(
+    *,
+    region: tuple[int, int, int, int],
+    jobs: Sequence[tuple[Path, RegistrationEstimate, str | None]],
+    shape: tuple[int, int],
+    backend: CpuBackend | CudaBackend,
+    masters: dict[str, Path | None],
+    dark_bias_subtracted: bool,
+    flat_mean: float | None,
+    reject_saturated: bool,
+    saturation_limits: dict[Path, float],
+    warm_fraction: float,
+    dark_scale: float,
+    frame_weights: np.ndarray | None,
+    rejection_map: np.ndarray | None,
+    scale: float,
+    pixfrac: float,
+) -> np.ndarray:
+    """Drizzle one input tile region onto the supersampled output grid.
+
+    For each frame, the aligned (registered) tile covering the region
+    shifted by the frame's registration offset (plus a drop-extent margin)
+    is read, its rejected samples are zeroed from the drizzle kernel (via
+    NaN) when a rejection map is provided, and ``DrizzleResampler._drizzle_frame``
+    scatters the surviving drops onto the tile-local output block. Output
+    blocks tile exactly because output pixel indices are a global function
+    of input coordinates (``floor(u*scale + 0.5)``); the per-frame local
+    affine maps local input coordinates onto local output coordinates.
+    Uncovered border pixels (no drop reaches them) stay NaN.
+    """
+    y0, y1, x0, x1 = region
+    s = float(scale)
+    margin = int(math.ceil(pixfrac / 2.0)) + 1
+    ky0 = int(math.floor(y0 * s + 0.5))
+    ky1 = int(math.floor(y1 * s + 0.5))
+    kx0 = int(math.floor(x0 * s + 0.5))
+    kx1 = int(math.floor(x1 * s + 0.5))
+    out_h = max(1, ky1 - ky0)
+    out_w = max(1, kx1 - kx0)
+    channels = 3
+    output_image = np.zeros((channels, out_h, out_w), dtype=np.float64)
+    weight_map = np.zeros((out_h, out_w), dtype=np.float64)
+    resampler = DrizzleResampler(pixfrac=float(pixfrac), scale=s, kernel="square")
+    inv_s = 1.0 / s
+    origin_offset = np.array([kx0, ky0], dtype=np.float64) * inv_s
+    for index, (path, estimate, pattern) in enumerate(jobs):
+        source_map = np.asarray(estimate.source_map, dtype=np.float64)
+        tx = float(source_map[0, 2])
+        ty = float(source_map[1, 2])
+        rx0 = max(0, int(math.floor(x0 - tx - margin)))
+        rx1 = min(shape[1], int(math.ceil(x1 - tx + margin)))
+        ry0 = max(0, int(math.floor(y0 - ty - margin)))
+        ry1 = min(shape[0], int(math.ceil(y1 - ty + margin)))
+        if rx0 >= rx1 or ry0 >= ry1:
+            continue
+        tile = _prepare_aligned_tile(
+            path,
+            estimate,
+            ry0,
+            ry1,
+            rx0,
+            rx1,
+            shape,
+            backend=backend,
+            masters=masters,
+            dark_bias_subtracted=dark_bias_subtracted,
+            flat_mean=flat_mean,
+            reject_saturated=reject_saturated,
+            saturation_limit=saturation_limits.get(path),
+            saturation_counts=None,
+            register_grbg=True,
+            cfa_pattern=pattern,
+            warm_fraction=warm_fraction,
+            dark_scale=dark_scale,
+        )
+        if rejection_map is not None:
+            rejected = np.asarray(
+                rejection_map[index, ry0:ry1, rx0:rx1], dtype=bool
+            )
+            if rejected.any():
+                tile[rejected] = np.nan
+        linear = source_map[:, :2]
+        local_map = np.empty((2, 3), dtype=np.float64)
+        local_map[:, :2] = linear
+        local_map[:, 2] = (
+            linear @ np.array([rx0, ry0], dtype=np.float64)
+            + source_map[:, 2]
+            - origin_offset
+        )
+        frame_weight = (
+            float(frame_weights[index]) if frame_weights is not None else 1.0
+        )
+        for channel in range(channels):
+            resampler._drizzle_frame(
+                tile[..., channel],
+                0.0,
+                0.0,
+                output_image[channel],
+                weight_map,
+                frame_weight,
+                float(pixfrac),
+                matrix=local_map,
+            )
+    _fill_empty_weight(weight_map)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        normalized = np.where(
+            weight_map > 0,
+            output_image / np.maximum(weight_map, 1e-300),
+            np.nan,
+        ).astype(np.float32)
+    return normalized
 
 
 def _load_quality_scores(path: Path, expected_count: int) -> np.ndarray:
@@ -1810,6 +2395,10 @@ def _checkpoint_config(
     reject_saturated: bool,
     warm_fraction: float,
     cfa_split: bool,
+    rejection_map: Path | None = None,
+    drizzle: bool = False,
+    drizzle_scale: float = 2.0,
+    drizzle_pixfrac: float = 0.9,
     quality_weights: dict | None = None,
 ) -> str:
     config = {
@@ -1833,6 +2422,12 @@ def _checkpoint_config(
         "reject_saturated": reject_saturated,
         "warm_fraction": warm_fraction,
         "cfa_split": cfa_split,
+        "rejection_map": (
+            None if rejection_map is None else str(Path(rejection_map).resolve())
+        ),
+        "drizzle": drizzle,
+        "drizzle_scale": drizzle_scale,
+        "drizzle_pixfrac": drizzle_pixfrac,
         "quality_weights": quality_weights,
     }
     encoded = json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -1945,6 +2540,10 @@ def stack_fits(
     auto_weight: bool = False,
     weight_auto_clip: float = 5.0,
     allow_method_fallback: bool = False,
+    rejection_map: Path | None = None,
+    drizzle: bool = False,
+    drizzle_scale: float = 2.0,
+    drizzle_pixfrac: float = 0.9,
     overwrite: bool = False,
     resume: bool = False,
 ) -> None:
@@ -1969,12 +2568,16 @@ def stack_fits(
     parameters: k thresholds in raw-MAD (not 1.4826-scaled MAD) or sample
     sigma units for "mad"/"median-sigma", or fractions of the per-pixel
     median within [0, 1] for "percentile" (Siril defaults 0.2/0.1).
-    ``weighted_sigma_clip`` remains an in-memory GUI-pipeline method.
+    ``weighted_sigma_clip`` rejects per-pixel outliers with robust median +
+    MAD statistics (no whole-image baseline) and combines the survivors with
+    a per-frame weighted mean; it takes ``quality_from`` / ``auto_weight``
+    exactly like ``weighted`` and requires at least 3 frames (demoted to
+    median with fewer when ``allow_method_fallback``).
 
     ``quality_from`` is a JSON file holding a list of per-frame quality
-    scores in input discovery order; it requires ``combine="weighted"``.
-    Scores are sanitized through ``guards.outlier_safe_weights``
-    (non-positive scores drop a frame).
+    scores in input discovery order; it requires ``combine="weighted"`` or
+    ``combine="weighted_sigma_clip"``. Scores are sanitized through
+    ``guards.outlier_safe_weights`` (non-positive scores drop a frame).
 
     ``auto_weight`` (CLI ``--weight auto``) overrides ``quality_from``:
     per-frame weights are measured on a center crop of each *kept* frame
@@ -1992,6 +2595,27 @@ def stack_fits(
     "median" with a one-line notice instead of raising. The default
     ``False`` preserves the historical library contract of rejecting those
     combinations with :class:`StackError`; the CLI enables the fallback.
+
+    ``rejection_map`` writes a uint8 sidecar of shape ``(N_frames, H, W)``
+    (1 = rejected) beside the stack: every rejection-style combiner
+    (sigma-clip, winsorized-sigma, weighted_sigma_clip, mad, median-sigma,
+    percentile, gesd, linear-fit) records its per-sample rejection
+    decisions; mean/median/weighted produce an all-false sidecar. The file
+    is created through :class:`AtomicMemmap` (cleaned up on error) and is
+    the input artifact the ``drizzle`` pass consumes.
+
+    ``drizzle`` resamples the registered frames onto a supersampled output
+    grid (scale ``drizzle_scale``, drop ``drizzle_pixfrac``) instead of
+    combining them, out-of-core per tile: each frame's aligned tile is
+    gathered at its natural dither offset (derived from the registration
+    pre-pass) and drizzled with ``stacking/drizzle.py``'s core kernel.
+    When ``rejection_map`` points at an existing sidecar, rejected samples
+    are zeroed before the kernel so rejected satellites/hot pixels never
+    re-enter the drizzled result; when the path does not exist it is
+    generated first using the selected ``combine`` rejection. Drizzle
+    requires ``register_grbg`` (registration shifts) and is not supported
+    with ``cfa_split``. Header cards ``DRIZZLE``, ``DRIZSC`` and
+    ``DRZPFR`` record the run.
 
     ``tile_mb=None`` and ``workers in (0, None)`` resolve through
     ``astrostack.device.adaptive_config`` (tile budget from the device
@@ -2034,6 +2658,23 @@ def stack_fits(
         )
     if registration_model != "translation" and not register_grbg:
         raise StackError("--registration-model requires --register.")
+    if drizzle:
+        if not register_grbg:
+            raise StackError(
+                "--drizzle requires --register-grbg so per-frame "
+                "registration shifts can be derived."
+            )
+        if cfa_split:
+            raise StackError(
+                "--drizzle is not supported with --cfa-split."
+            )
+        if not math.isfinite(drizzle_scale) or drizzle_scale <= 0:
+            raise StackError("--drizzle-scale must be finite and positive.")
+        if (
+            not math.isfinite(drizzle_pixfrac)
+            or not 0.0 < drizzle_pixfrac <= 1.0
+        ):
+            raise StackError("--drizzle-pixfrac must be in (0, 1].")
     if not 0.0 <= warm_fraction <= 1.0:
         raise StackError(
             f"warm_fraction must be in [0, 1], got {warm_fraction!r}."
@@ -2065,7 +2706,7 @@ def stack_fits(
                 flush=True,
             )
             combine = effective
-    if combine in {"sigma-clip", "winsorized-sigma"}:
+    if combine in {"sigma-clip", "winsorized-sigma", "weighted_sigma_clip"}:
         if len(paths) < 3:
             raise StackError(
                 "Sigma clipping requires at least 3 input frames."
@@ -2125,19 +2766,19 @@ def stack_fits(
                     f"median within [0, 1] (Siril defaults 0.2/0.1); got "
                     f"{value!r}."
                 )
-    if quality_from is not None and combine != "weighted":
+    if quality_from is not None and combine not in {"weighted", "weighted_sigma_clip"}:
         raise StackError(
-            "--quality-from is only used with the 'weighted' combination "
-            "method."
+            "--quality-from is only used with the 'weighted' or "
+            "'weighted_sigma_clip' combination method."
         )
-    if auto_weight and combine != "weighted":
+    if auto_weight and combine not in {"weighted", "weighted_sigma_clip"}:
         raise StackError(
-            "--weight auto is only used with the 'weighted' combination "
-            "method."
+            "--weight auto is only used with the 'weighted' or "
+            "'weighted_sigma_clip' combination method."
         )
     frame_weights: np.ndarray | None = None
     weight_source: str | None = None
-    if combine == "weighted":
+    if combine in {"weighted", "weighted_sigma_clip"}:
         if auto_weight:
             # --weight auto overrides --quality-from (documented in --help);
             # uniform placeholders are replaced by the auto pre-pass below,
@@ -2272,7 +2913,7 @@ def stack_fits(
                     flush=True,
                 )
                 combine = "median"
-            elif combine in {"sigma-clip", "winsorized-sigma"}:
+            elif combine in {"sigma-clip", "winsorized-sigma", "weighted_sigma_clip"}:
                 raise StackError(
                     "Sigma clipping requires at least 3 usable frames after "
                     f"rejecting {len(rejected_frames)} black/corrupt frame(s)."
@@ -2353,7 +2994,7 @@ def stack_fits(
             raise
         except Exception as exc:
             print(f"astrostack: frame filtering skipped: {exc}", file=sys.stderr, flush=True)
-    if combine == "weighted" and weight_source == "uniform":
+    if combine in {"weighted", "weighted_sigma_clip"} and weight_source == "uniform":
         if auto_weight:
             # Auto-weight pre-pass (Siril parity P1.2): measure each *kept*
             # frame's star count / FWHM / SNR on a center crop, robustly
@@ -2386,9 +3027,9 @@ def stack_fits(
         else:
             frame_weights = np.ones(len(paths), dtype=np.float64)
             print(
-                "astrostack: notice: --combine weighted uses uniform weights "
-                "because no --quality-from file was given; every usable "
-                "frame contributes equally (equivalent to mean).",
+                f"astrostack: notice: --combine {combine} uses uniform "
+                "weights because no --quality-from file was given; every "
+                "usable frame contributes equally.",
                 file=sys.stderr,
                 flush=True,
             )
@@ -2511,15 +3152,37 @@ def stack_fits(
         else workers
     )
     stack_shape = (shape[0] // 2, shape[1] // 2) if cfa_split else shape
-    rows_per_tile, columns_per_tile = _stack_tile_shape(
-        stack_shape,
-        tile_rows,
-        tile_mb,
-        backend,
-        channels=3 if (register_grbg or cfa_split) else 1,
-        frame_count=len(paths),
-        robust=combine in _TILE_BUFFERING_COMBINE_METHODS,
-    )
+    if rejection_map is not None and not (
+        drizzle and Path(rejection_map).is_file()
+    ):
+        mask_generating = True
+    else:
+        mask_generating = False
+    if drizzle:
+        # The drizzle pass holds the output block (2 float64 arrays at
+        # scale**2 pixels) plus one aligned frame tile at a time; size the
+        # tile grid with a reduced budget so the scatter temporaries fit.
+        drizzle_budget = max(1, int(tile_mb * 2 // 5))
+        rows_per_tile, columns_per_tile = _stack_tile_shape(
+            stack_shape,
+            tile_rows,
+            drizzle_budget,
+            backend,
+            channels=3,
+            frame_count=len(paths),
+            robust=mask_generating,
+        )
+    else:
+        rows_per_tile, columns_per_tile = _stack_tile_shape(
+            stack_shape,
+            tile_rows,
+            tile_mb,
+            backend,
+            channels=3 if (register_grbg or cfa_split) else 1,
+            frame_count=len(paths),
+            robust=combine in _TILE_BUFFERING_COMBINE_METHODS
+            or (mask_generating and combine in {"sigma-clip", "winsorized-sigma"}),
+        )
     registrations = (
         _estimate_registrations(
             paths,
@@ -2546,7 +3209,12 @@ def stack_fits(
             for _ in paths
         ]
     )
-    output_shape = (3, *stack_shape) if (register_grbg or cfa_split) else shape
+    if drizzle:
+        drizzle_out_h = int(math.floor(stack_shape[0] * drizzle_scale + 0.5))
+        drizzle_out_w = int(math.floor(stack_shape[1] * drizzle_scale + 0.5))
+        output_shape = (3, drizzle_out_h, drizzle_out_w)
+    else:
+        output_shape = (3, *stack_shape) if (register_grbg or cfa_split) else shape
 
     flat_mean: float | None = None
     if masters["flat"] is not None:
@@ -2587,13 +3255,33 @@ def stack_fits(
         "sigma-clip": "SIGMA-CLIP",
         "winsorized-sigma": "WINSOR",
         "weighted": "WEIGHTED",
+        "weighted_sigma_clip": "WEIGHTED-SIGMA-CLIP",
         "linear-fit": "LINFIT",
         "mad": "MAD",
         "median-sigma": "MEDSIGMA",
         "percentile": "PCTCLIP",
         "gesd": "GESD",
     }
-    header["STACKMTH"] = (method_names[combine], "Stack combination method")
+    if drizzle:
+        header["STACKMTH"] = ("DRIZZLE", "Stack combination method")
+        header["DRIZZLE"] = (True, "Drizzled output")
+        header["DRIZSC"] = (
+            drizzle_scale,
+            "Drizzle output pixel scale relative to input",
+        )
+        header["DRZPFR"] = (
+            drizzle_pixfrac,
+            "Drizzle drop pixfrac in (0, 1]",
+        )
+        header.add_history(
+            "AstroStack drizzled the registered frames onto a "
+            f"{drizzle_scale:g}x supersampled grid (pixfrac "
+            f"{drizzle_pixfrac:g}); frames were gathered at their natural "
+            "registration dither offsets; skipped samples from a rejection "
+            "map were zeroed before the kernel."
+        )
+    else:
+        header["STACKMTH"] = (method_names[combine], "Stack combination method")
     header["STACKDEV"] = (backend.name.upper(), "Processing backend")
     header["BIASCOR"] = (masters["bias"] is not None, "Bias master applied")
     header["DARKCOR"] = (masters["dark"] is not None, "Dark master applied")
@@ -2663,6 +3351,32 @@ def stack_fits(
                 "AstroStack combined frames with a per-frame weighted mean; "
                 "per-pixel sums honour sample validity."
             )
+    elif combine == "weighted_sigma_clip":
+        header["WHTSRC"] = (
+            (weight_source or "uniform").upper(),
+            "Per-frame weight source (FILE, UNIFORM or AUTO)",
+        )
+        if quality_from is not None and weight_source == "file":
+            header["WHTFILE"] = (quality_from.name, "Quality scores JSON file")
+        if weight_source == "auto":
+            header["WHCLIP"] = (
+                weight_auto_clip,
+                "Auto-weight percentile clip (0 disables)",
+            )
+        header["fromSCLIP"] = (1, "Weighted sigma clip rejection active")
+        header["SIGLOW"] = (
+            sigma_low,
+            "Lower weighted-sigma-clip rejection threshold",
+        )
+        header["SIGHIGH"] = (
+            sigma_high,
+            "Upper weighted-sigma-clip rejection threshold",
+        )
+        header.add_history(
+            "AstroStack rejected per-pixel outliers with robust median+MAD "
+            "statistics, then combined the surviving samples with a "
+            "per-frame weighted mean (crisp frames dominate)."
+        )
     elif combine == "linear-fit":
         header["LINSIG"] = (
             sigma_low,
@@ -2843,9 +3557,14 @@ def stack_fits(
         reject_saturated=reject_saturated,
         warm_fraction=warm_fraction,
         cfa_split=cfa_split,
+        rejection_map=rejection_map,
+        drizzle=drizzle,
+        drizzle_scale=drizzle_scale,
+        drizzle_pixfrac=drizzle_pixfrac,
         quality_weights=(
             None
-            if combine != "weighted" or frame_weights is None
+            if combine not in {"weighted", "weighted_sigma_clip"}
+            or frame_weights is None
             else {
                 "source": weight_source,
                 "values": [float(weight) for weight in frame_weights],
@@ -2861,6 +3580,8 @@ def stack_fits(
     required_bytes = work_size + 1024 * 1024
     if not resume:
         required_bytes += work_size
+    if mask_generating:
+        required_bytes += len(paths) * stack_shape[0] * stack_shape[1]
     if free_bytes < required_bytes:
         raise StackError(
             f"Insufficient free space beside the output: stacking needs about "
@@ -2872,6 +3593,39 @@ def stack_fits(
     result_map: np.memmap | None = None
     checkpoint_completed = False
     started = time.monotonic()
+
+    mask_manager: AtomicMemmap | None = None
+    mask_map: np.ndarray | None = None
+    if rejection_map is not None:
+        mask_path = Path(rejection_map).resolve()
+        if mask_path in paths or mask_path == output_path or mask_path in calibration_paths:
+            raise StackError(
+                "The rejection-map path must not collide with an input, "
+                "calibration, or output file."
+            )
+        mask_path.parent.mkdir(parents=True, exist_ok=True)
+        mask_shape = (len(paths), stack_shape[0], stack_shape[1])
+        read_only = drizzle and mask_path.is_file()
+        if read_only:
+            mode = "r"
+        elif resume and mask_path.is_file():
+            mode = "r+"
+        else:
+            mode = "w+"
+        mask_manager = AtomicMemmap(
+            mask_path,
+            dtype=np.uint8,
+            shape=mask_shape,
+            mode=mode,
+            cleanup_on_error=not read_only,
+        )
+        mask_map = mask_manager.__enter__()
+        if read_only and mask_map.shape != mask_shape:
+            mask_manager.__exit__(ValueError, ValueError, None)
+            raise StackError(
+                f"Rejection map {mask_path} has shape {mask_map.shape}; "
+                f"expected {mask_shape} for this stack."
+            )
 
     try:
         if resume:
@@ -2921,7 +3675,11 @@ def stack_fits(
             sigma_high=sigma_high,
             sigma_iterations=sigma_iterations,
             frame_weights=frame_weights,
+            record_rejection=mask_generating,
         )
+        jobs = list(zip(paths, registrations, patterns))
+        wsc_rejected_total = 0
+        wsc_total_samples = 0
         tile_bounds = (
             (
                 y_start,
@@ -2958,7 +3716,6 @@ def stack_fits(
                 nonlocal stack_pass
                 count_saturations = stack_pass == 0
                 stack_pass += 1
-                jobs = list(zip(paths, registrations, patterns))
 
                 if (
                     isinstance(backend, CudaBackend)
@@ -3208,6 +3965,24 @@ def stack_fits(
                 band_counts = {path: 0 for path in paths}
                 # Fresh per attempt: a retried band recounts exactly.
                 active_saturation_counts = band_counts
+                need_mask_buffer = mask_generating or combine == "weighted_sigma_clip"
+                band_mask = None
+                if need_mask_buffer:
+                    if register_grbg or cfa_split:
+                        band_mask = np.zeros(
+                            (
+                                len(paths),
+                                y_end - y_start,
+                                x_end - x_start,
+                                3,
+                            ),
+                            dtype=bool,
+                        )
+                    else:
+                        band_mask = np.zeros(
+                            (len(paths), y_end - y_start, x_end - x_start),
+                            dtype=bool,
+                        )
                 try:
                     from astrostack.gpu import pool_guard
 
@@ -3217,11 +3992,10 @@ def stack_fits(
                             frame_source = lambda: _normalize_aligned_tiles(
                                 aligned_frame_tiles(), normalize
                             )
-                        stacked_tile = tile_stacker.run(
-                            frame_source,
-                            shape=band_shape,
-                            frame_count=len(paths),
-                        )
+                        run_kwargs = {"shape": band_shape, "frame_count": len(paths)}
+                        if not isinstance(tile_stacker, TileStacker):
+                            run_kwargs["rejection_mask"] = band_mask
+                        stacked_tile = tile_stacker.run(frame_source, **run_kwargs)
                     if pool_stats.get("used_mb"):
                         _telemetry(
                             {"event": "gpu_pool", "tile": tile_index, **pool_stats},
@@ -3284,6 +4058,7 @@ def stack_fits(
                         sigma_high=sigma_high,
                         sigma_iterations=sigma_iterations,
                         frame_weights=frame_weights,
+                        record_rejection=mask_generating,
                     )
                     header["STACKDEV"] = ("CPU", "Processing backend")
                     cpu_fallback = True
@@ -3292,13 +4067,53 @@ def stack_fits(
                     continue
                 for frame_path, count in band_counts.items():
                     tile_saturation_counts[frame_path] += count
-                if register_grbg or cfa_split:
+                if band_mask is not None:
+                    mask2d = (
+                        band_mask.any(axis=-1) if band_mask.ndim == 4 else band_mask
+                    )
+                    if mask_generating:
+                        mask_map[:, y_start:y_end, x_start:x_end] = mask2d.astype(
+                            np.uint8
+                        )
+                    if combine == "weighted_sigma_clip":
+                        wsc_rejected_total += int(mask2d.sum())
+                        wsc_total_samples += int(mask2d.size)
+                if drizzle:
+                    block = _drizzle_tile(
+                        region=(y_start, y_end, x_start, x_end),
+                        jobs=jobs,
+                        shape=shape,
+                        backend=backend,
+                        masters=masters,
+                        dark_bias_subtracted=dark_bias_subtracted,
+                        flat_mean=flat_mean,
+                        reject_saturated=reject_saturated,
+                        saturation_limits=saturation_limits,
+                        warm_fraction=warm_fraction,
+                        dark_scale=dark_scale,
+                        frame_weights=(
+                            frame_weights
+                            if combine in {"weighted", "weighted_sigma_clip"}
+                            else None
+                        ),
+                        rejection_map=mask_map if mask_manager is not None else None,
+                        scale=drizzle_scale,
+                        pixfrac=drizzle_pixfrac,
+                    )
+                    band_ky0 = int(math.floor(y_start * drizzle_scale + 0.5))
+                    band_ky1 = int(math.floor(y_end * drizzle_scale + 0.5))
+                    band_kx0 = int(math.floor(x_start * drizzle_scale + 0.5))
+                    band_kx1 = int(math.floor(x_end * drizzle_scale + 0.5))
+                    result_map[:, band_ky0:band_ky1, band_kx0:band_kx1] = block
+                elif register_grbg or cfa_split:
                     result_map[:, y_start:y_end, x_start:x_end] = np.moveaxis(
                         stacked_tile, -1, 0
                     )
                 else:
                     result_map[y_start:y_end, x_start:x_end] = stacked_tile
                 result_map.flush()
+                if mask_map is not None and mask_generating:
+                    mask_map.flush()
                 sub_y_start = y_end
             saturation_pixels.append(sum(tile_saturation_counts.values()))
             _write_checkpoint(
@@ -3310,6 +4125,17 @@ def stack_fits(
             completed_tiles = tile_index
             print(f"Processed tile {tile_index}/{total_tiles}", flush=True)
 
+        if combine == "weighted_sigma_clip" and wsc_total_samples > 0:
+            _telemetry(
+                {
+                    "event": "wsc",
+                    "rejected_fraction": round(
+                        min(1.0, wsc_rejected_total / wsc_total_samples), 6
+                    ),
+                    "n_frames": len(paths),
+                },
+                output_path,
+            )
         if reject_saturated:
             header["SATPIX"] = (
                 sum(saturation_pixels),
@@ -3372,6 +4198,9 @@ def stack_fits(
             result_map.flush()
             result_map._mmap.close()
             del result_map
+        if mask_manager is not None:
+            mask_manager.__exit__(*sys.exc_info())
+            mask_manager = None
         for temporary_path in (staged_path,):
             try:
                 temporary_path.unlink()

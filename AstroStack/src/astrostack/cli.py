@@ -130,6 +130,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "sigma-clip",
             "winsorized-sigma",
             "weighted",
+            "weighted_sigma_clip",
             "linear-fit",
             "mad",
             "median-sigma",
@@ -140,23 +141,25 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "combination method, with where it runs: mean streams "
             "per-pixel sums; sigma-clip refines streaming mean/std; "
-            "winsorized-sigma, median, linear-fit, mad, median-sigma and "
-            "percentile buffer every frame of each tile in memory before "
-            "combining (peak memory scales with frame count x tile size; "
-            "--tile-mb accounts for it); weighted keeps streaming weighted "
-            "sums and equals mean unless --quality-from supplies per-frame "
-            "scores. mad, median-sigma, percentile and gesd are "
-            "Siril-exact (stacking/rejection_float.c) and small-stack "
-            "friendly: mad uses --sigma-low/high as raw-MAD scales; "
-            "median-sigma replaces outliers with the running median; "
-            "percentile uses --sigma-low/high as fractions of the "
-            "per-pixel median and requires values in [0, 1] (Siril "
-            "defaults 0.2/0.1); gesd uses --sigma-low as the max outlier "
-            "fraction of the frame count and --sigma-high as the alpha "
-            "p-value (Siril defaults 0.1/0.05). "
-            "weighted_sigma_clip exists only in the in-memory GUI "
-            "pipeline: it needs a per-frame whole-image background "
-            "baseline a tile stream cannot reproduce"
+            "winsorized-sigma, median, weighted_sigma_clip, linear-fit, "
+            "mad, median-sigma and percentile buffer every frame of each "
+            "tile in memory before combining (peak memory scales with "
+            "frame count x tile size; --tile-mb accounts for it); "
+            "weighted keeps streaming weighted sums and equals mean unless "
+            "--quality-from supplies per-frame scores. "
+            "weighted_sigma_clip rejects per-pixel outliers with robust "
+            "median+MAD statistics and combines the survivors with a "
+            "per-frame weighted mean (uses --weight auto or --quality-from "
+            "like weighted; requires at least 3 frames). mad, "
+            "median-sigma, percentile and gesd are Siril-exact "
+            "(stacking/rejection_float.c) and small-stack friendly: mad "
+            "uses --sigma-low/high as raw-MAD scales; median-sigma "
+            "replaces outliers with the running median; percentile uses "
+            "--sigma-low/high as fractions of the per-pixel median and "
+            "requires values in [0, 1] (Siril defaults 0.2/0.1); gesd "
+            "uses --sigma-low as the max outlier fraction of the frame "
+            "count and --sigma-high as the alpha p-value (Siril defaults "
+            "0.1/0.05)"
         ),
     )
     stack_parser.add_argument(
@@ -166,8 +169,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "JSON file with a list of per-frame quality scores (one "
             "number per input frame, in the sorted input order reported "
-            "at startup); requires --combine weighted; non-positive "
-            "scores drop a frame, all-non-positive falls back to uniform"
+            "at startup); requires --combine weighted or "
+            "weighted_sigma_clip; non-positive scores drop a frame, "
+            "all-non-positive falls back to uniform"
         ),
     )
     stack_parser.add_argument(
@@ -175,11 +179,12 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("uniform", "auto"),
         default="uniform",
         help=(
-            "per-frame weight source for --combine weighted: uniform "
-            "(default) or auto — measure each frame's star count, FWHM and "
-            "SNR (center crop, CPU pre-pass) and weight proportionally, "
-            "with a robust MAD clamp so one outlier frame cannot skew the "
-            "distribution; overrides --quality-from"
+            "per-frame weight source for --combine weighted / "
+            "weighted_sigma_clip: uniform (default) or auto — measure "
+            "each frame's star count, FWHM and SNR (center crop, CPU "
+            "pre-pass) and weight proportionally, with a robust MAD clamp "
+            "so one outlier frame cannot skew the distribution; overrides "
+            "--quality-from"
         ),
     )
     stack_parser.add_argument(
@@ -191,6 +196,41 @@ def _build_parser() -> argparse.ArgumentParser:
             "percentile of the distribution (default 5; 0 disables the "
             "clip); only applies with --weight auto"
         ),
+    )
+    stack_parser.add_argument(
+        "--rejection-map",
+        type=Path,
+        default=None,
+        help=(
+            "write an 8-bit rejection-map sidecar of shape (N_frames, H, "
+            "W) marking rejected samples (1 = rejected) while stacking; "
+            "rejection-style combiners record their per-sample decisions, "
+            "non-rejection methods write an all-false map. When this path "
+            "already exists and --drizzle is used, it is consumed (not "
+            "overwritten) so rejected satellites/hot pixels stay out of "
+            "the drizzled result"
+        ),
+    )
+    stack_parser.add_argument(
+        "--drizzle",
+        action="store_true",
+        help=(
+            "resample the registered frames onto a supersampled grid "
+            "(Fruchter & Hook drizzle) instead of combining them; "
+            "requires --register-grbg"
+        ),
+    )
+    stack_parser.add_argument(
+        "--drizzle-scale",
+        type=float,
+        default=2.0,
+        help="drizzle output pixel scale relative to input (default: 2.0)",
+    )
+    stack_parser.add_argument(
+        "--drizzle-pixfrac",
+        type=float,
+        default=0.9,
+        help="drizzle drop pixfrac in (0, 1] (default: 0.9)",
     )
     stack_parser.add_argument(
         "--sigma-low",
@@ -287,6 +327,26 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also softly shrink low-amplitude detail outside star masks "
         "(lossy; changes downstream noise statistics)",
+    )
+    postprocess_parser.add_argument(
+        "--denoise-mode",
+        choices=("nlm", "epf", "wavelet"),
+        default=None,
+        help="denoise algorithm when --denoise is set (default: legacy "
+        "star-masked soft-threshold)",
+    )
+    postprocess_parser.add_argument(
+        "--ghost-mask",
+        action="store_true",
+        help="mask ghost/scattered-light regions (DeepGhostDetector, or the "
+        "analytic ray-trace fallback) and fill them with a robust local "
+        "background before background/denoise",
+    )
+    postprocess_parser.add_argument(
+        "--transient-mask",
+        action="store_true",
+        help="mask cosmic-ray pixels and trails and fill them with a robust "
+        "local background before background/denoise",
     )
 
     master_parser = commands.add_parser(
@@ -459,6 +519,10 @@ def main(argv: list[str] | None = None) -> int:
                 reject_saturated=args.reject_saturated,
                 warm_fraction=args.warm_fraction,
                 cfa_split=args.cfa_split,
+                rejection_map=args.rejection_map,
+                drizzle=args.drizzle,
+                drizzle_scale=args.drizzle_scale,
+                drizzle_pixfrac=args.drizzle_pixfrac,
                 normalize=args.normalize,
                 filter_fwhm_min=args.filter_fwhm_min,
                 filter_fwhm_max=args.filter_fwhm_max,
@@ -485,6 +549,9 @@ def main(argv: list[str] | None = None) -> int:
                 tile_mb=args.tile_mb,
                 overwrite=args.overwrite,
                 denoise=args.denoise,
+                denoise_mode=args.denoise_mode,
+                ghost_mask=args.ghost_mask,
+                transient_mask=args.transient_mask,
             )
             print(f"Processed FITS written to: {args.output.resolve()}")
             return 0

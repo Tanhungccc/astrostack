@@ -76,7 +76,9 @@ def detect_trail_mask(
     )
     mask = np.zeros(value.shape, dtype=bool)
     if lines is not None:
-        for x1, y1, x2, y2 in lines[:, 0]:
+        # OpenCV >= 5 returns (N, 4); older returns (N, 1, 4).
+        lines = np.asarray(lines).reshape(-1, 4)
+        for x1, y1, x2, y2 in lines:
             cv2.line(mask, (int(x1), int(y1)), (int(x2), int(y2)), True, 2)
     if protected_mask is not None:
         mask &= ~np.asarray(protected_mask, dtype=bool)

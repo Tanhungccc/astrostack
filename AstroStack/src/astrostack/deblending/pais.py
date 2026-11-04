@@ -8,13 +8,22 @@ from skimage.feature import peak_local_max
 
 
 def watershed_deblend(image: np.ndarray, min_distance: int = 5, threshold: float = 0.0) -> np.ndarray:
-    """Watershed-based deblending of overlapping sources."""
+    """Marker-controlled watershed deblending of overlapping sources.
+
+    Improvement over the plain geometry-seeded watershed: markers are
+    seeded from local intensity maxima of a lightly smoothed image (not
+    from the distance transform of the mask), so every source core seeds
+    its own segment and a featureless frame yields no segments at all.
+    The resulting hard segmentation feeds the PAIS partial-attribution
+    masks (see ``partial_attribution_masks``).
+    """
     img = np.asarray(image, dtype=np.float32)
     if img.ndim != 2:
         raise ValueError("Expected 2D image")
     mask = img > threshold
-    distance = ndimage.distance_transform_edt(mask)
-    coords = peak_local_max(distance, min_distance=min_distance, labels=mask)
+    # Light smoothing so per-pixel noise does not seed spurious segments.
+    smooth = ndimage.gaussian_filter(img, sigma=1.0)
+    coords = peak_local_max(smooth, min_distance=min_distance, labels=mask)
     markers = np.zeros_like(mask, dtype=int)
     if len(coords):
         markers[tuple(coords.T)] = np.arange(1, len(coords) + 1)

@@ -56,6 +56,42 @@ def _find_fits(patterns: List[str]) -> List[Path]:
     return sorted(set(files))
 
 
+def _parse_lucky_inputs(args, input_files):
+    """Resolve --lucky/--lucky-fraction into a config value (None = off).
+
+    Falls back to the plain combination (with a printed notice) when the
+    fraction is >= 1 (keep everything) or there are fewer than 2 frames;
+    raises for a non-positive fraction (meaningless).
+    """
+    if not args.lucky:
+        return None
+    fraction = args.lucky_fraction if args.lucky_fraction is not None else 0.5
+    if fraction >= 1.0:
+        print("Notice: --lucky-fraction >= 1 keeps every frame; falling back "
+              "to the plain combination")
+        return None
+    if fraction <= 0.0:
+        raise ValueError("--lucky-fraction must be in (0, 1)")
+    if len(input_files) < 2:
+        print(f"Notice: lucky imaging needs at least 2 frames (got "
+              f"{len(input_files)}); falling back to the plain combination")
+        return None
+    return fraction
+
+
+def _parse_rl_args(iters, psf):
+    """Validate --deconv-iters/--deconv-psf; raises ValueError when out of range."""
+    if iters is None:
+        iters = 15
+    if not (1 <= iters <= 200):
+        raise ValueError("--deconv-iters must be between 1 and 200")
+    if psf is None:
+        psf = 15
+    if not (3 <= psf <= 61 and psf % 2 == 1):
+        raise ValueError("--deconv-psf must be an odd integer between 3 and 61")
+    return iters, psf
+
+
 def cmd_info(args):
     """Show system and GPU information."""
     print("\n=== AstroStack System Information ===")
@@ -110,6 +146,18 @@ def cmd_stack(args):
         return 1
 
     print(f"Found {len(input_files)} input files")
+
+    # Wave-3 optional stages (deblend / lucky / RL) — all OFF by default.
+    try:
+        lucky_fraction = _parse_lucky_inputs(args, input_files)
+        rl_iters, rl_psf = None, 15
+        if args.deconv_rl:
+            rl_iters, rl_psf = _parse_rl_args(
+                args.deconv_iters, args.deconv_psf
+            )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     
     # The integrated pipeline uses CuPy; native CUDA is reported separately.
     use_gpu = args.gpu
@@ -189,6 +237,10 @@ def cmd_stack(args):
         use_cuda=use_gpu,
         auto_config=not args.no_auto_config,
         pinned=pinned,
+        deblend=args.deblend,
+        lucky_fraction=lucky_fraction,
+        rl_iters=rl_iters,
+        rl_psf_size=rl_psf,
     )
 
     def progress(msg, frac):
@@ -209,6 +261,17 @@ def cmd_stack(args):
         if result.quality_scores:
             print(f"  Quality: {min(result.quality_scores):.1f} – {max(result.quality_scores):.1f}")
         print(f"  Output:  {args.output}")
+        deblend = result.metadata.get("deblend")
+        if deblend:
+            print(f"  Deblend: {deblend['sources']} sources "
+                  f"({deblend['pixels_labeled']} px labeled) → "
+                  f"{Path(args.output).stem}_sources.fits")
+        rl = result.metadata.get("rl_deconv")
+        if rl:
+            print(f"  RL deconvolution: {rl['iterations_used']}/{rl['requested']} "
+                  f"iterations used (TV-damped, PSF {rl['psf_size']})")
+        for w in result.warnings:
+            print(f"  NOTE: {w}")
         return 0
     except Exception as exc:
         print(f"\nError: {exc}", file=sys.stderr)
@@ -536,6 +599,24 @@ def main(argv=None):
     p.add_argument("--no-gpu", action="store_false", dest="gpu",
                    help="Force CPU processing (GPU is used by default)")
     p.add_argument("-q", "--quiet", action="store_true")
+    # Wave-3 wired modules (deblend / lucky / RL) — all optional, OFF by default.
+    p.add_argument("--deblend", action="store_true",
+                   help="Post-stack PAIS watershed deblending: write "
+                        "<output>_sources.fits segmentation labels + counts")
+    p.add_argument("--lucky", action="store_true",
+                   help="Replace the plain weighted/mean combination with lucky "
+                        "imaging (sharpness-ranked top fraction of frames)")
+    p.add_argument("--lucky-fraction", type=float, default=None,
+                   help="Top fraction of sharpest frames kept by --lucky "
+                        "(default 0.5; must be in (0, 1)); >= 1 falls back to "
+                        "the plain combination")
+    p.add_argument("--deconv-rl", action="store_true",
+                   help="Post-stack Richardson-Lucy deconvolution (improved: "
+                        "TV-aware damping + early stop on residual convergence)")
+    p.add_argument("--deconv-iters", type=int, default=None,
+                   help="RL iterations, 1..200 (default 15)")
+    p.add_argument("--deconv-psf", type=int, default=None,
+                   help="RL Gaussian PSF size, odd 3..61 (default 15)")
     p.set_defaults(func=cmd_stack)
 
     # quality (single file)
