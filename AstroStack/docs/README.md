@@ -17,6 +17,7 @@ flowchart LR
     ROOT --> AU["05_AUDITS/<br/>AUDIT_IMAGE_PROCESSING + AUDIT_COLOR_PIPELINE"]
     ROOT --> CE["06_CELESTIAL/PHASE4_CELESTIAL_DATABASE.md"]
     ROOT --> AL["07_ALGORITHMS/<br/>statistics_formulas + cpp_backend_pseudocode + algorithms/"]
+    ROOT --> HD["09_HANDOFF.md<br/>trạng thái mới nhất + việc tiếp theo"]
     ROOT --> AR["archive/<br/>báo cáo một-lần các phase (đã tổng hợp vào HISTORY)"]
 ```
 
@@ -33,6 +34,7 @@ flowchart LR
 | Kết quả NGC 7293 / so ảnh Siril? | `../reports/NGC7293_validation/REPORT.md` |
 | Xây dựng môi trường, build exe? | `../BUILD_GPU.md` (+ §9 trong OPERATIONS) |
 | Thuật toán tham chiếu? | `07_ALGORITHMS/` |
+| Trạng thái mới nhất + việc tiếp theo? | `09_HANDOFF.md` |
 
 ## Archive
 
