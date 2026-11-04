@@ -254,6 +254,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default="none",
         help="per-frame normalization mode (Siril -norm): none (default), add, mul, addscale, mulscale",
     )
+    stack_parser.add_argument("--filter-fwhm-min", type=float, default=None)
+    stack_parser.add_argument("--filter-fwhm-max", type=float, default=None)
+    stack_parser.add_argument("--filter-round-min", type=float, default=None)
+    stack_parser.add_argument("--filter-round-max", type=float, default=None)
+    stack_parser.add_argument("--filter-bkg-min", type=float, default=None)
+    stack_parser.add_argument("--filter-bkg-max", type=float, default=None)
 
     postprocess_parser = commands.add_parser(
         "postprocess",
@@ -450,6 +456,12 @@ def main(argv: list[str] | None = None) -> int:
                 warm_fraction=args.warm_fraction,
                 cfa_split=args.cfa_split,
                 normalize=args.normalize,
+                filter_fwhm_min=args.filter_fwhm_min,
+                filter_fwhm_max=args.filter_fwhm_max,
+                filter_round_min=args.filter_round_min,
+                filter_round_max=args.filter_round_max,
+                filter_bkg_min=args.filter_bkg_min,
+                filter_bkg_max=args.filter_bkg_max,
                 overwrite=args.overwrite,
                 resume=args.resume,
             )

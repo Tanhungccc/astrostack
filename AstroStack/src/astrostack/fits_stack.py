@@ -1834,6 +1834,12 @@ def stack_fits(
     warm_fraction: float = 0.0,
     cfa_split: bool = False,
     normalize: str = "none",
+    filter_fwhm_min: float | None = None,
+    filter_fwhm_max: float | None = None,
+    filter_round_min: float | None = None,
+    filter_round_max: float | None = None,
+    filter_bkg_min: float | None = None,
+    filter_bkg_max: float | None = None,
     quality_from: Path | None = None,
     auto_weight: bool = False,
     weight_auto_clip: float = 5.0,
@@ -2192,6 +2198,60 @@ def stack_fits(
             },
             output_path,
         )
+    # Optional frame filters (Siril -filter-*): drop frames whose measured
+    # FWHM / roundness / background fall outside the requested ranges.
+    if any(
+        value is not None
+        for value in (
+            filter_fwhm_min, filter_fwhm_max, filter_round_min,
+            filter_round_max, filter_bkg_min, filter_bkg_max,
+        )
+    ):
+        try:
+            from astrostack.quality.analyzer import analyze_fits_quality
+
+            kept_indices = []
+            for index, path in enumerate(paths):
+                try:
+                    report = analyze_fits_quality(path)
+                except Exception:
+                    kept_indices.append(index)
+                    continue
+                fwhm = report.median_fwhm_px
+                rnd = report.median_ellipticity
+                bkg = report.background_median
+                ok = True
+                if filter_fwhm_min is not None and (fwhm is None or fwhm < filter_fwhm_min):
+                    ok = False
+                if filter_fwhm_max is not None and (fwhm is None or fwhm > filter_fwhm_max):
+                    ok = False
+                if filter_round_min is not None and (rnd is None or rnd < filter_round_min):
+                    ok = False
+                if filter_round_max is not None and (rnd is None or rnd > filter_round_max):
+                    ok = False
+                if filter_bkg_min is not None and (bkg is None or bkg < filter_bkg_min):
+                    ok = False
+                if filter_bkg_max is not None and (bkg is None or bkg > filter_bkg_max):
+                    ok = False
+                if ok:
+                    kept_indices.append(index)
+            if kept_indices and len(kept_indices) != len(paths):
+                paths = [paths[i] for i in kept_indices]
+                patterns = [patterns[i] for i in kept_indices]
+                if frame_weights is not None:
+                    frame_weights = frame_weights[kept_indices]
+                print(
+                    f"astrostack: frame filters kept {len(paths)} of "
+                    f"{len(kept_indices) + (len(paths) - len(kept_indices))} frames.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if not paths:
+                raise StackError("All frames were removed by --filter-* thresholds.")
+        except StackError:
+            raise
+        except Exception as exc:
+            print(f"astrostack: frame filtering skipped: {exc}", file=sys.stderr, flush=True)
     if combine == "weighted" and weight_source == "uniform":
         if auto_weight:
             # Auto-weight pre-pass (Siril parity P1.2): measure each *kept*
