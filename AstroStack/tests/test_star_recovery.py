@@ -8,6 +8,12 @@ blended (despike).
 Both master layouts are covered: cfa-split super-pixel planes (3, H/2, W/2)
 and registered full-resolution RGB (3, H, W) from ``--register-grbg`` runs,
 with ``master_layout="auto"`` detection.
+
+With ``psf_sharp=True`` (default) the recovery is PSF-shaped: the recovered
+star must be a single compact source at the right position and amplitude
+(peak within +/-30% of the injected amplitude, > 60% of the recovered flux
+within 4 px of the centroid), not a fragment swarm.  ``psf_sharp=False``
+keeps the legacy per-pixel blend contract.
 """
 from __future__ import annotations
 
@@ -73,12 +79,16 @@ def test_recovery_restores_suppressed_star(tmp_path):
 
     recovered = float(after[0, py, px])
     assert recovered > 3000, f"star not recovered: {recovered:.0f}"
-    # background pixels untouched (outside mask)
-    assert abs(float(after[0, 2, 2]) - float(mean[0, 2, 2])) < 1e-3
+    # background pixels untouched (outside the star's fit/blend patch:
+    # plane (4,4) with half-size 8 covers rows/cols 0..12)
+    assert abs(float(after[0, 14, 2]) - float(mean[0, 14, 2])) < 1e-3
+    assert abs(float(after[0, 2, 14]) - float(mean[0, 2, 14])) < 1e-3
     assert stats["sources"] > 0
+    assert stats["n_stars"] >= 1
+    assert stats["psf_model"] in ("moffat", "gaussian")
     hdr = fits.getheader(mean_path)
     assert hdr["STARREC"] is True
-    assert hdr["STARNSRC"] == stats["sources"]
+    assert hdr["STARNSRC"] == stats["n_stars"]
 
 
 def test_despike_single_hot_pixel_not_blended(tmp_path):
@@ -210,7 +220,9 @@ def test_recovery_restores_suppressed_star_registered_rgb(tmp_path):
     assert abs(float(after[0, 2, 2]) - float(mean[0, 2, 2])) < 1e-3
     hdr = fits.getheader(mean_path)
     assert hdr["STARREC"] is True
-    assert hdr["STARNSRC"] == stats["sources"]
+    assert hdr["STARNSRC"] == stats["n_stars"]
+    assert stats["n_stars"] >= 1
+    assert stats["psf_model"] in ("moffat", "gaussian")
 
 
 def test_cli_stack_registered_with_star_recovery(tmp_path):
@@ -268,3 +280,143 @@ def test_master_layout_contradiction_raises(tmp_path):
         recover_suppressed_stars(
             rgb_master, [p], cfa_pattern="GRBG", master_layout="planar"
         )
+
+
+def _add_r_star(mosaic: np.ndarray, amp: float, cy: int, cx: int,
+                sigma: float = 2.4) -> None:
+    """Add a Gaussian star (peak ``amp``) sampled at the R sites only.
+
+    (cy, cx) must be an R site (even row, odd col).  At the 2-px mosaic site
+    spacing this is a well-sampled sigma = sigma/2 PSF in the R plane.
+    """
+    yy, xx = np.mgrid[0 : mosaic.shape[0], 0 : mosaic.shape[1]].astype(np.float32)
+    psf = amp * np.exp(-(((yy - cy) ** 2 + (xx - cx) ** 2) / (2.0 * sigma * sigma)))
+    sites = np.zeros(mosaic.shape, dtype=bool)
+    sites[0::2, 1::2] = True
+    mosaic[sites] += psf[sites]
+
+
+def test_psf_sharp_recovery_compact_and_accurate(tmp_path):
+    """psf_sharp=True: each suppressed star comes back as one compact
+    PSF-shaped source at the right amplitude — not a fragment swarm.
+
+    (a) recovered peak within +/-30% of the injected amplitude;
+    (b) > 60% of the star's recovered flux within 4 px of its centroid and
+        > 95% of ALL recovered flux near the injected stars;
+    (c) a single-frame hot pixel is rejected bit-for-bit;
+    (d) background outside the blended patches stays bit-identical.
+    """
+    from astrostack.cfa import split_cfa_planes
+
+    rng = np.random.default_rng(41)
+    n_frames, n_intact = 20, 3
+    paths = []
+    for i in range(n_frames):
+        m = _mosaic64(1200, 1200, 1200)
+        if i >= n_frames - n_intact:
+            _add_r_star(m, 2800.0, 16, 17)   # plane (8, 8)
+            _add_r_star(m, 1800.0, 48, 33)   # plane (24, 16)
+        if i == 0:
+            m[56, 9] = 50000.0               # single-frame hot pixel -> plane (28, 4)
+        m = (m + rng.normal(0, 5, (64, 64))).astype(np.float32)
+        p = tmp_path / f"f{i}.fit"
+        _grbg_fits(p, m)
+        paths.append(p)
+
+    cube = np.stack([fits.getdata(p).astype(np.float32) for p in paths])
+    planes = split_cfa_planes(cube.mean(axis=0), "GRBG")
+    master = np.stack([planes["R"], planes["G"], planes["B"]], axis=0)
+    master_path = tmp_path / "master.fits"
+    fits.PrimaryHDU(data=master).writeto(master_path)
+
+    stats = recover_suppressed_stars(
+        master_path, paths, cfa_pattern="GRBG", workers=4, psf_sharp=True
+    )
+    after = fits.getdata(master_path).astype(np.float32)
+
+    assert stats["n_stars"] == 2, f"expected 2 stars, got {stats['n_stars']}"
+    assert stats["psf_model"] in ("moffat", "gaussian")
+    hdr = fits.getheader(master_path)
+    assert hdr["STARREC"] is True
+    assert hdr["STARNSRC"] == stats["n_stars"]
+
+    bg = float(np.median(master[0]))
+    excess = np.clip(after[0] - master[0], 0.0, None)
+    yy, xx = np.mgrid[0:32, 0:32]
+    centers = ((8, 8), 2800.0), ((24, 16), 1800.0)
+    own_total = 0.0
+    for (cy, cx), amp in centers:
+        # (a) peak within +/-30% of the injected amplitude (max near the
+        # injection, tolerant of the fitted centroid moving <= 2 px)
+        near = (yy - cy) ** 2 + (xx - cx) ** 2 <= 4
+        peak = float(after[0][near].max()) - bg
+        assert 0.7 * amp < peak < 1.3 * amp, (
+            f"recovered peak {peak:.0f} not within +/-30% of injected {amp:.0f}"
+        )
+        # (b) compactness around the excess centroid
+        own = np.where((yy - cy) ** 2 + (xx - cx) ** 2 <= 36, excess, 0.0)
+        own_total += float(own.sum())
+        cy_f = float((own * yy).sum() / own.sum())
+        cx_f = float((own * xx).sum() / own.sum())
+        core = float(excess[(yy - cy_f) ** 2 + (xx - cx_f) ** 2 <= 16].sum())
+        frac_core = core / float(own.sum())
+        assert frac_core > 0.6, (
+            f"star at {(cy, cx)} not compact: {frac_core:.2f} of flux within 4 px"
+        )
+    total = float(excess.sum())
+    assert own_total / total > 0.95, (
+        f"fragment swarm: only {own_total / total:.2f} of recovered flux sits "
+        "near the injected stars"
+    )
+
+    # (c) the one-frame hot pixel is untouched bit-for-bit
+    assert float(after[0, 28, 4]) == float(master[0, 28, 4])
+    # (d) G/B planes carry no R-site stars -> fully bit-identical; every
+    # changed R pixel lies within 13 px of an injected star (the widest
+    # clamped patch reaches sqrt(2)*9 ~ 12.7 px)
+    assert np.array_equal(after[1], master[1])
+    assert np.array_equal(after[2], master[2])
+    changed = after[0] != master[0]
+    dist2 = np.min(
+        np.stack([((yy - cy) ** 2 + (xx - cx) ** 2) for cy, cx in ((8, 8), (24, 16))]),
+        axis=0,
+    )
+    assert not changed[dist2 > 169].any()
+
+
+def test_psf_sharp_false_keeps_legacy_pixel_blend(tmp_path):
+    """psf_sharp=False: the proven per-pixel blend — sources counts blended
+    pixels, STARNSRC records pixels, no PSF stars are reported."""
+    from astrostack.cfa import split_cfa_planes
+
+    rng = np.random.default_rng(7)
+    paths = []
+    for i in range(40):
+        if i < 35:
+            m = _mosaic64(1200, 1200, 1200)
+        else:
+            m = _mosaic64(1200, 1200, 1200, star_val=4000.0)
+        m = (m + rng.normal(0, 5, (64, 64))).astype(np.float32)
+        p = tmp_path / f"f{i}.fit"
+        _grbg_fits(p, m)
+        paths.append(p)
+
+    cube = np.stack([fits.getdata(p).astype(np.float32) for p in paths])
+    planes = split_cfa_planes(cube.mean(axis=0), "GRBG")
+    mean = np.stack([planes["R"], planes["G"], planes["B"]], axis=0)
+    master_path = tmp_path / "master.fits"
+    fits.PrimaryHDU(data=mean).writeto(master_path)
+
+    stats = recover_suppressed_stars(
+        master_path, paths, cfa_pattern="GRBG", workers=4, psf_sharp=False
+    )
+    after = fits.getdata(master_path).astype(np.float32)
+
+    assert float(after[0, 8, 8]) > 3000, "legacy blend lost the star"
+    assert stats["sources"] > 0
+    assert stats["n_stars"] == 0
+    assert stats["psf_model"] == "none"
+    hdr = fits.getheader(master_path)
+    assert hdr["STARNSRC"] == stats["sources"]
+    # background pixels outside the mask stay bit-identical
+    assert abs(float(after[0, 2, 2]) - float(mean[0, 2, 2])) < 1e-3
