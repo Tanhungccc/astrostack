@@ -2671,7 +2671,7 @@ def _prepare_aligned_tile(
                         np.where(np.isfinite(channel_values), channel_values, 0.0),
                         map_x,
                         map_y,
-                        interpolation=cv2.INTER_LINEAR,
+                        interpolation=cv2.INTER_CUBIC,
                         borderMode=cv2.BORDER_CONSTANT,
                         borderValue=0,
                     )
@@ -2679,7 +2679,7 @@ def _prepare_aligned_tile(
                         channel_valid,
                         map_x,
                         map_y,
-                        interpolation=cv2.INTER_LINEAR,
+                        interpolation=cv2.INTER_CUBIC,
                         borderMode=cv2.BORDER_CONSTANT,
                         borderValue=0,
                     )
@@ -2708,7 +2708,7 @@ def _prepare_aligned_tile(
                         rgb_source,
                         map_x,
                         map_y,
-                        interpolation=cv2.INTER_LINEAR,
+                        interpolation=cv2.INTER_CUBIC,
                         borderMode=cv2.BORDER_CONSTANT,
                         borderValue=0,
                     )
@@ -2966,7 +2966,7 @@ def _prepare_aligned_planes(
             np.where(np.isfinite(plane), plane, 0.0).astype(np.float32),
             map_x,
             map_y,
-            interpolation=cv2.INTER_LINEAR,
+            interpolation=cv2.INTER_CUBIC,
             borderMode=cv2.BORDER_CONSTANT,
             borderValue=0,
         )
@@ -2974,7 +2974,7 @@ def _prepare_aligned_planes(
             valid,
             map_x,
             map_y,
-            interpolation=cv2.INTER_LINEAR,
+            interpolation=cv2.INTER_CUBIC,
             borderMode=cv2.BORDER_CONSTANT,
             borderValue=0,
         )

@@ -23,14 +23,20 @@ noise-level second-max and fail the diff0 gate.  The master's background
 and nebula are untouched outside the mask.
 
 With ``psf_sharp=True`` (default) the excess is not blended pixel-wise:
-local maxima of ``diff0`` (``scipy.ndimage.maximum_filter`` size 5, above
-``sigma * robust_sigma(diff0)``, transient-gated, brightest kept at >= 6 px
-separation) are fitted with an isotropic Moffat — reusing the proven
-``star_removal`` PSF machinery, with a Gaussian-from-moments fallback — and
-the *fitted profile* is added to the star's patch (amplitude capped at 3x
-the local excess peak).  Each recovery is therefore one compact, PSF-shaped
-source at the star's position instead of a swarm of blended fragments, and
-every pixel outside the fitted patches stays bit-identical.
+candidates are detected ONCE on the shared excess field (mean across the
+three color planes — so a star is found at one common position, and a
+spurious single-channel bump is attenuated ~sqrt(3) in significance) and
+are transient-gated on the max per-plane fraction (brightest kept at >= 6
+px separation).  Each candidate's PSF geometry is fitted ONCE on that same
+shared field with an isotropic Moffat — reusing the proven ``star_removal``
+machinery, with a Gaussian-from-moments fallback — and the *fitted profile*
+is added to the star's patch in each plane whose own excess refits a real
+amplitude (>= 2 robust sigmas of that plane; amplitude capped at 3x the
+local excess peak).  Every recovery is therefore one compact, PSF-shaped
+source with one common position and shape across channels and only its per-
+channel amplitude differs, so no single-channel-only blend or per-channel
+position mismatch can paint red/magenta/blue speckle.  Every pixel outside
+the fitted patches stays bit-identical.
 ``psf_sharp=False`` keeps the legacy per-pixel blend.  The stats dict gains
 ``n_stars`` (recovered stars; 0 in legacy mode) and ``psf_model``
 ("moffat" | "gaussian" | "none"); ``STARNSRC`` records the star count
@@ -62,7 +68,12 @@ from astrostack.cfa import debayer_any_pattern, split_cfa_planes
 # PSF-shaped recovery reuses the proven star-removal fit machinery
 # (isotropic Moffat via curve_fit, Gaussian-from-moments fallback, fixed-
 # shape least-squares amplitude refit).
-from astrostack.star_removal import _fit_star_geometry, _refit_amplitude, _star_shape
+from astrostack.star_removal import (
+    _fit_star_geometry,
+    _patch_moments,
+    _refit_amplitude,
+    _star_shape,
+)
 # Opt-in faint-star detection (detect_mode="psf_fdr"): SExtractor-style mesh
 # background, PSF-matched significance and Benjamini-Hochberg FDR.
 from astrostack.faint_detection import (
@@ -173,6 +184,13 @@ _PSF_BETA = 2.5
 _R4_FRACTION_MIN = 0.65
 _ALPHA_FLOOR = 0.3
 _SIGMA_RANGE = (0.3, 2.5)
+# Per-plane blend evidence gate: a plane only receives a recovery when its
+# least-squares refit amplitude exceeds this many robust sigmas of ITS OWN
+# excess field.  A plane without real star signal refits to ~0 and is left
+# bit-identical, so no single-channel-only blend can inject a colored blob.
+_PER_PLANE_AMP_SIGMA = 2.0
+# Radius (px) of the per-plane coverage check around a shared candidate.
+_PLANE_COVERAGE_RADIUS = 1
 
 # --- Cross-frame consistency gate (per-frame verification) --------------
 # The aggregate second-max field can let a *satellite/cosmic trail* through
@@ -530,6 +548,51 @@ def _detect_star_candidates_psf_fdr(
     )
 
 
+def _shared_excess(diff0s: list[np.ndarray | None]) -> np.ndarray | None:
+    """Mean excess field across the available planes (color-coherent).
+
+    Candidate detection runs once on this shared field so a star is found at
+    ONE common position instead of independently per channel.  A spurious
+    single-channel bump is attenuated ~sqrt(3) in significance (its peak is
+    divided by the channel count while the shared noise drops only as the
+    square root), so weak single-plane junk no longer clears the detection
+    gates; a real star, present in all channels, adds coherently.
+    """
+    arr = [d for d in diff0s if d is not None]
+    if not arr:
+        return None
+    stack = np.stack(arr)
+    finite = np.all(np.isfinite(stack), axis=0)
+    out = np.nanmean(stack, axis=0).astype(np.float32)
+    out[~finite] = np.nan
+    return out
+
+
+def _plane_has_excess(
+    diff0: np.ndarray,
+    thresh: float,
+    yc: int,
+    xc: int,
+) -> bool:
+    """Does this plane show detection-level excess near a shared candidate?
+
+    ``thresh`` is the plane's own detection threshold (``sigma * robust
+    sigma``), so this reports whether the plane alone would have detected the
+    candidate there — the per-plane coverage statistic.  The window is a
+    small ``2*_PLANE_COVERAGE_RADIUS+1`` square, so a candidate that sits on
+    a plane's boundary still counts.
+    """
+    h, w = diff0.shape
+    y0, y1 = max(0, yc - _PLANE_COVERAGE_RADIUS), min(
+        h, yc + _PLANE_COVERAGE_RADIUS + 1
+    )
+    x0, x1 = max(0, xc - _PLANE_COVERAGE_RADIUS), min(
+        w, xc + _PLANE_COVERAGE_RADIUS + 1
+    )
+    win = diff0[y0:y1, x0:x1]
+    return bool(np.isfinite(win).any() and float(np.nanmax(win)) > thresh)
+
+
 def _world_to_pixel(ra: float, dec: float, wcs, header):
     """Map a catalog RA/Dec (deg) to master pixel coordinates.
 
@@ -665,27 +728,30 @@ def _filter_candidates_by_consistency(
     prepare_frame,
     cfa_pattern: str,
     master_shape: tuple[int, ...],
-    cands: list[list[tuple[int, int]]],
+    cands: list[tuple[int, int]],
     workers: int,
     min_frames: int,
-) -> list[list[tuple[int, int]]]:
-    """Keep aggregate candidates that appear as a real source in ≥
+) -> list[tuple[int, int]]:
+    """Keep shared candidates that appear as a real source in ≥
     ``min_frames`` frames (a second, verification pass over the raws).
 
-    A candidate is kept only if its verifying frames (a) span at least
-    ``_MIN_SPREAD_FRAC`` of the stack and (b) have a median gap ≥
-    ``_MIN_MEDIAN_GAP`` — a satellite/meteor lights the same cell in a
-    tight run of consecutive frames (median gap 1, short window) and is
-    rejected, while a star's random ~13% survival spreads its detections
-    across the sequence.  Returns per-plane candidate lists filtered by the
-    per-frame evidence, so the phantom recoveries (satellite/cosmic objects
-    that the aggregate field fattened past its own gates) never reach the
-    blend.
+    Candidates are verified against the per-frame SHARED plane (mean of the
+    frame's channels, matching the shared detection field), so a star shows
+    its common evidence across channels.  A candidate is kept only if its
+    verifying frames (a) span at least ``_MIN_SPREAD_FRAC`` of the stack and
+    (b) have a median gap ≥ ``_MIN_MEDIAN_GAP`` — a satellite/meteor lights
+    the same cell in a tight run of consecutive frames (median gap 1, short
+    window) and is rejected, while a star's random ~13% survival spreads its
+    detections across the sequence.  Returns the filtered candidate list, so
+    the phantom recoveries (satellite/cosmic objects that the aggregate field
+    fattened past its own gates) never reach the blend.
     """
+    if not cands:
+        return []
     n_frames = len(frame_paths)
-    counts = [np.zeros(len(c), dtype=np.int32) for c in cands]
+    counts = np.zeros(len(cands), dtype=np.int32)
     # verifying frame indices per candidate (small: <= n_frames ints each)
-    idxs = [[[] for _ in c_plane] for c_plane in cands]
+    idxs: list[list[int]] = [[] for _ in cands]
     min_spread = max(min_frames, int(_MIN_SPREAD_FRAC * n_frames))
     chunk = 2 * workers
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -697,62 +763,99 @@ def _filter_candidates_by_consistency(
             ):
                 if planes.shape != master_shape:
                     continue
-                for c, c_plane in enumerate(cands):
-                    if not c_plane:
-                        continue
-                    ok = _frame_patch_evidence(planes[c], c_plane)
-                    counts[c][ok] += 1
-                    for k in np.nonzero(ok)[0]:
-                        idxs[c][k].append(f_idx)
-    out = []
-    for c_plane, cnt, per_cand_idx in zip(cands, counts, idxs):
-        kept = []
-        for cand, n, idx_list in zip(c_plane, cnt, per_cand_idx):
-            if n < min_frames:
-                continue
-            if (idx_list[-1] - idx_list[0]) < min_spread:
-                continue  # burst confined to a short window
-            gaps = np.diff(np.asarray(idx_list, dtype=np.int64))
-            if gaps.size and float(np.median(gaps)) < _MIN_MEDIAN_GAP:
-                continue  # consecutive cluster: satellite/meteor, not a star
-            kept.append(cand)
-        out.append(kept)
-    return out
+                shared = planes.mean(axis=0)
+                ok = _frame_patch_evidence(shared, cands)
+                counts[ok] += 1
+                for k in np.nonzero(ok)[0]:
+                    idxs[k].append(f_idx)
+    kept: list[tuple[int, int]] = []
+    for cand, n, idx_list in zip(cands, counts, idxs):
+        if n < min_frames:
+            continue
+        if (idx_list[-1] - idx_list[0]) < min_spread:
+            continue  # burst confined to a short window
+        gaps = np.diff(np.asarray(idx_list, dtype=np.int64))
+        if gaps.size and float(np.median(gaps)) < _MIN_MEDIAN_GAP:
+            continue  # consecutive cluster: satellite/meteor, not a star
+        kept.append(cand)
+    return kept
 
 
-def _blend_psf_star(
-    out_plane: np.ndarray,
-    diff0: np.ndarray,
+def _fit_geometry_on_shared(
+    diff0_shared: np.ndarray,
     yc: int,
     xc: int,
-    gain: float,
-    robust_sigma: float,
-) -> tuple[int, str] | None:
-    """Fit one excess candidate and blend the fitted profile into the patch.
+) -> tuple[dict, tuple[int, int, int, int]] | None:
+    """Fit the PSF geometry ONCE on the shared excess field at a candidate.
 
-    The fit reuses the star-removal machinery: an isotropic Moffat
-    (amplitude, x0, y0, alpha, beta) on the ``diff0`` patch, with the
-    Gaussian-from-moments fallback when the fit fails or is degenerate.
-    The fitted width is clamped compact (``_enforce_compact_width``), the
-    blended amplitude is the patch's least-squares refit for that shape,
-    capped at ``_AMPLITUDE_CAP`` x the patch peak of ``diff0``; the profile
-    is added only where it exceeds half the robust noise, so patch
-    far-field pixels stay bit-identical.  Returns ``(pixels_blended, kind)``
-    or ``None`` when nothing blendable was fitted.
+    Reuses the star-removal machinery: an isotropic Moffat (amplitude, x0,
+    y0, alpha, beta) on the shared-field patch, with the Gaussian-from-
+    moments fallback when the fit fails or is degenerate; the fitted width is
+    clamped compact (``_enforce_compact_width``).  The returned geometry and
+    patch window are shared by ALL channels, so a recovered star has one
+    common position and shape and only its per-channel amplitude differs.
+    Returns ``(geom, (y0, y1, x0, x1))`` or None.
     """
-    height, width = diff0.shape
+    height, width = diff0_shared.shape
     y0, y1, x0, x1 = _patch_window(height, width, yc, xc, _PATCH_HALF)
-    patch = diff0[y0:y1, x0:x1]
+    patch = diff0_shared[y0:y1, x0:x1]
     geom = _fit_star_geometry(
         patch, float(yc - y0), float(xc - x0), "moffat", _PSF_BETA
     )
     if geom is None:
         return None
     _enforce_compact_width(geom)
+    # Guard against degenerate sub-pixel Moffat "pencil" fits: curve_fit can
+    # let alpha collapse toward 0 with the centroid drifting off-grid, which
+    # then misses its own target pixel and would blend nothing.  Fall back to
+    # the proven Gaussian-from-moments estimate (the same fallback
+    # ``_fit_star_geometry`` uses for degenerate fits), which stays anchored
+    # on the grid and still carries the star's flux.
+    xx0, yy0 = np.mgrid[0 : y1 - y0, 0 : x1 - x0].astype(np.float64)
+    if _star_shape(geom, xx0, yy0)[yc - y0, xc - x0] < 0.25:
+        finite = np.isfinite(patch)
+        fill = float(np.median(patch[finite]))
+        work = np.where(finite, patch, fill).astype(np.float64)
+        bg0 = float(np.percentile(work, 5))
+        a0 = float(np.max(work)) - bg0
+        if a0 <= 1e-9:
+            return None
+        cx0 = min(max(float(xc - x0), 0.0), float(x1 - x0) - 1.0)
+        cy0 = min(max(float(yc - y0), 0.0), float(y1 - y0) - 1.0)
+        _, _, sigma0 = _patch_moments(work, cy0, cx0, bg0)
+        geom = {
+            "kind": "gaussian",
+            "A": a0,
+            "sigma": max(sigma0, 0.3),
+            "xc": cx0,
+            "yc": cy0,
+            "B": bg0,
+        }
+        _enforce_compact_width(geom)
+    return geom, (y0, y1, x0, x1)
+
+
+def _plane_blend_params(
+    diff0: np.ndarray,
+    geom: dict,
+    window: tuple[int, int, int, int],
+    robust_sigma: float,
+) -> dict | None:
+    """Per-plane refit info for the shared geometry (one plane).
+
+    Evaluates the shared PSF shape on the plane's own excess field and
+    least-squares refits its amplitude (with a pedestal absorbed).  The
+    refit amplitude acts as the plane's EVIDENCE: a plane carrying no real
+    star signal refits to ~0, so this returns None (its pixels stay bit-
+    identical) unless the amplitude exceeds ``_PER_PLANE_AMP_SIGMA`` robust
+    sigmas of the plane.  Returns ``{"A", "patch_peak", "shape", "finite",
+    "kind"}`` or None.
+    """
+    y0, y1, x0, x1 = window
+    patch = diff0[y0:y1, x0:x1]
     finite = np.isfinite(patch)
     if not finite.any():
         return None
-    patch_peak = float(np.max(patch[finite]))
     xx, yy = np.mgrid[0 : y1 - y0, 0 : x1 - x0].astype(np.float64)
     shape = _star_shape(geom, xx, yy)
     refit = _refit_amplitude(patch, shape, finite)
@@ -761,17 +864,46 @@ def _blend_psf_star(
     amplitude = refit[0]
     if not np.isfinite(amplitude):
         return None
-    amplitude = min(amplitude, _AMPLITUDE_CAP * patch_peak)
+    if amplitude < _PER_PLANE_AMP_SIGMA * robust_sigma:
+        return None  # no real per-plane evidence: leave this channel alone
+    return {
+        "A": float(amplitude),
+        "patch_peak": float(np.max(patch[finite])),
+        "shape": shape,
+        "finite": finite,
+        "kind": geom["kind"],
+    }
+
+
+def _apply_blend(
+    out_plane: np.ndarray,
+    gain: float,
+    robust_sigma: float,
+    window: tuple[int, int, int, int],
+    params: dict,
+    amplitude: float,
+) -> tuple[int, str] | None:
+    """Blend the shared profile into one plane at the given amplitude.
+
+    The amplitude is shared across the channels that showed evidence, so the
+    recovery adds the SAME neutral profile everywhere (a recovered star can
+    never inject a single-channel-only blob or imbalanced color).  It is
+    capped at ``_AMPLITUDE_CAP`` x the plane's own patch peak, and the
+    profile is added only where it exceeds half the robust noise, so patch
+    far-field pixels stay bit-identical.  Returns ``(pixels_blended, kind)``
+    or ``None`` when nothing blendable was written.
+    """
+    y0, y1, x0, x1 = window
+    amplitude = min(amplitude, _AMPLITUDE_CAP * params["patch_peak"])
     if amplitude <= 0.0:
         return None
-
-    addition = (gain * amplitude) * shape
+    addition = (gain * amplitude) * params["shape"]
     region = out_plane[y0:y1, x0:x1]
-    blend = finite & (addition > max(0.5 * robust_sigma, 1e-9))
+    blend = params["finite"] & (addition > max(0.5 * robust_sigma, 1e-9))
     if not blend.any():
         return None
     np.add(region, addition, out=region, where=blend)
-    return int(blend.sum()), geom["kind"]
+    return int(blend.sum()), params["kind"]
 
 
 def recover_suppressed_stars(
@@ -808,10 +940,13 @@ def recover_suppressed_stars(
     the master shape versus the raw frame size; ``"rgb"`` / ``"cfa-split"``
     force one (and must agree, or a ValueError is raised).
     ``frame_paths``: the raw light frames (any order).
-    ``psf_sharp``: when True (default) recover stars by fitting an
-    isotropic Moffat to the excess field at each detected candidate and
-    blending the fitted profile (compact, PSF-shaped recoveries); when
-    False, keep the legacy per-pixel excess blend.
+    ``psf_sharp``: when True (default) recover stars color-coherently:
+    candidates are detected once on the shared excess field (mean across
+    the three planes), each candidate's isotropic-Moffat geometry is fitted
+    once there, and the fitted profile is blended into each plane whose own
+    excess field refits a real amplitude (>= 2 robust sigmas of that plane)
+    at that SAME position with that SAME shape; when False, keep the legacy
+    per-pixel excess blend.
     ``cross_frame_min``: minimum number of frames in which an aggregate
     candidate must independently appear as a compact, roundish source
     (per-frame verification) for it to be recovered.  0/1 disables the
@@ -821,10 +956,10 @@ def recover_suppressed_stars(
     priors (local-z significance, 7x7 energy within r=3, minor/major axis
     ratio); lowering them admits fainter/recovered-bluish candidates at the
     cost of more fragments.
-    ``detect_mode``: ``"legacy"`` (default; unchanged candidate generation)
-    or ``"psf_fdr"`` (opt-in scientific faint-star detection, when
+    ``detect_mode``: ``"legacy"`` (default; unchanged candidate gates) or
+    ``"psf_fdr"`` (opt-in scientific faint-star detection, when
     ``psf_sharp=True``): the SExtractor-style mesh background (``bg_box`` /
-    ``bg_filter_size``) is subtracted from each plane's excess field,
+    ``bg_filter_size``) is subtracted from the SHARED excess field,
     candidates are scored with the PSF-matched significance (``kernel``,
     default a unit-flux Gaussian, sigma 1 px) and must reach
     ``max(z_min, fdr_cut)`` where ``fdr_cut`` is a Benjamini-Hochberg FDR
@@ -938,88 +1073,150 @@ def recover_suppressed_stars(
 
     if psf_sharp:
         detect_mode = str(detect_mode).lower()
+        # Color-coherent recovery: candidates are detected ONCE on the shared
+        # excess field (mean across the three planes) and the PSF geometry is
+        # fitted ONCE there, so a star is recovered at one position with one
+        # shape; only the per-channel amplitude is refit on each plane's own
+        # excess field (with a per-plane evidence gate).  This kills the
+        # single-channel-only blends and per-channel position mismatch that
+        # painted the S5 stack with red/magenta/blue speckle.
+        diff0_shared = _shared_excess(diff0s)
         kernel_arr: np.ndarray | None = None
         z_mfs: list[np.ndarray | None] | None = None
-        if detect_mode == "psf_fdr":
-            kernel_arr = (
-                default_psf_kernel() if kernel is None else np.asarray(kernel, dtype=np.float64)
-            )
-            z_mfs = _zmf_planes(diff0s, kernel_arr, bg_box, bg_filter_size)
-            cands = [
-                _detect_star_candidates_psf_fdr(
-                    diff0, frac[c], min_frac, max_frac, kernel_arr,
-                    z_min, fdr_q, compact_min, elong_min, z_mfs[c],
-                )
-                if diff0 is not None
-                else []
-                for c, diff0 in enumerate(diff0s)
-            ]
-        elif detect_mode == "legacy":
-            cands = [
-                _detect_star_candidates(
-                    diff0, frac[c], thresh, min_frac, max_frac,
-                    z_min=z_min, compact_min=compact_min, elong_min=elong_min,
-                )
-                if diff0 is not None
-                else []
-                for c, (diff0, thresh) in enumerate(zip(diff0s, threshs))
-            ]
+        frac_shared = None
+        if diff0_shared is not None:
+            fplanes = [frac[c] for c in range(3) if diff0s[c] is not None]
+            if fplanes:
+                frac_shared = np.maximum.reduce(fplanes)
+        if diff0_shared is None or frac_shared is None:
+            cands: list[tuple[int, int]] = []
+            stats["detect_mode"] = detect_mode
+            stats["cross_frame_min"] = cross_frame_min
+            stats["raw_cells"] = [0, 0, 0]
+            stats["verified_cells"] = [0, 0, 0]
+            stats["gaia_candidates"] = [0, 0, 0]
         else:
-            raise ValueError(
-                f"detect_mode must be 'legacy' or 'psf_fdr', got {detect_mode!r}"
-            )
-        stats["detect_mode"] = detect_mode
-        stats["cross_frame_min"] = cross_frame_min
-        stats["raw_cells"] = [len(c) for c in cands]
-        # Gaia forced photometry (opt-in): FIXED catalog positions are
-        # admitted without a trials penalty (prior hypotheses) and bypass the
-        # aggregate local-maximum/shape gates; they are still blended as PSF-
-        # shaped sources after the cross-frame consistency pass below.
-        if gaia_catalog:
-            if kernel_arr is None:
+            finite_s = np.isfinite(diff0_shared)
+            med_s = float(np.median(diff0_shared[finite_s]))
+            mad_s = float(np.median(np.abs(diff0_shared[finite_s] - med_s)))
+            robust_sigma_shared = max(1.4826 * mad_s, 1e-6)
+            thresh_shared = sigma * robust_sigma_shared
+            if detect_mode == "psf_fdr":
                 kernel_arr = (
                     default_psf_kernel() if kernel is None else np.asarray(kernel, dtype=np.float64)
                 )
                 z_mfs = _zmf_planes(diff0s, kernel_arr, bg_box, bg_filter_size)
-            gaia_cands = _gaia_position_candidates(
-                gaia_catalog, wcs, header, diff0s, z_mfs, kernel_arr
-            )
-            stats["gaia_candidates"] = [len(g) for g in gaia_cands]
-        else:
-            gaia_cands = None
-            stats["gaia_candidates"] = [0, 0, 0]
-        if cross_frame_min >= 2:
-            cands = _filter_candidates_by_consistency(
-                frame_paths,
-                prepare_frame,
-                cfa_pattern,
-                master.shape,
-                cands,
-                workers,
-                cross_frame_min,
-            )
-            stats["verified_cells"] = [len(c) for c in cands]
-        else:
-            stats["verified_cells"] = stats["raw_cells"]
-        if gaia_cands is not None:
-            cands = [a + b for a, b in zip(cands, gaia_cands)]
-        for c, c_plane in enumerate(cands):
-            diff0 = diff0s[c]
-            if diff0 is None:
-                continue
-            robust_sigma = robust_sigmas[c]
-            for yc, xc in c_plane:
-                result = _blend_psf_star(
-                    out[c], diff0, yc, xc, gain, robust_sigma
+                z_mf_shared = _zmf_planes(
+                    [diff0_shared], kernel_arr, bg_box, bg_filter_size
+                )[0]
+                cands = _detect_star_candidates_psf_fdr(
+                    diff0_shared, frac_shared, min_frac, max_frac, kernel_arr,
+                    z_min, fdr_q, compact_min, elong_min, z_mf_shared,
                 )
-                if result is None:
+            elif detect_mode == "legacy":
+                cands = _detect_star_candidates(
+                    diff0_shared, frac_shared, thresh_shared,
+                    min_frac, max_frac,
+                    z_min=z_min, compact_min=compact_min, elong_min=elong_min,
+                )
+            else:
+                raise ValueError(
+                    f"detect_mode must be 'legacy' or 'psf_fdr', got {detect_mode!r}"
+                )
+            stats["detect_mode"] = detect_mode
+            stats["cross_frame_min"] = cross_frame_min
+
+            def _coverage(cands_):
+                return [
+                    sum(
+                        _plane_has_excess(diff0s[c], threshs[c], y, x)
+                        for y, x in cands_
+                    )
+                    if diff0s[c] is not None
+                    else 0
+                    for c in range(3)
+                ]
+
+            stats["raw_cells"] = _coverage(cands)
+            # Gaia forced photometry (opt-in): FIXED catalog positions are
+            # admitted without a trials penalty (prior hypotheses) and bypass
+            # the aggregate local-maximum/shape gates; they are still blended
+            # as PSF-shaped sources after the cross-frame consistency pass.
+            if gaia_catalog:
+                if kernel_arr is None:
+                    kernel_arr = (
+                        default_psf_kernel() if kernel is None else np.asarray(kernel, dtype=np.float64)
+                    )
+                    z_mfs = _zmf_planes(diff0s, kernel_arr, bg_box, bg_filter_size)
+                gaia_cands = _gaia_position_candidates(
+                    gaia_catalog, wcs, header, diff0s, z_mfs, kernel_arr
+                )
+                stats["gaia_candidates"] = [len(g) for g in gaia_cands]
+            else:
+                gaia_cands = None
+                stats["gaia_candidates"] = [0, 0, 0]
+            if cross_frame_min >= 2:
+                cands = _filter_candidates_by_consistency(
+                    frame_paths,
+                    prepare_frame,
+                    cfa_pattern,
+                    master.shape,
+                    cands,
+                    workers,
+                    cross_frame_min,
+                )
+                stats["verified_cells"] = _coverage(cands)
+            else:
+                stats["verified_cells"] = stats["raw_cells"]
+            if gaia_cands is not None:
+                seen = set(cands)
+                for g in gaia_cands:
+                    for pos in g:
+                        if pos not in seen:
+                            seen.add(pos)
+                            cands.append(pos)
+            for yc, xc in cands:
+                fitted = _fit_geometry_on_shared(diff0_shared, yc, xc)
+                if fitted is None:
                     continue
-                blended += result[0]
-                n_stars += 1
-                if result[1] == "moffat":
-                    moffat_stars += 1
-                else:
-                    gaussian_stars += 1
+                geom, window = fitted
+                plane_params = []
+                for c in range(3):
+                    if diff0s[c] is None:
+                        continue
+                    params = _plane_blend_params(
+                        diff0s[c], geom, window, robust_sigmas[c]
+                    )
+                    if params is not None:
+                        plane_params.append((c, params))
+                if not plane_params:
+                    continue
+                # A recovered star blends the SAME neutral profile into every
+                # channel that showed evidence, with one shared amplitude (the
+                # median of the per-plane refits) — so no single-channel-only
+                # or imbalanced-color addition can reach the master.  Planes
+                # whose refit is a noise-floor fraction of the strongest one
+                # (below 1/3) do not set the star's scale.
+                amp_max = max(p["A"] for _, p in plane_params)
+                sig_planes = [
+                    (c, p) for c, p in plane_params if p["A"] >= amp_max / 3.0
+                ]
+                amp_base = float(np.median([p["A"] for _, p in sig_planes]))
+                star_blended = False
+                for c, params in plane_params:
+                    result = _apply_blend(
+                        out[c], gain, robust_sigmas[c], window, params, amp_base
+                    )
+                    if result is None:
+                        continue
+                    blended += result[0]
+                    star_blended = True
+                    if result[1] == "moffat":
+                        moffat_stars += 1
+                    else:
+                        gaussian_stars += 1
+                if star_blended:
+                    n_stars += 1
     else:
         for c in range(3):
             diff0 = diff0s[c]

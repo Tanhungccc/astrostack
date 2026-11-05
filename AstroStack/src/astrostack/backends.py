@@ -797,9 +797,9 @@ class CudaBackend:
     ) -> np.ndarray:
         """Resample RGB on CUDA and download only the completed tile.
 
-        ``map_coordinates(order=1)`` matches the linear interpolation used by
-        the CPU path while keeping the expensive interpolation and channel
-        work on the device.
+        ``map_coordinates(order=3)`` (cubic) matches the CPU path's
+        ``cv2.INTER_CUBIC`` — bilinear (order=1) cost ~7% peak flux on
+        subpixel registration, eroding faint 5-7 sigma stars.
         """
         cp = self._cp
         try:
@@ -819,14 +819,14 @@ class CudaBackend:
                 numerator = cp_ndimage.map_coordinates(
                     cp.where(finite, channel_values, 0),
                     coordinates,
-                    order=1,
+                    order=3,
                     mode="constant",
                     cval=0,
                 )
                 weights = cp_ndimage.map_coordinates(
                     finite.astype(cp.float32),
                     coordinates,
-                    order=1,
+                    order=3,
                     mode="constant",
                     cval=0,
                 )

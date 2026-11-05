@@ -760,11 +760,15 @@ def test_grbg_registration_outputs_rgb_fits_and_records_transform(
                 tile_rows=24,
             )
             with fits.open(cpu_output, memmap=False) as cpu_hdus:
+                # Cubic warp: OpenCV INTER_CUBIC and CuPy map_coordinates
+                # order=3 are both cubic but not bit-identical
+                # (measured ~0.07 ADU on 100 ADU content); tolerance reflects
+                # same-order interpolation, not exactness.
                 np.testing.assert_allclose(
                     hdus[0].data,
                     cpu_hdus[0].data,
-                    rtol=1e-6,
-                    atol=1e-4,
+                    rtol=1e-4,
+                    atol=0.1,
                     equal_nan=True,
                 )
 

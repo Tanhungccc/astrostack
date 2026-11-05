@@ -468,6 +468,148 @@ def test_psf_sharp_consistency_keeps_star_and_stamps_header(tmp_path):
     assert float(after[0, 8, 8]) > 2500  # star still recovered
 
 
+# --- Color-coherent recovery (S5 chromatic-blob regression) -----------------
+# The S5 build measured chroma_blobs=6810 (vs 209 at S4): per-plane candidate
+# lists blended single-channel-only PSFs and per-channel position mismatches,
+# painting red/magenta/blue speckle onto the master.  Recovery now detects on
+# a shared excess field, fits one geometry, and gates each plane's blend on
+# its own amplitude evidence — these tests pin the color coherence.
+
+
+def _chromatic_blobs(data):
+    """Metric used by the S5 acceptance runs (red/magenta/blue speckle away
+    from bright star cores)."""
+    r, g, b = data
+    lum = (r + g + b) / 3.0
+    sky = float(np.median(lum))
+    blob = ((np.abs(r - g) > 250) | (np.abs(b - g) > 250)) & (lum <= sky + 2500)
+    return int(blob.sum())
+
+
+def _add_rg_star(mosaic, amp, cy, cx, sigma=1.6):
+    """Add a Gaussian star sampled at the R and G sites only (B untouched)."""
+    yy, xx = np.mgrid[0:mosaic.shape[0], 0:mosaic.shape[1]].astype(np.float32)
+    psf = amp * np.exp(-(((yy - cy) ** 2 + (xx - cx) ** 2) / (2.0 * sigma * sigma)))
+    sites = np.zeros(mosaic.shape, dtype=bool)
+    sites[0::2, 1::2] = True   # R sites (even row, odd col)
+    sites[0::2, 0::2] = True   # G sites (even row, even col)
+    sites[1::2, 1::2] = True   # G sites (odd row, odd col)
+    mosaic[sites] += psf[sites]
+
+
+def _add_star_all_channels(mosaic, amp, cy, cx, sigma=1.6):
+    """Add a Gaussian star sampled at EVERY mosaic site (a white star: the
+    debayered planes all see the same bump at the same position)."""
+    yy, xx = np.mgrid[0:mosaic.shape[0], 0:mosaic.shape[1]].astype(np.float32)
+    psf = amp * np.exp(-(((yy - cy) ** 2 + (xx - cx) ** 2) / (2.0 * sigma * sigma)))
+    mosaic += psf
+
+
+def _rgb_mean_master(paths, tmp_path, name="master_rgb.fits"):
+    """Registered (3, H, W) channels-first mean master from raw mosaics."""
+    from astrostack.cfa import debayer_any_pattern
+
+    debayered = np.stack(
+        [debayer_any_pattern(fits.getdata(p).astype(np.float32), "GRBG")
+         for p in paths]
+    )
+    mean = debayered.mean(axis=0).transpose(2, 0, 1).astype(np.float32)
+    mean_path = tmp_path / name
+    fits.PrimaryHDU(data=mean).writeto(mean_path)
+    return mean_path, mean
+
+
+def test_recovery_does_not_blend_single_channel_blue_blob(tmp_path):
+    """A star present in R and G but NOT B must be recovered without blending
+    single-channel-only flux into B: the B plane stays bit-identical, and
+    the recovered R/G profiles share one position with a balanced |R-G| (no
+    red/blue fringe at the star)."""
+    rng = np.random.default_rng(31)
+    n_frames, intact = 12, {1, 7, 11}
+    paths = []
+    for i in range(n_frames):
+        m = _mosaic64(1200, 1200, 1200, star_val=1200.0)
+        if i in intact:
+            _add_rg_star(m, 3000.0, 16, 17)
+        m = (m + rng.normal(0, 5, (64, 64))).astype(np.float32)
+        p = tmp_path / f"f{i}.fit"
+        _grbg_fits(p, m)
+        paths.append(p)
+
+    mean_path, master = _rgb_mean_master(paths, tmp_path)
+
+    stats = recover_suppressed_stars(mean_path, paths, cfa_pattern="GRBG", workers=4)
+    after = fits.getdata(mean_path).astype(np.float32)
+
+    # the star is recovered in R and G (the planes that actually carry it)
+    assert stats["n_stars"] >= 1
+    assert float(after[0, 16 - 1:16 + 2, 17 - 1:17 + 2].max()) > float(np.median(after[0])) + 500
+    assert float(after[1, 16 - 1:16 + 2, 17 - 1:17 + 2].max()) > float(np.median(after[1])) + 500
+    # B must receive NO recovered flux: the plane is bit-identical, so no
+    # blue/magenta single-channel blob can be created
+    assert np.array_equal(after[2], master[2])
+    # and the two blended channels share one coherent profile (no fringe)
+    patch = after[0, 8:24, 9:25] - after[1, 8:24, 9:25]
+    assert float(np.abs(patch).max()) < 250
+
+
+def test_recovery_preserves_color_ratios_of_white_star(tmp_path):
+    """A white star (equal amplitudes in all three channels at one position)
+    must come back with balanced colors: the star is recovered in every
+    channel and no |R-G|>250 / |B-G|>250 is introduced at its center."""
+    rng = np.random.default_rng(37)
+    n_frames, intact = 12, {2, 6, 10}
+    paths = []
+    for i in range(n_frames):
+        m = _mosaic64(1200, 1200, 1200, star_val=1200.0)
+        if i in intact:
+            _add_star_all_channels(m, 3000.0, 48, 33)
+        m = (m + rng.normal(0, 5, (64, 64))).astype(np.float32)
+        p = tmp_path / f"f{i}.fit"
+        _grbg_fits(p, m)
+        paths.append(p)
+
+    mean_path, _ = _rgb_mean_master(paths, tmp_path)
+    stats = recover_suppressed_stars(mean_path, paths, cfa_pattern="GRBG", workers=4)
+    after = fits.getdata(mean_path).astype(np.float32)
+
+    assert stats["n_stars"] >= 1
+    # the star is recovered in every channel
+    for c in range(3):
+        assert float(after[c, 48, 33]) > float(np.median(after[c])) + 500, (
+            f"channel {c} not recovered"
+        )
+    # and its recovered color ratios stay balanced at the core
+    assert abs(float(after[0, 48, 33]) - float(after[1, 48, 33])) < 250
+    assert abs(float(after[2, 48, 33]) - float(after[1, 48, 33])) < 250
+
+
+def test_chroma_blob_metric_unchanged_after_recovery(tmp_path):
+    """The chroma-blob metric on a synthetic 64x64 field does not grow when
+    recovery blends real (multi-channel) stars back."""
+    rng = np.random.default_rng(43)
+    n_frames, intact = 12, {0, 5, 9}
+    paths = []
+    for i in range(n_frames):
+        m = _mosaic64(1200, 1200, 1200, star_val=1200.0)
+        if i in intact:
+            for cy, cx, amp in ((16, 17, 2800), (48, 33, 1900)):
+                _add_star_all_channels(m, amp, cy, cx)
+        m = (m + rng.normal(0, 5, (64, 64))).astype(np.float32)
+        p = tmp_path / f"f{i}.fit"
+        _grbg_fits(p, m)
+        paths.append(p)
+
+    mean_path, master = _rgb_mean_master(paths, tmp_path)
+    before = _chromatic_blobs(master)
+
+    stats = recover_suppressed_stars(mean_path, paths, cfa_pattern="GRBG", workers=4)
+    after = fits.getdata(mean_path).astype(np.float32)
+
+    assert stats["n_stars"] >= 1
+    assert _chromatic_blobs(after) <= before
+
+
 def test_psf_sharp_false_keeps_legacy_pixel_blend(tmp_path):
     """psf_sharp=False: the proven per-pixel blend — sources counts blended
     pixels, STARNSRC records pixels, no PSF stars are reported."""
@@ -477,7 +619,7 @@ def test_psf_sharp_false_keeps_legacy_pixel_blend(tmp_path):
     paths = []
     for i in range(40):
         if i < 35:
-            m = _mosaic64(1200, 1200, 1200)
+            m = _mosaic64(1200, 1200, 1200, star_val=1200.0)
         else:
             m = _mosaic64(1200, 1200, 1200, star_val=4000.0)
         m = (m + rng.normal(0, 5, (64, 64))).astype(np.float32)

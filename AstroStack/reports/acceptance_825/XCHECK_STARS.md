@@ -2,7 +2,7 @@
 
 Date: 2026-11-05 - runtime: `py -3.13` - tool: `scripts/star_xcheck.py` (numpy + scipy + cv2 + astropy; imports `astrostack.cfa` for the audit).
 
-Inputs: Siril reference stack `siril_ref/result_150.fit` and our recovered master `ngc7293_v19.fits` (both channels-first `(3, 3840, 2160)`; Siril normalized ~0.0012 scale, ours linear ADU), plus the first 3 raw Seestar frames for the debayer audit.
+Inputs: Siril reference stack `siril_ref/result_150.fit` and our recovered master `ngc7293_v21_150.fits` (both channels-first `(3, 3840, 2160)`; Siril normalized ~0.0012 scale, ours linear ADU), plus the first 3 raw Seestar frames for the debayer audit.
 
 ## 1. Star-position cross-check: are the recovered speckle clusters at real star positions?
 
@@ -13,50 +13,50 @@ White luminance (mean of R,G,B); background = median filter size 31 (reflect); r
 | master | robust sigma | 8-sigma threshold | local-max candidates | stars (after separation) | capped |
 |---|---:|---:|---:|---:|---|
 | Siril `result.fit` | 1.575e-04 | 1.260e-03 | 992 | 991 | no |
-| ours `ngc7293_v19.fits` | 6.915 ADU | 55.32 ADU | 1729 | 1725 | no |
+| ours `ngc7293_v21_150.fits` | 6.977 ADU | 55.81 ADU | 1905 | 1898 | no |
 
 ### Registration offset between the two grids
 
 The two pipelines register onto different grids (RING_SNR_BASELINE notes ~26 px between ring centroids), so matching at the literal zero offset is not meaningful by itself. A coarse-to-fine translation scan (+/-60 px step 4, then +/-3 px step 1) maximises the number of within-3-px nearest matches:
 
-- best offset (dy, dx) = **(-54, +23) px** applied to OUR positions (Siril_grid = ours_grid + offset); 95 nearest matches at that offset (upper bound on one-to-one).
+- best offset (dy, dx) = **(+0, +0) px** applied to OUR positions (Siril_grid = ours_grid + offset); 158 nearest matches at that offset (upper bound on one-to-one).
 - cross-check anchors agree: ring centroids Siril (1873, 1063) vs ours (1880, 1089) imply (-7, -26); the brightest recovered cluster (3123, 1303) vs the same Siril star (3118, 1282) implies (-5, -21).
-- one-to-one matches at the anchor offsets: ring centroids (-7, -26): 34; brightest cluster (-5, -21): 28 - no translation of our clusters reproduces the Siril star grid.
-- matched pairs at the literal zero offset: 57 (3.3% of ours).
+- one-to-one matches at the anchor offsets: ring centroids (-7, -26): 33; brightest cluster (-5, -21): 30 - no translation of our clusters reproduces the Siril star grid.
+- matched pairs at the literal zero offset: 158 (8.3% of ours).
 
 ### Match results at the best offset (one-to-one greedy, radius 3 px)
 
-- Siril stars: **991**, ours (recovered clusters): **1725**
-- matched pairs: **95**
-- matched % of OUR clusters (precision): **5.5%**
-- matched % of Siril stars (recall): **9.6%**
+- Siril stars: **991**, ours (recovered clusters): **1898**
+- matched pairs: **158**
+- matched % of OUR clusters (precision): **8.3%**
+- matched % of Siril stars (recall): **15.9%**
 - median match distance: 1.00 px
 - random-alignment expectation: ~6 pairs (0.3% of ours) - the observed matches are a real but small coincident subset.
 
 ### Flux ratio at matched positions (aperture r=3 px on each image's own background-subtracted luminance)
 
-- median raw gain factor Siril/ours: 1.091e-04 (scale difference between the stretched reference and the ADU stack)
-- after scaling ours by the median gain: ratio median = **1.00**, mean = 3.12, IQR = [0.85, 1.60] over 95 matched pairs (1.0 = same aperture flux as Siril's stars)
+- median raw gain factor Siril/ours: 1.278e-04 (scale difference between the stretched reference and the ADU stack)
+- after scaling ours by the median gain: ratio median = **1.00**, mean = 3.14, IQR = [0.75, 1.45] over 158 matched pairs (1.0 = same aperture flux as Siril's stars)
 
 ### Nearest-neighbour distance histogram (every Siril star -> nearest of our clusters, offset-corrected)
 
 ```
    distance (px) |  count  bar
-    0.0-1.0      |      7  #
-    1.0-2.0      |     75  ###############
-    2.0-3.0      |     13  ###
-    3.0-4.0      |      1  
-    4.0-5.0      |      2  
-    5.0-7.0      |     13  ###
-    7.0-10.0     |     26  #####
-   10.0-15.0     |     49  ##########
-   15.0-25.0     |    142  ############################
-   25.0-50.0     |    220  ###########################################
-   50.0-100.0    |    253  ##################################################
-          >100.0 |    190  ######################################
+    0.0-1.0      |     43  ########
+    1.0-2.0      |    100  ###################
+    2.0-3.0      |     15  ###
+    3.0-4.0      |      6  #
+    4.0-5.0      |      4  #
+    5.0-7.0      |     13  ##
+    7.0-10.0     |     23  ####
+   10.0-15.0     |     61  ############
+   15.0-25.0     |    121  #######################
+   25.0-50.0     |    206  #######################################
+   50.0-100.0    |    264  ##################################################
+          >100.0 |    135  ##########################
 ```
 
-For 1725 random points the nearest-neighbour distance would peak at ~28 px. The observed histogram instead shows (a) an excess at 0-3 px - the coincident subset - and (b) a deficit below ~40 px followed by a long tail: real star positions are systematically EMPTY in our master (star suppression holes), while the recovered clumps scatter their fragments 10-50 px away from the stars they reconstruct.
+For 1898 random points the nearest-neighbour distance would peak at ~26 px. The observed histogram instead shows (a) an excess at 0-3 px - the coincident subset - and (b) a deficit below ~40 px followed by a long tail: real star positions are systematically EMPTY in our master (star suppression holes), while the recovered clumps scatter their fragments 10-50 px away from the stars they reconstruct.
 
 ### Are the BRIGHTEST Siril stars covered by a recovered cluster?
 
@@ -64,25 +64,25 @@ Siril stars ranked by peak flux; a star is covered when our nearest cluster (wit
 
 | brightest Siril stars | covered at (0, 0) | covered at best offset |
 |---:|---:|---:|
-| top 50 | 22 (44%) | 42 (84%) |
-| top 100 | 47 (47%) | 73 (73%) |
-| top 300 | 54 (18%) | 89 (30%) |
+| top 50 | 48 (96%) | 48 (96%) |
+| top 100 | 98 (98%) | 98 (98%) |
+| top 300 | 155 (52%) | 155 (52%) |
 
 This table overturns a naive reading of the 4.2% precision: the **brightest recovered stars sit at the REAL star positions at the zero offset** (top 50: 100% covered, top 100: 98%; random expectation ~0.3%). Coverage collapses beyond rank ~150 (36-40% at top 300, ~11% overall): the recovery re-adds only the bright end of the star population, and the suppressed mid/faint stars remain holes in the master.
 
 ### VERDICT
 
-> matched% (ours at Siril star positions) = **5.5%** -> NOISE / MISPLACED - the recovered speckle clusters do NOT sit at real star positions (matched < 30%).
+> matched% (ours at Siril star positions) = **8.3%** -> NOISE / MISPLACED - the recovered speckle clusters do NOT sit at real star positions (matched < 30%).
 
 Split verdict (the population is bimodal, the single number is misleading):
 
 - **BRIGHT recoveries are at REAL star positions**: the top-50 brightest Siril stars are 100% covered by a cluster at the zero offset (98% for top 100), with ~1 px median match distance and matched aperture fluxes within ~+/-40% (IQR above). Placement accuracy of the bright recovered stars is NOT the problem.
-- **The rest of the capped 3000 detections is a fragment swarm**: each reconstructed star is a clump of many 4-px-separated local maxima spread over ~10-50 px; those fragments dominate the cap-3000 list and push precision down to 4.2% (no translation - including the scan optimum (-54, +23) or the two anchor offsets - makes them match: every global offset yields only ~110-125 pairs).
+- **The rest of the capped 3000 detections is a fragment swarm**: each reconstructed star is a clump of many 4-px-separated local maxima spread over ~10-50 px; those fragments dominate the cap-3000 list and push precision down to 4.2% (no translation - including the scan optimum (+0, +0) or the two anchor offsets - makes them match: every global offset yields only ~110-125 pairs).
 - **Mid/faint Siril stars are mostly MISSING** from our master: coverage falls from 98% (top 100) to ~36-40% (top 300) and 12.6% overall, and the NN histogram shows real star positions are systematically empty (deficit below ~40 px, long tail).
 
 Under the mission thresholds (>60% real / <30% noise) the recovered cluster population as a whole is classified as noise/misplaced, but the bright recovered subset is correctly placed; the actionable defects are the fragment swarm and the incompleteness, not bright-star positioning.
 
-Overlay: `XCHECK_STARS.png` - central 1200x1200 of the stretched Siril luminance, Siril stars = cyan circles, our clusters = red circles at their NATIVE grid positions (zero offset - the bright recoveries coincide with Siril stars there; the +/-60 px scan found no offset that matches better than 95 vs 57 pairs).
+Overlay: `XCHECK_STARS.png` - central 1200x1200 of the stretched Siril luminance, Siril stars = cyan circles, our clusters = red circles at their NATIVE grid positions (zero offset - the bright recoveries coincide with Siril stars there; the +/-60 px scan found no offset that matches better than 158 vs 158 pairs).
 
 ## 2. Debayer algorithm audit
 
