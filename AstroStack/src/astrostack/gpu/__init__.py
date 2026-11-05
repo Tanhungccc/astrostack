@@ -341,25 +341,11 @@ def device_summary() -> str:
 
 
 def backend_status() -> dict[str, object]:
-    """Report native and CuPy paths without implying either is verified."""
+    """Report available backends (CuPy GPU or CPU)."""
     cupy_info = get_device_info()
-    native_available = False
-    native_reason = "native extension is not importable"
-    try:
-        import astrostack_native as native  # type: ignore
-
-        checker = getattr(native, "has_cuda", None)
-        if checker is None:
-            checker = getattr(native, "cuda_available", None)
-        native_available = bool(checker()) if checker is not None else False
-        native_reason = None if native_available else "native CUDA reports unavailable"
-    except (ImportError, AttributeError, RuntimeError) as exc:
-        native_reason = str(exc)
     return {
         "cupy_available": bool(cupy_info),
         "cupy": cupy_info,
-        "native_available": native_available,
-        "native_reason": native_reason,
         "selected": "cupy" if cupy_info else "cpu",
     }
 

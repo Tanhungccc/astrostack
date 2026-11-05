@@ -261,15 +261,6 @@ def compute_quality_score(image: np.ndarray, ideal_fwhm: float = 2.5,
     """
     from .fwhm import measure_image_fwhm
     
-    # Check GPU availability
-    if use_gpu:
-        try:
-            import astrostack_native
-            if not astrostack_native.has_cuda():
-                use_gpu = False
-        except (ImportError, AttributeError):
-            use_gpu = False
-    
     # Normalize image to [0, 1] for consistent processing.  Star detection
     # and FWHM are scale-invariant, so the normalisation is only a display
     # convenience; saturation is measured on the *native* scale (A12).
@@ -287,35 +278,8 @@ def compute_quality_score(image: np.ndarray, ideal_fwhm: float = 2.5,
     else:
         image_norm = _np.zeros_like(_np.asarray(image, dtype=float))
     
-    # GPU path
-    if use_gpu:
-        try:
-            import astrostack_native
-            import numpy as np
-            
-            # Call GPU quality estimation kernel
-            result = astrostack_native.cuda_compute_quality_score(
-                image_norm.astype(np.float32), num_stars
-            )
-            
-            metrics = QualityMetrics(
-                fwhm_pixels=result['fwhm'],
-                fwhm_score=result['fwhm_score'],
-                snr=result['snr'],
-                snr_score=result['snr_score'],
-                saturation=result['saturation'],
-                saturation_score=result['saturation_score'],
-                num_stars=result['num_stars']
-            )
-            
-            return QualityScore(score=result['overall_score'], metrics=metrics)
-        except Exception as e:
-            # Fall back to CPU on GPU error
-            import warnings
-            warnings.warn(f"GPU quality estimation failed, falling back to CPU: {e}")
-            use_gpu = False
-    
-    # CPU path
+    # CPU path (the legacy native-CUDA quality kernel was removed; GPU
+    # image processing runs through the CuPy backends instead).
     # Detect stars once and reuse for FWHM, SNR, and count
     from .star_detection import detect_and_refine_stars
     stars = detect_and_refine_stars(image_norm, sigma=2.0, threshold=3.0,

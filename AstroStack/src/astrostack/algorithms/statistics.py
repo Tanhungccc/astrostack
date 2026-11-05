@@ -10,29 +10,12 @@ import warnings
 
 
 class Statistics:
-    """High-level statistics interface"""
-    
-    def __init__(self, use_native: bool = True):
-        """
-        Initialize statistics module
-        
-        Args:
-            use_native: Try to use native C implementation
-        """
-        self.use_native = use_native
+    """High-level statistics interface (pure NumPy; the legacy native C
+    extension was removed)."""
+
+    def __init__(self, use_native: bool = False):
+        self.use_native = False
         self.native_available = False
-        
-        if use_native:
-            try:
-                import astrostack_native
-                self.native = astrostack_native
-                self.native_available = True
-            except ImportError:
-                warnings.warn(
-                    "Native astrostack_native module not available, "
-                    "using pure Python fallback",
-                    UserWarning
-                )
     
     def compute_mad(self, data: np.ndarray, 
                     median: Optional[float] = None) -> float:
@@ -56,13 +39,6 @@ class Statistics:
         if median is None:
             median = np.median(data)
         
-        if self.native_available:
-            try:
-                return self.native.compute_mad(data, median)
-            except Exception:
-                warnings.warn("Native MAD failed, using Python fallback")
-        
-        # Python fallback
         deviations = np.abs(data - median)
         return np.median(deviations) * 1.4826
     
@@ -89,13 +65,6 @@ class Statistics:
         if center is None:
             center = np.median(data)
         
-        if self.native_available:
-            try:
-                return self.native.compute_bwmv(data, center, mad)
-            except Exception:
-                warnings.warn("Native BWMV failed, using Python fallback")
-        
-        # Python fallback
         if mad is None:
             mad = self.compute_mad(data, center) / 1.4826
         
@@ -134,14 +103,6 @@ class Statistics:
         if data.size == 0:
             return np.nan, np.nan, 0
         
-        if self.native_available:
-            try:
-                location, scale, n_clipped = self.native.compute_ikss_lite(data)
-                return float(location), float(scale), int(n_clipped)
-            except Exception:
-                warnings.warn("Native IKSS-lite failed, using Python fallback")
-        
-        # Python fallback
         median = np.median(data)
         mad = self.compute_mad(data, median) / 1.4826
         threshold = mad * 6.0
@@ -171,14 +132,6 @@ class Statistics:
         if data.size == 0:
             return np.nan, np.nan, 0
         
-        if self.native_available:
-            try:
-                location, scale, iterations = self.native.compute_ikss_full(data)
-                return float(location), float(scale), int(iterations)
-            except Exception:
-                warnings.warn("Native IKSS-full failed, using Python fallback")
-        
-        # Python fallback
         working = data.copy()
         prev_scale = np.inf
         

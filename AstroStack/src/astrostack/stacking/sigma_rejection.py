@@ -267,40 +267,8 @@ def sigma_reject(
     """
     frames = np.asarray(frames, dtype=np.float32)
     
-    # Try GPU path if requested
-    if use_gpu:
-        try:
-            import astrostack_native
-            if astrostack_native.has_cuda():
-                # Normalize axis
-                if axis < 0:
-                    axis = frames.ndim + axis
-                if axis != 0:
-                    frames = np.moveaxis(frames, axis, 0)
-                
-                n_frames, h, w = frames.shape
-                
-                # Call GPU sigma rejection kernel
-                result_dict = astrostack_native.cuda_sigma_reject(
-                    frames, sigma_threshold
-                )
-                
-                return RejectionResult(
-                    stacked_image=result_dict['stacked'],
-                    rejection_map=result_dict['rejection_map'],
-                    rejected_mask=result_dict['rejection_map'] > 0,
-                    statistics={
-                        'total_pixels': h * w,
-                        'rejected_pixels': np.sum(result_dict['rejection_map'] > 0),
-                        'mean_rejection_per_pixel': float(np.mean(result_dict['rejection_map']))
-                    }
-                )
-        except Exception as e:
-            # Fall back to CPU on GPU error
-            import warnings
-            warnings.warn(f"GPU sigma rejection failed, falling back to CPU: {e}")
-    
-    # CPU path
+    # CPU path (the legacy native-CUDA sigma rejection kernel was removed;
+    # CuPy-based GPU paths live in the stack backend selection).
     rejector = SigmaRejection(sigma_threshold=sigma_threshold)
     
     if use_vectorized and frames.ndim == 3:

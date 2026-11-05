@@ -104,9 +104,6 @@ def cmd_info(args):
         info = status["cupy"]
         print(f"  Device:        {info['name']}")
         print(f"  CuPy:          {info['cupy_version']}")
-    print(f"GPU (native):    {'available' if status['native_available'] else 'unavailable'}")
-    if not status["native_available"]:
-        print(f"  Reason:        {status['native_reason']}")
     print(f"Selected path:   {status['selected']}")
     
     # Python environment
