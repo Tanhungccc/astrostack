@@ -63,6 +63,15 @@ from astrostack.cfa import debayer_any_pattern, split_cfa_planes
 # (isotropic Moffat via curve_fit, Gaussian-from-moments fallback, fixed-
 # shape least-squares amplitude refit).
 from astrostack.star_removal import _fit_star_geometry, _refit_amplitude, _star_shape
+# Opt-in faint-star detection (detect_mode="psf_fdr"): SExtractor-style mesh
+# background, PSF-matched significance and Benjamini-Hochberg FDR.
+from astrostack.faint_detection import (
+    default_psf_kernel,
+    fdr_threshold,
+    mesh_background,
+    psf_area,
+    psf_matched_significance,
+)
 
 
 def _frame_planes(path: Path, cfa_pattern: str) -> np.ndarray:
@@ -204,6 +213,21 @@ _MIN_SPREAD_FRAC = 0.05
 # to admit a candidate.
 _MIN_MEDIAN_GAP = 2
 
+# --- Opt-in faint-star detection (detect_mode="psf_fdr") -----------------
+# Detection mode: "legacy" (default; current candidate generation) or
+# "psf_fdr" (mesh-background subtraction + PSF-matched significance + FDR
+# gate).  The default stays "legacy" so existing runs are bit-for-bit
+# unchanged.
+_DETECT_MODE_DEFAULT = "legacy"
+# FDR target false-discovery rate for the psf_fdr candidate gate.
+_FDR_Q_DEFAULT = 0.05
+# Mesh-background geometry (SExtractor defaults).
+_BG_BOX_DEFAULT = 64
+_BG_FILTER_SIZE_DEFAULT = 3
+# Gaia forced-photometry fixed-position significance floor (no trials
+# penalty: the catalog position is a prior hypothesis).
+_GAIA_Z_MF_MIN = 1.5
+
 
 def _enforce_compact_width(geom: dict) -> None:
     """Clamp the fitted profile width in place for compact recoveries.
@@ -308,33 +332,30 @@ def _elongation(diff0: np.ndarray, yc: int, xc: int) -> float:
     return float(minor / major)
 
 
-def _detect_star_candidates(
+def _select_candidates(
     diff0: np.ndarray,
-    frac_plane: np.ndarray,
+    work: np.ndarray,
+    z: np.ndarray,
     thresh: float,
+    frac_plane: np.ndarray,
     min_frac: float,
     max_frac: float,
-    z_min: float = 6.0,
-    compact_min: float = 0.55,
-    elong_min: float = 0.4,
+    z_min: float,
+    compact_min: float,
+    elong_min: float,
 ) -> list[tuple[int, int]]:
-    """Local maxima of the excess field with object priors, transient-gated.
+    """Shared candidate selection: local maxima + z + transient + shape gates.
 
     A candidate must be a local maximum (``_LOCAL_MAX_SIZE``) whose excess
-    exceeds ``thresh`` AND at least ``z_min`` robust local sigmas
-    (``_local_noise_map``), whose 7x7 energy is compact (≥
-    ``compact_min`` within r=3), and that passes the transient-fraction gate
-    (``min_frac < frac < max_frac``).  These priors reject the noise field's
-    diffuse blobs (“mold” spots) that a single global threshold attracted.
-    Returns ``(y, x)`` plane coordinates, brightest first, keeping maxima at
-    least ``_MIN_STAR_SEPARATION`` px apart (capped).
+    exceeds ``thresh`` AND at least ``z_min`` significance (the caller's
+    significance map ``z`` — robust local-z for legacy detection, PSF-matched
+    ``z_mf`` for psf_fdr), whose 7x7 energy is compact (≥ ``compact_min``
+    within r=3), and that passes the transient-fraction gate (``min_frac <
+    frac < max_frac``).  Returns ``(y, x)`` plane coordinates, brightest
+    first, keeping maxima at least ``_MIN_STAR_SEPARATION`` px apart (capped).
     """
     finite = np.isfinite(diff0)
-    if not finite.any():
-        return []
-    work = np.where(finite, diff0, np.float32(-np.inf))
     local_max = ndimage.maximum_filter(work, size=_LOCAL_MAX_SIZE, mode="nearest")
-    z = work / _local_noise_map(diff0, finite)
     gate = (
         finite
         & (work >= local_max)
@@ -361,6 +382,224 @@ def _detect_star_candidates(
         if all((y - ky) ** 2 + (x - kx) ** 2 >= min_sep2 for ky, kx in kept):
             kept.append((y, x))
     return kept
+
+
+def _detect_star_candidates(
+    diff0: np.ndarray,
+    frac_plane: np.ndarray,
+    thresh: float,
+    min_frac: float,
+    max_frac: float,
+    z_min: float = 6.0,
+    compact_min: float = 0.55,
+    elong_min: float = 0.4,
+) -> list[tuple[int, int]]:
+    """Legacy candidate detection: local-z significance (unchanged contract).
+
+    See ``_select_candidates`` for the gates; significance is the excess over
+    the robust local noise (``_local_noise_map``), as before.
+    """
+    finite = np.isfinite(diff0)
+    if not finite.any():
+        return []
+    work = np.where(finite, diff0, np.float32(-np.inf))
+    z = work / _local_noise_map(diff0, finite)
+    return _select_candidates(
+        diff0, work, z, thresh, frac_plane, min_frac, max_frac,
+        z_min, compact_min, elong_min,
+    )
+
+
+def _zmf_planes(
+    diff0s: list[np.ndarray | None],
+    kernel: np.ndarray,
+    bg_box: int,
+    bg_filter_size: int,
+) -> list[np.ndarray | None]:
+    """Per-plane PSF-matched significance maps on background-subtracted excess.
+
+    For every plane the SExtractor-style mesh background is subtracted from
+    the excess field and the residual is matched-filtered (see
+    ``psf_matched_significance``) against the local robust noise map.  The
+    maps are shared by psf_fdr candidate detection and the Gaia forced-
+    photometry hook.
+    """
+    out: list[np.ndarray | None] = []
+    for diff0 in diff0s:
+        if diff0 is None:
+            out.append(None)
+            continue
+        finite = np.isfinite(diff0)
+        bg = mesh_background(
+            np.where(finite, diff0, 0.0), box=bg_box, filter_size=bg_filter_size
+        )
+        resid = diff0 - bg
+        sigma_map = _local_noise_map(resid, finite)
+        out.append(psf_matched_significance(np.where(finite, resid, 0.0), sigma_map, kernel))
+    return out
+
+
+def _decimate_candidates(
+    work: np.ndarray,
+    ys: np.ndarray,
+    xs: np.ndarray,
+    max_count: int,
+    min_sep: float = _MIN_STAR_SEPARATION,
+) -> np.ndarray:
+    """Thin a candidate set to one candidate per resolution element.
+
+    Keeps the brightest (highest excess) candidates with at least
+    ``min_sep`` pixels separation, up to ``max_count`` — the honest mapping
+    from a dense grid of correlated local maxima to independent trials for
+    the FDR family (each surviving candidate represents one effective PSF
+    footprint).  Returns a boolean mask over the input arrays.
+    """
+    order = np.argsort(work[ys, xs])[::-1]
+    keep = np.zeros(len(ys), dtype=bool)
+    kept: list[tuple[int, int]] = []
+    min_sep2 = min_sep**2
+    for idx in order:
+        if len(kept) >= max_count:
+            break
+        y = int(ys[idx])
+        x = int(xs[idx])
+        if all((y - ky) ** 2 + (x - kx) ** 2 >= min_sep2 for ky, kx in kept):
+            keep[idx] = True
+            kept.append((y, x))
+    return keep
+
+
+def _detect_star_candidates_psf_fdr(
+    diff0: np.ndarray,
+    frac_plane: np.ndarray,
+    min_frac: float,
+    max_frac: float,
+    kernel: np.ndarray,
+    z_min: float,
+    fdr_q: float,
+    compact_min: float,
+    elong_min: float,
+    z_mf: np.ndarray,
+) -> list[tuple[int, int]]:
+    """PSF-matched + FDR-gated candidate detection (opt-in faint-star path).
+
+    Candidates are the positive local maxima of the excess field whose PSF-
+    matched significance (``z_mf``) is at least ``max(z_min, fdr_cut)``.
+    The FDR cut is a Benjamini-Hochberg threshold over the candidate z's,
+    computed on the decimated family (one candidate per PSF footprint,
+    brightest first, capped at the effective number of independent resolution
+    elements ``N_pix / psf_area``) so the tested family is genuinely
+    independent and the family size never exceeds the candidate count.  The
+    same transient-fraction, compactness and elongation gates as legacy
+    detection then apply; the result still flows through the cross-frame
+    consistency and temporal gates in the caller.
+    """
+    finite = np.isfinite(diff0)
+    if not finite.any():
+        return []
+    work = np.where(finite, diff0, np.float32(-np.inf))
+    local_max = ndimage.maximum_filter(work, size=_LOCAL_MAX_SIZE, mode="nearest")
+    pre = (
+        finite
+        & (work >= local_max)
+        & (work > 0.0)
+        & (frac_plane > min_frac)
+        & (frac_plane < max_frac)
+    )
+    py, px = np.nonzero(pre)
+    if py.size:
+        n_pix = int(finite.sum())
+        psf_area_px = max(int(psf_area(kernel)), 1)
+        m_eff = max(n_pix // psf_area_px, 1)
+        keep = _decimate_candidates(work, py, px, m_eff)
+        if keep.any():
+            fdr_cut = fdr_threshold(
+                z_mf[py[keep], px[keep]],
+                q=fdr_q,
+                m_eff=m_eff,
+                multiplicity=psf_area_px,
+            )
+        else:
+            fdr_cut = float("inf")
+    else:
+        fdr_cut = float("inf")
+    z_floor = max(float(z_min), fdr_cut)
+    return _select_candidates(
+        diff0, work, z_mf, 0.0, frac_plane, min_frac, max_frac,
+        z_floor, compact_min, elong_min,
+    )
+
+
+def _world_to_pixel(ra: float, dec: float, wcs, header):
+    """Map a catalog RA/Dec (deg) to master pixel coordinates.
+
+    ``wcs`` (anything exposing ``world_to_pixel``) wins; otherwise a celestial
+    WCS is parsed from the master FITS header.  Returns ``None`` when no WCS
+    is available or the conversion fails (the frame then has no sky mapping).
+    """
+    if wcs is not None:
+        try:
+            xy = wcs.world_to_pixel(ra, dec)
+            return tuple(map(float, xy))
+        except Exception:
+            return None
+    try:
+        from astropy.wcs import WCS
+
+        w = WCS(header)
+        xy = w.world_to_pixel(ra, dec)
+        return tuple(map(float, xy))
+    except Exception:
+        return None
+
+
+def _gaia_position_candidates(
+    gaia_catalog: list,
+    wcs,
+    master_header,
+    diff0s: list[np.ndarray | None],
+    z_mfs: list[np.ndarray | None],
+    kernel: np.ndarray,
+    z_min_floor: float = _GAIA_Z_MF_MIN,
+) -> list[list[tuple[int, int]]]:
+    """Fixed-position Gaia forced-photometry candidates (no trials penalty).
+
+    For each catalog ``(ra, dec)`` within the master's frame bounds the
+    residual's PSF-matched significance at the FIXED pixel is evaluated in
+    every plane (the caller's ``wcs`` maps sky to the master plane grid; by
+    default the master header's celestial WCS is parsed).  A catalog position
+    is admitted when ``z_mf >= z_min_floor`` in a plane — because the
+    position is a prior hypothesis, no local-maximum requirement and no
+    trials penalty apply.  These candidates bypass the aggregate shape/
+    transient gates but are still blended as PSF-shaped sources; the caller
+    may additionally subject them to cross-frame verification.
+    """
+    n_planes = len(diff0s)
+    out: list[list[tuple[int, int]]] = [[] for _ in range(n_planes)]
+    if not gaia_catalog:
+        return out
+    seen = set()
+    for entry in gaia_catalog:
+        ra, dec = float(entry[0]), float(entry[1])
+        pix = _world_to_pixel(ra, dec, wcs, master_header)
+        if pix is None:
+            continue
+        x = int(round(pix[0]))
+        y = int(round(pix[1]))
+        for c, (diff0, z_mf) in enumerate(zip(diff0s, z_mfs)):
+            if diff0 is None or z_mf is None:
+                continue
+            hgt, wid = diff0.shape
+            if not (0 <= y < hgt and 0 <= x < wid):
+                continue
+            key = (c, y, x)
+            if key in seen:
+                continue
+            seen.add(key)
+            zc = float(z_mf[y, x])
+            if np.isfinite(zc) and zc >= z_min_floor:
+                out[c].append((y, x))
+    return out
 
 
 def _frame_patch_evidence(
@@ -552,6 +791,13 @@ def recover_suppressed_stars(
     z_min: float = _Z_MIN_DEFAULT,
     compact_min: float = _COMPACT_MIN_DEFAULT,
     elong_min: float = _ELONG_MIN_DEFAULT,
+    detect_mode: str = _DETECT_MODE_DEFAULT,
+    kernel: np.ndarray | None = None,
+    fdr_q: float = _FDR_Q_DEFAULT,
+    bg_box: int = _BG_BOX_DEFAULT,
+    bg_filter_size: int = _BG_FILTER_SIZE_DEFAULT,
+    gaia_catalog: list | None = None,
+    wcs=None,
 ) -> dict:
     """Blend suppressed star flux back into a stacked master.
 
@@ -575,14 +821,35 @@ def recover_suppressed_stars(
     priors (local-z significance, 7x7 energy within r=3, minor/major axis
     ratio); lowering them admits fainter/recovered-bluish candidates at the
     cost of more fragments.
+    ``detect_mode``: ``"legacy"`` (default; unchanged candidate generation)
+    or ``"psf_fdr"`` (opt-in scientific faint-star detection, when
+    ``psf_sharp=True``): the SExtractor-style mesh background (``bg_box`` /
+    ``bg_filter_size``) is subtracted from each plane's excess field,
+    candidates are scored with the PSF-matched significance (``kernel``,
+    default a unit-flux Gaussian, sigma 1 px) and must reach
+    ``max(z_min, fdr_cut)`` where ``fdr_cut`` is a Benjamini-Hochberg FDR
+    cut (``fdr_q``) over candidate z's with family size capped at
+    ``N_pix / psf_area``.  The compactness/elongation/transient and
+    cross-frame consistency/temporal gates still apply.
+    ``gaia_catalog``: optional list of ``(ra, dec)`` degrees for this field;
+    when given, a forced-photometry check runs at every FIXED catalog
+    position inside the master (``wcs`` — anything exposing
+    ``world_to_pixel``; default: the master FITS header's celestial WCS is
+    parsed).  Positions with ``z_mf >= 1.5`` are admitted without a trials
+    penalty (the catalog entry is a prior hypothesis) and added to the
+    recovered set; they bypass the aggregate local-maximum/shape gates but
+    are still blended as PSF-shaped sources.  Requires no network; the
+    existing Gaia TAP cache (``query_gaia_field`` in photometric_calib) can
+    produce the catalog offline.
 
     Returns a stats dict: ``sources`` (pixels blended), ``n_stars`` (stars
     recovered; 0 in legacy mode), ``psf_model`` ("moffat" | "gaussian" |
     "none"), per-plane ``max_excess``, ``n_frames``, ``master_layout``,
     ``gain``, ``sigma``, ``cross_frame_min``, ``verified_cells`` (per-plane
-    candidate counts after the consistency gate) and ``raw_cells`` (before
-    it).  ``STARNSRC`` records the star count (legacy: blended pixel
-    count); ``STARNCON`` records the verified cell total.
+    candidate counts after the consistency gate), ``raw_cells`` (before it)
+    and ``gaia_candidates`` (per-plane counts admitted by the forced-
+    photometry hook).  ``STARNSRC`` records the star count (legacy: blended
+    pixel count); ``STARNCON`` records the verified cell total.
     """
     master_path = Path(master_path)
     with fits.open(master_path) as hdul:
@@ -670,17 +937,57 @@ def recover_suppressed_stars(
         threshs.append(thresh)
 
     if psf_sharp:
-        cands = [
-            _detect_star_candidates(
-                diff0, frac[c], thresh, min_frac, max_frac,
-                z_min=z_min, compact_min=compact_min, elong_min=elong_min,
+        detect_mode = str(detect_mode).lower()
+        kernel_arr: np.ndarray | None = None
+        z_mfs: list[np.ndarray | None] | None = None
+        if detect_mode == "psf_fdr":
+            kernel_arr = (
+                default_psf_kernel() if kernel is None else np.asarray(kernel, dtype=np.float64)
             )
-            if diff0 is not None
-            else []
-            for c, (diff0, thresh) in enumerate(zip(diff0s, threshs))
-        ]
+            z_mfs = _zmf_planes(diff0s, kernel_arr, bg_box, bg_filter_size)
+            cands = [
+                _detect_star_candidates_psf_fdr(
+                    diff0, frac[c], min_frac, max_frac, kernel_arr,
+                    z_min, fdr_q, compact_min, elong_min, z_mfs[c],
+                )
+                if diff0 is not None
+                else []
+                for c, diff0 in enumerate(diff0s)
+            ]
+        elif detect_mode == "legacy":
+            cands = [
+                _detect_star_candidates(
+                    diff0, frac[c], thresh, min_frac, max_frac,
+                    z_min=z_min, compact_min=compact_min, elong_min=elong_min,
+                )
+                if diff0 is not None
+                else []
+                for c, (diff0, thresh) in enumerate(zip(diff0s, threshs))
+            ]
+        else:
+            raise ValueError(
+                f"detect_mode must be 'legacy' or 'psf_fdr', got {detect_mode!r}"
+            )
+        stats["detect_mode"] = detect_mode
         stats["cross_frame_min"] = cross_frame_min
         stats["raw_cells"] = [len(c) for c in cands]
+        # Gaia forced photometry (opt-in): FIXED catalog positions are
+        # admitted without a trials penalty (prior hypotheses) and bypass the
+        # aggregate local-maximum/shape gates; they are still blended as PSF-
+        # shaped sources after the cross-frame consistency pass below.
+        if gaia_catalog:
+            if kernel_arr is None:
+                kernel_arr = (
+                    default_psf_kernel() if kernel is None else np.asarray(kernel, dtype=np.float64)
+                )
+                z_mfs = _zmf_planes(diff0s, kernel_arr, bg_box, bg_filter_size)
+            gaia_cands = _gaia_position_candidates(
+                gaia_catalog, wcs, header, diff0s, z_mfs, kernel_arr
+            )
+            stats["gaia_candidates"] = [len(g) for g in gaia_cands]
+        else:
+            gaia_cands = None
+            stats["gaia_candidates"] = [0, 0, 0]
         if cross_frame_min >= 2:
             cands = _filter_candidates_by_consistency(
                 frame_paths,
@@ -694,6 +1001,8 @@ def recover_suppressed_stars(
             stats["verified_cells"] = [len(c) for c in cands]
         else:
             stats["verified_cells"] = stats["raw_cells"]
+        if gaia_cands is not None:
+            cands = [a + b for a, b in zip(cands, gaia_cands)]
         for c, c_plane in enumerate(cands):
             diff0 = diff0s[c]
             if diff0 is None:

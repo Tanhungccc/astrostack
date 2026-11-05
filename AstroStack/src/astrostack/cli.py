@@ -141,7 +141,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--tile-mb", type=_tile_mb_arg, default=None,
         help=(
             "approximate memory budget per tile in MiB, or 'auto' to size "
-            "the tile from 90% of currently free VRAM/RAM minus the "
+            "the tile from 90%% of currently free VRAM/RAM minus the "
             "selected pipeline's buffers "
             "(without the flag: auto from device probe)"
         ),
@@ -204,6 +204,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "winsorized-sigma",
             "weighted",
             "weighted_sigma_clip",
+            "opt_wmean",
             "linear-fit",
             "mad",
             "median-sigma",
@@ -235,8 +236,44 @@ def _build_parser() -> argparse.ArgumentParser:
             "requires values in [0, 1] (Siril defaults 0.2/0.1); gesd "
             "uses --sigma-low as the max outlier fraction of the frame "
             "count and --sigma-high as the alpha p-value (Siril defaults "
-            "0.1/0.05); min/max/sum are streaming extremes (no rejection)"
+            "0.1/0.05); min/max/sum are streaming extremes (no rejection). "
+            "opt_wmean is the optimal weighted mean with winsorized "
+            "outlier rejection: per-pixel inverse-variance weights "
+            "w=1/(read_noise^2+gain*(x+bias)) after replacing samples "
+            "beyond +/- kappa*1.4826*MAD with the boundary value (kappa "
+            "default 4); with gain=0 and read_noise=0 it reduces to the "
+            "plain winsorized mean. See --opt-gain/--opt-bias/"
+            "--opt-read-noise/--opt-kappa"
         ),
+    )
+    stack_parser.add_argument(
+        "--opt-gain",
+        type=float,
+        default=1.0,
+        help=(
+            "gain (e-/ADU) for the opt_wmean shot-noise variance model "
+            "sigma^2 = read_noise^2 + gain*(x + bias); 0 with "
+            "--opt-read-noise 0 gives uniform weights (plain mean)"
+        ),
+    )
+    stack_parser.add_argument(
+        "--opt-bias",
+        type=float,
+        default=0.0,
+        help="bias pedestal (ADU) for the opt_wmean shot-noise variance model",
+    )
+    stack_parser.add_argument(
+        "--opt-read-noise",
+        type=float,
+        default=0.0,
+        help="read noise (ADU) for the opt_wmean variance model",
+    )
+    stack_parser.add_argument(
+        "--opt-kappa",
+        type=float,
+        default=4.0,
+        help="winsorized rejection kappa in robust MAD units for opt_wmean "
+        "(default: 4, i.e. ~4 sigma for Gaussian noise)",
     )
     stack_parser.add_argument(
         "--quality-from",
@@ -417,6 +454,17 @@ def _build_parser() -> argparse.ArgumentParser:
             "for --star-recovery to recover it (cross-frame consistency; "
             "0/1 disables the gate). Default 2 rejects satellite/cosmic "
             "trails"
+        ),
+    )
+    stack_parser.add_argument(
+        "--star-recovery-detect-mode",
+        choices=("legacy", "psf_fdr"),
+        default="legacy",
+        help=(
+            "candidate detection for --star-recovery: legacy (local-MAD z "
+            "+ object priors) or psf_fdr (SExtractor-style mesh background + "
+            "PSF-matched significance + Benjamini-Hochberg FDR gate; keeps "
+            "fainter consistent stars while capping false positives)"
         ),
     )
     stack_parser.add_argument(
@@ -748,6 +796,10 @@ def main(argv: list[str] | None = None) -> int:
                 registration_model=args.registration_model,
                 registration_min_quality=args.registration_min_quality,
                 combine=args.combine,
+                opt_wmean_gain=args.opt_gain,
+                opt_wmean_bias=args.opt_bias,
+                opt_wmean_read_noise=args.opt_read_noise,
+                opt_wmean_kappa=args.opt_kappa,
                 quality_from=args.quality_from,
                 auto_weight=args.weight == "auto",
                 weight_auto_clip=args.weight_auto_clip,
@@ -785,6 +837,7 @@ def main(argv: list[str] | None = None) -> int:
                         cfa_pattern=args.cfa_pattern or "GRBG",
                         gain=args.star_recovery_gain,
                         cross_frame_min=args.star_recovery_min_frames,
+                        detect_mode=args.star_recovery_detect_mode,
                     )
                 except ValueError as exc:
                     raise StackError(f"--star-recovery failed: {exc}") from exc

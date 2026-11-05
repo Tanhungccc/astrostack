@@ -245,6 +245,7 @@ _STACK_COMBINE_METHODS = (
     "winsorized-sigma",
     "weighted",
     "weighted_sigma_clip",
+    "opt_wmean",
     "linear-fit",
     "mad",
     "median-sigma",
@@ -269,6 +270,7 @@ _TILE_BUFFERING_COMBINE_METHODS = frozenset(
         "winsorized-sigma",
         "median",
         "weighted_sigma_clip",
+        "opt_wmean",
         "linear-fit",
         "mad",
         "median-sigma",
@@ -1138,6 +1140,130 @@ class _WeightedSigmaClipTileCombiner:
         return combined.reshape(shape).astype(np.float32)
 
 
+class _OptWMeanTileCombiner:
+    """Per-pixel optimal weighted mean with winsorized outlier rejection.
+
+    Buffers every aligned frame of the tile in memory (``frame_count ×
+    tile`` float32 samples, the same profile as the median combiner) and
+    per tile:
+
+    1. per-pixel robust center/scale: median ``m`` and ``1.4826 * MAD``
+       (robust sigma; the same estimator the weighted-sigma-clip path
+       uses),
+    2. winsorized rejection: samples beyond ``m ± kappa * scale`` are
+       *replaced* by the boundary value (the kappa-th largest/smallest
+       sample) — never deleted — so the sample count per pixel is
+       preserved,
+    3. per-pixel inverse-variance weights ``w = 1 / sigma^2`` with
+       ``sigma^2 = read_noise^2 + gain * (level + bias)`` where ``level``
+       is the pixel's robust winsorized median (constant across frames, so
+       the weight is decoupled from the frame-to-frame noise realization —
+       using single-sample ``x_i`` would correlate the weights with the
+       noise and bias the mean), floored by the read-noise term or a tiny
+       epsilon, then a weighted mean over the finite samples (Zackay &
+       Ofek proper-coaddition weighting).
+
+    When ``gain == 0`` and ``read_noise == 0`` the variance model carries
+    no information: every weight equals 1 and the result is the plain
+    winsorized mean. NaN samples are excluded from every statistic and
+    never count as rejected. The recorded rejection mask marks the finite
+    samples whose value the winsorization changed (never the NaNs).
+    """
+
+    def __init__(
+        self,
+        *,
+        gain: float,
+        bias: float,
+        read_noise: float,
+        kappa: float,
+    ) -> None:
+        self.gain = float(gain)
+        self.bias = float(bias)
+        self.read_noise = float(read_noise)
+        self.kappa = float(kappa)
+        self.rejected_samples = 0
+        self.total_samples = 0
+
+    def run(
+        self,
+        frame_tiles: Callable[[], Iterable[np.ndarray]],
+        *,
+        shape: tuple[int, ...],
+        frame_count: int | None = None,
+        rejection_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if frame_count is None or frame_count < 1:
+            raise StackError("Optimal weighted mean requires at least one frame.")
+        try:
+            frames = np.empty((frame_count, *shape), dtype=np.float32)
+        except MemoryError as exc:
+            raise StackError(
+                "Insufficient host memory for an opt_wmean tile; reduce "
+                "--tile-mb or choose another combination method."
+            ) from exc
+        received = 0
+        for index, frame in enumerate(frame_tiles()):
+            if index >= frame_count:
+                raise StackError(
+                    "Frame-tile source returned more frames than expected."
+                )
+            _validate_combiner_frame(frame, shape)
+            frames[index] = frame
+            received += 1
+        if received != frame_count:
+            raise StackError(
+                f"Frame-tile source returned {received} frames; "
+                f"expected {frame_count}."
+            )
+        flat = frames.reshape(frame_count, -1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            median = np.nanmedian(flat, axis=0)
+            scale = 1.4826 * np.nanmedian(np.abs(flat - median), axis=0)
+        finite = np.isfinite(flat)
+        lower = median - self.kappa * scale
+        upper = median + self.kappa * scale
+        # Winsorize: replace samples beyond +/- kappa*scale per pixel with
+        # the boundary value (the kappa-th value); NaN stays NaN.
+        work = np.where(finite, flat, np.nan)
+        clipped = np.clip(work, lower, upper)
+        rejected = finite & ((work < lower) | (work > upper))
+        if rejection_mask is not None:
+            rejection_mask[...] = rejected.reshape(rejection_mask.shape)
+        self.rejected_samples += int(rejected.sum())
+        self.total_samples += int(finite.sum())
+
+        if self.gain == 0.0 and self.read_noise == 0.0:
+            # Unknown noise model: uniform weights, plain winsorized mean.
+            weights = np.ones_like(clipped)
+        else:
+            # Variance model evaluated on the pixel's robust winsorized
+            # median (a single-sample variance estimate would correlate the
+            # weights with the per-frame noise and bias the mean low).
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                level = np.nanmedian(clipped, axis=0)
+            raw_var = self.read_noise**2 + self.gain * np.maximum(
+                level + self.bias, 0.0
+            )
+            floor = max(self.read_noise**2, self.gain * 1e-6)
+            var = np.maximum(raw_var, floor)
+            weights = np.broadcast_to((1.0 / var)[None, :], clipped.shape)
+        count = finite.sum(axis=0)
+        total = np.sum(
+            clipped * weights, axis=0, dtype=np.float64, where=finite
+        )
+        wsum = np.sum(weights, axis=0, dtype=np.float64, where=finite)
+        combined = np.divide(
+            total,
+            wsum,
+            out=np.full(flat.shape[1], np.nan, dtype=np.float64),
+            where=count > 0,
+        )
+        return combined.reshape(shape).astype(np.float32)
+
+
 class _SigmaClipRejectionTileCombiner:
     """Buffered host-side sigma-clip combiner that records the rejection mask.
 
@@ -1410,11 +1536,16 @@ def _make_tile_combiner(
     sigma_iterations: int,
     frame_weights: np.ndarray | None,
     record_rejection: bool = False,
+    opt_wmean_gain: float = 1.0,
+    opt_wmean_bias: float = 0.0,
+    opt_wmean_read_noise: float = 0.0,
+    opt_wmean_kappa: float = 4.0,
 ) -> (
     TileStacker
     | _MedianTileCombiner
     | _WeightedTileCombiner
     | _WeightedSigmaClipTileCombiner
+    | _OptWMeanTileCombiner
     | _LinearFitTileCombiner
     | _SirilRejectionTileCombiner
     | _SigmaClipRejectionTileCombiner
@@ -1461,6 +1592,13 @@ def _make_tile_combiner(
             sigma_low=sigma_low,
             sigma_high=sigma_high,
             frame_weights=frame_weights,
+        )
+    if method == "opt_wmean":
+        return _OptWMeanTileCombiner(
+            gain=opt_wmean_gain,
+            bias=opt_wmean_bias,
+            read_noise=opt_wmean_read_noise,
+            kappa=opt_wmean_kappa,
         )
     if method == "linear-fit":
         return _LinearFitTileCombiner(
@@ -2970,6 +3108,10 @@ def _checkpoint_config(
     equalize_cfa: bool = False,
     registration_min_quality: float = 0.25,
     virtual_dither: bool = True,
+    opt_wmean_gain: float = 1.0,
+    opt_wmean_bias: float = 0.0,
+    opt_wmean_read_noise: float = 0.0,
+    opt_wmean_kappa: float = 4.0,
 ) -> str:
     config = {
         "inputs": [_file_fingerprint(path) for path in paths],
@@ -3002,6 +3144,12 @@ def _checkpoint_config(
         "drizzle_scale": drizzle_scale,
         "drizzle_pixfrac": drizzle_pixfrac,
         "quality_weights": quality_weights,
+        "opt_wmean": {
+            "gain": opt_wmean_gain,
+            "bias": opt_wmean_bias,
+            "read_noise": opt_wmean_read_noise,
+            "kappa": opt_wmean_kappa,
+        },
     }
     encoded = json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -3122,6 +3270,10 @@ def stack_fits(
     equalize_cfa: bool = False,
     registration_min_quality: float = 0.25,
     virtual_dither: bool = True,
+    opt_wmean_gain: float = 1.0,
+    opt_wmean_bias: float = 0.0,
+    opt_wmean_read_noise: float = 0.0,
+    opt_wmean_kappa: float = 4.0,
 ) -> None:
     """Calibrate and combine FITS frames with optional Bayer registration.
 
@@ -3149,6 +3301,20 @@ def stack_fits(
     a per-frame weighted mean; it takes ``quality_from`` / ``auto_weight``
     exactly like ``weighted`` and requires at least 3 frames (demoted to
     median with fewer when ``allow_method_fallback``).
+
+    ``opt_wmean`` implements the optimal weighted mean with winsorized
+    outlier rejection (Zackay & Ofek proper coaddition + high-kappa
+    winsorization): per pixel, samples beyond ``± kappa * 1.4826 * MAD``
+    of the robust median are *replaced* by the boundary value (never
+    deleted), then combined with per-pixel inverse-variance weights
+    ``w = 1 / (read_noise^2 + gain * (x + bias))`` evaluated on the
+    winsorized values. ``opt_wmean_gain`` / ``opt_wmean_bias`` /
+    ``opt_wmean_read_noise`` model the Poisson/read noise; when the model
+    is unknown (gain=0 and read_noise=0) the weights are uniform and the
+    result is the plain winsorized mean. ``opt_wmean_kappa`` defaults to 4
+    (>=4-sigma robust rejection). Buffers each tile's frame cube like
+    ``median``; also reports the winsorized rejection fraction per tile.
+    Rejection-map sidecars record the winsorized (replaced) samples.
 
     ``quality_from`` is a JSON file holding a list of per-frame quality
     scores in input discovery order; it requires ``combine="weighted"`` or
@@ -3388,6 +3554,23 @@ def stack_fits(
                     f"median within [0, 1] (Siril defaults 0.2/0.1); got "
                     f"{value!r}."
                 )
+    if combine == "opt_wmean":
+        for name, value in (
+            ("gain", opt_wmean_gain),
+            ("bias", opt_wmean_bias),
+            ("read_noise", opt_wmean_read_noise),
+            ("kappa", opt_wmean_kappa),
+        ):
+            if not math.isfinite(value):
+                raise StackError(
+                    f"opt_wmean {name} must be a finite number; got {value!r}."
+                )
+        if opt_wmean_gain < 0 or opt_wmean_read_noise < 0:
+            raise StackError(
+                "opt_wmean gain and read_noise must be non-negative."
+            )
+        if opt_wmean_kappa <= 0:
+            raise StackError("opt_wmean kappa must be positive.")
     if quality_from is not None and combine not in {"weighted", "weighted_sigma_clip"}:
         raise StackError(
             "--quality-from is only used with the 'weighted' or "
@@ -3988,6 +4171,7 @@ def stack_fits(
         "winsorized-sigma": "WINSOR",
         "weighted": "WEIGHTED",
         "weighted_sigma_clip": "WEIGHTED-SIGMA-CLIP",
+        "opt_wmean": "OPT-WMEAN",
         "linear-fit": "LINFIT",
         "mad": "MAD",
         "median-sigma": "MEDSIGMA",
@@ -4126,6 +4310,31 @@ def stack_fits(
             "AstroStack rejected per-pixel outliers with robust median+MAD "
             "statistics, then combined the surviving samples with a "
             "per-frame weighted mean (crisp frames dominate)."
+        )
+    elif combine == "opt_wmean":
+        header["WMEANG"] = (
+            opt_wmean_gain,
+            "Gain for the shot-noise variance model (ADU/e-)",
+        )
+        header["WMEANB"] = (
+            opt_wmean_bias,
+            "Bias pedestal for the shot-noise variance model",
+        )
+        header["WMEANRN"] = (
+            opt_wmean_read_noise,
+            "Read noise (ADU) for the variance model",
+        )
+        header["WMEANK"] = (
+            opt_wmean_kappa,
+            "Winsorized rejection kappa (robust MAD units)",
+        )
+        header.add_history(
+            "AstroStack winsorized per-pixel outliers beyond +/- kappa * "
+            "1.4826 * MAD (samples replaced by the boundary value, never "
+            "deleted), then combined with per-pixel inverse-variance "
+            "weights w = 1 / (read_noise^2 + gain*(x + bias)) - the "
+            "optimal weighted mean under the stated noise model (Zackay & "
+            "Ofek proper coaddition)."
         )
     elif combine == "linear-fit":
         header["LINSIG"] = (
@@ -4323,6 +4532,10 @@ def stack_fits(
         equalize_cfa=equalize_cfa,
         registration_min_quality=registration_min_quality,
         virtual_dither=virtual_dither,
+        opt_wmean_gain=opt_wmean_gain,
+        opt_wmean_bias=opt_wmean_bias,
+        opt_wmean_read_noise=opt_wmean_read_noise,
+        opt_wmean_kappa=opt_wmean_kappa,
     )
     try:
         free_bytes = shutil.disk_usage(output_path.parent).free
@@ -4491,9 +4704,19 @@ def stack_fits(
             sigma_iterations=sigma_iterations,
             frame_weights=frame_weights,
             record_rejection=mask_generating,
+            opt_wmean_gain=opt_wmean_gain,
+            opt_wmean_bias=opt_wmean_bias,
+            opt_wmean_read_noise=opt_wmean_read_noise,
+            opt_wmean_kappa=opt_wmean_kappa,
         )
         wsc_rejected_total = 0
         wsc_total_samples = 0
+        # Per-tile winsorized rejection reporting for opt_wmean (the
+        # combiner is reused across tiles, so rejection counts are tracked
+        # as deltas; the fallback path can replace the combiner mid-run).
+        opt_prev_rej = 0
+        opt_prev_tot = 0
+        opt_prev_combiner: object | None = None
         tile_bounds = (
             (
                 y_start,
@@ -4520,6 +4743,10 @@ def stack_fits(
                 rows_per_tile,
                 columns_per_tile,
             )
+            if tile_stacker is not opt_prev_combiner:
+                opt_prev_combiner = tile_stacker
+                opt_prev_rej = getattr(tile_stacker, "rejected_samples", 0)
+                opt_prev_tot = getattr(tile_stacker, "total_samples", 0)
             tile_saturation_counts = {path: 0 for path in paths}
             chunk_rows = tile_y_end - tile_y_start
             halvings = 0
@@ -5134,6 +5361,10 @@ def stack_fits(
                         sigma_iterations=sigma_iterations,
                         frame_weights=frame_weights,
                         record_rejection=mask_generating,
+                        opt_wmean_gain=opt_wmean_gain,
+                        opt_wmean_bias=opt_wmean_bias,
+                        opt_wmean_read_noise=opt_wmean_read_noise,
+                        opt_wmean_kappa=opt_wmean_kappa,
                     )
                     header["STACKDEV"] = ("CPU", "Processing backend")
                     cpu_fallback = True
@@ -5154,7 +5385,21 @@ def stack_fits(
                 saturation_pixels=saturation_pixels,
             )
             completed_tiles = tile_index
-            print(f"Processed tile {tile_index}/{total_tiles}", flush=True)
+            tile_suffix = ""
+            if isinstance(tile_stacker, _OptWMeanTileCombiner):
+                tile_rej = tile_stacker.rejected_samples - opt_prev_rej
+                tile_tot = tile_stacker.total_samples - opt_prev_tot
+                opt_prev_rej += tile_rej
+                opt_prev_tot += tile_tot
+                if tile_tot > 0:
+                    tile_suffix = (
+                        f" (winsorized rejection "
+                        f"{100.0 * tile_rej / tile_tot:.3f}%)"
+                    )
+            print(
+                f"Processed tile {tile_index}/{total_tiles}{tile_suffix}",
+                flush=True,
+            )
 
         if combine == "weighted_sigma_clip" and wsc_total_samples > 0:
             _telemetry(
@@ -5164,6 +5409,30 @@ def stack_fits(
                         min(1.0, wsc_rejected_total / wsc_total_samples), 6
                     ),
                     "n_frames": len(paths),
+                },
+                output_path,
+            )
+        if (
+            combine == "opt_wmean"
+            and isinstance(tile_stacker, _OptWMeanTileCombiner)
+            and tile_stacker.total_samples > 0
+        ):
+            _telemetry(
+                {
+                    "event": "opt_wmean",
+                    "rejected_fraction": round(
+                        min(
+                            1.0,
+                            tile_stacker.rejected_samples
+                            / tile_stacker.total_samples,
+                        ),
+                        6,
+                    ),
+                    "n_frames": len(paths),
+                    "kappa": opt_wmean_kappa,
+                    "gain": opt_wmean_gain,
+                    "bias": opt_wmean_bias,
+                    "read_noise": opt_wmean_read_noise,
                 },
                 output_path,
             )

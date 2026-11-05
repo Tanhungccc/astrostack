@@ -75,22 +75,47 @@ def wavelet_denoise(
     noise_sigma: float | None = None,
     kill_scales: int = 2,
     keep_gain: float = 0.0,
+    threshold_kappa: float = 3.0,
 ) -> np.ndarray:
     """Suppress small-scale noise, keep mid/large structure.
 
-    Layers [0, kill_scales) are attenuated by keep_gain (0 = removed);
-    coarser layers pass through untouched.
+    Layers [0, kill_scales) are soft-thresholded at ``threshold_kappa *
+    sigma`` (the robust per-scale noise sigma of the layer when
+    ``noise_sigma`` is None, else the caller's global sigma); coarser
+    layers pass through untouched, so a faint extended source is preserved
+    in the large scales while fine-scale grain is removed.
+
+    Defaults follow the faint-signal research digest (section 3): a
+    5-scale a-trous decomposition, threshold the two finest scales, keep
+    the three largest detail scales plus the residual (large scales k=2-3
+    counting from the coarse end). The denoise runs on the STACK only —
+    never per frame before stacking (stacking must average first, or the
+    threshold eats the faint signal instead of the noise).
+
+    When ``noise_sigma`` is None the threshold uses the robust MAD-based
+    noise sigma of each layer (the wavelet noise variance shrinks with
+    scale); otherwise the caller's global sigma is applied to every killed
+    scale.
     """
     img = np.asarray(image, dtype=np.float32)
-    if noise_sigma is None:
-        finite = img[np.isfinite(img)]
-        if finite.size == 0:
-            return img.copy()
-        noise_sigma = float(np.median(np.abs(finite - np.median(finite))) / 0.6745) or 1.0
+    if not np.isfinite(img).any():
+        return img.copy()
     layers, residual = atrous_decompose(img, n_scales)
     for i in range(min(kill_scales, len(layers))):
-        thr = 3.0 * noise_sigma
         layer = layers[i]
+        if noise_sigma is None:
+            finite = layer[np.isfinite(layer)]
+            if finite.size < 2:
+                thr = 0.0
+            else:
+                # Robust noise per scale: MAD of the layer's coefficients.
+                # The wavelet noise variance shrinks with scale, so a
+                # global sigma over-thresholds the fine scales.
+                mad = float(np.median(np.abs(finite - np.median(finite))))
+                thr = threshold_kappa * (mad / 0.6745)
+        else:
+            thr = threshold_kappa * float(noise_sigma)
+        thr = max(float(thr), 0.0)
         layers[i] = (np.sign(layer) * np.maximum(np.abs(layer) - thr, 0.0) * (1.0 - keep_gain)
                      + layer * keep_gain).astype(np.float32)
     return atrous_reconstruct(layers, residual)
