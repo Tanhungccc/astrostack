@@ -222,10 +222,14 @@ def estimate_translation(
             )
         background = cv2.GaussianBlur(values, (0, 0), sigmaX=3.0)
         highpass = values - background
-        lower, upper = np.percentile(highpass, (0.5, 99.5))
-        if not math.isfinite(float(lower)) or not math.isfinite(float(upper)):
-            raise StackError("Registration image has no finite contrast.")
-        highpass = np.clip(highpass, lower, upper)
+        # NO clipping here — measured failure mode: any percentile/MAD clip
+        # of the high-pass (0.5/99.5, symmetric MAD, even 99.999 upper)
+        # flattens the brightest star cores into top-hats, the common
+        # background/vignetting zero-lag correlation wins, and large true
+        # shifts (measured: 60 px on Seestar frames) are reported as
+        # (0, 0) — the stack then smears every star into a 40-px trail.
+        # The phase-only correlation is scale-invariant, so outliers are
+        # harmless; only zero-mean is required.
         highpass -= np.mean(highpass, dtype=np.float64)
         return np.ascontiguousarray(highpass, dtype=np.float32)
 

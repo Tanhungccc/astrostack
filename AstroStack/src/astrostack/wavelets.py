@@ -22,21 +22,32 @@ def _b3_kernel() -> np.ndarray:
 
 
 def _separable_convolve(image: np.ndarray, kernel_1d: np.ndarray, stride: int) -> np.ndarray:
-    """Separable convolution with holes (a-trous), reflect borders."""
+    """Separable convolution with holes (a-trous), reflect borders.
+
+    Slice-based (no np.roll full-array copies): each kernel tap writes a
+    strided view into the accumulated output, so the cost is one padded
+    buffer plus 2K strided additions per scale instead of 2K full-array
+    rolls (the old implementation spent ~50 full-frame copies per
+    decomposition — the reason wavelet denoise took minutes on a 4K
+    master).
+    """
     k = np.asarray(kernel_1d, dtype=np.float64)
     pad = (len(k) // 2) * stride
     padded = np.pad(image.astype(np.float64, copy=False), pad, mode="reflect")
-    tmp = np.zeros_like(padded)
-    # rows
-    for i, kv in enumerate(k):
-        shift = i * stride - pad
-        tmp += kv * np.roll(padded, shift, axis=1)
-    out_rows = np.zeros_like(padded)
-    for i, kv in enumerate(k):
-        shift = i * stride - pad
-        out_rows += kv * np.roll(tmp, shift, axis=0)
     h, w = image.shape
-    return out_rows[pad:pad + h, pad:pad + w].astype(np.float64)
+    # Horizontal pass: row_conv[y', pad+x] = sum_i k[i]*padded[y', x+i*stride]
+    # (index without the pad offset — the pad is accounted for by writing
+    # into the [pad, pad+w) window).
+    row_conv = np.zeros((h + 2 * pad, w + 2 * pad), dtype=np.float64)
+    for i, kv in enumerate(k):
+        row_conv[:, pad:pad + w] += kv * padded[:, i * stride: i * stride + w]
+    # Vertical pass: row_pad[z] = row_conv[z - pad]; out[y, pad+x] =
+    # sum_j k[j]*row_conv[y + j*stride, pad+x] -> row_pad[y + j*stride + pad].
+    row_pad = np.pad(row_conv, ((pad, pad), (0, 0)), mode="reflect")
+    out = np.zeros((h, w + 2 * pad), dtype=np.float64)
+    for j, kv in enumerate(k):
+        out += kv * row_pad[j * stride + pad: j * stride + pad + h, :]
+    return out[:, pad:pad + w].astype(np.float64)
 
 
 def atrous_decompose(image: np.ndarray, n_scales: int = 5) -> tuple[list[np.ndarray], np.ndarray]:

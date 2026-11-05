@@ -14,7 +14,7 @@ Stretch modes:
                      protection.  Robust anchors: black = median - 1*MAD,
                      white = max (robustified to p99.99 when p99.99 <
                      0.75*max); SP = percentile-8 of positive normalized
-                     values; gamma1 = 0.35 below SP, gamma2 = 1.8 above SP;
+                     values; gamma1 = 0.50 below SP, gamma2 = 1.15 above SP;
                      above HP = 0.85 the curve blends back to identity so
                      star flux is preserved.  Background removal is handled
                      by --subtract-bg.
@@ -44,13 +44,19 @@ from astropy.io import fits
 from PIL import Image
 from scipy import ndimage
 
-# sp-hp tone curve defaults (validated in reports/acceptance_825/stepcheck_v6_display.py)
-GAMMA1 = 0.35
-GAMMA2 = 1.8
+# Tone-curve defaults (validated 2026-11-05 against the Siril source,
+# `src/filters/mtf.c`): MTF m=0.25 with black = median - 2.8*MAD is the
+# SIRIL AutoStretch prescription — its shadow slope (1-m)/m = 3x keeps
+# faint stars bright, and it measured highest on our real frame (pair-star
+# peak 0.955, ring contrast 0.0161).  sp-hp (gamma) remains available as an
+# opt-in legacy curve.
+GAMMA1 = 0.50
+GAMMA2 = 1.15
 HIGHLIGHT_PROTECT = 0.85
 SP_PERCENTILE = 8.0
-BLACK_MAD_SIGMAS = 1.0
-MTF_MIDTONES = 0.25
+BLACK_MAD_SIGMAS = 1.0          # sp-hp / asinh black anchor
+MTF_MIDTONES = 0.25             # Siril AutoStretch target (background -> 0.25)
+MTF_BLACK_SIGMAS = 2.8          # Siril AS_DEFAULT_SHADOWS_CLIPPING
 ASINH_FALLBACK = 4.0
 
 
@@ -59,14 +65,14 @@ def mad_scale(a):
     return med, float(np.median(np.abs(a - med)) * 1.4826)
 
 
-def _robust_anchors(y):
-    """Black/white anchors on the shared luminance (median - MAD, robust max)."""
+def _robust_anchors(y, black_sigmas=BLACK_MAD_SIGMAS):
+    """Black/white anchors on the shared luminance (median - k*MAD, robust max)."""
     finite = y[np.isfinite(y)]
     if finite.size == 0:
         return 0.0, 1.0
     med = float(np.median(finite))
     mad = float(np.median(np.abs(finite - med))) * 1.4826
-    vmin = med - BLACK_MAD_SIGMAS * mad
+    vmin = med - black_sigmas * mad
     vmax = float(np.max(finite))
     p9999 = float(np.percentile(finite, 99.99))
     if p9999 < vmax * 0.75:
@@ -116,6 +122,23 @@ def _asinh_curve(x, a):
     return np.arcsinh(a * x) / np.arcsinh(a)
 
 
+def _apply_srgb(x):
+    """Linear [0,1] -> sRGB-encoded [0,1] (display EOTF inverse).
+
+    Without this, linear code values are decoded by the monitor's ~2.2
+    gamma and the whole mid-range renders crushed: 0.5 -> ~0.21 physical
+    luminance, 0.9 -> ~0.79.  Encoding lifts mid-tones perceptually
+    (0.5 -> ~0.735 code value) — the single biggest display-side fix for
+    "stars look dim" on an sRGB screen.
+    """
+    x = np.clip(np.asarray(x, dtype=np.float64), 0.0, 1.0)
+    return np.where(
+        x <= 0.0031308,
+        12.92 * x,
+        1.055 * np.power(x, 1.0 / 2.4) - 0.055,
+    )
+
+
 def _color_asinh_tail(lum, a):
     """Per-pixel gain asinh(a*lum)/(lum*asinh(a)), identity where lum ~ 0."""
     lum = np.asarray(lum, dtype=np.float64)
@@ -156,14 +179,25 @@ def _render_array(d, *, stretch="sp-hp", arcsinh=ASINH_FALLBACK,
         out = d
 
     if stretch in ("sp-hp", "mtf"):
-        lo, hi = _robust_anchors(Y)
+        if stretch == "mtf":
+            # Siril AutoStretch prescription: black = median - 2.8*MAD,
+            # white = robust max, and the MTF midtone m is solved so the
+            # background median maps to the target 0.25 (mtf.c:336-339:
+            # midtones = MTF(m2, 0.25) -> m = 3*x_med/(2*x_med+1)).
+            lo, hi = _robust_anchors(Y, black_sigmas=MTF_BLACK_SIGMAS)
+            x_med = (float(np.median(Y)) - lo) / (hi - lo)
+            m = MTF_MIDTONES
+            if x_med > 0:
+                m = min(max(3.0 * x_med / (2.0 * x_med + 1.0), 0.05), 0.95)
+        else:
+            lo, hi = _robust_anchors(Y)
         x_norm = (out - lo) / (hi - lo)
         x = np.clip(x_norm, 0.0, 1.0)
         if stretch == "sp-hp":
             sp = _sp_value(x_norm[np.isfinite(x_norm)])
             x = _sp_hp_curve(x, sp)
         else:
-            x = _mtf_curve(x, MTF_MIDTONES)
+            x = _mtf_curve(x, m)
     else:  # mad-asinh: legacy window (subsampled shared luminance) + asinh
         if window == "med":
             lo, hi = np.percentile(Y[::4, ::4], [0.1, 99.9])
@@ -186,13 +220,15 @@ def _render_array(d, *, stretch="sp-hp", arcsinh=ASINH_FALLBACK,
 
 def render(master_path, out_path, *, window="mad", mad_mult=30.0, black_mad=1.0,
            arcsinh=ASINH_FALLBACK, chroma_sigma=3.0, median_pre=2, crop=0,
-           subtract_bg=0.0, stretch="sp-hp", color_asinh=0.0):
+           subtract_bg=0.0, stretch="mtf", color_asinh=0.0, no_srgb=False):
     d = fits.getdata(master_path).astype(np.float64)
     x = _render_array(
         d, stretch=stretch, arcsinh=arcsinh, color_asinh=color_asinh,
         window=window, mad_mult=mad_mult, black_mad=black_mad,
         chroma_sigma=chroma_sigma, median_pre=median_pre, subtract_bg=subtract_bg,
     )
+    if not no_srgb:
+        x = np.stack([_apply_srgb(x[c]) for c in range(3)])
     img = (x.transpose(1, 2, 0) * 255).astype(np.uint8)
     if crop:
         h, w = img.shape[:2]
@@ -205,11 +241,13 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("master")
     ap.add_argument("out")
-    ap.add_argument("--stretch", default="sp-hp",
+    ap.add_argument("--stretch", default="mtf",
                     choices=("mad-asinh", "sp-hp", "mtf"),
-                    help="tone curve: sp-hp (default) SP-anchored power law "
-                         "with highlight protection; mtf same robust anchors "
-                         "then MTF m=0.25; mad-asinh legacy MAD window + asinh")
+                    help="tone curve: mtf (default, Siril AutoStretch-style) "
+                         "black=median-2.8*MAD, white=robust max, midtone "
+                         "solved so sky -> 0.25; sp-hp SP-anchored power law "
+                         "with highlight protection (legacy); mad-asinh "
+                         "legacy MAD window + asinh")
     ap.add_argument("--window", default="mad", choices=("mad", "med"),
                     help="window mode (mad-asinh only)")
     ap.add_argument("--mad-mult", type=float, default=30.0)
@@ -226,6 +264,10 @@ def main() -> int:
     ap.add_argument("--crop", type=int, default=0)
     ap.add_argument("--subtract-bg", type=float, default=0.0,
                     help="gaussian sigma for background subtraction before stretching")
+    ap.add_argument("--no-srgb", action="store_true",
+                    help="write linear code values instead of sRGB-encoded "
+                         "(default: sRGB — monitors decode ~2.2 gamma, so "
+                         "linear PNGs look dark)")
     args = ap.parse_args()
 
     stretch = args.stretch
@@ -238,7 +280,8 @@ def main() -> int:
            black_mad=args.black_mad, arcsinh=args.arcsinh,
            chroma_sigma=args.chroma_sigma, median_pre=args.median_pre,
            crop=args.crop, subtract_bg=args.subtract_bg,
-           stretch=stretch, color_asinh=args.color_asinh)
+           stretch=stretch, color_asinh=args.color_asinh,
+           no_srgb=args.no_srgb)
     print(f"rendered {args.out} (stretch={stretch})")
     return 0
 

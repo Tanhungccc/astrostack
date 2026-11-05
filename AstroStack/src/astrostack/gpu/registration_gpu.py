@@ -109,9 +109,9 @@ def phase_translation_batch(
         image = cp.where(finite, image, med[..., None, None])
         smooth = cp_ndimage.gaussian_filter(image, sigma=(0, 3.0, 3.0))
         highpass = image - smooth
-        lower = cp.percentile(highpass, 0.5, axis=(-2, -1), keepdims=True)
-        upper = cp.percentile(highpass, 99.5, axis=(-2, -1), keepdims=True)
-        highpass = cp.clip(highpass, lower, upper)
+        # NO clipping — see cfa.estimate_translation: any clip of the
+        # high-pass kills true shifts on Seestar drift (measured 0.5/99.5,
+        # symmetric MAD, 99.999 upper). Phase-only is scale-invariant.
         highpass -= cp.mean(highpass, axis=(-2, -1), keepdims=True)
         return highpass
 
