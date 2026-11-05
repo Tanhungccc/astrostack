@@ -2343,7 +2343,6 @@ def _prepare_aligned_tile(
     warm_fraction: float = 0.0,
     dark_scale: float = 1.0,
     equalize_cfa: bool = False,
-    virtual_dither: tuple[float, float] | None = None,
 ) -> np.ndarray:
     height, width = image_shape
     output_region = TileRegion(image_shape, y_start, y_end, x_start, x_end)
@@ -2520,14 +2519,11 @@ def _prepare_aligned_tile(
                 + source_map[1, 2]
                 - source_y_start
             )
-            if virtual_dither is not None:
-                # Identity-transform frames sample the sensor grid 1:1; the
-                # deterministic sub-pixel dither forces interpolation to mix
-                # neighbouring pixels so fixed-pattern noise averages down
-                # (measured: local std 24.9 -> 11.8 ADU on 150 Seestar LP
-                # frames, ring signal unchanged).
-                map_x = map_x + np.float32(virtual_dither[0])
-                map_y = map_y + np.float32(virtual_dither[1])
+            # NOTE: the FPN-mixing virtual dither lives in the fused CUDA
+            # batch path (the real-data route).  Applying it here, in the
+            # per-frame path, made sampling tile-geometry-dependent and broke
+            # full-vs-tiled consistency, so this path deliberately stays
+            # dither-free.
             if reject_saturated:
                 aligned = np.empty(output_region.shape + (3,), dtype=np.float32)
                 for channel in range(3):
@@ -4666,13 +4662,23 @@ def stack_fits(
                             # per frame so the remap mixes FPN like real
                             # dithering does.  Real registrations already mix
                             # neighbours through resampling — no dither there.
+                            # Clamp inside the mosaic: edge pixels have no
+                            # neighbour beyond the border.
                             for _b, (_jp, _je, _jt) in enumerate(batch_jobs):
                                 if _is_identity_map(_je.source_map):
                                     _fdx, _fdy = _virtual_dither_offset(
                                         batch_start + _b
                                     )
-                                    batch_maps_x[_b] += np.float32(_fdx)
-                                    batch_maps_y[_b] += np.float32(_fdy)
+                                    batch_maps_x[_b] = np.clip(
+                                        batch_maps_x[_b] + np.float32(_fdx),
+                                        -np.float32(source_x_start),
+                                        np.float32(shape[1] - 1 - source_x_start),
+                                    )
+                                    batch_maps_y[_b] = np.clip(
+                                        batch_maps_y[_b] + np.float32(_fdy),
+                                        -np.float32(source_y_start),
+                                        np.float32(shape[0] - 1 - source_y_start),
+                                    )
                         processed = backend.fused_grbg_batch(
                             np.stack(raw_frames, axis=0),
                             bias=bias_tile,
@@ -4936,7 +4942,6 @@ def stack_fits(
                         warm_fraction=warm_fraction,
                         dark_scale=dark_scale,
                         equalize_cfa=equalize_cfa,
-                        virtual_dither=frame_dither,
                     )
 
                 if workers == 1:
