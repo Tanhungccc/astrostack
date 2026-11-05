@@ -1270,11 +1270,17 @@ class _SigmaClipRejectionTileCombiner:
 
     Only used when a rejection-map sidecar is requested for ``sigma-clip``
     (the historical streaming :class:`TileStacker` path cannot expose
-    per-sample rejection decisions). The arithmetic mirrors the CPU backend's
-    moment accumulator exactly: per pass every frame's finite samples are
-    kept only when inside ``center ± sigma*spread`` of the previous pass's
-    mean/std; the final image is the survivor mean after the last pass. The
-    mask accumulates the samples a pass clipped out.
+    per-sample rejection decisions). The arithmetic mirrors the CPU
+    backend's moment accumulator exactly (``add_moment_frame`` +
+    ``finish_moments``, which the streaming and CUDA paths both run): per
+    pass every frame's finite samples are kept only when inside
+    ``center ± sigma*spread`` of the previous pass's mean/std, pixels with
+    fewer than 3 accumulated samples get NaN moments (and are therefore
+    never clipped), center/spread are narrowed to float32 between passes,
+    and the final image is the survivor mean after the last pass. The mask
+    accumulates the samples a pass clipped out. Keeping this mirror exact
+    is what makes ``--combine sigma-clip`` with and without
+    ``--rejection-map`` (and across devices) produce the same stack.
     """
 
     def __init__(
@@ -1358,10 +1364,17 @@ class _SigmaClipRejectionTileCombiner:
             variance -= mean * mean
             np.maximum(variance, 0, out=variance, where=ok)
             spread = np.sqrt(variance)
-            center = mean
+            # Mirror finish_moments: fewer than 3 accumulated samples get
+            # NaN moments, so the next pass keeps every finite sample there
+            # and a final count below 3 stacks as NaN.
+            enough_samples = count >= 3
+            mean[~enough_samples] = np.nan
+            spread[~enough_samples] = np.nan
+            center = mean.astype(np.float32)
+            spread = spread.astype(np.float32)
         if rejection_mask is not None:
             rejection_mask[...] = mask
-        return center.astype(np.float32)
+        return center
 
 
 class _WinsorizedRejectionTileCombiner:

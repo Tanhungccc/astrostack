@@ -44,6 +44,12 @@ class StreamingStack:
         image = stack.result()
 
     ``mean`` and ``weighted`` finish in a single pass.
+
+    Note: this GUI accumulator's ``sigma_clip`` is its own simplified
+    two-pass estimator (symmetric sigma, no ``count >= 3`` gate, per-frame
+    quality weights dropped). It intentionally does not claim parity with
+    the CLI streaming sigma-clip (``TileStacker`` + backend moment
+    accumulators), which is the reference implementation.
     """
 
     SUPPORTED = ("sigma_clip", "mean", "average", "weighted")

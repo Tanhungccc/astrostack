@@ -276,3 +276,93 @@ class TestMosaicCache:
         data_b, res_b = run()
         np.testing.assert_allclose(data_a, data_b, rtol=1e-5)
         assert res_a.processed_count == res_b.processed_count
+
+
+# ---------------------------------------------------------------------------
+# Sigma-clip moment-loop protocol (global moments, no batch-local shortcut)
+# ---------------------------------------------------------------------------
+
+def test_sigma_clip_runs_iterative_moment_loop_with_batching():
+    """The sigma-clip branch must stream the frame source once per pass
+    (sigma_iterations + 1 passes) against global per-pixel moments, batching
+    via recommended_batch_size when the backend opts in. A backend without
+    add_moment_batch gets the per-frame path. There is no add_robust_batch
+    shortcut anymore."""
+    from astrostack.backends import CpuBackend
+    from astrostack.pipeline import TileStacker
+
+    shape = (2, 2)
+    frames = [np.full(shape, index, dtype=np.float32) for index in range(7)]
+
+    class RecordingBackend:
+        def __init__(self):
+            self.batch_calls = []
+            self.source_consumed = 0
+
+        def recommended_batch_size(self, _shape):
+            return 3
+
+        def create_moment_accumulator(self, _shape):
+            return object()
+
+        def add_moment_batch(
+            self, accumulator, batch, *, center, spread, sigma_low, sigma_high
+        ):
+            self.batch_calls.append(
+                (batch.shape[0], center is None)
+            )
+
+        def finish_moments(self, _accumulator):
+            return (
+                np.zeros(shape, dtype=np.float32),
+                np.ones(shape, dtype=np.float32),
+            )
+
+        def release(self, _accumulator):
+            pass
+
+    def counting_source(recorder):
+        def source():
+            recorder.source_consumed += 1
+            return iter(frames)
+
+        return source
+
+    backend = RecordingBackend()
+    stacker = TileStacker(
+        backend=backend, method="sigma-clip", sigma_iterations=2
+    )
+    stacker.run(counting_source(backend), shape=shape, frame_count=7)
+
+    # 3 passes, each draining the source once; batches of 3 + 3 + 1 frames.
+    assert backend.source_consumed == 3
+    assert backend.batch_calls == [
+        (3, True),
+        (3, True),
+        (1, True),
+        (3, False),
+        (3, False),
+        (1, False),
+        (3, False),
+        (3, False),
+        (1, False),
+    ]
+    assert not hasattr(backend, "add_robust_batch")
+
+    # A CPU backend (no add_moment_batch) takes the per-frame moment path.
+    cpu_calls = []
+    original = CpuBackend.add_moment_frame
+
+    def recording_add_moment_frame(self, accumulator, frame, **kwargs):
+        cpu_calls.append(1)
+        return original(self, accumulator, frame, **kwargs)
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(CpuBackend, "add_moment_frame", recording_add_moment_frame)
+    try:
+        TileStacker(
+            backend=CpuBackend(), method="sigma-clip", sigma_iterations=2
+        ).run(lambda: iter(frames), shape=shape, frame_count=7)
+    finally:
+        monkey.undo()
+    assert len(cpu_calls) == 3 * 7

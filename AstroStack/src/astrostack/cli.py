@@ -381,7 +381,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--sigma-iterations",
         type=int,
         default=3,
-        help="streaming sigma-clipping refinement rounds (default: 3)",
+        help="sigma-clipping refinement rounds for --combine sigma-clip, "
+        "honored on every device including CUDA (default: 3)",
     )
     stack_parser.add_argument(
         "--reject-saturated", action="store_true",

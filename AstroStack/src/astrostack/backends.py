@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import warnings
 from dataclasses import dataclass
 from typing import Any
@@ -624,7 +625,28 @@ class CudaBackend:
             self._cp.maximum(array, 0.0, out=array)
 
     def recommended_batch_size(self, shape: tuple[int, ...]) -> int:
-        """Return a conservative batch size with VRAM headroom preserved."""
+        """Return a conservative batch size with VRAM headroom preserved.
+
+        The value depends on free VRAM at call time, so batch partitions
+        (and therefore float64 summation groupings) can vary run-to-run.
+        Set the ``ASTROSTACK_CUDA_BATCH`` environment variable to an
+        integer >= 1 to pin the batch size — parity/reproducibility tests
+        use this so a pinned run is bitwise reproducible.
+        """
+        override = os.environ.get("ASTROSTACK_CUDA_BATCH", "").strip()
+        if override:
+            try:
+                pinned = int(override)
+            except ValueError:
+                raise BackendError(
+                    "ASTROSTACK_CUDA_BATCH must be an integer, got "
+                    f"{override!r}."
+                ) from None
+            if pinned < 1:
+                raise BackendError(
+                    f"ASTROSTACK_CUDA_BATCH must be >= 1, got {pinned}."
+                )
+            return pinned
         frame_bytes = max(1, int(np.prod(shape)) * np.dtype(np.float32).itemsize)
         try:
             free_bytes = min(self.available_memory(), self._memory_limit_bytes)
@@ -670,41 +692,63 @@ class CudaBackend:
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("batched frame accumulation", exc) from exc
 
-    def add_robust_batch(
+    def add_moment_batch(
         self,
-        accumulator: tuple[Any, Any],
+        accumulator: tuple[Any, Any, Any],
         frames: np.ndarray,
         *,
+        center: np.ndarray | None,
+        spread: np.ndarray | None,
         sigma_low: float,
         sigma_high: float,
     ) -> None:
-        """Reject isolated batch outliers and accumulate in one GPU pass."""
+        """Accumulate clipped first/second moments for a host frame batch.
+
+        Batched form of :meth:`add_moment_frame` — identical per-sample
+        semantics with one H2D transfer per batch: finite-only
+        accumulation, clip against the *global* per-pixel ``center`` /
+        ``spread`` moments of the previous pass (asymmetric ``sigma_low`` /
+        ``sigma_high`` window, samples in pixels whose moments are not
+        finite are always kept), float64 value and square sums, and the
+        non-negative total clamp. The sigma-clip orchestrator
+        (:class:`astrostack.pipeline.TileStacker`) feeds batches sized by
+        :meth:`recommended_batch_size`; batch partitioning only changes the
+        float64 summation grouping, never the rejection statistics.
+        """
         cp = self._cp
-        total, count = accumulator
+        total, square_total, count = accumulator
         try:
             values = cp.asarray(frames, dtype=cp.float32)
-            finite = cp.isfinite(values)
-            safe = cp.where(finite, values, cp.nan)
-            centre = cp.nanmedian(safe, axis=0)
-            deviation = cp.abs(values - centre)
-            spread = cp.nanmedian(cp.where(finite, deviation, cp.nan), axis=0) * 1.4826
-            scale = cp.maximum(spread, cp.maximum(cp.abs(centre) * 1e-6, 1e-6))
-            lower = centre - sigma_low * scale
-            upper = centre + sigma_high * scale
-            accepted = finite & ((values >= lower) & (values <= upper))
+            valid = cp.isfinite(values)
+            if center is not None and spread is not None:
+                gpu_center = cp.asarray(center, dtype=cp.float32)
+                gpu_spread = cp.asarray(spread, dtype=cp.float32)
+                can_clip = cp.isfinite(gpu_center) & cp.isfinite(gpu_spread)
+                lower = gpu_center - sigma_low * gpu_spread
+                upper = gpu_center + sigma_high * gpu_spread
+                valid &= ~can_clip | ((values >= lower) & (values <= upper))
+            masked = cp.where(valid, values, 0)
             cp.add(
                 total,
-                cp.sum(cp.where(accepted, values, 0), axis=0, dtype=cp.float64),
+                cp.sum(masked, axis=0, dtype=cp.float64),
                 out=total,
+            )
+            squares = masked.astype(cp.float64)
+            squares *= squares
+            cp.add(
+                square_total,
+                cp.sum(squares, axis=0, dtype=cp.float64),
+                out=square_total,
             )
             cp.add(
                 count,
-                cp.sum(accepted, axis=0, dtype=cp.uint32),
+                cp.sum(valid, axis=0, dtype=cp.uint32),
                 out=count,
             )
             self._clamp_nonnegative(total)
+            self._clamp_nonnegative(square_total)
         except (MemoryError, RuntimeError) as exc:
-            raise _cuda_operation_error("robust batch accumulation", exc) from exc
+            raise _cuda_operation_error("batched moment accumulation", exc) from exc
 
     def calibrate_batch(
         self,

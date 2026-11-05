@@ -222,7 +222,7 @@ Vòng lặp tile (fits_stack.py:4222) duyệt grid; mỗi tile gọi generator
 
 | Method | Combiner | Bộ nhớ | Ghi chú |
 |--------|----------|--------|---------|
-| mean / sigma-clip / winsorized-sigma (không mask) | `TileStacker` pipeline.py:161 | streaming (sum+count, `add_frame_batch` GPU) | sigma-clip tinh chỉnh mean/std qua các iteration |
+| mean / sigma-clip / winsorized-sigma (không mask) | `TileStacker` pipeline.py:161 | streaming (sum+count, `add_frame_batch` GPU; sigma-clip dùng `add_moment_batch` trên mọi device — cùng vòng moment global với CPU) | sigma-clip tinh chỉnh mean/std qua các iteration |
 | median | `_MedianTileCombiner` :354 | buffer N frame/tile | `backend.median` (nanmedian) |
 | weighted | `_WeightedTileCombiner` :402 | streaming | weight từ (3) |
 | weighted_sigma_clip | `_WeightedSigmaClipTileCombiner` :1041 | buffer | median+MAD per-pixel → mask; survivor mean theo weight; GPU `_weighted_sigma_clip_gpu` (backends.py:230) |

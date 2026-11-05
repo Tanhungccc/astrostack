@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Protocol, Sequence
+from typing import Any, Callable, Iterable, Iterator, Protocol, Sequence
 
 import numpy as np
 
@@ -125,6 +125,15 @@ class TilePipeline:
 
 
 class TileAccumulationBackend(Protocol):
+    """Required accumulation surface; optional batched variants exist too.
+
+    Backends may additionally provide ``recommended_batch_size(shape)`` and
+    ``add_frame_batch`` / ``add_moment_batch`` (getattr-optional, like the
+    mean branch uses). The batched variants must be pure performance
+    wrappers of the per-frame methods — identical statistics, only fewer
+    H2D transfers and a different float64 summation grouping.
+    """
+
     def create_accumulator(self, shape: tuple[int, ...]) -> Any: ...
 
     def add_frame(self, accumulator: Any, frame: np.ndarray) -> None: ...
@@ -252,59 +261,62 @@ class TileStacker:
                 sigma_high=self.sigma_high,
             )
 
-        robust_batch = getattr(self.backend, "add_robust_batch", None)
-        if robust_batch is not None:
-            accumulator = self.backend.create_accumulator(shape)
-            try:
-                frames = []
-                batch_size = max(
-                    1,
-                    int(
-                        getattr(
-                            self.backend,
-                            "recommended_batch_size",
-                            lambda _shape: 1,
-                        )(shape)
-                    ),
-                )
-                for frame in frame_tiles():
-                    _validate_stack_frame(frame, shape)
-                    frames.append(frame)
-                    if len(frames) >= batch_size:
-                        robust_batch(
-                            accumulator,
-                            np.stack(frames, axis=0).astype(np.float32, copy=False),
-                            sigma_low=self.sigma_low,
-                            sigma_high=self.sigma_high,
-                        )
-                        frames.clear()
-                if frames:
-                    robust_batch(
-                        accumulator,
-                        np.stack(frames, axis=0).astype(np.float32, copy=False),
-                        sigma_low=self.sigma_low,
-                        sigma_high=self.sigma_high,
-                    )
-                return self.backend.finish(accumulator)
-            finally:
-                self.backend.release(accumulator)
-
+        # Sigma-clip runs the same iterative global-moment loop on every
+        # backend: each pass streams the full frame-tile source exactly
+        # once against the previous pass's *global* per-pixel moments
+        # (``sigma_iterations + 1`` passes; pass 0 accumulates unclipped).
+        # frame_tiles() is consumed strictly sequentially — a pass's
+        # generator is drained before the next pass creates a new one —
+        # which the fits_stack saturation counting and band bookkeeping
+        # depend on. Backends may opt into batched accumulation
+        # (``add_moment_batch`` sized via ``recommended_batch_size``):
+        # batching changes only the transfer efficiency and the float64
+        # summation grouping, never the rejection statistics. There is
+        # deliberately no batch-local (per-batch median/MAD) shortcut:
+        # clipping against a subset of frames is a different estimator
+        # and diverges from the CPU reference (frame partition must not
+        # change what is rejected).
+        add_moment_batch = getattr(self.backend, "add_moment_batch", None)
+        batch_size = 1
+        if add_moment_batch is not None:
+            batch_size = max(
+                1,
+                int(
+                    getattr(
+                        self.backend,
+                        "recommended_batch_size",
+                        lambda _shape: 1,
+                    )(shape)
+                ),
+            )
         center: np.ndarray | None = None
         spread: np.ndarray | None = None
         final_mean: np.ndarray | None = None
-        for iteration in range(self.sigma_iterations + 1):
+        for _iteration in range(self.sigma_iterations + 1):
             accumulator = self.backend.create_moment_accumulator(shape)
             try:
-                for frame in frame_tiles():
-                    _validate_stack_frame(frame, shape)
-                    self.backend.add_moment_frame(
-                        accumulator,
-                        frame,
-                        center=center,
-                        spread=spread,
-                        sigma_low=self.sigma_low,
-                        sigma_high=self.sigma_high,
-                    )
+                if add_moment_batch is not None:
+                    batches = _stacked_batches(frame_tiles(), batch_size, shape)
+                    for batch in batches:
+                        add_moment_batch(
+                            accumulator,
+                            batch,
+                            center=center,
+                            spread=spread,
+                            sigma_low=self.sigma_low,
+                            sigma_high=self.sigma_high,
+                        )
+                else:
+                    for frame in frame_tiles():
+                        _validate_stack_frame(frame, shape)
+                        self.backend.add_moment_frame(
+                            accumulator,
+                            frame,
+                            center=center,
+                            spread=spread,
+                            sigma_low=self.sigma_low,
+                            sigma_high=self.sigma_high,
+                        )
                 center, spread = self.backend.finish_moments(accumulator)
                 final_mean = center
             finally:
@@ -312,6 +324,28 @@ class TileStacker:
         if final_mean is None:
             raise StackError("Sigma-clipping did not produce stack statistics.")
         return final_mean
+
+
+def _stacked_batches(
+    frame_tiles: Iterable[np.ndarray],
+    batch_size: int,
+    shape: tuple[int, ...],
+) -> Iterator[np.ndarray]:
+    """Group validated frame tiles into stacked float32 host batches.
+
+    Frames are validated as they stream through, so a source yielding a
+    bad tile fails exactly where the per-frame path would. The iterable is
+    consumed lazily and fully by the caller's loop.
+    """
+    batch: list[np.ndarray] = []
+    for frame in frame_tiles:
+        _validate_stack_frame(frame, shape)
+        batch.append(frame)
+        if len(batch) >= batch_size:
+            yield np.stack(batch, axis=0).astype(np.float32, copy=False)
+            batch.clear()
+    if batch:
+        yield np.stack(batch, axis=0).astype(np.float32, copy=False)
 
 
 def _validate_stack_frame(frame: np.ndarray, shape: tuple[int, ...]) -> None:
