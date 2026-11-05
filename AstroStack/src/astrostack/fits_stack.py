@@ -34,6 +34,7 @@ from astrostack.cfa import (
     debayer_grbg_bilinear,
     estimate_similarity,
     estimate_translation,
+    estimate_translation_hierarchical,
     grbg_green_superpixels,
 )
 from astrostack.errors import StackError
@@ -2321,7 +2322,7 @@ def _estimate_registrations(
                 moving_valid=np.isfinite(moving),
             )
         else:
-            raw = estimate_translation(reference, moving)
+            raw = estimate_translation_hierarchical(reference, moving)
             # estimate_translation reports in superpixel (array) units; the
             # registration source map is consumed in full-resolution sensor
             # coordinates, so scale the translational part by 2 (audit B-P1).

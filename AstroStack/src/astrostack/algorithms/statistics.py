@@ -8,16 +8,39 @@ import numpy as np
 from typing import Optional, Tuple
 import warnings
 
+try:
+    from .fast_kernels import (
+        _NUMBA_AVAILABLE,
+        fast_mad_1d,
+        fast_ikss_lite_1d,
+    )
+except Exception:  # pragma: no cover - numba unavailable
+    _NUMBA_AVAILABLE = False
+    fast_mad_1d = None  # type: ignore[assignment]
+    fast_ikss_lite_1d = None  # type: ignore[assignment]
+
+
+def _numba_path_ok(data: np.ndarray) -> bool:
+    """True when the numba 1-D kernels can serve this input."""
+    if not _NUMBA_AVAILABLE:
+        return False
+    arr = np.asarray(data)
+    return arr.ndim == 1 and arr.size > 0 and (
+        arr.dtype in (np.float32, np.float64, np.int16, np.int32, np.int64,
+                      np.uint16, np.uint32, np.uint64)
+    )
+
 
 class Statistics:
     """High-level statistics interface (pure NumPy; the legacy native C
     extension was removed)."""
 
-    def __init__(self, use_native: bool = False):
+    def __init__(self, use_native: bool = False, use_numba: bool = True):
         self.use_native = False
         self.native_available = False
-    
-    def compute_mad(self, data: np.ndarray, 
+        self.use_numba = bool(use_numba)
+
+    def compute_mad(self, data: np.ndarray,
                     median: Optional[float] = None) -> float:
         """
         Compute Median Absolute Deviation
@@ -32,6 +55,11 @@ class Statistics:
         Returns:
             MAD value normalized to sigma scale
         """
+        if self.use_numba and _numba_path_ok(data):
+            try:
+                return fast_mad_1d(data, median)
+            except Exception:
+                pass
         data = np.asarray(data, dtype=np.float32)
         if data.size == 0:
             return np.nan
@@ -99,6 +127,11 @@ class Statistics:
         Returns:
             Tuple of (location, scale, n_clipped)
         """
+        if self.use_numba and _numba_path_ok(data):
+            try:
+                return fast_ikss_lite_1d(data)
+            except Exception:
+                pass
         data = np.asarray(data, dtype=np.float32)
         if data.size == 0:
             return np.nan, np.nan, 0
@@ -176,3 +209,26 @@ def compute_ikss_lite(data: np.ndarray) -> Tuple[float, float, int]:
 def compute_ikss_full(data: np.ndarray) -> Tuple[float, float, int]:
     """Full IKSS (default instance)"""
     return _stats.compute_ikss_full(data)
+
+
+def fast_mad(data: np.ndarray, median: Optional[float] = None) -> float:
+    """MAD via the Numba kernel when available; numpy fallback otherwise.
+
+    Equivalent to ``compute_mad`` (sigma-scaled by 1.4826).
+    """
+    if _numba_path_ok(data):
+        try:
+            return fast_mad_1d(data, median)
+        except Exception:
+            pass
+    return _stats.compute_mad(data, median)
+
+
+def fast_ikss_lite(data: np.ndarray) -> Tuple[float, float, int]:
+    """IKSS-lite via the Numba kernel when available; numpy fallback."""
+    if _numba_path_ok(data):
+        try:
+            return fast_ikss_lite_1d(data)
+        except Exception:
+            pass
+    return _stats.compute_ikss_lite(data)

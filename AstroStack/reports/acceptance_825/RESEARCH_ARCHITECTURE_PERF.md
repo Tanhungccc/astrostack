@@ -85,3 +85,15 @@ Highest-leverage changes:
    the benchmark gate (e.g., fused sigma-clip/winsorized when warranted), with
    parity oracle tests — incremental, not full rewrite.
 5. Do NOT port to C just because it is C (measured trap: naive C −10x).
+
+## 6. Adaptive CPU/GPU policy digest (agent R)
+
+- Per-op backend by cost model: `t_gpu ≈ launch(6µs) + n*bytes/420GB/s` + transfers
+  if not resident; GPU wins FFT/conv/median at stack sizes (10-30x) ONLY when
+  data stays resident. Elementwise 4K (~8.3M) near crossover; keep arrays on GPU.
+- Threads = physical cores (psutil logical=False, fallback cpu_count//2); GUI keeps
+  1 core free. **Windows: OPENBLAS_NUM_THREADS=1 before `import numpy`** (race
+  crash, numpy#27989); OMP_NUM_THREADS=physical.
+- Tile_mb from free RAM/VRAM (50-60% budget, 4 buffers).
+- Threshold probes cached to JSON keyed by hardware fingerprint; clpeak-style probe.
+- FFTW: plan once + wisdom persist; never replan per frame.

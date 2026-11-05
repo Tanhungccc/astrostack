@@ -340,13 +340,151 @@ def device_summary() -> str:
     )
 
 
+_ADAPTIVE_DEFAULTS = {
+    "crossover": 4_000_000,  # elements; below this CPU wins even on GPU boxes
+    "enabled": True,
+}
+_adaptive_params = dict(_ADAPTIVE_DEFAULTS)
+
+
+def _adaptive_env() -> dict[str, object]:
+    """Layer the environment over the adaptive defaults.
+
+    ``ASTROSTACK_ADAPTIVE`` (0/1) toggles size-based CPU/GPU selection and
+    ``ASTROSTACK_BACKEND_CROSSOVER`` sets the element-count crossover; both
+    are consumed at call time so CLI wiring (``--adaptive`` /
+    ``--backend-crossover``) only has to set environment variables.
+    """
+    params = dict(_adaptive_params)
+    env_adaptive = os.environ.get("ASTROSTACK_ADAPTIVE")
+    if env_adaptive is not None:
+        params["enabled"] = env_adaptive.strip().lower() not in ("0", "false", "off", "no")
+    env_crossover = os.environ.get("ASTROSTACK_BACKEND_CROSSOVER")
+    if env_crossover is not None:
+        try:
+            params["crossover"] = max(1, int(env_crossover))
+        except ValueError:
+            logger.warning("Ignoring non-integer ASTROSTACK_BACKEND_CROSSOVER=%r", env_crossover)
+    return params
+
+
+def set_adaptive_params(*, crossover: int | None = None, enabled: bool | None = None) -> dict:
+    """Tune the adaptive backend policy (process-wide defaults).
+
+    ``crossover`` is the minimum element count for which the GPU is chosen
+    when CuPy is available and the policy is enabled; ``enabled=False``
+    disables size-based selection entirely (GPU whenever available).
+    Returns the current parameter dict.
+    """
+    global _adaptive_params
+    if crossover is not None:
+        if not isinstance(crossover, int) or crossover < 1:
+            raise ValueError("crossover must be a positive integer")
+        _adaptive_params["crossover"] = crossover
+    if enabled is not None:
+        _adaptive_params["enabled"] = bool(enabled)
+    return dict(_adaptive_params)
+
+
+def adaptive_backend(shape: tuple[int, ...], mode: str = "auto") -> str:
+    """Choose "cupy" or "cpu" for an operation on an array of ``shape``.
+
+    ``mode`` is ``"auto"`` (policy), ``"cpu"`` or ``"cupy"`` (forced).
+    Precedence: explicit mode > ``ASTROSTACK_GPU`` env override > adaptive
+    policy (available CuPy + element count >= crossover) > CPU fallback.
+    The policy only ever selects the GPU when CuPy is actually usable; it
+    avoids the transfer/launch overhead on small arrays.
+    """
+    mode = str(mode).strip().lower()
+    if mode not in ("auto", "cpu", "cupy"):
+        raise ValueError("mode must be 'auto', 'cpu' or 'cupy'")
+    if mode == "cpu":
+        return "cpu"
+    # Environment override (ASTROSTACK_GPU=0/1/auto) always wins.
+    env_mode = _mode()
+    if env_mode in ("0", "false", "off", "no", "cpu"):
+        return "cpu"
+    if env_mode in ("1", "true", "on", "yes", "gpu"):
+        return "cupy" if gpu_available() else "cpu"
+    if mode == "cupy":
+        return "cupy" if gpu_available() else "cpu"
+    # Adaptive default: prefer CPU for small workloads even when CUDA exists.
+    if not gpu_available():
+        return "cpu"
+    params = _adaptive_env()
+    count = 1
+    for dim in shape:
+        count *= int(dim)
+    if not params["enabled"] or count >= params["crossover"]:
+        backend = "cupy"
+        logger.debug(
+            "adaptive_backend: choosing cupy (elements=%d, crossover=%d, enabled=%s)",
+            count, params["crossover"], params["enabled"],
+        )
+        return backend
+    logger.debug(
+        "adaptive_backend: choosing cpu (elements=%d < crossover=%d)",
+        count, params["crossover"],
+    )
+    return "cpu"
+
+
+def recommend_threads() -> int:
+    """Recommend a CPU thread count (physical cores, best effort).
+
+    ``ASTROSTACK_THREADS`` overrides when set.  Without psutil the count
+    falls back to physical-core discovery via ``/proc/cpuinfo`` (Linux),
+    then to ``os.cpu_count()`` (logical cores).
+    """
+    env_threads = os.environ.get("ASTROSTACK_THREADS")
+    if env_threads is not None:
+        try:
+            return max(1, int(env_threads))
+        except ValueError:
+            pass
+    try:
+        import psutil  # type: ignore
+
+        physical = psutil.cpu_count(logical=False)
+        if physical:
+            return max(1, int(physical))
+    except Exception:
+        pass
+    try:
+        physical_ids: set[tuple[str, str]] = set()
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as handle:
+            phys_id: str | None = None
+            core_id: str | None = None
+            for line in handle:
+                key, _, value = line.partition(":")
+                key = key.strip()
+                value = value.strip()
+                if key == "physical id":
+                    phys_id = value
+                elif key == "core id":
+                    core_id = value
+                elif key == "processor" and phys_id is not None and core_id is not None:
+                    physical_ids.add((phys_id, core_id))
+        if physical_ids:
+            return max(1, len(physical_ids))
+    except OSError:
+        pass
+    return max(1, os.cpu_count() or 1)
+
+
 def backend_status() -> dict[str, object]:
-    """Report available backends (CuPy GPU or CPU)."""
+    """Report available backends (CuPy GPU or CPU) plus adaptive policy."""
     cupy_info = get_device_info()
+    params = _adaptive_env()
     return {
         "cupy_available": bool(cupy_info),
         "cupy": cupy_info,
         "selected": "cupy" if cupy_info else "cpu",
+        "adaptive": {
+            "enabled": params["enabled"],
+            "crossover": params["crossover"],
+            "recommended_threads": recommend_threads(),
+        },
     }
 
 
@@ -436,6 +574,9 @@ __all__ = [
     "backend_status",
     "free_memory_mb",
     "to_cpu",
+    "adaptive_backend",
+    "set_adaptive_params",
+    "recommend_threads",
 ]
 
 # Import GPU debayer if available

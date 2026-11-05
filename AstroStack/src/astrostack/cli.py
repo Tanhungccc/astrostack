@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -132,6 +133,25 @@ def _build_parser() -> argparse.ArgumentParser:
     stack_parser.add_argument(
         "--device", choices=("auto", "cpu", "cuda"), default="auto",
         help="processing device; auto selects CUDA when available",
+    )
+    stack_parser.add_argument(
+        "--backend", dest="device", choices=("auto", "cpu", "cuda"),
+        help=argparse.SUPPRESS,
+    )
+    stack_parser.add_argument(
+        "--adaptive", dest="adaptive", action="store_true", default=True,
+        help=(
+            "adaptive backend selection: size-based CPU/GPU crossover for "
+            "registration and small-device work (default: on)"
+        ),
+    )
+    stack_parser.add_argument(
+        "--no-adaptive", dest="adaptive", action="store_false",
+        help=argparse.SUPPRESS,
+    )
+    stack_parser.add_argument(
+        "--backend-crossover", type=int, metavar="N",
+        help=argparse.SUPPRESS,
     )
     stack_parser.add_argument(
         "--workers", type=int, default=0,
@@ -767,6 +787,15 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.command == "stack":
+        # Adaptive backend policy knobs: feed the gpu module via environment
+        # (it keeps this wiring out of the pipeline call graph).
+        if not args.adaptive:
+            os.environ["ASTROSTACK_ADAPTIVE"] = "0"
+        else:
+            os.environ.pop("ASTROSTACK_ADAPTIVE", None)
+        if args.backend_crossover is not None:
+            os.environ["ASTROSTACK_BACKEND_CROSSOVER"] = str(args.backend_crossover)
     try:
         if args.command == "stack":
             input_paths = discover_fits_files(args.input_dir)

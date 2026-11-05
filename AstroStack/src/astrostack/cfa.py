@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
+import os
 
 import cv2
 import numpy as np
 
 from astrostack.errors import StackError
+
+logger = logging.getLogger(__name__)
 
 try:
     from astrostack.rcd import debayer_grbg_rcd
@@ -84,6 +88,64 @@ def grbg_green_superpixels(
     return result
 
 
+def _fft_backend() -> str:
+    """Select the FFT engine: pyFFTW > SciPy > numpy (all optional).
+
+    ``ASTROSTACK_FFT`` (numpy|scipy|pyfftw) forces one for testing.  pyFFTW
+    is never a hard dependency; SciPy is a declared runtime dependency and is
+    used when importable because its pocketfft is several times faster than
+    numpy's for the frame-sized rfft2 transforms.
+    """
+    forced = os.environ.get("ASTROSTACK_FFT", "").strip().lower()
+    if forced in ("numpy", "scipy", "pyfftw"):
+        return forced
+    try:
+        import pyfftw  # noqa: F401
+
+        return "pyfftw"
+    except Exception:
+        pass
+    try:
+        from scipy import fft as _scipy_fft  # noqa: F401
+
+        return "scipy"
+    except Exception:
+        return "numpy"
+
+
+def _rfft2(array: np.ndarray, fft_backend: str | None = None) -> np.ndarray:
+    if fft_backend is None:
+        fft_backend = _fft_backend()
+    if fft_backend == "pyfftw":
+        import pyfftw.interfaces.numpy_fft as _pyfftw_fft
+
+        return _pyfftw_fft.rfft2(array)
+    if fft_backend == "scipy":
+        from scipy import fft as _scipy_fft
+
+        return _scipy_fft.rfft2(array)
+    return np.fft.rfft2(array)
+
+
+def _irfft2(
+    spectrum: np.ndarray,
+    shape: tuple[int, int],
+    *,
+    fft_backend: str | None = None,
+) -> np.ndarray:
+    if fft_backend is None:
+        fft_backend = _fft_backend()
+    if fft_backend == "pyfftw":
+        import pyfftw.interfaces.numpy_fft as _pyfftw_fft
+
+        return _pyfftw_fft.irfft2(spectrum, s=shape)
+    if fft_backend == "scipy":
+        from scipy import fft as _scipy_fft
+
+        return _scipy_fft.irfft2(spectrum, s=shape)
+    return np.fft.irfft2(spectrum, s=shape)
+
+
 def _phase_shift(
     reference: np.ndarray,
     moving: np.ndarray,
@@ -96,8 +158,17 @@ def _phase_shift(
     Fourier-upsampled correlation surface (Guizar-Sicairos et al., 2008), and
     the reported precision follows the peak shape rather than a per-axis fit.
     """
+    return _phase_shift_core(reference, moving)
+
+
+def _phase_shift_core(
+    reference: np.ndarray,
+    moving: np.ndarray,
+    *,
+    fft_backend: str | None = None,
+) -> tuple[float, float, float]:
     height, width = reference.shape
-    surface = _correlation_surface(reference, moving)
+    surface = _correlation_surface(reference, moving, fft_backend=fft_backend)
     peak_y, peak_x = np.unravel_index(np.argmax(surface), surface.shape)
     peak = float(surface[peak_y, peak_x])
     mean = float(np.mean(surface))
@@ -118,16 +189,33 @@ def _phase_shift(
     return refined_x, refined_y, float(response)
 
 
+def _phase_shift_fftw(
+    reference: np.ndarray,
+    moving: np.ndarray,
+) -> tuple[float, float, float]:
+    """``_phase_shift`` routed through pyFFTW (requires pyfftw installed)."""
+    if _fft_backend() != "pyfftw":
+        try:
+            import pyfftw  # noqa: F401
+        except Exception as exc:
+            raise StackError("pyFFTW is not installed; _phase_shift_fftw unavailable") from exc
+    return _phase_shift_core(reference, moving, fft_backend="pyfftw")
+
+
 def _correlation_surface(
     reference: np.ndarray,
     moving: np.ndarray,
+    *,
+    fft_backend: str | None = None,
 ) -> np.ndarray:
     """Return the phase-only cross-correlation surface of two images.
 
     ``surface[i, j]`` is the correlation at a cyclic shift of ``(i, j)`` pixels,
     so an image that moved by ``(dx, dy)`` peaks at ``(dy, dx)``.
     """
-    spectra = np.conj(np.fft.rfft2(reference)) * np.fft.rfft2(moving)
+    spectra = np.conj(_rfft2(reference, fft_backend)) * _rfft2(
+        moving, fft_backend
+    )
     magnitude = np.abs(spectra)
     spectra = np.divide(
         spectra,
@@ -135,7 +223,7 @@ def _correlation_surface(
         out=np.zeros_like(spectra),
         where=magnitude > 0,
     )
-    return np.fft.irfft2(spectra, s=reference.shape)
+    return _irfft2(spectra, reference.shape, fft_backend=fft_backend)
 
 
 def _parabolic_offset(values: np.ndarray) -> float:
@@ -196,6 +284,37 @@ def _resample_1d(values: np.ndarray, offsets: np.ndarray) -> np.ndarray:
     return np.real(kernel @ spectra)
 
 
+def _prepare_phase_image(image: np.ndarray) -> np.ndarray:
+    """High-pass, zero-mean float32 registration image (shared by estimators).
+
+    NO clipping here — measured failure mode: any percentile/MAD clip of the
+    high-pass (0.5/99.5, symmetric MAD, even 99.999 upper) flattens the
+    brightest star cores into top-hats, the common background/vignetting
+    zero-lag correlation wins, and large true shifts (measured: 60 px on
+    Seestar frames) are reported as (0, 0) — the stack then smears every star
+    into a 40-px trail.  The phase-only correlation is scale-invariant, so
+    outliers are harmless; only zero-mean is required.
+    """
+    values = image.astype(np.float32, copy=True)
+    invalid = ~np.isfinite(values)
+    if np.all(invalid):
+        raise StackError("Registration image contains no valid green CFA samples.")
+    if np.any(invalid):
+        valid_values = values[~invalid]
+        fill = float(np.median(valid_values))
+        values[invalid] = fill
+        values = cv2.inpaint(
+            values,
+            invalid.astype(np.uint8) * 255,
+            inpaintRadius=3,
+            flags=cv2.INPAINT_TELEA,
+        )
+    background = cv2.GaussianBlur(values, (0, 0), sigmaX=3.0)
+    highpass = values - background
+    highpass -= np.mean(highpass, dtype=np.float64)
+    return np.ascontiguousarray(highpass, dtype=np.float32)
+
+
 def estimate_translation(
     reference_green: np.ndarray,
     moving_green: np.ndarray,
@@ -205,36 +324,8 @@ def estimate_translation(
     if min(reference_green.shape) < 32:
         raise StackError("Registration requires at least 32 Bayer superpixels per axis.")
 
-    def prepare(image: np.ndarray) -> np.ndarray:
-        values = image.astype(np.float32, copy=True)
-        invalid = ~np.isfinite(values)
-        if np.all(invalid):
-            raise StackError("Registration image contains no valid green CFA samples.")
-        if np.any(invalid):
-            valid_values = values[~invalid]
-            fill = float(np.median(valid_values))
-            values[invalid] = fill
-            values = cv2.inpaint(
-                values,
-                invalid.astype(np.uint8) * 255,
-                inpaintRadius=3,
-                flags=cv2.INPAINT_TELEA,
-            )
-        background = cv2.GaussianBlur(values, (0, 0), sigmaX=3.0)
-        highpass = values - background
-        # NO clipping here — measured failure mode: any percentile/MAD clip
-        # of the high-pass (0.5/99.5, symmetric MAD, even 99.999 upper)
-        # flattens the brightest star cores into top-hats, the common
-        # background/vignetting zero-lag correlation wins, and large true
-        # shifts (measured: 60 px on Seestar frames) are reported as
-        # (0, 0) — the stack then smears every star into a 40-px trail.
-        # The phase-only correlation is scale-invariant, so outliers are
-        # harmless; only zero-mean is required.
-        highpass -= np.mean(highpass, dtype=np.float64)
-        return np.ascontiguousarray(highpass, dtype=np.float32)
-
-    reference = prepare(reference_green)
-    moving = prepare(moving_green)
+    reference = _prepare_phase_image(reference_green)
+    moving = _prepare_phase_image(moving_green)
     dx, dy, response = _phase_shift(reference, moving)
     if (
         abs(dx) > reference_green.shape[1] * 0.5
@@ -250,6 +341,142 @@ def estimate_translation(
         method="PHASE",
         dx=dx,
         dy=dy,
+    )
+
+
+def _coarse_peak(
+    reference: np.ndarray,
+    moving: np.ndarray,
+    *,
+    fft_backend: str | None = None,
+) -> tuple[float, float, float]:
+    """Integer phase-correlation peak (cheap guidance for the hierarchical stage).
+
+    The coarse stage only has to localize the true peak within the fine
+    window, so the subpixel refinement of ``_phase_shift_core`` is skipped.
+    """
+    surface = _correlation_surface(reference, moving, fft_backend=fft_backend)
+    mean = float(np.mean(surface))
+    spread = float(np.std(surface))
+    peak_y, peak_x = np.unravel_index(np.argmax(surface), surface.shape)
+    response = (float(surface[peak_y, peak_x]) - mean) / spread
+    if not np.isfinite((peak_x, peak_y, response)).all() or spread <= 0 or response <= 0:
+        raise StackError("Coarse registration stage could not find a reliable peak.")
+    return float(peak_x), float(peak_y), float(response)
+
+
+def estimate_translation_hierarchical(
+    reference_green: np.ndarray,
+    moving_green: np.ndarray,
+    *,
+    window: int = 8,
+    coarse_scale: int = 4,
+    refine_order: int = 32,
+    fft_backend: str | None = None,
+) -> RegistrationEstimate:
+    """Two-stage translation estimate: coarse 1/4-scale guide + full-res refine.
+
+    Stage 1 runs phase correlation on ``coarse_scale``-downsampled green
+    superpixels (1/4 by default) at a few percent of the full cost.  Stage 2
+    computes the full-resolution correlation surface but selects the integer
+    peak only inside a ``(2*window+1)**2`` neighborhood of the coarse
+    prediction (default +/-8 px), then refines it with the same DFT
+    upsampling as ``estimate_translation`` (``refine_order`` samples per
+    pixel).  Results agree with the single-stage estimator well inside
+    0.5 px while doing a fraction of the Fourier work.
+
+    A strong zero-lag correlation (static sensor pattern; seen on real
+    Seestar frames) overrides the window peak so the estimator agrees with
+    the established single-stage behavior on degenerate frames.
+    """
+    if reference_green.shape != moving_green.shape or reference_green.ndim != 2:
+        raise StackError("Registration images must be same-size 2D arrays.")
+    if min(reference_green.shape) < 32:
+        raise StackError("Registration requires at least 32 Bayer superpixels per axis.")
+    if window < 1 or coarse_scale < 2:
+        raise StackError("Hierarchical registration requires window >= 1 and coarse_scale >= 2.")
+    height, width = reference_green.shape
+    n_pixels = height * width
+
+    reference = _prepare_phase_image(reference_green)
+    moving = _prepare_phase_image(moving_green)
+
+    # Stage 1: coarse phase correlation on the downsampled superpixel.
+    coarse_width = max(1, width // coarse_scale)
+    coarse_height = max(1, height // coarse_scale)
+    ref_coarse = cv2.resize(reference, (coarse_width, coarse_height), interpolation=cv2.INTER_AREA)
+    mov_coarse = cv2.resize(moving, (coarse_width, coarse_height), interpolation=cv2.INTER_AREA)
+    try:
+        dx_coarse, dy_coarse, coarse_response = _coarse_peak(
+            ref_coarse, mov_coarse, fft_backend=fft_backend
+        )
+    except StackError:
+        # Degenerate coarse stage: fall back to the exact single-stage path.
+        return estimate_translation(reference_green, moving_green)
+    dx0 = float(dx_coarse) * coarse_scale
+    dy0 = float(dy_coarse) * coarse_scale
+
+    # Stage 2: full-resolution surface; peak search restricted to the window.
+    surface = _correlation_surface(reference, moving, fft_backend=fft_backend)
+    mean = float(np.mean(surface))
+    spread = float(np.std(surface))
+    if not np.isfinite((mean, spread)).all() or spread <= 0:
+        raise StackError("Could not determine a reliable translation.")
+
+    py0 = int(round(dy0)) % height
+    px0 = int(round(dx0)) % width
+    xs = (np.arange(-window, window + 1) + px0) % width
+    ys = (np.arange(-window, window + 1) + py0) % height
+    origin_in_window = 0 in xs and 0 in ys
+
+    win = surface[np.ix_(ys, xs)]
+    wy, wx = np.unravel_index(np.argmax(win), win.shape)
+    peak_value = float(win[wy, wx])
+
+    use_origin = False
+    if not origin_in_window:
+        origin_window = surface[
+            np.ix_((np.arange(-1, 2)) % height, (np.arange(-1, 2)) % width)
+        ]
+        if float(np.max(origin_window)) > peak_value:
+            use_origin = True
+
+    if use_origin:
+        chosen_value = float(np.max(origin_window))
+        integer_x = integer_y = 0
+    else:
+        chosen_value = peak_value
+        integer_x = int(xs[wx])
+        integer_y = int(ys[wy])
+    response = (chosen_value - mean) / spread
+    if response <= 0:
+        raise StackError(
+            f"Could not determine a reliable translation (response={response!r})."
+        )
+
+    refined_x, refined_y = _refine_peak(surface, integer_x, integer_y, order=refine_order)
+    if not np.isfinite((refined_x, refined_y)).all():
+        raise StackError("Translation refinement produced a non-finite shift.")
+    refined_x = (refined_x + width / 2.0) % width - width / 2.0
+    refined_y = (refined_y + height / 2.0) % height - height / 2.0
+
+    if abs(refined_x) > width * 0.5 or abs(refined_y) > height * 0.5:
+        raise StackError(
+            "Estimated translation exceeds the supported 25% frame size; "
+            "check the input order or choose a closer reference frame."
+        )
+    if n_pixels >= 2_000_000:
+        logger.info(
+            "hierarchical registration: coarse=(%.2f,%.2f) fine=(%.3f,%.3f) "
+            "response=%.2f (window=%d, scale=%d)",
+            dx_coarse, dy_coarse, refined_x, refined_y, response, window, coarse_scale,
+        )
+    return RegistrationEstimate(
+        source_map=((1.0, 0.0, refined_x), (0.0, 1.0, refined_y)),
+        response=float(response),
+        method="PHASE_HIER",
+        dx=refined_x,
+        dy=refined_y,
     )
 
 

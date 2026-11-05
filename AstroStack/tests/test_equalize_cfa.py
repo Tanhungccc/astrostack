@@ -318,7 +318,7 @@ def _healthy_translation():
         return RegistrationEstimate(
             source_map=((1.0, 0.0, 1.5), (0.0, 1.0, -0.5)),
             response=0.9,
-            method="PHASE",
+            method="PHASE_HIER",
             dx=1.5,
             dy=-0.5,
         )
@@ -357,7 +357,7 @@ def test_similarity_registration_falls_back_to_translation_on_low_quality(
         cfa_patterns={path: "GRBG" for path in paths},
     )
 
-    assert [estimate.method for estimate in estimates] == ["IDENTITY", "PHASE"]
+    assert [estimate.method for estimate in estimates] == ["IDENTITY", "PHASE_HIER"]
     captured = capsys.readouterr()
     assert (
         "registration quality 0.134 below 0.25; falling back to translation"
