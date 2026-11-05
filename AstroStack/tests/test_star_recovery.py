@@ -23,7 +23,10 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
-from astrostack.star_recovery import recover_suppressed_stars
+from astrostack.star_recovery import (
+    _frame_patch_evidence,
+    recover_suppressed_stars,
+)
 
 
 def _mosaic(value_r, value_g, value_b, star_val=0.0, hot=False):
@@ -45,15 +48,18 @@ def _grbg_fits(path: Path, mosaic: np.ndarray) -> None:
 
 def test_recovery_restores_suppressed_star(tmp_path):
     rng = np.random.default_rng(7)
-    n_suppressed, n_intact = 35, 5
+    # intact frames are SPREAD across the sequence (random ~13% survival),
+    # not a trailing block: the temporal gates (spread / median gap) must
+    # not reject a star whose detections happen to be consecutive.
+    n_frames, intact = 40, {3, 17, 24, 31, 39}
     paths = []
-    for i in range(n_suppressed + n_intact):
-        if i < n_suppressed:
-            # suppressed frame: star eaten, only noise remains
-            m = _mosaic(1200, 1200, 1200) + rng.normal(0, 5, (32, 32)).astype(np.float32)
-        else:
+    for i in range(n_frames):
+        if i in intact:
             # intact frame: star at 4000 ADU
             m = _mosaic(1200, 1200, 1200, star_val=4000.0) + rng.normal(0, 5, (32, 32)).astype(np.float32)
+        else:
+            # suppressed frame: star eaten, only noise remains
+            m = _mosaic(1200, 1200, 1200) + rng.normal(0, 5, (32, 32)).astype(np.float32)
         p = tmp_path / f"f{i}.fit"
         _grbg_fits(p, m.astype(np.float32))
         paths.append(p)
@@ -129,11 +135,12 @@ def test_cli_stack_with_star_recovery(tmp_path, capsys):
     indir = tmp_path / "in"
     indir.mkdir()
     paths = []
+    intact = {0, 5, 11}
     for i in range(12):
-        if i < 9:
-            m = _mosaic(1200, 1200, 1200)
-        else:
+        if i in intact:
             m = _mosaic(1200, 1200, 1200, star_val=4000.0)
+        else:
+            m = _mosaic(1200, 1200, 1200)
         m = (m + rng.normal(0, 5, (32, 32))).astype(np.float32)
         p = indir / f"f{i}.fit"
         _grbg_fits(p, m)
@@ -142,11 +149,13 @@ def test_cli_stack_with_star_recovery(tmp_path, capsys):
     out = tmp_path / "stack.fits"
     rc = main([
         "stack", str(indir), str(out),
-        "--cfa-split", "--star-recovery", "--device", "cpu", "--overwrite",
+        "--cfa-split", "--star-recovery", "--star-recovery-min-frames", "2",
+        "--device", "cpu", "--overwrite",
     ])
     assert rc == 0
     hdr = fits.getheader(out)
     assert hdr.get("STARREC") is True
+    assert hdr.get("STARNCON") == 1
     data = fits.getdata(out).astype(np.float32)
     # star site (mosaic 8,9 -> plane 4,4 in R plane) must be lifted above bg
     assert float(data[0, 4, 4]) > float(np.median(data[0])) + 500
@@ -169,11 +178,12 @@ def test_recovery_restores_suppressed_star_registered_rgb(tmp_path):
 
     rng = np.random.default_rng(23)
     paths = []
+    intact = {1, 7, 11}
     for i in range(12):
-        if i < 9:
-            m = _mosaic64(1200, 1200, 1200)
-        else:
+        if i in intact:
             m = _mosaic64(1200, 1200, 1200, star_val=4000.0)
+        else:
+            m = _mosaic64(1200, 1200, 1200)
         if i == 0:
             m = m.copy()
             m[40, 21] = 50000.0  # hot pixel, this frame only (R site)
@@ -309,11 +319,11 @@ def test_psf_sharp_recovery_compact_and_accurate(tmp_path):
     from astrostack.cfa import split_cfa_planes
 
     rng = np.random.default_rng(41)
-    n_frames, n_intact = 20, 3
+    n_frames, intact = 20, {4, 12, 19}
     paths = []
     for i in range(n_frames):
         m = _mosaic64(1200, 1200, 1200)
-        if i >= n_frames - n_intact:
+        if i in intact:
             _add_r_star(m, 2800.0, 16, 17)   # plane (8, 8)
             _add_r_star(m, 1800.0, 48, 33)   # plane (24, 16)
         if i == 0:
@@ -382,6 +392,80 @@ def test_psf_sharp_recovery_compact_and_accurate(tmp_path):
         axis=0,
     )
     assert not changed[dist2 > 169].any()
+
+
+def _plane_with_star(cy=8, cx=41, amp=3000.0, sigma=1.6, bg=1200.0,
+                     size=64):
+    """Full-resolution plane with one compact Gaussian star (units of the
+    plane itself — used for the per-frame verification unit tests)."""
+    rng = np.random.default_rng(5)
+    plane = np.full((size, size), bg, dtype=np.float32)
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    psf = amp * np.exp(-(((yy - cy) ** 2 + (xx - cx) ** 2) / (2 * sigma**2)))
+    plane += psf
+    return plane + rng.normal(0, 5, (size, size)).astype(np.float32)
+
+
+def test_frame_patch_evidence_verifies_star_rejects_streak():
+    """The cross-frame consistency gate's per-frame evidence: a compact
+    roundish source (star) passes; a thin vertical streak (satellite trail)
+    fails the elongation test; pure noise never reaches the z gate."""
+    star = _plane_with_star()
+    ok = _frame_patch_evidence(star, [(8, 41)])
+    assert ok.shape == (1,) and bool(ok[0]), "star must pass per-frame evidence"
+
+    streak = np.full((64, 64), 1200.0, dtype=np.float32)
+    streak[:, 16] = 65535.0
+    ok = _frame_patch_evidence(streak, [(32, 16)])
+    assert ok.shape == (1,) and not bool(ok[0]), (
+        "thin streak must fail per-frame evidence (elongation gate)"
+    )
+
+    rng = np.random.default_rng(9)
+    noise = rng.normal(1200, 5, (64, 64)).astype(np.float32)
+    ok = _frame_patch_evidence(noise, [(32, 32)])
+    assert ok.shape == (1,) and not bool(ok[0]), (
+        "noise must fail per-frame evidence (z gate)"
+    )
+
+
+def test_psf_sharp_consistency_keeps_star_and_stamps_header(tmp_path):
+    """The default cross-frame gate keeps a star that shows up in >= 2
+    frames (3 of 12 here), stamps STARNCON, and reports verified/raw cell
+    counts."""
+    from astrostack.cfa import split_cfa_planes
+
+    rng = np.random.default_rng(77)
+    n_frames, intact = 12, {1, 6, 11}
+    paths = []
+    for i in range(n_frames):
+        m = _mosaic64(1200, 1200, 1200)
+        if i in intact:
+            _add_r_star(m, 2800.0, 16, 17)
+        m = (m + rng.normal(0, 5, (64, 64))).astype(np.float32)
+        p = tmp_path / f"f{i}.fit"
+        _grbg_fits(p, m)
+        paths.append(p)
+
+    cube = np.stack([fits.getdata(p).astype(np.float32) for p in paths])
+    planes = split_cfa_planes(cube.mean(axis=0), "GRBG")
+    master = np.stack([planes["R"], planes["G"], planes["B"]], axis=0)
+    master_path = tmp_path / "master.fits"
+    fits.PrimaryHDU(data=master).writeto(master_path)
+
+    stats = recover_suppressed_stars(
+        master_path, paths, cfa_pattern="GRBG", workers=4, psf_sharp=True
+    )
+    assert stats["cross_frame_min"] == 2
+    assert stats["n_stars"] == 1
+    assert stats["verified_cells"] == [1, 0, 0]
+    assert stats["raw_cells"] == [1, 0, 0]
+    hdr = fits.getheader(master_path)
+    assert hdr["STARNCON"] == 1
+    assert hdr["STARNSRC"] == 1
+
+    after = fits.getdata(master_path).astype(np.float32)
+    assert float(after[0, 8, 8]) > 2500  # star still recovered
 
 
 def test_psf_sharp_false_keeps_legacy_pixel_blend(tmp_path):

@@ -28,6 +28,7 @@ Outputs:
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -47,7 +48,8 @@ from astrostack.cfa import (  # noqa: E402
 )
 
 SIRIL_MASTER = REPO / "reports" / "acceptance_825" / "siril_ref" / "result_150.fit"
-OURS_MASTER = REPO / "reports" / "acceptance_825" / "ngc7293_v15.fits"
+OURS_NAME = os.environ.get("XCHECK_OURS", "ngc7293_v15.fits")
+OURS_MASTER = REPO / "reports" / "acceptance_825" / OURS_NAME
 RAW_FRAMES_DIR = Path(
     r"D:\Users\LENOVO\Downloads\NGC 7293_sub-20261029T203715Z-1-007\NGC 7293_sub"
 )
@@ -335,7 +337,7 @@ def hist_text(values: np.ndarray, bins: list[float], unit: str = "px") -> str:
 def star_crosscheck() -> dict:
     print("Loading masters...", flush=True)
     siril = detect_stars(load_luminance(SIRIL_MASTER), "Siril result.fit")
-    ours = detect_stars(load_luminance(OURS_MASTER), "ours ngc7293_v15.fits")
+    ours = detect_stars(load_luminance(OURS_MASTER), f"ours {OURS_NAME}")
 
     siril_yx = np.column_stack((siril["ys"], siril["xs"])).astype(np.float64)
     ours_yx = np.column_stack((ours["ys"], ours["xs"])).astype(np.float64)
@@ -485,8 +487,8 @@ def write_report(audit: dict, xc: dict) -> None:
     add("Date: 2026-11-05 - runtime: `py -3.13` - tool: `scripts/star_xcheck.py` "
         "(numpy + scipy + cv2 + astropy; imports `astrostack.cfa` for the audit).")
     add("")
-    add("Inputs: Siril reference stack `siril_ref/result_150.fit` and our recovered "
-        "master `ngc7293_v12.fits` (both channels-first `(3, 3840, 2160)`; "
+    add(f"Inputs: Siril reference stack `siril_ref/result_150.fit` and our recovered "
+        f"master `{OURS_NAME}` (both channels-first `(3, 3840, 2160)`; "
         "Siril normalized ~0.0012 scale, ours linear ADU), plus the first 3 raw "
         "Seestar frames for the debayer audit.")
     add("")
@@ -505,7 +507,7 @@ def write_report(audit: dict, xc: dict) -> None:
     add("|---|---:|---:|---:|---:|---|")
     add(f"| Siril `result.fit` | {siril['sigma']:.3e} | {siril['threshold']:.3e} | "
         f"{siril['n_candidates']} | {siril['n_stars']} | {'yes' if siril['capped'] else 'no'} |")
-    add(f"| ours `ngc7293_v12.fits` | {ours['sigma']:.3f} ADU | {ours['threshold']:.2f} ADU | "
+    add(f"| ours `{OURS_NAME}` | {ours['sigma']:.3f} ADU | {ours['threshold']:.2f} ADU | "
         f"{ours['n_candidates']} | {ours['n_stars']} | {'yes' if ours['capped'] else 'no'} |")
     add("")
     add("### Registration offset between the two grids")

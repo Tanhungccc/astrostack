@@ -409,6 +409,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="blend gain for --star-recovery (default 1.0)",
     )
     stack_parser.add_argument(
+        "--star-recovery-min-frames",
+        type=int,
+        default=2,
+        help=(
+            "minimum frames in which a candidate must independently appear "
+            "for --star-recovery to recover it (cross-frame consistency; "
+            "0/1 disables the gate). Default 2 rejects satellite/cosmic "
+            "trails"
+        ),
+    )
+    stack_parser.add_argument(
         "--overwrite", action="store_true",
         help="replace an existing output or discard an incomplete checkpoint",
     )
@@ -773,6 +784,7 @@ def main(argv: list[str] | None = None) -> int:
                         input_paths,
                         cfa_pattern=args.cfa_pattern or "GRBG",
                         gain=args.star_recovery_gain,
+                        cross_frame_min=args.star_recovery_min_frames,
                     )
                 except ValueError as exc:
                     raise StackError(f"--star-recovery failed: {exc}") from exc

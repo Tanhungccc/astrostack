@@ -165,6 +165,45 @@ _R4_FRACTION_MIN = 0.65
 _ALPHA_FLOOR = 0.3
 _SIGMA_RANGE = (0.3, 2.5)
 
+# --- Cross-frame consistency gate (per-frame verification) --------------
+# The aggregate second-max field can let a *satellite/cosmic trail* through
+# the object priors: the trail is a thin streak in any single frame
+# (elongation gate rejects it), but the virtual-dither remap smears it into
+# a fat band in the second-max field, so the aggregate elongation test
+# (and the z/compactness tests) pass it anyway.  Measured on NGC 7293:
+# a 5-frame trail leaked 60k-ADU phantom recoveries into v15.  The fix is
+# to verify each aggregate candidate against the PER-FRAME evidence: a
+# candidate is a real star only if the same 2-px cell shows a compact,
+# roundish source above its own frame's robust noise in at least
+# ``_CROSS_FRAME_MIN`` frames.  Trails show a thin streak in every one of
+# their frames (elongation < 0.4) and fail; stars appear round and pass.
+_PATCH_HALF_CONSISTENCY = 4   # 9x9 patch around each candidate
+_PER_FRAME_Z_MIN = 6.0        # significance in units of the patch's robust MAD
+_PER_FRAME_ELONG_MIN = 0.4    # same roundness gate as the aggregate path
+_CROSS_FRAME_MIN = 2          # default minimum frames per cell
+# Default aggregate priors (validated on NGC 7293: strict 6/0.55/0.4
+# rejected too many real bright stars — top-50 coverage 50 -> 14; the soft
+# values keep the shape filtering while retaining coverage and, together
+# with the temporal gates, still suppress satellite/meteor phantoms).
+_Z_MIN_DEFAULT = 4.0
+_COMPACT_MIN_DEFAULT = 0.40
+_ELONG_MIN_DEFAULT = 0.30
+# A satellite/meteor is a compact, ROUND knot in each frame (so the shape
+# priors cannot reject it) that drifts slowly: it lights the same cell in
+# only a short run of CONSECUTIVE frames.  A real suppressed star, by
+# contrast, survives the per-frame AI denoiser in ~13% of frames at random
+# positions in the sequence.  Require the verifying frames to span at least
+# ``_MIN_SPREAD_FRAC`` of the stack (bursts of <5 frames then fail; the
+# intra-frame jitter of ±0.75 px is far below the cell size, so this never
+# rejects a star).
+_MIN_SPREAD_FRAC = 0.05
+# Satellite/meteor bursts are CONSECUTIVE: their per-frame detections sit in
+# a tight frame-index cluster (median gap 1).  A real suppressed star
+# survives in ~13% of frames at random positions, so its verifying frames
+# are separated by large gaps (median >> 1).  Require a median gap >= this
+# to admit a candidate.
+_MIN_MEDIAN_GAP = 2
+
 
 def _enforce_compact_width(geom: dict) -> None:
     """Clamp the fitted profile width in place for compact recoveries.
@@ -324,6 +363,124 @@ def _detect_star_candidates(
     return kept
 
 
+def _frame_patch_evidence(
+    plane: np.ndarray,
+    cands: list[tuple[int, int]],
+    half: int = _PATCH_HALF_CONSISTENCY,
+) -> np.ndarray:
+    """Per-frame verification of aggregate candidates on one plane.
+
+    For every candidate ``(yc, xc)`` a 9x9 zero-padded patch is scored
+    against the frame's OWN local noise: the patch peak above its robust
+    median must reach ``_PER_FRAME_Z_MIN`` robust local sigmas, and the
+    bright mask above half-peak must be roundish (elongation ≥
+    ``_PER_FRAME_ELONG_MIN``; single-pixel masks count as round).  A
+    satellite/cosmic trail is a thin streak in every frame it appears in
+    and fails the elongation test; a real star is compact and round and
+    passes.  Returns a boolean array over ``cands``.
+    """
+    if not cands:
+        return np.zeros(0, dtype=bool)
+    ys = np.asarray([c[0] for c in cands], dtype=np.int64)
+    xs = np.asarray([c[1] for c in cands], dtype=np.int64)
+    # Constant (zero) padding, not reflect: a bright source near the window
+    # border must not be mirrored into the opposite border, which would
+    # corrupt the elongation/moment gate with phantom copies.
+    pad = np.pad(plane, half, mode="constant")
+    py, px = ys + half, xs + half
+    patches = np.stack(
+        [
+            pad[y - half : y + half + 1, x - half : x + half + 1]
+            for y, x in zip(py, px)
+        ]
+    )  # (N, 2h+1, 2h+1)
+    bg = np.median(patches, axis=(1, 2))
+    resid = patches - bg[:, None, None]
+    dev = np.abs(resid - np.median(resid, axis=(1, 2), keepdims=True))
+    mad = np.median(dev, axis=(1, 2)) * 1.4826 + 1e-9
+    peak = resid.max(axis=(1, 2))
+    z = peak / mad
+    thr = 0.5 * peak[:, None, None]
+    mask = resid > thr
+    n = mask.sum(axis=(1, 2)).astype(np.float64)
+    yy, xx = np.mgrid[-half : half + 1, -half : half + 1].astype(np.float64)
+    cy = (mask * yy[None]).sum(axis=(1, 2)) / np.maximum(n, 1.0)
+    cx = (mask * xx[None]).sum(axis=(1, 2)) / np.maximum(n, 1.0)
+    ixx = (mask * (xx[None] - cx[:, None, None]) ** 2).sum(axis=(1, 2)) / np.maximum(n, 1.0)
+    iyy = (mask * (yy[None] - cy[:, None, None]) ** 2).sum(axis=(1, 2)) / np.maximum(n, 1.0)
+    ixy = (
+        mask * (xx[None] - cx[:, None, None]) * (yy[None] - cy[:, None, None])
+    ).sum(axis=(1, 2)) / np.maximum(n, 1.0)
+    tr = ixx + iyy
+    det = ixx * iyy - ixy**2
+    lam = 0.5 * (tr + np.sqrt(np.maximum(tr**2 - 4 * det, 0.0)))
+    lam2 = 0.5 * (tr - np.sqrt(np.maximum(tr**2 - 4 * det, 0.0)))
+    major = np.maximum(lam, np.maximum(lam2, 1e-9))
+    minor = np.minimum(lam, np.minimum(lam2, major))
+    elong = np.where(n < 4, 1.0, minor / major)  # degenerate: treat as round
+    return (z >= _PER_FRAME_Z_MIN) & (elong >= _PER_FRAME_ELONG_MIN)
+
+
+def _filter_candidates_by_consistency(
+    frame_paths: list[Path],
+    prepare_frame,
+    cfa_pattern: str,
+    master_shape: tuple[int, ...],
+    cands: list[list[tuple[int, int]]],
+    workers: int,
+    min_frames: int,
+) -> list[list[tuple[int, int]]]:
+    """Keep aggregate candidates that appear as a real source in ≥
+    ``min_frames`` frames (a second, verification pass over the raws).
+
+    A candidate is kept only if its verifying frames (a) span at least
+    ``_MIN_SPREAD_FRAC`` of the stack and (b) have a median gap ≥
+    ``_MIN_MEDIAN_GAP`` — a satellite/meteor lights the same cell in a
+    tight run of consecutive frames (median gap 1, short window) and is
+    rejected, while a star's random ~13% survival spreads its detections
+    across the sequence.  Returns per-plane candidate lists filtered by the
+    per-frame evidence, so the phantom recoveries (satellite/cosmic objects
+    that the aggregate field fattened past its own gates) never reach the
+    blend.
+    """
+    n_frames = len(frame_paths)
+    counts = [np.zeros(len(c), dtype=np.int32) for c in cands]
+    # verifying frame indices per candidate (small: <= n_frames ints each)
+    idxs = [[[] for _ in c_plane] for c_plane in cands]
+    min_spread = max(min_frames, int(_MIN_SPREAD_FRAC * n_frames))
+    chunk = 2 * workers
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, n_frames, chunk):
+            batch = frame_paths[start : start + chunk]
+            for f_idx, planes in enumerate(
+                pool.map(lambda p: prepare_frame(p, cfa_pattern), batch),
+                start=start,
+            ):
+                if planes.shape != master_shape:
+                    continue
+                for c, c_plane in enumerate(cands):
+                    if not c_plane:
+                        continue
+                    ok = _frame_patch_evidence(planes[c], c_plane)
+                    counts[c][ok] += 1
+                    for k in np.nonzero(ok)[0]:
+                        idxs[c][k].append(f_idx)
+    out = []
+    for c_plane, cnt, per_cand_idx in zip(cands, counts, idxs):
+        kept = []
+        for cand, n, idx_list in zip(c_plane, cnt, per_cand_idx):
+            if n < min_frames:
+                continue
+            if (idx_list[-1] - idx_list[0]) < min_spread:
+                continue  # burst confined to a short window
+            gaps = np.diff(np.asarray(idx_list, dtype=np.int64))
+            if gaps.size and float(np.median(gaps)) < _MIN_MEDIAN_GAP:
+                continue  # consecutive cluster: satellite/meteor, not a star
+            kept.append(cand)
+        out.append(kept)
+    return out
+
+
 def _blend_psf_star(
     out_plane: np.ndarray,
     diff0: np.ndarray,
@@ -391,6 +548,10 @@ def recover_suppressed_stars(
     workers: int | None = None,
     in_place: bool = True,
     psf_sharp: bool = True,
+    cross_frame_min: int = _CROSS_FRAME_MIN,
+    z_min: float = _Z_MIN_DEFAULT,
+    compact_min: float = _COMPACT_MIN_DEFAULT,
+    elong_min: float = _ELONG_MIN_DEFAULT,
 ) -> dict:
     """Blend suppressed star flux back into a stacked master.
 
@@ -405,12 +566,23 @@ def recover_suppressed_stars(
     isotropic Moffat to the excess field at each detected candidate and
     blending the fitted profile (compact, PSF-shaped recoveries); when
     False, keep the legacy per-pixel excess blend.
+    ``cross_frame_min``: minimum number of frames in which an aggregate
+    candidate must independently appear as a compact, roundish source
+    (per-frame verification) for it to be recovered.  0/1 disables the
+    gate (legacy behavior); the default 2 rejects satellite/cosmic trails,
+    whose per-frame streaks fail the roundness test, while real stars pass.
+    ``z_min`` / ``compact_min`` / ``elong_min``: the aggregate object
+    priors (local-z significance, 7x7 energy within r=3, minor/major axis
+    ratio); lowering them admits fainter/recovered-bluish candidates at the
+    cost of more fragments.
 
     Returns a stats dict: ``sources`` (pixels blended), ``n_stars`` (stars
     recovered; 0 in legacy mode), ``psf_model`` ("moffat" | "gaussian" |
     "none"), per-plane ``max_excess``, ``n_frames``, ``master_layout``,
-    ``gain``, ``sigma``.  ``STARNSRC`` records the recovered star count
-    (legacy: blended pixel count).
+    ``gain``, ``sigma``, ``cross_frame_min``, ``verified_cells`` (per-plane
+    candidate counts after the consistency gate) and ``raw_cells`` (before
+    it).  ``STARNSRC`` records the star count (legacy: blended pixel
+    count); ``STARNCON`` records the verified cell total.
     """
     master_path = Path(master_path)
     with fits.open(master_path) as hdul:
@@ -443,17 +615,25 @@ def recover_suppressed_stars(
     max2 = np.full(master.shape, neg_inf, dtype=np.float32)
     count_above = np.zeros(master.shape, dtype=np.int32)
     n_frames = 0
+    # Batch the frame reading: an unbounded pool.map queue over hundreds of
+    # full-resolution frames prefetches them all at once (each prepared
+    # frame is ~100 MB), which spiked memory past the limit on the 825-frame
+    # full-res run.  Chunks of ~2x the worker count keep the pipeline full
+    # while bounding peak memory.
+    chunk = 2 * workers
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for planes in pool.map(
-            lambda p: prepare_frame(p, cfa_pattern), frame_paths
-        ):
-            if planes.shape != master.shape:
-                continue
-            n_frames += 1
-            gt = planes > max1
-            max2 = np.where(gt, max1, np.maximum(max2, planes))
-            max1 = np.where(gt, planes, max1)
-            count_above += (planes > floor).astype(np.int32)
+        for start in range(0, len(frame_paths), chunk):
+            batch = frame_paths[start : start + chunk]
+            for planes in pool.map(
+                lambda p: prepare_frame(p, cfa_pattern), batch
+            ):
+                if planes.shape != master.shape:
+                    continue
+                n_frames += 1
+                gt = planes > max1
+                max2 = np.where(gt, max1, np.maximum(max2, planes))
+                max1 = np.where(gt, planes, max1)
+                count_above += (planes > floor).astype(np.int32)
     frac = count_above / max(n_frames, 1)
 
     blended = 0
@@ -462,11 +642,21 @@ def recover_suppressed_stars(
     gaussian_stars = 0
     stats = {"max_excess": [], "n_frames": n_frames, "master_layout": layout}
     out = master.copy()
+
+    # Per-plane excess fields and their thresholds, computed once so the
+    # candidate list can be filtered by cross-frame consistency before any
+    # blending happens.
+    diff0s: list[np.ndarray | None] = []
+    robust_sigmas: list[float] = []
+    threshs: list[float] = []
     for c in range(3):
         diff = max2[c] - master[c]
         finite = np.isfinite(diff) & (diff > neg_inf)
         if not finite.any():
             stats["max_excess"].append(0.0)
+            diff0s.append(None)
+            robust_sigmas.append(1e-6)
+            threshs.append(0.0)
             continue
         offset = float(np.median(diff[finite]))
         diff0 = diff - offset
@@ -475,10 +665,41 @@ def recover_suppressed_stars(
         robust_sigma = max(1.4826 * mad, 1e-6)
         thresh = sigma * robust_sigma
         stats["max_excess"].append(round(float(diff0[finite].max()), 2))
-        if psf_sharp:
-            for yc, xc in _detect_star_candidates(
-                diff0, frac[c], thresh, min_frac, max_frac
-            ):
+        diff0s.append(diff0)
+        robust_sigmas.append(robust_sigma)
+        threshs.append(thresh)
+
+    if psf_sharp:
+        cands = [
+            _detect_star_candidates(
+                diff0, frac[c], thresh, min_frac, max_frac,
+                z_min=z_min, compact_min=compact_min, elong_min=elong_min,
+            )
+            if diff0 is not None
+            else []
+            for c, (diff0, thresh) in enumerate(zip(diff0s, threshs))
+        ]
+        stats["cross_frame_min"] = cross_frame_min
+        stats["raw_cells"] = [len(c) for c in cands]
+        if cross_frame_min >= 2:
+            cands = _filter_candidates_by_consistency(
+                frame_paths,
+                prepare_frame,
+                cfa_pattern,
+                master.shape,
+                cands,
+                workers,
+                cross_frame_min,
+            )
+            stats["verified_cells"] = [len(c) for c in cands]
+        else:
+            stats["verified_cells"] = stats["raw_cells"]
+        for c, c_plane in enumerate(cands):
+            diff0 = diff0s[c]
+            if diff0 is None:
+                continue
+            robust_sigma = robust_sigmas[c]
+            for yc, xc in c_plane:
                 result = _blend_psf_star(
                     out[c], diff0, yc, xc, gain, robust_sigma
                 )
@@ -490,10 +711,15 @@ def recover_suppressed_stars(
                     moffat_stars += 1
                 else:
                     gaussian_stars += 1
-        else:
+    else:
+        for c in range(3):
+            diff0 = diff0s[c]
+            if diff0 is None:
+                continue
+            finite = np.isfinite(diff0)
             mask = (
                 finite
-                & (diff0 > thresh)
+                & (diff0 > threshs[c])
                 & (frac[c] > min_frac)
                 & (frac[c] < max_frac)
             )
@@ -521,6 +747,11 @@ def recover_suppressed_stars(
         header["STARNSRC"] = (n_stars, "Recovered stars (PSF-fitted)")
     else:
         header["STARNSRC"] = (blended, "Recovered star pixels")
+    if cross_frame_min >= 2 and stats.get("verified_cells"):
+        header["STARNCON"] = (
+            int(sum(stats["verified_cells"])),
+            "Verified via cross-frame consistency",
+        )
 
     if in_place:
         tmp = master_path.with_suffix(".fits.tmp")
