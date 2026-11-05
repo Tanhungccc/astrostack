@@ -1,60 +1,81 @@
-# HANDOFF — cho phiên làm việc tiếp theo (DeepSeek)
+# HANDOFF — phiên làm việc tiếp theo
 
-> Ngày: 2026-11-04 · Mục đích: chuyển giao toàn bộ trạng thái để phiên sau tiếp tục
-> không cần đoán. Đọc trước: `README.md` (tree index) — `08_PROGRESS.md` (nhật ký).
+> Ngày: 2026-11-05 (tối) · Mục đích: chuyển giao toàn bộ trạng thái để phiên sau
+> tiếp tục không cần đoán. Đọc trước: `README.md`, `08_PROGRESS.md`,
+> `12_TEST_PLAN.md`, `reports/acceptance_825/RESEARCH_ARCHITECTURE_PERF.md`,
+> `reports/acceptance_825/RESEARCH_CLEANING_PROTECTION.md`.
 
 ## 1. Trạng thái repo (chốt cuối phiên)
 
 | Hạng mục | Giá trị |
 |---|---|
-| Git | working tree **SẠCH**; HEAD = `6eadb67` |
-| Full suite | `py -3.13 -m pytest -q` → **526 passed / 0 failed / 1 skipped** |
-| Runtime chính | **py -3.13** (cupy-cuda12x 14.2.0 + nvidia pip CUDA 12.9.86: nvrtc/nvcc/runtime) |
-| GPU | RTX 5060 Laptop, hoạt động đầy đủ (probe + kernel compile OK) |
-| Lệnh cấm | `python` (3.13 không deps). Dùng `py -3.13 -m pytest -q` |
+| Git | HEAD = `0cfbaa3`; working tree: chỉ còn file báo cáo chưa commit (xem §5) |
+| Full suite | `py -3.13 -m pytest -q` → **750 passed / 2 skipped / 0 failed** |
+| Runtime chính | `py -3.13` (numba 0.68.1, cupy-cuda12x, PySide6) |
+| Hardware | Ryzen 9 8940HX (16c/32t) · RAM 15.3GB · RTX 5060 8GB |
+| Lệnh cấm | `python` thường (dép-less 3.13). Dùng `py -3.13` |
 
-## 2. Đã xong session 2026-11-04 (my commits)
-1. `1dcf3f0` — GPU hardening: NVRTC patch (`--std=c++17` + `-DCUB_DISABLE_FP8/6/4_SUPPORT`), FP-header probe, BackendError guard, test skip helper.
-2. `77833bb` — `_assert_tile_ownership` + AtomicMemmap close-fix + `cleanup_on_error` + tests.
-3. `12162bd` — **GPU unlock**: nvidia pip CUDA 12.9 + cupy-cuda12x; probe ưu tiên `cuda_runtime/include`.
-4. `c2dd7a5` — **GESD Siril-exact** (`--combine gesd`, Student-t critical values, old simplified combiner deleted).
-5. `9077082` — docs tree (00-08 + archive) + PROGRESS.md + xóa docs obsolete.
-6. `dc2f953` — **Wave 3**: wire orphan modules (ghost/transient/wavelet/patch-MAE/deblend-PAIS/lucky/RL-TV) + `weighted_sigma_clip` CLI + `--rejection-map` + `--drizzle` out-of-core.
-7. `6eadb67` — docs update (PROGRESS/SIRIL_PARITY).
+## 2. Chuỗi commit gần đây (tất cả đã verify)
 
-Ngoài ra 8 commit từ các AI khác cùng session (M2/M3 acceptance, per-frame normalize, frame filters, torch DLL register, remove chroma_clean...).
+| Commit | Nội dung |
+|---|---|
+| `7c4b43c` | star-recovery temporal gates (spread + median gap), soft priors, bounded batching |
+| `59eb896` | integrate research-backed faint-signal (sp-hp/MTF render, PSF+FDR detection, opt_wmean+wavelet, inject-recover) |
+| `7ab13a6` | **ROOT CAUSE fix**: registration highpass clip kills 60px shifts → smear 41px; sRGB encode; wavelet 60× |
+| `76c8ddf` | **S5 fix**: color-coherent recovery (blobs 6810→217); cubic warp; research digests |
+| `3795e7c` | **Gỡ native C/C++** (không build/không dùng; giữ trong history) |
+| `0cfbaa3` | **Adaptive wave**: backend policy, hierarchical registration, Numba kernels |
 
-## 3. Kiến trúc hiện tại (tóm tắt)
-- **Stack CLI (`astrostack stack`)**: 12 combine (mean/median/sigma-clip/winsorized-sigma/weighted/linear-fit/mad/median-sigma/percentile/gesd/weighted_sigma_clip) + `--weight auto` + `--normalize` + `--rejection-map` + `--drizzle` + `--tile-mb` + `--workers` + OOM halve-retry/CPU fallback + telemetry `.astrostack-telemetry.jsonl`.
-- **GUI (`astrostack-adv`)**: in-memory pipeline + new hooks deblend/lucky/RL (default off) + auto-config AI.
-- **Postprocess**: `--ghost-mask`, `--transient-mask`, `--denoise-mode {nlm,epf,wavelet}`.
-- **Guard layer** (`guards.py`): assert_no_nans, clamp_float32, reject_corrupt_frames, precheck_stack_method, outlier_safe_weights.
-- **Docs tree**: `docs/README.md` → 00_OVERVIEW … 08_PROGRESS.md + archive/.
+## 3. Kết quả đo (đáng tin, để so sánh sau)
 
-## 4. VIỆC TIẾP THEO (ưu tiên, theo user)
-### P1.1 — IKSS per-frame normalization full-image ✅ DONE (commit 9a35daf)
-- `--normalize` giờ dùng per-frame global location/scale (median + 1.4826·MAD) trên 1/4-downsample toàn bộ frame; fallback per-tile khi reference degenerate.
-- Telemetry `normalize_stats`; verified với sigma-clip + weighted_sigma_clip (không triệt tiêu).
+- Registration root cause: FWHM 41→4px; grid zero-offset vs Siril (158 pairs, top-50 48/50).
+- S5 chroma blobs: 6810→217 (baseline S4 = 209); stars vẫn phục hồi (23k 5σ).
+- Numba kernels (CPU): median 51/4K 164s→0.20s (~800×); à trous 3.28s→0.62s; fused rejection 30×4K 105s→1.64s.
+- Registration hierarchical: 137→56ms/frame (parity 0.000px).
+- CPU-only stack 50f: ~3m37s (pre-opt). Benchmark mới (post-opt) chưa đạt kỳ vọng — xem §4.
+- Suite: 688→750 tests (62 mới).
 
-### P1.2 — Kill-resume drill 825-frame (acceptance P5) ✅ DONE (2026-11-04)
-- v5 fresh (`--cfa-split --tile-mb 64 --workers 31 --overwrite`) trên code có fix pool cap: dispatch telemetry `vram_free_mb=7041` (trước: 512 do cap 512 MiB), GPU active, **0 oom_fallback**. Kill -9 sau tile 1 → checkpoint giữ `completed_tiles=1`; `--resume` → "Resuming from tile 2/6" → 6/6 tile; `NSTACK=825`, `STACKDEV=CUDA`; output `reports/acceptance_825/ngc7293_stack.fits`.
+## 4. VẤN ĐỀ MỞ (ưu tiên)
 
-### P1.3 — Stacking parity ✅ hầu hết
-- `min/max/sum` combines DONE (commit d5c5a29); rejection maps sidecar DONE; GESD DONE. Còn: rejection maps persist dưới dạng FITS ảnh (không chỉ sidecar); benchmark vs Siril trên dữ liệu thật.
+1. **Stack CPU registration chậm ~30× so với gọi trực tiếp** (16.4s/frame trong stack vs 0.5s/frame direct `_estimate_registrations`). Ghi nhận qua telemetry `phase_registration_s`; chưa tìm ra nguyên nhân (nghi: GIL/thread-pool/OpenBLAS oversubscription). **Cần điều tra trước khi tin vào benchmark CPU.**
+2. **`detect_mode="psf_fdr"` chậm** (~40 phút/150 frames — 2 pass + mesh/PSF conv full-res). Cần GPU hóa (CuPy) hoặc giảm chi phí.
+3. **Triển khai thiết kế signal-safe cleaning/protection** (từ `RESEARCH_CLEANING_PROTECTION.md`):
+   - CR rejection (astroscrappy L.A.Cosmic, sigclip 4.5–5)
+   - Streak mask (Hough/Radon: dài ≥20px, rộng ≤3px)
+   - Hot-pixel temporal persistence (≥70% frames cùng tọa độ sensor)
+   - Stack winsorize ±3σ (không xóa), weighted mean khi N≥30
+   - Sky mesh ≥64px (có mask; cấm local aggressive)
+   - Wavelet joint R/G/B mask
+   - (Optional) GalDenoise U-Net self-supervised + gating robust stack
+   - Group joint-fit (DAOPHOT-style) bảo vệ sao lân cận; residual → `uncertain`, không xóa
+   - Mỗi bước kèm injection–recovery gate (ε(5σ)≥90%, CR≥97%, Δcolor<0.05 mag)
+4. **Full-825 validation** với toàn bộ fix (v21 150-frame đã OK, chưa chạy 825 mới).
+5. Adaptive policy: đã có `adaptive_backend` + `recommend_threads`; cần wire dùng thực tế trong từng op (hiện mới áp dụng ở lựa chọn device).
 
-### P1.4 — Hiệu năng (user: "GPU/CPU full")
-- Drizzle hiện tại host-side; đưa hot loop lên CuPy.
-- Weighted_sigma_clip WSC: vectorize thêm / tùy chọn GPU raw kernel.
-- Pre-pass auto-weight + IKSS chạy song song (CPU pool) trong lúc GPU stack tile trước.
+## 5. File mới / chưa commit
 
-### P1.5 — Khác
-- AtomicMemmap wiring 3 call-site np.memmap trong fits_stack (đã đánh giá pattern hiện tại atomic; chỉ khi cần).
-- Ma trận tương tác: thêm test kết hợp `--normalize addscale` + `weighted_sigma_clip` + `--drizzle` cùng lúc (không triệt tiêu).
+- `reports/acceptance_825/stepwise_50.py` (chuỗi S1–S5: S1–S4 sạch, S5 đã fix)
+- `reports/acceptance_825/calibrate_noise_model.py` (gain 19.42 ADU/e-, bias 1018.3)
+- `reports/acceptance_825/run_v21_validate.py` (render + ring SNR + xcheck)
+- `reports/acceptance_825/RESEARCH_ARCHITECTURE_PERF.md`, `RESEARCH_CLEANING_PROTECTION.md`
+- `docs/12_TEST_PLAN.md` (kế hoạch test tuần tự)
+- `reports/acceptance_825/FINAL_v21_full.png` / `_ring.png`; `XCHECK_STARS.md/png` mới
+- Các file lộn xộn chưa stage (proto_*.jpg, open_3d_architecture.bat, A/BIT_*.md...) — xem xét dọn.
 
-## 5. Lưu ý quy ước (bắt buộc)
-- Cập nhật `docs/08_PROGRESS.md` mỗi phiên (bảng: ngày | việc | trạng thái | commit).
-- Không `git add` file FITS/output (thêm object rác vào .git).
-- Chạy full suite `py -3.13 -m pytest -q` trước khi báo xong.
-- Attach `[Chaos Check]` (2 worst-cases + guard) cho mỗi thay đổi.
-- GPU: nếu cài thêm gói NVIDIA dùng pip, ưu tiên `nvidia-cuda-*-cu12` (12.9); NVRTC patch trong `src/astrostack/gpu/__init__.py` tự xử lý toolchain.
-- Thuật toán: có thể giống lý thuyết nhưng **không copy y chang Siril** — luôn nâng cấp (VD: TV-damping RL, streaming lucky, rejection-map→drizzle).
+## 6. Lệnh nhanh
+
+```
+py -3.13 -m pytest -q
+PYTHONPATH=src py -3.13 -m astrostack.cli stack <frames> <out> --device cuda \
+    --tile-mb 256 --workers 16 --overwrite --register-grbg --cfa-pattern GRBG \
+    --registration-model translation --normalize addscale --combine opt_wmean \
+    --opt-gain 19.4183 --opt-bias 1018.3 --opt-read-noise 0.0 \
+    --star-recovery --star-recovery-detect-mode legacy
+python scripts/render_master.py <master> <out.png> --subtract-bg 100   # default mtf + sRGB
+```
+
+## 7. Quy ước bắt buộc
+
+- Cập nhật `08_PROGRESS.md` mỗi phiên; không `git add` FITS; chạy full suite trước khi báo xong.
+- **GPU batch check** cho mọi phương pháp mới (directive — xem memory `gpu-batch-check-directive`).
+- Test ≤150 frames (test150 staged); không chạy GPU tests trùng GPU stack.
