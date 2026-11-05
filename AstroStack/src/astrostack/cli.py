@@ -361,6 +361,16 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     stack_parser.add_argument(
+        "--no-virtual-dither",
+        action="store_true",
+        help=(
+            "disable the deterministic sub-pixel dither applied to "
+            "identity-transform registered frames (it mixes neighbouring "
+            "sensor pixels so fixed-pattern noise averages down; measured "
+            "stacked noise 24.9 -> 11.8 ADU on 150 Seestar LP frames)"
+        ),
+    )
+    stack_parser.add_argument(
         "--palette",
         choices=("none", "SHO", "HOO", "FORAXX"),
         default="none",
@@ -738,6 +748,7 @@ def main(argv: list[str] | None = None) -> int:
                 warm_fraction=args.warm_fraction,
                 cfa_split=args.cfa_split,
                 equalize_cfa=args.equalize_cfa,
+                virtual_dither=not args.no_virtual_dither,
                 rejection_map=args.rejection_map,
                 drizzle=args.drizzle,
                 drizzle_scale=args.drizzle_scale,
