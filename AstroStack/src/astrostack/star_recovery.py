@@ -202,31 +202,105 @@ def _patch_window(height: int, width: int, yc: int, xc: int, half: int):
     )
 
 
+def _local_noise_map(diff0: np.ndarray, finite: np.ndarray) -> np.ndarray:
+    """Robust local noise per pixel: MAD of the excess field in a ring
+    neighbourhood, so each candidate is scored against ITS OWN local
+    fluctuation level (hot regions with wide noise cannot fake a star)."""
+    work = np.where(finite, diff0, np.float32(np.nan))
+    # median filter of |diff - local_median| in a 15x15 window
+    local_med = ndimage.median_filter(np.where(finite, diff0, 0.0), size=15)
+    dev = np.abs(work - local_med)
+    local_mad = ndimage.median_filter(np.where(finite, dev, np.float32(np.nan)), size=15)
+    # NaN areas: fall back to the finite global MAD
+    fallback = float(np.nanmedian(dev)) if np.isfinite(dev).any() else 1.0
+    local_mad = np.where(np.isfinite(local_mad), local_mad, fallback)
+    return local_mad * 1.4826 + 1e-9
+
+
+def _compactness_frac(diff0: np.ndarray, yc: int, xc: int, r: int = 3) -> float:
+    """Fraction of the excess field's 7x7 patch energy within radius r."""
+    h, w = diff0.shape
+    y0, y1 = max(0, yc - 7), min(h, yc + 8)
+    x0, x1 = max(0, xc - 7), min(w, xc + 8)
+    patch = diff0[y0:y1, x0:x1]
+    if patch.size == 0 or not np.isfinite(patch).any():
+        return 0.0
+    p = np.where(np.isfinite(patch), patch, 0.0)
+    total = p.sum()
+    if total <= 0:
+        return 0.0
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    d2 = (yy - yc) ** 2 + (xx - xc) ** 2
+    core = p[d2 <= r**2].sum()
+    return float(core / total)
+
+
+def _elongation(diff0: np.ndarray, yc: int, xc: int) -> float:
+    """Axis ratio (minor/major) of the bright mask above half peak.
+
+    A satellite/cosmic trail is a thin elongated streak (ratio close to 0);
+    a real (possibly slightly elliptical) star is roundish (>= 0.4).
+    Returns 1.0 for degenerate/empty patches, so the gate is conservative.
+    """
+    h, w = diff0.shape
+    y0, y1 = max(0, yc - 6), min(h, yc + 7)
+    x0, x1 = max(0, xc - 6), min(w, xc + 7)
+    patch = diff0[y0:y1, x0:x1]
+    if patch.size == 0 or not np.isfinite(patch).any():
+        return 1.0
+    peak = float(np.nanmax(patch))
+    if peak <= 0 or not np.isfinite(peak):
+        return 1.0
+    mask = np.where(np.isfinite(patch), patch, 0.0) > 0.5 * peak
+    if mask.sum() < 4:
+        return 1.0
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    ys = yy[mask]; xs = xx[mask]
+    cy = ys.mean(); cx = xs.mean()
+    ixx = float(((xs - cx) ** 2).sum()) / len(xs)
+    iyy = float(((ys - cy) ** 2).sum()) / len(ys)
+    ixy = float(((xs - cx) * (ys - cy)).sum()) / len(xs)
+    tr = ixx + iyy
+    det = ixx * iyy - ixy**2
+    lam = 0.5 * (tr + np.sqrt(max(tr**2 - 4 * det, 0.0)))
+    lam2 = 0.5 * (tr - np.sqrt(max(tr**2 - 4 * det, 0.0)))
+    major = max(lam, lam2, 1e-9)
+    minor = min(lam, lam2, major)
+    return float(minor / major)
+
+
 def _detect_star_candidates(
     diff0: np.ndarray,
     frac_plane: np.ndarray,
     thresh: float,
     min_frac: float,
     max_frac: float,
+    z_min: float = 6.0,
+    compact_min: float = 0.55,
+    elong_min: float = 0.4,
 ) -> list[tuple[int, int]]:
-    """Local maxima of the excess field above ``thresh``, transient-gated.
+    """Local maxima of the excess field with object priors, transient-gated.
 
-    A candidate is a finite pixel that is the maximum of its
-    ``_LOCAL_MAX_SIZE`` neighbourhood, exceeds ``thresh`` and passes the
-    transient-fraction gate (``min_frac < frac < max_frac``).  Returns
-    ``(y, x)`` plane coordinates, brightest first, keeping only maxima at
-    least ``_MIN_STAR_SEPARATION`` px apart (capped at
-    ``_MAX_STARS_PER_PLANE``).
+    A candidate must be a local maximum (``_LOCAL_MAX_SIZE``) whose excess
+    exceeds ``thresh`` AND at least ``z_min`` robust local sigmas
+    (``_local_noise_map``), whose 7x7 energy is compact (≥
+    ``compact_min`` within r=3), and that passes the transient-fraction gate
+    (``min_frac < frac < max_frac``).  These priors reject the noise field's
+    diffuse blobs (“mold” spots) that a single global threshold attracted.
+    Returns ``(y, x)`` plane coordinates, brightest first, keeping maxima at
+    least ``_MIN_STAR_SEPARATION`` px apart (capped).
     """
     finite = np.isfinite(diff0)
     if not finite.any():
         return []
     work = np.where(finite, diff0, np.float32(-np.inf))
     local_max = ndimage.maximum_filter(work, size=_LOCAL_MAX_SIZE, mode="nearest")
+    z = work / _local_noise_map(diff0, finite)
     gate = (
         finite
         & (work >= local_max)
         & (work > thresh)
+        & (z >= z_min)
         & (frac_plane > min_frac)
         & (frac_plane < max_frac)
     )
@@ -241,6 +315,10 @@ def _detect_star_candidates(
         x = int(xs[idx])
         if len(kept) >= _MAX_STARS_PER_PLANE:
             break
+        if _compactness_frac(diff0, y, x) < compact_min:
+            continue
+        if _elongation(diff0, y, x) < elong_min:
+            continue  # satellite / cosmic-ray streak, not a star
         if all((y - ky) ** 2 + (x - kx) ** 2 >= min_sep2 for ky, kx in kept):
             kept.append((y, x))
     return kept

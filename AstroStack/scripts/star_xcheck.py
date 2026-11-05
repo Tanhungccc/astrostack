@@ -46,8 +46,8 @@ from astrostack.cfa import (  # noqa: E402
     debayer_any_pattern,
 )
 
-SIRIL_MASTER = REPO / "reports" / "acceptance_825" / "test150" / "result.fit"
-OURS_MASTER = REPO / "reports" / "acceptance_825" / "ngc7293_v12.fits"
+SIRIL_MASTER = REPO / "reports" / "acceptance_825" / "siril_ref" / "result_150.fit"
+OURS_MASTER = REPO / "reports" / "acceptance_825" / "ngc7293_v15.fits"
 RAW_FRAMES_DIR = Path(
     r"D:\Users\LENOVO\Downloads\NGC 7293_sub-20261029T203715Z-1-007\NGC 7293_sub"
 )
@@ -335,7 +335,7 @@ def hist_text(values: np.ndarray, bins: list[float], unit: str = "px") -> str:
 def star_crosscheck() -> dict:
     print("Loading masters...", flush=True)
     siril = detect_stars(load_luminance(SIRIL_MASTER), "Siril result.fit")
-    ours = detect_stars(load_luminance(OURS_MASTER), "ours ngc7293_v12.fits")
+    ours = detect_stars(load_luminance(OURS_MASTER), "ours ngc7293_v15.fits")
 
     siril_yx = np.column_stack((siril["ys"], siril["xs"])).astype(np.float64)
     ours_yx = np.column_stack((ours["ys"], ours["xs"])).astype(np.float64)
@@ -485,7 +485,7 @@ def write_report(audit: dict, xc: dict) -> None:
     add("Date: 2026-11-05 - runtime: `py -3.13` - tool: `scripts/star_xcheck.py` "
         "(numpy + scipy + cv2 + astropy; imports `astrostack.cfa` for the audit).")
     add("")
-    add("Inputs: Siril reference stack `test150/result.fit` and our recovered "
+    add("Inputs: Siril reference stack `siril_ref/result_150.fit` and our recovered "
         "master `ngc7293_v12.fits` (both channels-first `(3, 3840, 2160)`; "
         "Siril normalized ~0.0012 scale, ours linear ADU), plus the first 3 raw "
         "Seestar frames for the debayer audit.")
