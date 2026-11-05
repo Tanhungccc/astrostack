@@ -30,10 +30,19 @@ def mad_scale(a):
 
 
 def render(master_path, out_path, *, window="mad", mad_mult=30.0, black_mad=1.0,
-           arcsinh=4.0, chroma_sigma=3.0, median_pre=2, crop=0):
+           arcsinh=4.0, chroma_sigma=3.0, median_pre=2, crop=0,
+           subtract_bg=0.0):
     d = fits.getdata(master_path).astype(np.float64)
     if median_pre:
         d = np.stack([ndimage.median_filter(d[c], size=median_pre) for c in range(3)])
+    if subtract_bg > 0:
+        # remove the slowly-varying sky/LP gradient; the structure layer
+        # (ring, stars, faint detail) then owns the full display range —
+        # the same trick Siril's -output_norm applies (crush background).
+        bg = np.stack(
+            [ndimage.gaussian_filter(d[c], sigma=subtract_bg) for c in range(3)]
+        )
+        d = d - bg
 
     Y = d.mean(axis=0)
     if chroma_sigma > 0:
@@ -75,11 +84,13 @@ def main() -> int:
     ap.add_argument("--chroma-sigma", type=float, default=3.0)
     ap.add_argument("--median-pre", type=int, default=2)
     ap.add_argument("--crop", type=int, default=0)
+    ap.add_argument("--subtract-bg", type=float, default=0.0,
+                    help="gaussian sigma for background subtraction before stretching")
     args = ap.parse_args()
     render(args.master, args.out, window=args.window, mad_mult=args.mad_mult,
            black_mad=args.black_mad, arcsinh=args.arcsinh,
            chroma_sigma=args.chroma_sigma, median_pre=args.median_pre,
-           crop=args.crop)
+           crop=args.crop, subtract_bg=args.subtract_bg)
     print(f"rendered {args.out}")
     return 0
 
