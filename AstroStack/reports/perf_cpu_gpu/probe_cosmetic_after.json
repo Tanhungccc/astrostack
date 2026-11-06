@@ -1,0 +1,27 @@
+{
+  "tag": "after",
+  "n_frames": 5,
+  "per_frame_component_s": {
+    "read": 0.0186,
+    "convert": 0.0,
+    "cosmetic": 0.7115,
+    "superpixel": 0.006
+  },
+  "per_frame_total_s": 0.7361,
+  "median_calls_per_shape": {
+    "8x2160": {
+      "calls": 10,
+      "s_per_frame": 0.0343
+    },
+    "1166400x1": {
+      "calls": 40,
+      "s_per_frame": 0.0645
+    },
+    "4x2160": {
+      "calls": 5,
+      "s_per_frame": 0.0085
+    }
+  },
+  "median_total_s_per_frame": 0.1072,
+  "mask_pixels_per_frame": 42.0
+}

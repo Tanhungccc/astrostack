@@ -155,6 +155,46 @@ if _NUMBA_AVAILABLE:
                 out[y0, c] = m
 
     @njit(cache=True, parallel=True)
+    def _nanmedian_axis0_kernel(stack, out):
+        """NaN-aware median along axis 0 of a (K, H, W) float32 stack.
+
+        K must be <= 16: each output pixel is the median of at most K
+        finite neighbours.  Parallel over rows with a per-thread scratch
+        buffer (no heap churn inside the per-pixel loop).  Bit-identical to
+        the numpy sort-with-+inf-placeholder path in
+        ``cosmetic._nanmedian_axis0`` for float32 input: middle order
+        statistics of the finite values, averaged in float32 (even count),
+        NaN where no finite value exists.
+        """
+        k, h, w = stack.shape
+        for y in prange(h):
+            buf = np.empty(16, dtype=np.float32)
+            for x in range(w):
+                nf = 0
+                for f in range(k):
+                    v = stack[f, y, x]
+                    if np.isfinite(v):
+                        buf[nf] = v
+                        nf += 1
+                if nf == 0:
+                    out[y, x] = np.nan
+                    continue
+                # insertion sort of the finite values (ascending)
+                for a in range(1, nf):
+                    key = buf[a]
+                    b = a - 1
+                    while b >= 0 and buf[b] > key:
+                        buf[b + 1] = buf[b]
+                        b -= 1
+                    buf[b + 1] = key
+                if nf & 1:
+                    out[y, x] = buf[nf >> 1]
+                else:
+                    out[y, x] = np.float32(0.5) * (
+                        buf[(nf >> 1) - 1] + buf[nf >> 1]
+                    )
+
+    @njit(cache=True, parallel=True)
     def _median_kernel_f32(img, out, size, lo, w, nb):
         """Float median filter via adaptive fixed bin grid (NaN ignored)."""
         h, ww = img.shape
@@ -646,6 +686,24 @@ def fast_median_filter(img: np.ndarray, size: int, *, mode: str = "reflect") -> 
     raise TypeError(f"fast_median_filter unsupported dtype {img.dtype}.")
 
 
+def fast_nanmedian_axis0(stack: np.ndarray) -> np.ndarray | None:
+    """NaN-aware median along axis 0 via Numba (bit-identical CPU speedup).
+
+    ``stack`` is (K, H, W) float32 with K <= 16 (the cosmetic neighbour
+    stacks in the registration hot path).  Returns an (H, W) float32
+    array; returns None when numba is unavailable or the input is not
+    eligible, so callers keep their numpy fallback unchanged.
+    """
+    if not _NUMBA_AVAILABLE:
+        return None
+    stack = np.asarray(stack)
+    if stack.ndim != 3 or stack.dtype != np.float32 or stack.shape[0] > 16:
+        return None
+    out = np.empty((stack.shape[1], stack.shape[2]), dtype=np.float32)
+    _nanmedian_axis0_kernel(stack, out)
+    return out
+
+
 def fast_atrous_decompose(
     image: np.ndarray, n_scales: int = 5
 ) -> tuple[list[np.ndarray], np.ndarray]:
@@ -781,6 +839,7 @@ def fast_psf_fit(patches: np.ndarray, iterations: int = 15) -> np.ndarray:
 __all__ = [
     "recommend_threads",
     "fast_median_filter",
+    "fast_nanmedian_axis0",
     "fast_atrous_decompose",
     "fused_rejection_stats",
     "FusedRejectionStats",

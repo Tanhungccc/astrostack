@@ -44,6 +44,31 @@ def _gpu_nanmedian_axis0(work: np.ndarray, finite: np.ndarray):
         return None
 
 
+_FAST_MEDIAN: object | None = None
+
+
+def _fast_nanmedian_axis0(stack: np.ndarray) -> np.ndarray | None:
+    """Numba fast path for :func:`_nanmedian_axis0` (bit-identical).
+
+    Returns None on any failure so the caller keeps the numpy result.
+    The import is lazy: numba is an optional dependency.
+    """
+    global _FAST_MEDIAN
+    if _FAST_MEDIAN is None:
+        try:
+            from astrostack.algorithms.fast_kernels import (
+                fast_nanmedian_axis0 as _FAST_MEDIAN,
+            )
+        except Exception:
+            _FAST_MEDIAN = False
+    if _FAST_MEDIAN is False:
+        return None
+    try:
+        return _FAST_MEDIAN(stack)
+    except Exception:
+        return None
+
+
 def _nanmedian_axis0(stack: np.ndarray) -> np.ndarray:
     """Median along axis 0 ignoring NaN — sort-based, no masked arrays.
 
@@ -52,9 +77,15 @@ def _nanmedian_axis0(stack: np.ndarray) -> np.ndarray:
     masked copies and sorts them — this was the dominant cost of cosmetic
     correction (~12 s/frame on 8 MP, 84 % of the whole pipeline).  The
     equivalent below sorts once in-place (NaN→+inf lands at the end) and
-    gathers the middle order statistics.  Large stacks go through CuPy
-    when available; the CPU fallback is bit-identical.
+    gathers the middle order statistics.  The cosmetic neighbour stacks
+    (K <= 16, float32) take the Numba kernel path, which is bit-identical
+    to the sort-based reduction; large stacks go through CuPy when
+    available; the CPU fallback is bit-identical.
     """
+    if stack.ndim == 3 and stack.shape[0] <= 16 and stack.dtype == np.float32:
+        fast = _fast_nanmedian_axis0(stack)
+        if fast is not None:
+            return fast
     finite = np.isfinite(stack)
     work = np.where(finite, stack, np.inf).astype(np.float32, copy=False)
     if work.nbytes >= 16_000_000:

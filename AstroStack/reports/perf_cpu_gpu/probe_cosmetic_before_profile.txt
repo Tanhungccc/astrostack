@@ -1,0 +1,36 @@
+         16906 function calls (16671 primitive calls) in 8.296 seconds
+
+   Ordered by: cumulative time
+   List reduced from 306 to 28 due to restriction <28>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+        5    0.119    0.024    8.296    1.659 D:\tapcode\AstroStack\reports\perf_cpu_gpu\probe_cosmetic.py:100(read_green)
+        5    1.124    0.225    8.062    1.612 D:\tapcode\AstroStack\src\astrostack\cosmetic.py:333(cosmetic_correction)
+       55    0.226    0.004    6.096    0.111 D:\tapcode\AstroStack\reports\perf_cpu_gpu\probe_cosmetic.py:80(_timed_median)
+       55    1.376    0.025    5.869    0.107 D:\tapcode\AstroStack\src\astrostack\cosmetic.py:47(_nanmedian_axis0)
+       55    3.203    0.058    3.203    0.058 {method 'sort' of 'numpy.ndarray' objects}
+       65    0.707    0.011    0.707    0.011 {method 'reduce' of 'numpy.ufunc' objects}
+       60    0.000    0.000    0.616    0.010 {method 'sum' of 'numpy.ndarray' objects}
+       60    0.000    0.000    0.616    0.010 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\numpy\_core\_methods.py:47(_sum)
+      110    0.491    0.004    0.495    0.004 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\numpy\lib\_shape_base_impl.py:60(take_along_axis)
+        5    0.226    0.045    0.318    0.064 D:\tapcode\AstroStack\src\astrostack\cosmetic.py:74(_nanmax_axis0)
+       10    0.197    0.020    0.250    0.025 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\numpy\lib\_index_tricks_impl.py:146(__getitem__)
+      245    0.210    0.001    0.210    0.001 {method 'astype' of 'numpy.ndarray' objects}
+       10    0.200    0.020    0.200    0.020 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\numpy\_core\shape_base.py:378(stack)
+        5    0.000    0.000    0.092    0.018 {method 'max' of 'numpy.ndarray' objects}
+        5    0.000    0.000    0.092    0.018 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\numpy\_core\_methods.py:39(_amax)
+        5    0.000    0.000    0.080    0.016 D:\tapcode\AstroStack\src\astrostack\fits_stack.py:72(_read_image)
+        5    0.001    0.000    0.080    0.016 D:\tapcode\AstroStack\src\astrostack\fits_io.py:79(read_tile)
+       10    0.053    0.005    0.053    0.005 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\numpy\_core\numeric.py:1726(indices)
+        5    0.001    0.000    0.049    0.010 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\astropy\io\fits\hdu\image.py:986(__getitem__)
+        5    0.000    0.000    0.048    0.010 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\astropy\io\fits\hdu\image.py:791(_get_scaled_image_data)
+        5    0.000    0.000    0.036    0.007 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\astropy\io\fits\hdu\image.py:804(_scale_data)
+        5    0.017    0.003    0.036    0.007 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\astropy\io\fits\hdu\image.py:768(_convert_pseudo_integer)
+      205    0.029    0.000    0.029    0.000 {method 'reshape' of 'numpy.ndarray' objects}
+       20    0.019    0.001    0.019    0.001 {built-in method numpy.array}
+       20    0.019    0.001    0.019    0.001 {built-in method numpy.asarray}
+        5    0.019    0.004    0.019    0.004 D:\tapcode\AstroStack\src\astrostack\cfa.py:68(grbg_green_superpixels)
+        5    0.000    0.000    0.018    0.004 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\numpy\lib\_arraypad_impl.py:546(pad)
+        5    0.017    0.003    0.018    0.004 C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\numpy\lib\_arraypad_impl.py:87(_pad_simple)
+
+

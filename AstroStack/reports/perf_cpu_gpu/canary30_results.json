@@ -1,0 +1,13 @@
+{
+  "run_date": "2026-11-06",
+  "frames": "reports/acceptance_825/canary_work/frames30 (30 real frames, NGC 7293)",
+  "cmd_shape": "astrostack cli stack <frames30> <out> --register-grbg --registration-model translation --overwrite --tile-mb 64",
+  "before_baseline_2026-11-06_0834": {
+    "gpu": {"registration_s": 7.82, "reg_s_per_frame": 0.156, "stack_wall_s": 44.2},
+    "cpu": {"registration_s": 97.36, "reg_s_per_frame": 1.947, "stack_wall_s": 188.4}
+  },
+  "after_kernel_2026-11-06_0930": {
+    "gpu": {"registration_s": 5.1699, "reg_s_per_frame": 0.172, "stack_wall_s": 39.57, "device": "cuda", "vram_free_mb": 7041},
+    "cpu": {"registration_s": 31.8627, "reg_s_per_frame": 1.062, "stack_wall_s": 83.30, "device": "cpu", "done_elapsed_s": 44.38}
+  }
+}
