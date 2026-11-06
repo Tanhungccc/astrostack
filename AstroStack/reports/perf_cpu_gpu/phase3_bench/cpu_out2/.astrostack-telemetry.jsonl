@@ -1,0 +1,3 @@
+{"ts": "2026-11-06T03:34:29.504368+00:00", "event": "phases", "n_frames": 30, "n_jobs": 30, "method": "mean", "device": "cpu", "phase_inspect_s": 0.01490870000270661, "phase_filter_s": 0.0, "phase_weights_s": 0.0, "phase_normalize_s": 0.0, "phase_registration_s": 27.774513500000467, "phase_setup_s": 4.056373800005531}
+{"ts": "2026-11-06T03:34:29.504742+00:00", "event": "dispatch", "device": "cpu", "tile_mb": 64, "workers": 31, "vram_free_mb": 0}
+{"ts": "2026-11-06T03:35:09.494190+00:00", "event": "done", "elapsed_s": 39.986}

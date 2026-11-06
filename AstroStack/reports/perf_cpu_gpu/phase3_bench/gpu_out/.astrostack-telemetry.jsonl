@@ -1,0 +1,27 @@
+{"ts": "2026-11-06T03:35:24.807450+00:00", "event": "phases", "n_frames": 30, "n_jobs": 30, "method": "mean", "device": "cuda", "phase_inspect_s": 0.014928999997209758, "phase_filter_s": 0.0, "phase_weights_s": 0.0, "phase_normalize_s": 0.0, "phase_registration_s": 5.498657399999502, "phase_setup_s": 3.2684493999986444}
+{"ts": "2026-11-06T03:35:24.807884+00:00", "event": "dispatch", "device": "cuda", "tile_mb": 64, "workers": 31, "vram_free_mb": 7041}
+{"ts": "2026-11-06T03:35:26.280872+00:00", "event": "gpu_pool", "tile": 1, "label": "tile-1", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:27.356770+00:00", "event": "gpu_pool", "tile": 2, "label": "tile-2", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:28.447105+00:00", "event": "gpu_pool", "tile": 3, "label": "tile-3", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:29.510696+00:00", "event": "gpu_pool", "tile": 4, "label": "tile-4", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:30.614263+00:00", "event": "gpu_pool", "tile": 5, "label": "tile-5", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:31.653173+00:00", "event": "gpu_pool", "tile": 6, "label": "tile-6", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:32.720883+00:00", "event": "gpu_pool", "tile": 7, "label": "tile-7", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:33.763170+00:00", "event": "gpu_pool", "tile": 8, "label": "tile-8", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:34.806902+00:00", "event": "gpu_pool", "tile": 9, "label": "tile-9", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:35.873040+00:00", "event": "gpu_pool", "tile": 10, "label": "tile-10", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:36.955300+00:00", "event": "gpu_pool", "tile": 11, "label": "tile-11", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:38.061147+00:00", "event": "gpu_pool", "tile": 12, "label": "tile-12", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:39.157396+00:00", "event": "gpu_pool", "tile": 13, "label": "tile-13", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:40.280070+00:00", "event": "gpu_pool", "tile": 14, "label": "tile-14", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:41.333054+00:00", "event": "gpu_pool", "tile": 15, "label": "tile-15", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:42.381613+00:00", "event": "gpu_pool", "tile": 16, "label": "tile-16", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:43.437865+00:00", "event": "gpu_pool", "tile": 17, "label": "tile-17", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:44.492885+00:00", "event": "gpu_pool", "tile": 18, "label": "tile-18", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:45.546904+00:00", "event": "gpu_pool", "tile": 19, "label": "tile-19", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:46.613952+00:00", "event": "gpu_pool", "tile": 20, "label": "tile-20", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:47.696888+00:00", "event": "gpu_pool", "tile": 21, "label": "tile-21", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:48.779326+00:00", "event": "gpu_pool", "tile": 22, "label": "tile-22", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:49.850975+00:00", "event": "gpu_pool", "tile": 23, "label": "tile-23", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:50.677152+00:00", "event": "gpu_pool", "tile": 24, "label": "tile-24", "used_mb": 214.0, "freed": false}
+{"ts": "2026-11-06T03:35:50.948950+00:00", "event": "done", "elapsed_s": 26.137}
