@@ -287,11 +287,19 @@ def _try_import() -> Any:
         _cp = cp
         # Cap the pool at min(90% total, tile estimate + headroom). The tile
         # estimate mirrors the VRAM-aware sizing in device.optimal_tile_mb.
+        # NOTE: only apply this import-time cap when the pool is still
+        # unlimited (limit 0) or configured smaller — a caller that already
+        # set a larger cap (e.g. CudaBackend re-tuned to measured free VRAM,
+        # which imports cupy directly and runs before our lazy init) must not
+        # be shrunk by this default, or the first late GPU touch silently
+        # starves the pool and the CPU fallback takes over.
         try:
             pool = cp.get_default_memory_pool()
             tile_mb = 256  # default working-set estimate; CLI re-tunes later
             cap_bytes = estimate_memory_cap_bytes(tile_mb, _device_info["total_mb"])
-            pool.set_limit(size=cap_bytes)
+            current_limit = pool.get_limit() or 0
+            if current_limit == 0 or current_limit < cap_bytes:
+                pool.set_limit(size=cap_bytes)
         except Exception:
             pass
         logger.info("GPU acceleration enabled: %s (%s)", name, _device_info["compute_capability"])

@@ -69,6 +69,24 @@ def _fast_nanmedian_axis0(stack: np.ndarray) -> np.ndarray | None:
         return None
 
 
+def _gpu_path_available() -> bool:
+    """True when a CUDA device is active per the app's GPU policy.
+
+    Consults ``astrostack.gpu.gpu_available()`` so the CuPy route only
+    fires when the device is actually cuda AND the policy has not forced
+    CPU (``ASTROSTACK_GPU=0``) — ``_gpu_nanmedian_axis0`` itself imports
+    cupy directly and would otherwise run on a GPU even in CPU-forced
+    runs, silently changing reduction order.  The probe is cached by
+    ``astrostack.gpu`` after the first call, so this is cheap.
+    """
+    try:
+        from astrostack.gpu import gpu_available
+
+        return gpu_available()
+    except Exception:
+        return False
+
+
 def _nanmedian_axis0(stack: np.ndarray) -> np.ndarray:
     """Median along axis 0 ignoring NaN — sort-based, no masked arrays.
 
@@ -79,8 +97,8 @@ def _nanmedian_axis0(stack: np.ndarray) -> np.ndarray:
     equivalent below sorts once in-place (NaN→+inf lands at the end) and
     gathers the middle order statistics.  The cosmetic neighbour stacks
     (K <= 16, float32) take the Numba kernel path, which is bit-identical
-    to the sort-based reduction; large stacks go through CuPy when
-    available; the CPU fallback is bit-identical.
+    to the sort-based reduction; large stacks go through CuPy when the
+    device is cuda; the CPU fallback is bit-identical.
     """
     if stack.ndim == 3 and stack.shape[0] <= 16 and stack.dtype == np.float32:
         fast = _fast_nanmedian_axis0(stack)
@@ -88,7 +106,7 @@ def _nanmedian_axis0(stack: np.ndarray) -> np.ndarray:
             return fast
     finite = np.isfinite(stack)
     work = np.where(finite, stack, np.inf).astype(np.float32, copy=False)
-    if work.nbytes >= 16_000_000:
+    if work.nbytes >= 16_000_000 and _gpu_path_available():
         gpu = _gpu_nanmedian_axis0(work, finite)
         if gpu is not None:
             return gpu

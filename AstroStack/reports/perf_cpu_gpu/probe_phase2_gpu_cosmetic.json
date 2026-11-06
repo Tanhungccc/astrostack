@@ -1,0 +1,115 @@
+{
+  "run_date": "2026-11-06",
+  "machine": "Ryzen 9 8940HX, RTX 5060 Laptop 8 GB",
+  "frames": "5 real Seestar frames (frames50 first 5), shape (2160, 2160)",
+  "parity": {
+    "median_axis0_gpu": {
+      "same_8": {
+        "shape": [
+          8,
+          2160,
+          2160
+        ],
+        "gpu_eq_numpy": true,
+        "numba_eq_numpy": true,
+        "gpu_eq_numba": true,
+        "finite_frac": 0.998612
+      },
+      "cross_4": {
+        "shape": [
+          4,
+          2160,
+          2160
+        ],
+        "gpu_eq_numpy": true,
+        "numba_eq_numpy": true,
+        "gpu_eq_numba": true,
+        "finite_frac": 0.999537
+      },
+      "class_subgrid_Nx1": {
+        "shape": [
+          1166400,
+          1
+        ],
+        "gpu_eq_numpy": true,
+        "numba_eq_numpy": null,
+        "gpu_eq_numba": null,
+        "finite_frac": 1.0
+      }
+    },
+    "_cosmetic_mosaic_device_vs_cpu": {
+      "frames": [
+        {
+          "frame": 0,
+          "n_replaced_cpu": 42,
+          "replaced_values_bit_exact": true,
+          "untouched_bit_exact": true
+        },
+        {
+          "frame": 1,
+          "n_replaced_cpu": 52,
+          "replaced_values_bit_exact": true,
+          "untouched_bit_exact": true
+        },
+        {
+          "frame": 2,
+          "n_replaced_cpu": 54,
+          "replaced_values_bit_exact": true,
+          "untouched_bit_exact": true
+        },
+        {
+          "frame": 3,
+          "n_replaced_cpu": 47,
+          "replaced_values_bit_exact": true,
+          "untouched_bit_exact": true
+        },
+        {
+          "frame": 4,
+          "n_replaced_cpu": 61,
+          "replaced_values_bit_exact": true,
+          "untouched_bit_exact": true
+        }
+      ],
+      "all_bit_exact": true
+    },
+    "_cosmetic_gpu_batch_vs_cpu": {
+      "note": "rounded differently by design (different reduction order); reported for honesty",
+      "frames": [
+        {
+          "frame": 0,
+          "pixels_differ": 0,
+          "max_abs_diff": 0.0
+        },
+        {
+          "frame": 1,
+          "pixels_differ": 0,
+          "max_abs_diff": 0.0
+        },
+        {
+          "frame": 2,
+          "pixels_differ": 0,
+          "max_abs_diff": 0.0
+        },
+        {
+          "frame": 3,
+          "pixels_differ": 0,
+          "max_abs_diff": 0.0
+        },
+        {
+          "frame": 4,
+          "pixels_differ": 0,
+          "max_abs_diff": 0.0
+        }
+      ]
+    }
+  },
+  "timings_s_per_frame": {
+    "cpu_cosmetic_numba": 0.5366,
+    "gpu_cosmetic_batch": 0.2273,
+    "gpu_cosmetic_device_reg_path": 0.0565,
+    "gpu_green_prep_per_frame": 0.0754,
+    "gpu_green_prep_batched5": 0.0679,
+    "cpu_cosmetic_phase1_after": 0.7115,
+    "cpu_cosmetic_phase1_before_old": 1.9553
+  }
+}
