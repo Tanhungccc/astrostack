@@ -4,3 +4,9 @@ __pycache__/
 build/
 dist/
 *.egg-info/
+
+# research working artifacts (never commit)
+reports/research_20261106/_src/
+reports/research_20261106/*.evidence.json
+reports/research_20261106/rea_*.json
+reports/research_20261106/zhist_*.json
