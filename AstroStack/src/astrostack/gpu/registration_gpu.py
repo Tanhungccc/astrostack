@@ -107,6 +107,11 @@ def phase_translation_batch(
     if not gpu_available():
         raise RuntimeError("GPU not available")
     cp = get_cupy()
+    _raise_pool_cap_if_small(
+        cp,
+        int(reference.shape[0]) * int(reference.shape[1]) * 4,
+        len(moving) + 1,
+    )
     from cupyx.scipy import ndimage as cp_ndimage
 
     def prepare(values):
@@ -227,23 +232,62 @@ def _network_nanmedian(cp, arrays, network):
     return cp.where(count > 0, 0.5 * (gather(lower) + gather(upper)), cp.nan)
 
 
-def _cosmetic_mosaic_device(cp, mosaic, warm_fraction: float):
-    """Device hot/warm cosmetic repair of one GRBG mosaic.
+def _raise_pool_cap_if_small(cp, frame_bytes: int, n_frames: int) -> None:
+    """Lift the CuPy pool cap when the import-time default would starve the
+    batched prep (the ~512 MiB default cap makes the GPU fast path OOM and
+    silently fall back to CPU).  Never shrinks a caller-set larger cap.
+    """
+    try:
+        pool = cp.get_default_memory_pool()
+        free_bytes, _total = cp.cuda.runtime.memGetInfo()
+        needed = frame_bytes * 34 * max(1, min(n_frames, 4)) + 512 * 1024**2
+        cap = min(int(free_bytes * 0.9), max(needed, 3 * 1024**3))
+        if (pool.get_limit() or 0) < cap:
+            pool.set_limit(size=cap)
+    except Exception:
+        pass
 
-    Gate-for-gate mirror of ``cosmetic.cosmetic_correction`` (sigma fixed at
-    8.0, hot/cold thresholds unused on the registration path) with the
-    neighbour medians computed by sorting networks instead of axis-0 sorts —
-    identical order statistics, identical suspect set, identical replacement
-    values.  Returns the repaired ``(H, W)`` device float32 mosaic.
+
+def _prep_chunk_size(cp, shape: tuple[int, int]) -> int:
+    """Frames processed per cosmetic batch: bounded by ~40% of free VRAM
+    (cosmetic peak is ~34x one frame's float32 bytes, ``_SORT8`` network
+    intermediates), clamped to [1, 4]."""
+    try:
+        frame_bytes = max(1, int(shape[0]) * int(shape[1]) * 4)
+        free_bytes, _total = cp.cuda.runtime.memGetInfo()
+        pool_limit = cp.get_default_memory_pool().get_limit() or free_bytes
+        budget = min(free_bytes, pool_limit) * 0.40
+        workspace = frame_bytes * 34
+        if budget <= workspace:
+            return 1
+        return max(1, min(4, int(budget // workspace)))
+    except Exception:
+        return 1
+
+
+def _cosmetic_mosaic_batch_device(cp, mosaics, warm_fraction: float):
+    """Device hot/warm cosmetic repair of a ``(B, H, W)`` GRBG mosaic batch.
+
+    Vectorised twin of the per-frame cosmetic recipe (``cosmetic.
+    cosmetic_correction`` sigma fixed at 8.0, hot/cold thresholds unused on
+    the registration path): every operation is elementwise over the leading
+    batch axis with the same sorting-network order statistics, so each
+    repaired frame is bit-identical to the per-frame path.  Returns the
+    repaired ``(B, H, W)`` device float32 batch.
     """
     sigma = 8.0
-    height, width = mosaic.shape
-    finite = cp.isfinite(mosaic)
-    centre = cp.where(finite, mosaic, cp.nan)
+    batch, height, width = mosaics.shape
+    finite = cp.isfinite(mosaics)
+    centre = cp.where(finite, mosaics, cp.nan)
 
-    padded = cp.pad(centre, 2, mode="constant", constant_values=cp.nan)
+    padded = cp.pad(
+        centre,
+        ((0, 0), (2, 2), (2, 2)),
+        mode="constant",
+        constant_values=cp.nan,
+    )
     neighbours = [
-        padded[2 + dy : 2 + dy + height, 2 + dx : 2 + dx + width]
+        padded[:, 2 + dy : 2 + dy + height, 2 + dx : 2 + dx + width]
         for dy, dx in (
             (-2, -2), (-2, 0), (-2, 2),
             (0, -2), (0, 2),
@@ -256,29 +300,35 @@ def _cosmetic_mosaic_device(cp, mosaic, warm_fraction: float):
     )
 
     # Colour-class MAD floor (stride-2 subgrids), as in cosmetic_correction.
-    grid = centre
     classes = cp.stack(
-        [grid[0::2, 0::2], grid[0::2, 1::2], grid[1::2, 0::2], grid[1::2, 1::2]]
-    ).reshape(4, -1)
+        [
+            centre[:, 0::2, 0::2],
+            centre[:, 0::2, 1::2],
+            centre[:, 1::2, 0::2],
+            centre[:, 1::2, 1::2],
+        ]
+    ).reshape(4 * batch, -1)
     from astrostack.cosmetic import _gpu_nanmedian_lastaxis
 
     class_median = _gpu_nanmedian_lastaxis(classes)
     class_mad = _gpu_nanmedian_lastaxis(
         cp.abs(classes - class_median[:, None])
     ) * 1.4826
-    class_mads = cp.nan_to_num(class_mad, nan=cp.float32(0.0))
+    class_mads = cp.nan_to_num(
+        class_mad.reshape(batch, 4), nan=cp.float32(0.0)
+    )
     row_grid = cp.arange(height)[:, None] % 2
     col_grid = cp.arange(width)[None, :] % 2
-    class_floor = class_mads[row_grid * 2 + col_grid]
+    class_floor = class_mads[:, row_grid * 2 + col_grid]
 
     same_mad = cp.where(cp.isfinite(same_mad), same_mad * 1.4826, cp.inf)
     same_mad = cp.maximum(same_mad, class_floor)
 
     cross = [
-        padded[1 : 1 + height, 2 : 2 + width],
-        padded[3 : 3 + height, 2 : 2 + width],
-        padded[2 : 2 + height, 1 : 1 + width],
-        padded[2 : 2 + height, 3 : 3 + width],
+        padded[:, 1 : 1 + height, 2 : 2 + width],
+        padded[:, 3 : 3 + height, 2 : 2 + width],
+        padded[:, 2 : 2 + height, 1 : 1 + width],
+        padded[:, 2 : 2 + height, 3 : 3 + width],
     ]
     cross_median = _network_nanmedian(cp, cross, _SORT4)
 
@@ -321,6 +371,23 @@ def _cosmetic_mosaic_device(cp, mosaic, warm_fraction: float):
     ).astype(cp.float32, copy=False)
 
 
+def _green_superpixels_batch(cp, green, limits):
+    """Green-superpixel luminance of a ``(B, H, W)`` repaired GRBG batch.
+
+    ``limits`` is a ``(B,)`` float32 host array of saturation limits (inf
+    where none) used with the exact per-frame CPU mask semantics; returns the
+    ``(B, H/2, W/2)`` device luminance.
+    """
+    valid = cp.isfinite(green) & (green < cp.asarray(limits, dtype=cp.float32)[:, None, None])
+    green_a = green[:, 0::2, 0::2]
+    green_b = green[:, 1::2, 1::2]
+    valid_a = valid[:, 0::2, 0::2] & cp.isfinite(green_a)
+    valid_b = valid[:, 1::2, 1::2] & cp.isfinite(green_b)
+    count = valid_a.astype(cp.float32) + valid_b
+    total = cp.where(valid_a, green_a, 0) + cp.where(valid_b, green_b, 0)
+    return cp.where(count > 0, total / cp.maximum(count, 1.0), cp.nan)
+
+
 def prepare_registration_luminance(
     mosaics: Sequence[np.ndarray],
     *,
@@ -333,10 +400,13 @@ def prepare_registration_luminance(
     Device equivalent of the CPU per-frame registration read
     (``convert_pattern_to_grbg`` -> ``cosmetic_correction(sigma=8)`` ->
     ``grbg_green_superpixels``): one host->device upload of the whole batch,
-    then per-frame pattern conversion, fused hot/warm cosmetic repair
+    then pattern conversion, fused hot/warm cosmetic repair
     (sigma 8 — the same filter and ordering the CPU path applies before
-    registration, see :func:`_cosmetic_mosaic_device`) and green-superpixel
-    averaging with the optional saturation validity mask.
+    registration, see :func:`_cosmetic_mosaic_batch_device`) and
+    green-superpixel averaging with the optional saturation validity mask.
+    Uniform-pattern batches process the cosmetic stage in VRAM-bounded
+    chunks (bit-identical per frame); mixed patterns fall back to the
+    per-frame path.
     ``fused_grbg_batch`` cannot be reused here because its debayer is fused
     with the registration remap; this is the minimal luminance path instead.
 
@@ -362,26 +432,66 @@ def prepare_registration_luminance(
         raise ValueError("prepare_registration_luminance needs at least one mosaic")
 
     height, width = frames[0].shape
+    n_frames = len(frames)
+    _raise_pool_cap_if_small(cp, height * width * 4, n_frames)
+
+    limits_any = any(limit is not None for limit in limits)
+    limit_array = np.asarray(
+        [float(limit) if limit is not None else np.inf for limit in limits],
+        dtype=np.float32,
+    )
+
     batch = cp.asarray(np.stack(frames, axis=0), dtype=cp.float32)
-    luminance = cp.empty((len(frames), height // 2, width // 2), dtype=cp.float32)
-    for index in range(len(frames)):
-        mosaic = _to_grbg_batch(cp, batch[index : index + 1], patterns[index])[0]
-        green = _cosmetic_mosaic_device(cp, mosaic, warm_fraction)
-        limit = limits[index]
-        if limit is None:
-            luminance[index] = (green[0::2, 0::2] + green[1::2, 1::2]) * 0.5
-        else:
-            valid = cp.isfinite(green) & (green < cp.float32(limit))
-            green_a = green[0::2, 0::2]
-            green_b = green[1::2, 1::2]
-            valid_a = valid[0::2, 0::2] & cp.isfinite(green_a)
-            valid_b = valid[1::2, 1::2] & cp.isfinite(green_b)
-            count = valid_a.astype(cp.float32) + valid_b
-            total = cp.where(valid_a, green_a, 0) + cp.where(valid_b, green_b, 0)
-            luminance[index] = cp.where(
-                count > 0, total / cp.maximum(count, 1.0), cp.nan
-            )
-        del mosaic, green
+    luminance = cp.empty((n_frames, height // 2, width // 2), dtype=cp.float32)
+
+    single_pattern = len(set(patterns)) == 1
+    if single_pattern:
+        # Uniform CFA pattern: batched cosmetic in VRAM-bounded chunks (the
+        # per-frame loop dominated the prep; elementwise kernels run far more
+        # efficiently on (k, H, W) planes).  Bit-identical per frame to the
+        # per-frame path (same sorting networks, same order statistics).
+        chunk = max(1, min(_prep_chunk_size(cp, (height, width)), n_frames))
+        pattern = patterns[0]
+        for start in range(0, n_frames, chunk):
+            stop = min(start + chunk, n_frames)
+            grbg = _to_grbg_batch(cp, batch[start:stop], pattern)
+            green = _cosmetic_mosaic_batch_device(cp, grbg, warm_fraction)
+            if limits_any:
+                luminance[start:stop] = _green_superpixels_batch(
+                    cp, green, limit_array[start:stop]
+                )
+            else:
+                luminance[start:stop] = (
+                    green[:, 0::2, 0::2] + green[:, 1::2, 1::2]
+                ) * 0.5
+            del grbg, green
+    else:
+        # Mixed CFA patterns: batched conversion requires a uniform pattern,
+        # so fall back to the per-frame path (bit-identical to before).
+        for index in range(n_frames):
+            grbg = _to_grbg_batch(cp, batch[index : index + 1], patterns[index])[0]
+            green = _cosmetic_mosaic_batch_device(
+                cp, grbg[None, ...], warm_fraction
+            )[0]
+            limit = limits[index]
+            if limit is None:
+                luminance[index] = (
+                    green[0::2, 0::2] + green[1::2, 1::2]
+                ) * 0.5
+            else:
+                valid = cp.isfinite(green) & (green < cp.float32(limit))
+                green_a = green[0::2, 0::2]
+                green_b = green[1::2, 1::2]
+                valid_a = valid[0::2, 0::2] & cp.isfinite(green_a)
+                valid_b = valid[1::2, 1::2] & cp.isfinite(green_b)
+                count = valid_a.astype(cp.float32) + valid_b
+                total = cp.where(valid_a, green_a, 0) + cp.where(
+                    valid_b, green_b, 0
+                )
+                luminance[index] = cp.where(
+                    count > 0, total / cp.maximum(count, 1.0), cp.nan
+                )
+            del grbg, green
     del batch
     cp.get_default_memory_pool().free_all_blocks()
     return cp.asnumpy(luminance)

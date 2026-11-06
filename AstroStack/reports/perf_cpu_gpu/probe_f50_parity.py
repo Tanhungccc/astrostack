@@ -33,10 +33,23 @@ GATE_PX = 0.05  # superpixel units (same spec as PHASE5 synthetic)
 
 
 def main() -> int:
+    from astrostack.backends import CudaBackend
     from astrostack.gpu import gpu_available
 
     if not gpu_available():
         print("GPU NOT AVAILABLE — abort")
+        return 2
+
+    # Mirror production stack_fits: CudaBackend init re-tunes the CuPy pool
+    # cap to measured free VRAM (the import-time default ~512 MiB starves the
+    # batched prep → silent CPU fallback → false "parity 0.0000" + CPU speed).
+    try:
+        backend = CudaBackend()
+        print(f"CUDA backend initialized; pool cap re-tuned "
+              f"(VRAM free {backend.available_memory()/2**20:.0f} MiB)")
+        del backend
+    except Exception as exc:
+        print(f"CUDA backend init failed: {exc} — abort")
         return 2
 
     fits_files = sorted(NGC_DIR.glob("*.fit"))[:N_FRAMES]

@@ -41,24 +41,34 @@ commit 90f2a7c). Probe: `reports/perf_cpu_gpu/probe_f50_parity.py`
 
 | Gate | Criteria | Result |
 |---|---|---|
-| Real-F50 parity | worst \|GPU−CPU\| < 0.05 px (superpixel units) | PASS — worst 0.0000 px, mean 0.0000 px, p99 0.0000 px (49/49 frames identical to 4 dp) |
-| Estimates sanity | PHASE_HIER both paths, response parity | PASS — identical response values (same DFT refinement path) |
+| Real-F50 parity | worst \|GPU−CPU\| < 0.05 px (superpixel units) | PASS — worst 0.0001 px, mean 0.0000 px, p99 0.0001 px (49/49 frames; CPU & GPU both PHASE_HIER) |
+| Estimates sanity | PHASE_HIER both paths, response parity | PASS — response values match to <0.5% (float reduction order) |
 | Determinism | two identical GPU runs → identical estimates | PASS (existing sha256 gate) |
 
-**Benchmark (same probe, registration phase only):**
+**Benchmark (same probe, registration phase only, warm disk cache):**
 
 | path | wall | s/frame |
 |---|---:|---:|
-| CPU | 49.1 s | 1.001 |
-| GPU hierarchical | 51.7 s | 1.054 |
-| Speedup | — | 0.9× |
+| CPU | 17.3 s | 0.353 |
+| GPU hierarchical (batched prep, chunk=4) | 8.2 s | 0.167 |
+| Speedup | — | 2.1× |
 
-Parity is bit-close, but the GPU registration prepass is currently wall-**neutral**
-(~0.9×) on real 4K frames — batch size was at the max (8, VRAM-aware), so the
-cost is per-frame fixed overhead (device luminance prep incl. cosmetic at 33 MB/frame,
-coarse+fine cuFFT, D2H profile download for DFT refinement), not the correlation
-math. CPU hierarchical is already fast (~1 s/frame direct call; the old 16.4 s/frame
-in-pipeline anomaly is not present in this path). **Decision: do NOT flip default to
-GPU yet** — the speed phase must first cut GPU per-frame prep/transfer overhead
-(e.g. batched device prep without per-frame host round-trips, stream overlap) and
-re-measure on F50 before a default change (target ≥ 3×).
+**Important measurement correction (2026-11-06):** the first probe run reported
+0.9× + worst 0.0000 px — an artifact: `_estimate_registrations` called
+without a `CudaBackend` init leaves the CuPy pool at the import-time ~512 MiB
+cap, the batched prep OOMs, and the GPU fast path **silently falls back to
+CPU** (identical estimates, CPU timing). After mirroring production
+(`CudaBackend()` init), the real GPU path runs and gives the numbers above.
+`prepare_registration_luminance` / `phase_translation_batch` now lift the
+pool cap themselves when the default would starve the batch (no silent
+fallback for direct callers).
+
+Bottleneck breakdown (micro-benchmark, real 4K, k=4 chunk): cosmetic prep
+dominates at ~150 ms/frame — 8-neighbour median network ~41 ms, MAD network
+~31 ms, class median/MAD (sort-based `_gpu_nanmedian_lastaxis`) ~62 ms,
+cross median ~11 ms. Batching (chunk=4) vs per-frame loop gives ~1.9× on
+the cosmetic stage but no end-to-end change (launch overhead is not the
+cost; data volume is). **Decision: GPU default still NOT flipped** — target
+≥3× needs the fused-kernel route (single-pass sorting-network RawKernel +
+selection-based class stats), est. prep → ~60–80 ms/frame → total ~0.10 s
+→ ~3.5×.

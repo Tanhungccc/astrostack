@@ -206,6 +206,90 @@ def test_prepare_registration_luminance_saturation_mask_matches_cpu() -> None:
     )
 
 
+@requires_gpu
+def test_prepare_batched_luminance_chunk_independent_matches_cpu(
+    monkeypatch,
+) -> None:
+    """Chunked batched cosmetic must be bit-identical per frame to chunk=1
+    (the pre-batch per-frame loop) and to the CPU recipe."""
+    shape = (256, 512)
+    mosaics = [_make_grbg_mosaic(_star_scene((shape[0] + 16, shape[1] + 16)), shape, 70 + i) for i in range(5)]
+
+    monkeypatch.setattr(registration_gpu, "_prep_chunk_size", lambda cp, s: 1)
+    per_frame = registration_gpu.prepare_registration_luminance(
+        mosaics, patterns=["GRBG"] * 5
+    )
+    monkeypatch.setattr(registration_gpu, "_prep_chunk_size", lambda cp, s: 4)
+    chunked = registration_gpu.prepare_registration_luminance(
+        mosaics, patterns=["GRBG"] * 5
+    )
+
+    np.testing.assert_array_equal(per_frame, chunked)
+    cpu = np.stack([_cpu_read_green(m, "GRBG") for m in mosaics], axis=0)
+    np.testing.assert_array_equal(np.isfinite(chunked), np.isfinite(cpu))
+    np.testing.assert_allclose(chunked, cpu, rtol=1e-4, atol=1e-2, equal_nan=True)
+
+
+@requires_gpu
+def test_prepare_batched_luminance_chunk_independent_with_saturation(
+    monkeypatch,
+) -> None:
+    shape = (256, 512)
+    padded = _star_scene((shape[0] + 16, shape[1] + 16))
+    mosaics = [_make_grbg_mosaic(padded, shape, 80 + i) for i in range(5)]
+    limit = 1400.0
+
+    monkeypatch.setattr(registration_gpu, "_prep_chunk_size", lambda cp, s: 1)
+    per_frame = registration_gpu.prepare_registration_luminance(
+        mosaics,
+        patterns=["GRBG"] * 5,
+        saturation_limits=[limit] * 5,
+    )
+    monkeypatch.setattr(registration_gpu, "_prep_chunk_size", lambda cp, s: 4)
+    chunked = registration_gpu.prepare_registration_luminance(
+        mosaics,
+        patterns=["GRBG"] * 5,
+        saturation_limits=[limit] * 5,
+    )
+
+    np.testing.assert_array_equal(per_frame, chunked)
+    cpu = []
+    for mosaic in mosaics:
+        grbg = convert_pattern_to_grbg(mosaic, "GRBG")
+        corrected, _ = cosmetic_correction(grbg, sigma=8.0)
+        valid = np.isfinite(corrected) & (corrected < limit)
+        cpu.append(grbg_green_superpixels(corrected, valid))
+    np.testing.assert_array_equal(
+        np.isfinite(chunked), np.isfinite(np.stack(cpu, axis=0))
+    )
+    np.testing.assert_allclose(
+        chunked, np.stack(cpu, axis=0), rtol=1e-4, atol=1e-2, equal_nan=True
+    )
+
+
+@requires_gpu
+def test_prepare_mixed_patterns_fall_back_to_per_frame() -> None:
+    """Mixed CFA patterns must take the per-frame fallback and still match
+    the CPU recipe for every frame."""
+    shape = (256, 512)
+    padded = _star_scene((shape[0] + 16, shape[1] + 16))
+    grbg = [_make_grbg_mosaic(padded, shape, 90 + i) for i in range(3)]
+    rggb = [_make_rggb_mosaic(shape, 95 + i) for i in range(3)]
+    mosaics = [grbg[0], rggb[0], grbg[1], rggb[1], grbg[2], rggb[2]]
+    patterns = ["GRBG", "RGGB"] * 3
+
+    gpu = registration_gpu.prepare_registration_luminance(
+        mosaics, patterns=patterns
+    )
+    cpu = np.stack(
+        [_cpu_read_green(m, p) for m, p in zip(mosaics, patterns)], axis=0
+    )
+    np.testing.assert_array_equal(np.isfinite(gpu), np.isfinite(cpu))
+    np.testing.assert_allclose(
+        gpu, cpu, rtol=1e-4, atol=1e-2, equal_nan=True
+    )
+
+
 # ---------------------------------------------------------------------------
 # End-to-end estimates through _estimate_registrations
 # ---------------------------------------------------------------------------
