@@ -19,6 +19,12 @@ import os
 import tempfile
 from pathlib import Path
 
+# Pin OpenBLAS to a single thread before any numpy load (registration and
+# stacking here are memory-bandwidth-bound; see cli.py).  The stack frame
+# runs on a worker thread inside this process, so the pin must happen at
+# import time to take effect.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 # Force CUDA/CuPy to use ASCII-only temp paths
 _cache_dir = Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir())) / 'AstroStack_cuda_cache'
 _cache_dir.mkdir(parents=True, exist_ok=True)

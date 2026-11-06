@@ -6,12 +6,16 @@ Provides quality assessment, registration, and stacking commands
 that use the Phase 2 algorithm modules.
 """
 
+import os
 import argparse
 import sys
 import time
 from pathlib import Path
 import logging
 from typing import List
+
+# Pin OpenBLAS to a single thread before numpy loads (see cli.py).
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np
 

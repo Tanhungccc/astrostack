@@ -51,6 +51,19 @@ from astrostack.pipeline import (
     TileRegion,
     TileStacker,
 )
+from astrostack.sentinel import (
+    DEFAULT_CAP_PERCENT,
+    DEFAULT_DETREND_BOX,
+    DEFAULT_Z_TRIG,
+    SentinelBandAccumulator,
+    analyze_sentinel,
+    build_protected_mask,
+    build_sentinel_groups,
+    finalize_z,
+    grouping_seed,
+    sentinel_sidecar_path,
+    write_sentinel_fits,
+)
 from astrostack.color_calib import color_calibrate
 from astrostack.stacking.drizzle import DrizzleResampler, _fill_empty_weight
 from astrostack.stacking.linear_fit_rejection import linear_fit_rejection_stack
@@ -222,6 +235,16 @@ def _apply_frame_normalization(
 def _cpu_worker_count() -> int:
     """Use about 80% of logical CPUs without oversubscribing the host."""
     return max(1, min(24, int(math.ceil((os.cpu_count() or 2) * 0.8))))
+
+
+# Registration's CPU estimate path is memory-bandwidth-bound (the cosmetic
+# hot-pixel median pass streams several full-mosaic arrays per frame); more
+# than a handful of workers oversubscribes the memory controller and
+# regresses wall time (measured on 50 real 4K frames: workers=16 was ~3x
+# slower than workers=4).  The GPU batch reader is I/O-bound and keeps its
+# own cap (stack_fits passes min(registration_workers, 8) for reads); this
+# constant only caps the CPU per-frame estimate pool.
+_REGISTRATION_CPU_MAX_WORKERS = 4
 
 
 # The FD budget lives in fits_io so every reader (not just this module)
@@ -2429,8 +2452,9 @@ def _estimate_registrations(
     if results is None:
         if pending:
             reference = get_reference()
-            if workers > 1:
-                with ThreadPoolExecutor(max_workers=workers) as executor:
+            cpu_workers = min(workers, _REGISTRATION_CPU_MAX_WORKERS)
+            if cpu_workers > 1:
+                with ThreadPoolExecutor(max_workers=cpu_workers) as executor:
                     results = list(executor.map(estimate_path, pending))
             else:
                 results = [estimate_path(path) for path in pending]
@@ -3075,12 +3099,29 @@ def _stack_tile_shape(
     return tile_height, tile_width
 
 
+def _sidecar_token(output_path: Path) -> str:
+    """Collision-namespace token for everything stored beside an output."""
+    return hashlib.sha256(str(output_path).encode("utf-8")).hexdigest()[:20]
+
+
 def _checkpoint_paths(output_path: Path) -> tuple[Path, Path, Path]:
-    token = hashlib.sha256(str(output_path).encode("utf-8")).hexdigest()[:20]
+    token = _sidecar_token(output_path)
     work_path = output_path.parent / f".astrostack-{token}.work.dat"
     state_path = output_path.parent / f".astrostack-{token}.checkpoint.json"
     staged_path = output_path.parent / f".astrostack-{token}.staged.fits"
     return work_path, state_path, staged_path
+
+
+def _registration_cache_path(output_path: Path) -> Path:
+    """Persisted registration-estimate sidecar path (DESIGN 3 step 1).
+
+    Same token namespace as the checkpoint sidecars: two runs to one
+    output path share it by design (concurrent runs to one output are an
+    existing, documented limitation).
+    """
+    return output_path.parent / (
+        f".astrostack-{_sidecar_token(output_path)}.registration.json"
+    )
 
 
 def _file_fingerprint(path: Path) -> dict[str, int | str]:
@@ -3093,6 +3134,151 @@ def _file_fingerprint(path: Path) -> dict[str, int | str]:
         "size": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
     }
+
+
+# Registration-cache JSON schema version.  Bump when the estimate payload
+# meaning changes so stale sidecars are rejected on load.
+_REGISTRATION_CACHE_VERSION = 1
+
+
+def _registration_cache_config(
+    paths: Sequence[Path],
+    *,
+    shape: tuple[int, int],
+    model: str,
+    saturation_limits: dict[Path, float],
+    cfa_patterns: dict[Path, str],
+    warm_fraction: float,
+    min_quality: float,
+) -> str:
+    """Hash of the registration-relevant inputs only (DESIGN 3 step 1).
+
+    Deliberately narrower than ``_checkpoint_config``: changing
+    ``--combine`` or the tile size must NOT invalidate persisted
+    registration estimates.  Built with the same json+sha256 machinery so
+    the two caches cannot drift in encoding discipline.
+    """
+    config = {
+        "version": _REGISTRATION_CACHE_VERSION,
+        "shape": [shape[0], shape[1]],
+        "model": model,
+        "min_quality": min_quality,
+        "warm_fraction": warm_fraction,
+        "saturation_limits": {
+            str(path): float(limit)
+            for path, limit in sorted(
+                saturation_limits.items(), key=lambda item: str(item[0])
+            )
+        },
+        "cfa_patterns": {
+            str(path): str(pattern)
+            for path, pattern in sorted(
+                cfa_patterns.items(), key=lambda item: str(item[0])
+            )
+        },
+        "frames": [_file_fingerprint(path) for path in paths],
+    }
+    encoded = json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _load_registration_cache(
+    path: Path,
+    *,
+    config_hash: str,
+    n_frames: int,
+) -> list[RegistrationEstimate] | None:
+    """Load persisted registration estimates, or None on any mismatch.
+
+    The hash covers every registration-relevant input including per-frame
+    fingerprints (path/size/mtime_ns), so an edited, replaced, or
+    re-sorted frame set invalidates the cache instead of silently applying
+    stale offsets (RISK_AUDIT S3-2).
+    """
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(state, dict):
+        return None
+    if state.get("version") != _REGISTRATION_CACHE_VERSION:
+        return None
+    if state.get("hash") != config_hash:
+        return None
+    estimates = state.get("estimates")
+    if not isinstance(estimates, list) or len(estimates) != n_frames:
+        return None
+    loaded: list[RegistrationEstimate] = []
+    try:
+        for item in estimates:
+            source_map = item["source_map"]
+            loaded.append(
+                RegistrationEstimate(
+                    source_map=(
+                        (
+                            float(source_map[0][0]),
+                            float(source_map[0][1]),
+                            float(source_map[0][2]),
+                        ),
+                        (
+                            float(source_map[1][0]),
+                            float(source_map[1][1]),
+                            float(source_map[1][2]),
+                        ),
+                    ),
+                    response=float(item.get("response", 1.0)),
+                    method=str(item.get("method", "")),
+                    dx=float(item.get("dx", 0.0)),
+                    dy=float(item.get("dy", 0.0)),
+                )
+            )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return loaded
+
+
+def _write_registration_cache(
+    path: Path,
+    *,
+    config_hash: str,
+    shape: tuple[int, int],
+    estimates: Sequence[RegistrationEstimate],
+) -> None:
+    """Persist registration estimates (atomic temp + os.replace)."""
+    state = {
+        "version": _REGISTRATION_CACHE_VERSION,
+        "hash": config_hash,
+        "shape": [shape[0], shape[1]],
+        "estimates": [
+            {
+                "dx": float(estimate.dx),
+                "dy": float(estimate.dy),
+                "response": float(estimate.response),
+                "method": str(estimate.method),
+                "source_map": [
+                    [float(value) for value in row]
+                    for row in np.asarray(estimate.source_map, dtype=np.float64)
+                ],
+            }
+            for estimate in estimates
+        ],
+    }
+    temporary_path = path.with_suffix(".tmp")
+    try:
+        with temporary_path.open("w", encoding="utf-8") as handle:
+            json.dump(state, handle, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    except OSError as exc:
+        raise StackError(
+            f"Could not persist registration cache {path}: {exc}"
+        ) from exc
+    finally:
+        try:
+            temporary_path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def _checkpoint_config(
@@ -3126,6 +3312,7 @@ def _checkpoint_config(
     opt_wmean_bias: float = 0.0,
     opt_wmean_read_noise: float = 0.0,
     opt_wmean_kappa: float = 4.0,
+    sentinel: dict | None = None,
 ) -> str:
     config = {
         "inputs": [_file_fingerprint(path) for path in paths],
@@ -3165,6 +3352,11 @@ def _checkpoint_config(
             "kappa": opt_wmean_kappa,
         },
     }
+    if sentinel is not None:
+        # Any sentinel knob joins the checkpoint hash so --resume cannot
+        # mix semantics (RISK_AUDIT S2-9); absent for non-sentinel runs so
+        # their hashes stay byte-identical to pre-sentinel releases.
+        config["sentinel"] = sentinel
     encoded = json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -3288,6 +3480,12 @@ def stack_fits(
     opt_wmean_bias: float = 0.0,
     opt_wmean_read_noise: float = 0.0,
     opt_wmean_kappa: float = 4.0,
+    sentinel_map: Path | None = None,
+    sentinel_repair: bool = False,
+    sentinel_k: float | None = None,
+    sentinel_cap: float | None = None,
+    sentinel_seed: int | None = None,
+    sentinel_grouping: str = "random",
 ) -> None:
     """Calibrate and combine FITS frames with optional Bayer registration.
 
@@ -3935,6 +4133,106 @@ def stack_fits(
         # auto-weight pre-pass runs concurrently it overlaps phase_weights_s;
         # both are honest wall times (they do not sum to serialized cost).
         _phases["phase_normalize_s"] = time.perf_counter() - _t_norm
+
+    # ---- Split-half sentinel setup (DESIGN_SENTINEL_STACKING) ----
+    # The sentinel is a pure observer on the prepared frame stream: the
+    # main combiners are untouched, so the stack output is byte-identical
+    # with and without it (Step-4 batch invariance holds by construction).
+    sentinel_active = sentinel_map is not None or sentinel_repair
+    sentinel_off = False
+    sentinel_groups: np.ndarray | None = None
+    sentinel_grouping_label = ""
+    sentinel_map_path: Path | None = None
+    z_trig = DEFAULT_Z_TRIG if sentinel_k is None else float(sentinel_k)
+    cap_percent = DEFAULT_CAP_PERCENT if sentinel_cap is None else float(sentinel_cap)
+    sentinel_weights: np.ndarray | None = None
+    if sentinel_active:
+        if sentinel_repair and drizzle:
+            raise StackError(
+                "--sentinel-repair cannot run with --drizzle: the repair "
+                "pass must update the rejection sidecar before the drizzle "
+                "pass consumes it. Run --sentinel-repair without --drizzle."
+            )
+        sentinel_map_path = (
+            Path(sentinel_map).resolve()
+            if sentinel_map is not None
+            else sentinel_sidecar_path(output_path)
+        )
+        if (
+            sentinel_map_path in paths
+            or sentinel_map_path == output_path
+            or sentinel_map_path in calibration_paths
+        ):
+            raise StackError(
+                "The sentinel-map path must not collide with an input, "
+                "calibration, or output file."
+            )
+        sentinel_map_path.parent.mkdir(parents=True, exist_ok=True)
+        weights_for_deal = (
+            frame_weights
+            if sentinel_grouping == "wbal"
+            and combine in {"weighted", "weighted_sigma_clip"}
+            and frame_weights is not None
+            else None
+        )
+        if sentinel_seed is not None:
+            seed = int(sentinel_seed)
+        else:
+            seed = grouping_seed(
+                [
+                    (fingerprint["path"], fingerprint["size"], fingerprint["mtime_ns"])
+                    for fingerprint in (
+                        _file_fingerprint(path) for path in paths
+                    )
+                ],
+                sentinel_grouping,
+            )
+        sentinel_groups, group_info = build_sentinel_groups(
+            len(paths),
+            weights_for_deal,
+            mode=sentinel_grouping,
+            seed=seed,
+        )
+        sentinel_grouping_label = (
+            f"{group_info['mode']}/seed={group_info['seed']}"
+        )
+        if min(group_info["n_a"], group_info["n_b"]) < 3:
+            # DESIGN 1c: fewer than 3 frames in either group -> sentinel
+            # disabled, sidecar written all-NaN, no analysis (telemetry
+            # event sentinel_off).
+            sentinel_off = True
+            _telemetry(
+                {
+                    "event": "sentinel_off",
+                    "n_frames": len(paths),
+                    "n_a": group_info["n_a"],
+                    "n_b": group_info["n_b"],
+                },
+                output_path,
+            )
+        elif sentinel_grouping == "wbal" and weights_for_deal is not None:
+            sentinel_weights = np.asarray(frame_weights, dtype=np.float64)
+        elif sentinel_grouping == "wbal":
+            # Weighted deal requested without weighted combine: the greedy
+            # deal already degenerated to the plain random deal.
+            sentinel_weights = None
+        # The sentinel accumulators must mirror the MAIN combiner's
+        # weighting semantics: only the weighted combine families apply
+        # per-frame weights (sigma-clip ignores them by design), so only
+        # those accumulate (sum w*x, sum w) moments.
+        if combine not in {"weighted", "weighted_sigma_clip"}:
+            sentinel_weights = None
+        _telemetry(
+            {
+                "event": "sentinel_groups",
+                "mode": group_info["mode"],
+                "seed": group_info["seed"],
+                "n_a": group_info["n_a"],
+                "n_b": group_info["n_b"],
+                "excluded": group_info["excluded"],
+            },
+            output_path,
+        )
     if combine != requested_combine:
         _telemetry(
             {
@@ -4046,10 +4344,27 @@ def stack_fits(
         else workers
     )
     _t_reg = time.perf_counter()
-    registrations = (
-        _estimate_registrations(
+    registration_cache_path = _registration_cache_path(output_path)
+    if (
+        registration_cache_path == output_path
+        or registration_cache_path in paths
+        or registration_cache_path in calibration_paths
+    ):
+        raise StackError(
+            "The registration-cache path must not collide with an input, "
+            "calibration, or output file."
+        )
+    registrations: list[RegistrationEstimate]
+    if register_grbg:
+        # Persisted registration estimates (DESIGN 3 step 1): the JSON
+        # sidecar is keyed by per-frame fingerprints + a registration-only
+        # config hash, so a repeat/resume run reuses measured offsets and
+        # the targeted repair pass aligns pixel-identically to the main
+        # pass.  Any mismatch (edited frame, changed settings) recomputes
+        # and rewrites — never silently applies stale offsets (S3-2).
+        registration_cache_hash = _registration_cache_config(
             paths,
-            shape,
+            shape=shape,
             model=registration_model,
             saturation_limits=saturation_limits if reject_saturated else {},
             cfa_patterns={
@@ -4057,12 +4372,46 @@ def stack_fits(
                 if pattern is not None
             },
             warm_fraction=warm_fraction,
-            workers=min(registration_workers, 8),
-            use_gpu=isinstance(backend, CudaBackend),
             min_quality=registration_min_quality,
         )
-        if register_grbg
-        else [
+        registrations = _load_registration_cache(
+            registration_cache_path,
+            config_hash=registration_cache_hash,
+            n_frames=len(paths),
+        ) or []
+        if registrations:
+            print(
+                "astrostack: reusing persisted registration estimates "
+                f"({registration_cache_path.name}).",
+                file=sys.stderr,
+                flush=True,
+            )
+            _telemetry(
+                {"event": "registration_cache", "hit": True}, output_path
+            )
+        else:
+            registrations = _estimate_registrations(
+                paths,
+                shape,
+                model=registration_model,
+                saturation_limits=saturation_limits if reject_saturated else {},
+                cfa_patterns={
+                    path: pattern for path, pattern in zip(paths, patterns)
+                    if pattern is not None
+                },
+                warm_fraction=warm_fraction,
+                workers=min(registration_workers, 8),
+                use_gpu=isinstance(backend, CudaBackend),
+                min_quality=registration_min_quality,
+            )
+            _write_registration_cache(
+                registration_cache_path,
+                config_hash=registration_cache_hash,
+                shape=shape,
+                estimates=registrations,
+            )
+    else:
+        registrations = [
             RegistrationEstimate(
                 source_map=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
                 response=1.0,
@@ -4072,7 +4421,6 @@ def stack_fits(
             )
             for _ in paths
         ]
-    )
     _phases["phase_registration_s"] = time.perf_counter() - _t_reg
     # Release the CuPy pool cache the registration pre-pass may have filled
     # (device-side cosmetic/debayer batches): cached blocks count against
@@ -4113,11 +4461,20 @@ def stack_fits(
         mask_generating = True
     else:
         mask_generating = False
+    if sentinel_active and not sentinel_off:
+        # The sentinel observer adds two float64 (sum, sumsq) planes plus a
+        # count plane per group per channel (DESIGN 2a: ~28-40 B/sample vs
+        # the frame cube's 4-6 B) — shrink the tile area so the extra
+        # accumulator planes fit the same budget (measured in the S4
+        # overhead gate).
+        sentinel_tile_mb = max(1.0, tile_mb * 0.55)
+    else:
+        sentinel_tile_mb = tile_mb
     if drizzle:
         # The drizzle pass holds the output block (2 float64 arrays at
         # scale**2 pixels) plus one aligned frame tile at a time; size the
         # tile grid with a reduced budget so the scatter temporaries fit.
-        drizzle_budget = max(1, int(tile_mb * 2 // 5))
+        drizzle_budget = max(1, int(sentinel_tile_mb * 2 // 5))
         rows_per_tile, columns_per_tile = _stack_tile_shape(
             stack_shape,
             tile_rows,
@@ -4131,7 +4488,7 @@ def stack_fits(
         rows_per_tile, columns_per_tile = _stack_tile_shape(
             stack_shape,
             tile_rows,
-            tile_mb,
+            sentinel_tile_mb,
             backend,
             channels=3 if (register_grbg or cfa_split) else 1,
             frame_count=len(paths),
@@ -4550,6 +4907,24 @@ def stack_fits(
         opt_wmean_bias=opt_wmean_bias,
         opt_wmean_read_noise=opt_wmean_read_noise,
         opt_wmean_kappa=opt_wmean_kappa,
+        sentinel=(
+            None
+            if not sentinel_active
+            else {
+                "map": str(sentinel_map_path),
+                "repair": bool(sentinel_repair),
+                "k": z_trig,
+                "cap": cap_percent,
+                "grouping": sentinel_grouping,
+                "seed": (
+                    -1
+                    if sentinel_groups is None
+                    else int(
+                        sentinel_grouping_label.rsplit("seed=", 1)[-1]
+                    )
+                ),
+            }
+        ),
     )
     try:
         free_bytes = shutil.disk_usage(output_path.parent).free
@@ -4562,6 +4937,10 @@ def stack_fits(
         required_bytes += work_size
     if mask_generating:
         required_bytes += len(paths) * stack_shape[0] * stack_shape[1]
+    if sentinel_active and not sentinel_off:
+        # Sentinel planes (z_raw/sigma_frame/m_full float32 + per-group
+        # counts uint16) are disk-backed beside the work image.
+        required_bytes += 16 * stack_shape[0] * stack_shape[1]
     if free_bytes < required_bytes:
         raise StackError(
             f"Insufficient free space beside the output: stacking needs about "
@@ -4573,6 +4952,24 @@ def stack_fits(
     result_map: np.memmap | None = None
     checkpoint_completed = False
     started = time.monotonic()
+
+    sentinel_z_work: np.memmap | None = None
+    sentinel_n_work: np.memmap | None = None
+    sentinel_work_path: Path | None = None
+    if sentinel_active and not sentinel_off:
+        # Sentinel plane file: z_raw / sigma_frame / m_full float32 plus
+        # per-pixel per-group finite counts uint16 — one global (H, W)
+        # layout written band-by-band during the main pass, so the
+        # post-stack analysis sees trails contiguous across tile
+        # boundaries (DESIGN 1d; the tile-boundary problem is solved by
+        # ordering, not stitching).
+        sentinel_work_path = output_path.parent / (
+            f".astrostack-{_sidecar_token(output_path)}.sentinel.dat"
+        )
+        sentinel_plane_bytes = 3 * stack_shape[0] * stack_shape[1] * 4
+        sentinel_work_size = (
+            sentinel_plane_bytes + 2 * stack_shape[0] * stack_shape[1] * 2
+        )
 
     mask_manager: AtomicMemmap | None = None
     mask_hdul: fits.HDUList | None = None
@@ -4687,6 +5084,8 @@ def stack_fits(
             )
         else:
             sidecars = (work_path, state_path, checkpoint_temp_path, staged_path)
+            if sentinel_work_path is not None:
+                sidecars = sidecars + (sentinel_work_path,)
             if any(path.exists() for path in sidecars):
                 if not overwrite:
                     raise StackError(
@@ -4709,6 +5108,49 @@ def stack_fits(
                 completed_tiles=completed_tiles,
                 saturation_pixels=saturation_pixels,
             )
+        if sentinel_active and not sentinel_off:
+            if resume:
+                if (
+                    not sentinel_work_path.is_file()
+                    or sentinel_work_path.stat().st_size != sentinel_work_size
+                ):
+                    raise StackError(
+                        "The sentinel work file is missing or stale; "
+                        "--resume with the sentinel enabled needs the work "
+                        "file of the interrupted run. Start fresh with "
+                        "--overwrite."
+                    )
+                sentinel_z_work = np.memmap(
+                    sentinel_work_path,
+                    dtype=np.float32,
+                    mode="r+",
+                    shape=(3, *stack_shape),
+                )
+                sentinel_n_work = np.memmap(
+                    sentinel_work_path,
+                    dtype=np.uint16,
+                    mode="r+",
+                    offset=sentinel_plane_bytes,
+                    shape=(2, *stack_shape),
+                )
+            else:
+                # Preallocate the plane file, then map both views r+ — two
+                # w+ memmaps on one file truncate each other on Windows.
+                with open(sentinel_work_path, "wb") as plane_file:
+                    plane_file.truncate(sentinel_work_size)
+                sentinel_z_work = np.memmap(
+                    sentinel_work_path,
+                    dtype=np.float32,
+                    mode="r+",
+                    shape=(3, *stack_shape),
+                )
+                sentinel_n_work = np.memmap(
+                    sentinel_work_path,
+                    dtype=np.uint16,
+                    mode="r+",
+                    offset=sentinel_plane_bytes,
+                    shape=(2, *stack_shape),
+                )
 
         tile_stacker = _make_tile_combiner(
             backend=backend,
@@ -5205,6 +5647,17 @@ def stack_fits(
                 band_counts = {path: 0 for path in paths}
                 # Fresh per attempt: a retried band recounts exactly.
                 active_saturation_counts = band_counts
+                # Fresh per attempt for the same reason: an OOM retry
+                # rebuilds the sentinel accumulators and re-observes the
+                # band from its first row.
+                sentinel_band_acc: SentinelBandAccumulator | None = None
+                sentinel_pass_cell = [0]
+                if sentinel_z_work is not None:
+                    sentinel_band_acc = SentinelBandAccumulator(
+                        band_shape,
+                        sentinel_groups,
+                        sentinel_weights,
+                    )
                 need_mask_buffer = mask_generating or combine == "weighted_sigma_clip"
                 band_mask = None
                 mask2d = None
@@ -5242,10 +5695,50 @@ def stack_fits(
                                 frame_source = lambda: _normalize_aligned_tiles(
                                     aligned_frame_tiles(), normalize
                                 )
+                        if sentinel_band_acc is not None:
+                            # The sentinel observes exactly what the main
+                            # combiner consumes (post-calibration/cosmetic/
+                            # debayer/normalize/align).  Two-pass methods
+                            # (sigma-clip) drain the source per iteration;
+                            # only the FIRST pass is observed — unclipped
+                            # samples, as the design requires.  The
+                            # observer never modifies frames, so the stack
+                            # output is byte-identical with/without it.
+                            base_frame_source = frame_source
+                            sentinel_accumulator = sentinel_band_acc
+                            pass_cell = sentinel_pass_cell
+
+                            def observing_frame_source(
+                                _base=base_frame_source,
+                                _acc=sentinel_accumulator,
+                                _cell=pass_cell,
+                            ):
+                                pass_index = _cell[0]
+                                _cell[0] += 1
+                                for frame_index, frame in enumerate(_base()):
+                                    if pass_index == 0:
+                                        _acc.observe(frame_index, frame)
+                                    yield frame
+
+                            frame_source = observing_frame_source
                         run_kwargs = {"shape": band_shape, "frame_count": len(paths)}
                         if not isinstance(tile_stacker, TileStacker):
                             run_kwargs["rejection_mask"] = band_mask
                         stacked_tile = tile_stacker.run(frame_source, **run_kwargs)
+                        if sentinel_band_acc is not None:
+                            (
+                                band_z_raw,
+                                band_sigma_frame,
+                                band_m_full,
+                                band_n_a,
+                                band_n_b,
+                                _band_stats,
+                            ) = sentinel_band_acc.finish()
+                            sentinel_z_work[0, y_start:y_end, x_start:x_end] = band_z_raw
+                            sentinel_z_work[1, y_start:y_end, x_start:x_end] = band_sigma_frame
+                            sentinel_z_work[2, y_start:y_end, x_start:x_end] = band_m_full
+                            sentinel_n_work[0, y_start:y_end, x_start:x_end] = band_n_a
+                            sentinel_n_work[1, y_start:y_end, x_start:x_end] = band_n_b
                     if pool_stats.get("used_mb"):
                         _telemetry(
                             {"event": "gpu_pool", "tile": tile_index, **pool_stats},
@@ -5464,6 +5957,249 @@ def stack_fits(
         del result_map
         result_map = None
 
+        # ---- Sentinel analysis + targeted repair (post-stack) ----
+        # Runs BEFORE the staged FITS is written so the output, the
+        # rejection sidecar (REJN/REJPCT), and the sentinel sidecar all
+        # reflect any repair.  A flood-level confirmed mask aborts here,
+        # before any output exists (RISK_AUDIT S3-1: never silently skip
+        # or silently widen thresholds).
+        sentinel_info: dict | None = None
+        sentinel_z_final: np.ndarray | None = None
+        sentinel_mask_u8: np.ndarray | None = None
+        sentinel_sigma_pred: np.ndarray | None = None
+        repair_stats: dict | None = None
+        if sentinel_active:
+            _t_sentinel = time.perf_counter()
+            header["SENT"] = (1, "Split-half sentinel computed")
+            header["SENTK"] = (float(z_trig), "Sentinel trigger threshold")
+            header["SENTCAP"] = (
+                float(cap_percent), "Sentinel repair budget cap (% of frame)"
+            )
+            header["SENTGRP"] = (
+                sentinel_grouping_label, "Sentinel grouping mode + seed"
+            )
+            if sentinel_map_path is not None:
+                header["SENTFILE"] = (
+                    sentinel_map_path.name, "Sentinel z-map sidecar"
+                )
+            if sentinel_off:
+                sentinel_z_final = np.full(stack_shape, np.nan, dtype=np.float32)
+                sentinel_mask_u8 = np.zeros(stack_shape, dtype=np.uint8)
+                sentinel_info = {
+                    "n_frames": len(paths),
+                    "n_a": 0,
+                    "n_b": 0,
+                    "grouping": sentinel_grouping_label,
+                    "z_trig": float(z_trig),
+                    "cap_percent": float(cap_percent),
+                    "repaired": False,
+                    "detrend_box": DEFAULT_DETREND_BOX,
+                }
+            else:
+                sentinel_z_final, sentinel_sigma_pred, _floor_stats = finalize_z(
+                    np.asarray(sentinel_z_work[0]),
+                    np.asarray(sentinel_z_work[1]),
+                    np.asarray(sentinel_z_work[2]),
+                    np.asarray(sentinel_n_work[0]),
+                    np.asarray(sentinel_n_work[1]),
+                )
+                # Protected science mask (DESIGN 1b): dilated FDR star
+                # cores + non-finite coverage, at final-stack noise
+                # (sigma_pred/2 for a balanced split).  Protected pixels
+                # never vote in the Hough and are never repaired.
+                stack_for_protection = np.memmap(
+                    work_path, mode="r", dtype=np.float32,
+                    shape=output_shape, order="C",
+                )
+                try:
+                    protected_mask = build_protected_mask(stack_for_protection)
+                finally:
+                    stack_for_protection._mmap.close()
+                    del stack_for_protection
+                frame_pixels = stack_shape[0] * stack_shape[1]
+                cap_pixels = int(round(frame_pixels * cap_percent / 100.0))
+                analysis = analyze_sentinel(
+                    sentinel_z_final,
+                    protected_mask,
+                    z_trig=z_trig,
+                    cap_pixels=cap_pixels,
+                    level_map=np.asarray(sentinel_z_work[2]),
+                    sigma_map=np.asarray(sentinel_z_work[1]),
+                )
+                sentinel_mask_u8 = analysis.mask.astype(np.uint8)
+                confirmed_px = int(analysis.stats.get("confirmed_pixels", 0))
+                if analysis.stats.get("budget_exceeded"):
+                    _telemetry(
+                        {
+                            "event": "sentinel_budget_skip",
+                            "confirmed_pixels": confirmed_px,
+                            "cap_pixels": cap_pixels,
+                            "repair": bool(sentinel_repair),
+                        },
+                        output_path,
+                    )
+                    if sentinel_repair:
+                        raise StackError(
+                            f"Sentinel confirmed mask covers {confirmed_px} px "
+                            f"({100.0 * confirmed_px / max(1, frame_pixels):.3f}% "
+                            "of the frame), above the --sentinel-cap "
+                            f"{cap_percent:g}% repair budget. Aborting before "
+                            "repair: raise --sentinel-cap, raise --sentinel-k, "
+                            "or fix the calibration."
+                        )
+                _telemetry(
+                    {
+                        "event": "sentinel_analysis",
+                        **{
+                            key: analysis.stats.get(key)
+                            for key in (
+                                "trigger_pixels", "candidates", "accepted",
+                                "confirmed_pixels", "budget_exceeded",
+                            )
+                        },
+                        "n_segments": len(analysis.segments),
+                        "wall_s": round(time.perf_counter() - _t_sentinel, 3),
+                    },
+                    output_path,
+                )
+                if sentinel_repair and confirmed_px:
+                    if normalize != "none" and norm_coeffs is None:
+                        raise StackError(
+                            "Sentinel repair needs the global per-frame "
+                            "normalization coefficients; the main pass fell "
+                            "back to per-tile normalization, which the "
+                            "repair pass cannot reproduce. Re-run without "
+                            "--sentinel-repair or investigate the "
+                            "normalization warning above."
+                        )
+                    from astrostack.repair import (
+                        RepairContext,
+                        run_targeted_repair,
+                    )
+
+                    repair_dither: dict[int, tuple[float, float]] = {}
+                    fused_dither_path = bool(
+                        virtual_dither
+                        and register_grbg
+                        and registration_model == "translation"
+                        and not reject_saturated
+                        and shape[0] * shape[1] >= 2_000_000
+                        and device == "cuda"
+                        and len({pattern for pattern in patterns}) == 1
+                    )
+                    if fused_dither_path:
+                        if cpu_fallback:
+                            raise StackError(
+                                "Sentinel repair is unsupported after a "
+                                "mid-run CUDA->CPU fallback: identity-frame "
+                                "dither handling differs between the fused "
+                                "and per-frame paths, so repaired samples "
+                                "could not be aligned pixel-identically."
+                            )
+                        repair_dither = {
+                            index: _virtual_dither_offset(index)
+                            for index, estimate in enumerate(registrations)
+                            if _is_identity_map(estimate.source_map)
+                        }
+                    repair_backend = CpuBackend()
+                    repair_context = RepairContext(
+                        paths=paths,
+                        estimates=registrations,
+                        patterns=patterns,
+                        image_shape=shape,
+                        channels=bool(register_grbg or cfa_split),
+                        cfa_split=cfa_split,
+                        register_grbg=register_grbg,
+                        backend=repair_backend,
+                        masters=masters,
+                        dark_bias_subtracted=dark_bias_subtracted,
+                        flat_mean=flat_mean,
+                        saturation_limits=saturation_limits,
+                        reject_saturated=reject_saturated,
+                        warm_fraction=warm_fraction,
+                        dark_scale=dark_scale,
+                        equalize_cfa=equalize_cfa,
+                        normalize=normalize,
+                        norm_locations=(
+                            None if norm_coeffs is None else norm_coeffs[0]
+                        ),
+                        norm_scales=(
+                            None if norm_coeffs is None else norm_coeffs[1]
+                        ),
+                        dither_offsets=repair_dither,
+                        make_combiner=lambda: _make_tile_combiner(
+                            backend=repair_backend,
+                            method=combine,
+                            sigma_low=sigma_low,
+                            sigma_high=sigma_high,
+                            sigma_iterations=sigma_iterations,
+                            frame_weights=frame_weights,
+                            record_rejection=False,
+                            opt_wmean_gain=opt_wmean_gain,
+                            opt_wmean_bias=opt_wmean_bias,
+                            opt_wmean_read_noise=opt_wmean_read_noise,
+                            opt_wmean_kappa=opt_wmean_kappa,
+                        ),
+                        frame_weights=frame_weights,
+                    )
+                    repair_map = np.memmap(
+                        work_path, mode="r+", dtype=np.float32,
+                        shape=output_shape, order="C",
+                    )
+                    try:
+                        repair_stats = run_targeted_repair(
+                            repair_context,
+                            confirmed_mask=analysis.mask,
+                            sigma_pred=sentinel_sigma_pred,
+                            result_map=repair_map,
+                            mask_map=mask_map if mask_generating else None,
+                            channels_first=bool(register_grbg or cfa_split),
+                        )
+                    finally:
+                        repair_map.flush()
+                        repair_map._mmap.close()
+                        del repair_map
+                    _telemetry(
+                        {
+                            "event": "sentinel_repair",
+                            **{
+                                key: value
+                                for key, value in repair_stats.items()
+                                if key != "offender_indices"
+                            },
+                            "offender_frames": repair_stats["offender_indices"],
+                        },
+                        output_path,
+                    )
+                    header["SENTREP"] = (1, "Sentinel targeted repair ran")
+                    header["SENTNPX"] = (
+                        int(repair_stats["n_pixels"]), "Repaired pixels"
+                    )
+                    header["SENTFRM"] = (
+                        ",".join(
+                            str(index)
+                            for index in repair_stats["offender_indices"]
+                        )[:60],
+                        "Offender frame indices (0-based, repair)",
+                    )
+                sentinel_info = {
+                    "n_frames": len(paths),
+                    "n_a": int(np.count_nonzero(np.asarray(sentinel_groups) == 0)),
+                    "n_b": int(np.count_nonzero(np.asarray(sentinel_groups) == 1)),
+                    "grouping": sentinel_grouping_label,
+                    "z_trig": float(z_trig),
+                    "cap_percent": float(cap_percent),
+                    "repaired": repair_stats is not None,
+                    "repaired_pixels": int((repair_stats or {}).get("n_pixels", 0)),
+                    "offender_frames": ",".join(
+                        str(index)
+                        for index in (repair_stats or {}).get(
+                            "offender_indices", []
+                        )
+                    ),
+                    "detrend_box": DEFAULT_DETREND_BOX,
+                }
+
         staged_output = staged_path
         try:
             staged_output.unlink()
@@ -5530,6 +6266,23 @@ def stack_fits(
                 raise StackError(
                     f"Could not write rejection-map FITS {fits_path}: {exc}"
                 ) from exc
+        if (
+            sentinel_active
+            and sentinel_z_final is not None
+            and sentinel_map_path is not None
+        ):
+            try:
+                write_sentinel_fits(
+                    sentinel_map_path,
+                    sentinel_z_final,
+                    sentinel_mask_u8,
+                    info=sentinel_info or {},
+                    groups=sentinel_groups,
+                )
+            except (OSError, ValueError) as exc:
+                raise StackError(
+                    f"Could not write sentinel sidecar {sentinel_map_path}: {exc}"
+                ) from exc
         _telemetry(
             {
                 "event": "done",
@@ -5542,6 +6295,12 @@ def stack_fits(
             result_map.flush()
             result_map._mmap.close()
             del result_map
+        if sentinel_z_work is not None:
+            sentinel_z_work.flush()
+            sentinel_z_work._mmap.close()
+        if sentinel_n_work is not None:
+            sentinel_n_work.flush()
+            sentinel_n_work._mmap.close()
         if mask_manager is not None:
             mask_manager.__exit__(*sys.exc_info())
             mask_manager = None
@@ -5561,7 +6320,10 @@ def stack_fits(
                 work_path,
                 state_path,
                 checkpoint_temp_path,
+                sentinel_work_path,
             ):
+                if temporary_path is None:
+                    continue
                 try:
                     temporary_path.unlink()
                 except FileNotFoundError:
@@ -5571,3 +6333,8 @@ def stack_fits(
                 work_path.unlink()
             except FileNotFoundError:
                 pass
+            if sentinel_work_path is not None:
+                try:
+                    sentinel_work_path.unlink()
+                except FileNotFoundError:
+                    pass

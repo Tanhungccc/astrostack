@@ -8,6 +8,14 @@ import os
 import sys
 from pathlib import Path
 
+# Pin OpenBLAS to a single thread BEFORE any astrostack/numpy import:
+# OpenBLAS reads OPENBLAS_NUM_THREADS once at library load, so setting it
+# later (e.g. in _optimize_threads) has no effect in this process.
+# Registration and combine are memory-bandwidth-bound on this platform;
+# multi-threaded BLAS only oversubscribes the host.  Users may still
+# override via the environment variable (setdefault honors it).
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 from astrostack.backends import BackendError
 from astrostack.calibration import create_master
 from astrostack.errors import StackError
@@ -155,7 +163,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     stack_parser.add_argument(
         "--workers", type=int, default=0,
-        help="parallel CPU frame workers; 0 selects a bounded safe default",
+        help=(
+            "parallel CPU frame workers; 0 selects a bounded safe default; "
+            "the registration pre-pass caps its worker pool at 4 "
+            "(memory-bandwidth-bound) regardless of this value"
+        ),
     )
     stack_parser.add_argument(
         "--tile-mb", type=_tile_mb_arg, default=None,
@@ -351,6 +363,81 @@ def _build_parser() -> argparse.ArgumentParser:
             "resample the registered frames onto a supersampled grid "
             "(Fruchter & Hook drizzle) instead of combining them; "
             "requires --register-grbg"
+        ),
+    )
+    stack_parser.add_argument(
+        "--sentinel-map",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "split-half sentinel: stack two seeded random-balanced frame "
+            "halves as a pure observer, then write <PATH> as a float32 "
+            "z-map sidecar (group-mean difference / model-floored "
+            "sigma_pred; NaN = never sampled) plus a uint8 MASK extension "
+            "with the Hough-confirmed repair mask. Detection targets "
+            "single-frame artifacts (satellite trails, cosmic rays) at "
+            "exactly their final-stack SNR; persistent defects cancel by "
+            "design and remain sigma-clip's job. Drizzle-native sentinels "
+            "are deferred: drizzle inherits repairs through the rejection "
+            "sidecar, so run --sentinel-repair on the combine pass"
+        ),
+    )
+    stack_parser.add_argument(
+        "--sentinel-repair",
+        action="store_true",
+        help=(
+            "after --sentinel-map analysis, re-open the raw frames only "
+            "inside padded boxes around confirmed trails, identify the "
+            "offender frame(s), and re-combine those pixels with the main "
+            "combiner (no estimator switch, no seam). Uses the persisted "
+            "registration estimates (created/reused automatically) so "
+            "repaired pixels align pixel-identically with the stack. "
+            "Aborts with an error when the confirmed mask exceeds "
+            "--sentinel-cap; not combinable with --drizzle"
+        ),
+    )
+    stack_parser.add_argument(
+        "--sentinel-k",
+        type=float,
+        default=None,
+        metavar="Z",
+        help=(
+            "sentinel per-pixel trigger threshold in sigma units "
+            "(default: 2.0); confirmation is always the global Hough on "
+            "the full-frame map, so per-pixel false triggers alone repair "
+            "nothing"
+        ),
+    )
+    stack_parser.add_argument(
+        "--sentinel-cap",
+        type=float,
+        default=None,
+        metavar="PCT",
+        help=(
+            "repair budget as a percentage of the frame area (default: "
+            "1.0); a confirmed mask above the cap aborts the repair run "
+            "with an actionable error instead of silently repairing less"
+        ),
+    )
+    stack_parser.add_argument(
+        "--sentinel-seed",
+        type=int,
+        default=None,
+        help=(
+            "seed for the sentinel frame split (default: derived from the "
+            "input fingerprints, deterministic per frame set + grouping)"
+        ),
+    )
+    stack_parser.add_argument(
+        "--sentinel-grouping",
+        choices=("random", "wbal"),
+        default="random",
+        help=(
+            "sentinel frame deal: random (seeded random-balanced, "
+            "decorrelates the period-16 virtual dither) or wbal "
+            "(weight-greedy balanced deal on top of the seeded shuffle, "
+            "equalizes total weight for weighted combines)"
         ),
     )
     stack_parser.add_argument(
@@ -846,6 +933,12 @@ def main(argv: list[str] | None = None) -> int:
                 drizzle=args.drizzle,
                 drizzle_scale=args.drizzle_scale,
                 drizzle_pixfrac=args.drizzle_pixfrac,
+                sentinel_map=args.sentinel_map,
+                sentinel_repair=args.sentinel_repair,
+                sentinel_k=args.sentinel_k,
+                sentinel_cap=args.sentinel_cap,
+                sentinel_seed=args.sentinel_seed,
+                sentinel_grouping=args.sentinel_grouping,
                 normalize=args.normalize,
                 filter_fwhm_min=args.filter_fwhm_min,
                 filter_fwhm_max=args.filter_fwhm_max,
