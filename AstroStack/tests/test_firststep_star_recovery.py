@@ -33,10 +33,14 @@ docs/17_STAR_RECOVERY_GATES.md):
   star's halo, measured offset ~5 px) — the pair gate therefore verifies
   flux/peak preservation at the truth position instead.  Isolated stars
   all pass the 1 px position gate.
-- Recovery restores cores (peak ratios 0.93-1.00) but the compact-Moffat
-  blend under-adds wings: integrated aperture flux reaches 0.43-0.92 of
-  injected, so the literal ±10% flux gate is relaxed to the G3 floors
-  above (a pipeline finding, not a fixture artifact).
+- Recovery restores cores (peak ratios 0.93-1.06); the blend amplitude is
+  refit from the patch's integrated excess flux against a robust background
+  (flux-conserving), so aperture flux now reaches 0.43-1.09 of injected
+  (bright >=10 sigma tier median 0.909).  The literal ±10% flux gate is
+  still relaxed to the G3 floors because 8 of 16 isolated stars are never
+  blended (their ~35% suppression survives in too few/tight-clustered
+  frames and the cross-frame temporal gate rejects them as satellite-like),
+  leaving their master-only apertures near 0.35-0.70.
 """
 
 from __future__ import annotations
