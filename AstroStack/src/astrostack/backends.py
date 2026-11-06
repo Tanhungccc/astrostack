@@ -1066,14 +1066,14 @@ class CudaBackend:
                     numerator = cp_ndimage.map_coordinates(
                         cp.where(finite, channel_values, 0),
                         coordinates[:, index],
-                        order=1,
+                        order=3,
                         mode="constant",
                         cval=0,
                     )
                     weights = cp_ndimage.map_coordinates(
                         finite.astype(cp.float32),
                         coordinates[:, index],
-                        order=1,
+                        order=3,
                         mode="constant",
                         cval=0,
                     )
