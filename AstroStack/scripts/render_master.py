@@ -151,13 +151,18 @@ def _color_asinh_tail(lum, a):
 def _render_array(d, *, stretch="sp-hp", arcsinh=ASINH_FALLBACK,
                   color_asinh=0.0, window="mad", mad_mult=30.0,
                   black_mad=1.0, chroma_sigma=3.0, median_pre=2,
-                  subtract_bg=0.0):
+                  subtract_bg=0.0, crop_margin=0):
     """Render a (3, H, W) float stack to a display (3, H, W) float in [0, 1]."""
     d = np.asarray(d)
     if d.ndim == 2:
         d = np.stack([d, d, d])
     if d.ndim != 3 or d.shape[0] != 3:
         raise ValueError(f"Expected (3, H, W), got {d.shape}.")
+    if crop_margin > 0:
+        # Drop the outer frame BEFORE background estimation/stretch: Gaussian
+        # reflect padding and edge samples can bias the sky model and the MTF
+        # anchors, painting a dark/concave rim on the rendered corners.
+        d = d[:, crop_margin:-crop_margin or None, crop_margin:-crop_margin or None]
 
     if median_pre:
         d = np.stack([ndimage.median_filter(d[c], size=median_pre) for c in range(3)])
@@ -220,12 +225,14 @@ def _render_array(d, *, stretch="sp-hp", arcsinh=ASINH_FALLBACK,
 
 def render(master_path, out_path, *, window="mad", mad_mult=30.0, black_mad=1.0,
            arcsinh=ASINH_FALLBACK, chroma_sigma=3.0, median_pre=2, crop=0,
-           subtract_bg=0.0, stretch="mtf", color_asinh=0.0, no_srgb=False):
+           subtract_bg=0.0, stretch="mtf", color_asinh=0.0, no_srgb=False,
+           crop_margin=0):
     d = fits.getdata(master_path).astype(np.float64)
     x = _render_array(
         d, stretch=stretch, arcsinh=arcsinh, color_asinh=color_asinh,
         window=window, mad_mult=mad_mult, black_mad=black_mad,
         chroma_sigma=chroma_sigma, median_pre=median_pre, subtract_bg=subtract_bg,
+        crop_margin=crop_margin,
     )
     if not no_srgb:
         x = np.stack([_apply_srgb(x[c]) for c in range(3)])
@@ -262,6 +269,10 @@ def main() -> int:
     ap.add_argument("--chroma-sigma", type=float, default=3.0)
     ap.add_argument("--median-pre", type=int, default=2)
     ap.add_argument("--crop", type=int, default=0)
+    ap.add_argument("--crop-margin", type=int, default=0,
+                    help="drop this many px from every edge BEFORE background "
+                         "subtraction & stretch (removes dark/concave rim "
+                         "artifacts from edge-biased sky models)")
     ap.add_argument("--subtract-bg", type=float, default=0.0,
                     help="gaussian sigma for background subtraction before stretching")
     ap.add_argument("--no-srgb", action="store_true",
@@ -279,7 +290,8 @@ def main() -> int:
     render(args.master, args.out, window=args.window, mad_mult=args.mad_mult,
            black_mad=args.black_mad, arcsinh=args.arcsinh,
            chroma_sigma=args.chroma_sigma, median_pre=args.median_pre,
-           crop=args.crop, subtract_bg=args.subtract_bg,
+           crop=args.crop, crop_margin=args.crop_margin,
+           subtract_bg=args.subtract_bg,
            stretch=stretch, color_asinh=args.color_asinh,
            no_srgb=args.no_srgb)
     print(f"rendered {args.out} (stretch={stretch})")
