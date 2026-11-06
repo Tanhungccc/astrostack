@@ -19,6 +19,8 @@ within +/-1e-5 relative; clip-decision flips < 1e-5 of samples.
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -613,3 +615,99 @@ def test_checkpoint_resume_reprocesses_multipass_tile_completely(
         )
     assert not work_path.exists()
     assert not state_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# 9. Tight-sigma (1.6) clip-decision parity on a spike-injected fixture
+#    (regression for the flagged sigma-clip decision divergence: CPU ~582
+#    vs CUDA ~1 rejected samples on noisy end-to-end frames at sigma=1.6).
+#    The fixture mirrors the anomaly's shape — injected trails / hot pixels
+#    / moderate outliers over Gaussian sky with NaN inf edges — and asserts
+#    per-pixel clip decisions are *identical* on CPU and CUDA (0 flips),
+#    plus the usual output parity. GPU sections self-skip when the GPU is
+#    busy (strictly-sequential discipline).
+# ---------------------------------------------------------------------------
+
+
+def _gpu_idle() -> tuple[bool, str]:
+    """(idle, reason): no *other* compute apps and utilization < 5%.
+
+    The caller's own PID is excluded: CuPy initializes a CUDA context on
+    import (kernel probe), so nvidia-smi would otherwise list this very
+    test process and self-skip forever. Only foreign GPU users count as
+    busy.
+    """
+    own_pid = os.getpid()
+    try:
+        apps = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=15,
+        )
+        compute = [
+            line.strip() for line in apps.stdout.splitlines()
+            if line.strip() and line.strip().split(",")[0].strip() != str(own_pid)
+        ]
+        if compute:
+            return False, f"GPU compute processes active: {compute}"
+        util = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=15,
+        )
+        text = util.stdout.strip().splitlines()
+        if not text:
+            return False, "nvidia-smi utilization query returned no data"
+        percent = int(text[0].strip().rstrip("%"))
+        if percent >= 5:
+            return False, f"GPU utilization {percent}% >= 5%"
+        return True, ""
+    except Exception as exc:
+        return False, f"nvidia-smi unavailable ({exc})"
+
+
+def _skip_if_gpu_busy() -> None:
+    idle, reason = _gpu_idle()
+    if not idle:
+        pytest.skip(
+            f"GPU busy or unavailable ({reason}) — GPU section UNTESTED "
+            "(strictly sequential GPU discipline)"
+        )
+
+
+@pytest.mark.parametrize("sigma", [1.0, 1.6, 3.0])
+def test_tight_sigma_spike_injected_clip_decisions_match_cpu_cuda(
+    cuda_backend, monkeypatch, sigma
+) -> None:
+    """Spike-injected fixture (trails, hot pixels, moderate outliers, NaN
+    stripe, single inf) must produce identical per-pixel clip decisions on
+    CPU and CUDA at tight sigma — 0 flip pixels, equal accepted counts."""
+    _pin_batch(monkeypatch, 8)
+    _skip_if_gpu_busy()
+    frames = _synthetic_frames(24, size=40, seed=31415)
+    _add_trail(frames, (5, 6), rows=(10, 12), cols=(4, 36),
+               amplitude=100.0 * 20.0)
+    _add_trail(frames, (11,), rows=(28, 30), cols=(4, 36),
+               amplitude=50.0 * 20.0)
+    frames[14, 20, 20] += 40.0 * 20.0   # hot pixel
+    frames[17, 5, 35] += 25.0 * 20.0    # hot pixel
+    frames[3, :, 38:40] = np.nan         # NaN stripe
+    frames[7, 2, 2] = np.inf             # single inf sample
+
+    cpu_mean, cpu_counts = _stack_moments_with_counts(
+        CpuBackend(), frames, sigma_low=sigma, sigma_high=sigma
+    )
+    cuda_mean, cuda_counts = _stack_moments_with_counts(
+        cuda_backend, frames, sigma_low=sigma, sigma_high=sigma
+    )
+
+    total_samples = frames.shape[0] * int(np.prod(frames.shape[1:]))
+    # The fixture must actually exercise clipping on both sides (guard
+    # against a degenerate no-rejection pass masking parity).
+    assert int(cpu_counts.sum()) < total_samples
+    assert int(cuda_counts.sum()) == int(cpu_counts.sum())
+    flips = int(np.count_nonzero(cuda_counts != cpu_counts))
+    assert flips == 0, (
+        f"sigma={sigma}: clip-decision flips {flips} of {cpu_counts.size} "
+        f"pixels (CPU rejected {total_samples - int(cpu_counts.sum())}, "
+        f"CUDA rejected {total_samples - int(cuda_counts.sum())})"
+    )
+    _assert_parity(cpu_mean, cuda_mean, label=f"spike-injected sigma={sigma}")
