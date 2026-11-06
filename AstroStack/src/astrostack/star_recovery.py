@@ -951,6 +951,7 @@ def recover_suppressed_stars(
     bg_filter_size: int = _BG_FILTER_SIZE_DEFAULT,
     gaia_catalog: list | None = None,
     wcs=None,
+    min_color_planes: int | None = None,
 ) -> dict:
     """Blend suppressed star flux back into a stacked master.
 
@@ -1211,6 +1212,13 @@ def recover_suppressed_stars(
                     if params is not None:
                         plane_params.append((c, params))
                 if not plane_params:
+                    continue
+                # Color-coherent admission: a candidate must show real excess in
+                # at least two planes.  Single-plane-only evidence (hot pixels,
+                # CR, one-channel CA fringes) otherwise paints a red/green/blue
+                # blob — the S5 chroma regression source.  The shared median
+                # amplitude is then blended into every admitted plane.
+                if min_color_planes is not None and len(plane_params) < min_color_planes:
                     continue
                 # A recovered star blends the SAME neutral profile into every
                 # channel that showed evidence, with one shared amplitude (the

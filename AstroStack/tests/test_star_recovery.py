@@ -150,6 +150,7 @@ def test_cli_stack_with_star_recovery(tmp_path, capsys):
     rc = main([
         "stack", str(indir), str(out),
         "--cfa-split", "--star-recovery", "--star-recovery-min-frames", "2",
+        "--star-recovery-min-color-planes", "1",
         "--device", "cpu", "--overwrite",
     ])
     assert rc == 0
@@ -256,7 +257,8 @@ def test_cli_stack_registered_with_star_recovery(tmp_path):
     rc = main([
         "stack", str(indir), str(out),
         "--register-grbg", "--cfa-pattern", "GRBG",
-        "--star-recovery", "--device", "cpu", "--overwrite",
+        "--star-recovery", "--star-recovery-min-color-planes", "1",
+        "--device", "cpu", "--overwrite",
     ])
     assert rc == 0
     hdr = fits.getheader(out)

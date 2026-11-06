@@ -576,6 +576,17 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     stack_parser.add_argument(
+        "--star-recovery-min-color-planes",
+        type=int,
+        default=2,
+        help=(
+            "minimum planes with real per-plane excess evidence for a "
+            "candidate to be recovered (default 2). 1 admits single-plane "
+            "candidates (hot pixels / CR / CA fringes) which blend as "
+            "colored blobs; set 0 to disable the guard"
+        ),
+    )
+    stack_parser.add_argument(
         "--overwrite", action="store_true",
         help="replace an existing output or discard an incomplete checkpoint",
     )
@@ -961,6 +972,7 @@ def main(argv: list[str] | None = None) -> int:
                         gain=args.star_recovery_gain,
                         cross_frame_min=args.star_recovery_min_frames,
                         detect_mode=args.star_recovery_detect_mode,
+                        min_color_planes=args.star_recovery_min_color_planes,
                     )
                 except ValueError as exc:
                     raise StackError(f"--star-recovery failed: {exc}") from exc
