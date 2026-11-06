@@ -6,8 +6,11 @@ backend is CUDA — ``--device cuda`` or ``--device auto`` with a usable GPU)
 to end-to-end correctness gates:
 
 - **Parity (estimates)**: CPU vs CUDA registration estimates on the same
-  synthetic shifted frames agree within 0.12 px (superpixel units, the
-  estimator's own coordinate frame).  Reuses the ``tests/synth/frames.py``
+  synthetic shifted frames agree within 0.05 px (superpixel units, the
+  estimator's own coordinate frame) — the phase-5 target for the GPU
+  hierarchical two-stage path (coarse 1/4-scale guidance + full-res windowed
+  peak with DFT-upsampled refinement, the GPU twin of
+  ``estimate_translation_hierarchical``).  Reuses the ``tests/synth/frames.py``
   registration fixtures (``write_registration_lights``) so the estimator
   sees an exact half-resolution translate of its reference.
 - **Parity (stack)**: end-to-end ``stack_fits`` runs (sigma-clip +
@@ -50,7 +53,7 @@ from tests.synth import frames as fx
 
 SHAPE = (2048, 1024)  # 2_097_152 px -> passes the >=2 MP GPU gate
 N_FRAMES = 8
-REG_PARITY_TOL_PX = 0.12          # estimator units (superpixel px)
+REG_PARITY_TOL_PX = 0.05          # estimator units (superpixel px), phase-5 target
 STACK_REL_TOL = 1e-5              # max |delta| <= rel * |a| (or abs 1e-9)
 STACK_ABS_FLOOR = 1e-9
 CLIP_FLIP_TOL = 0                 # zero rejection-map decision flips
@@ -276,7 +279,7 @@ def assert_stack_close(cpu: np.ndarray, gpu: np.ndarray, label: str) -> float:
 # ---------------------------------------------------------------------------
 
 @requires_gpu
-def test_gpu_registration_estimates_match_cpu_within_012px(
+def test_gpu_registration_estimates_match_cpu_within_005px(
     lights,
 ) -> None:
     skip_if_gpu_busy()

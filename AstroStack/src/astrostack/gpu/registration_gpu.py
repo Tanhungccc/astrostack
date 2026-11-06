@@ -7,6 +7,7 @@ from typing import Sequence
 
 import numpy as np
 
+from astrostack.cfa import _parabolic_offset, _resample_1d
 from . import get_cupy, gpu_available
 
 logger = logging.getLogger(__name__)
@@ -96,7 +97,13 @@ def phase_translation_batch(
     reference: np.ndarray,
     moving: Sequence[np.ndarray],
 ) -> list[tuple[float, float, float]]:
-    """Estimate translations for a bounded batch using cuFFT."""
+    """Estimate translations for a bounded batch using cuFFT.
+
+    Runs the hierarchical two-stage scheme (coarse 1/4-scale guidance +
+    full-res windowed peak with DFT-upsampled refinement) — the GPU twin of
+    ``cfa.estimate_translation_hierarchical`` — with per-frame fallback to
+    the legacy single-scale parabolic refinement on degenerate coarse stages.
+    """
     if not gpu_available():
         raise RuntimeError("GPU not available")
     cp = get_cupy()
@@ -117,7 +124,7 @@ def phase_translation_batch(
 
     reference_gpu = prepare(np.asarray(reference)[None, ...])[0]
     moving_gpu = prepare(np.stack(moving, axis=0))
-    return _correlate_translations(cp, reference_gpu, moving_gpu)
+    return _correlate_translations_hierarchical(cp, reference_gpu, moving_gpu)
 
 
 def _to_grbg_batch(cp, values, pattern: str):
@@ -380,22 +387,138 @@ def prepare_registration_luminance(
     return cp.asnumpy(luminance)
 
 
-def _correlate_translations(cp, reference_gpu, moving_gpu):
-    """Batched phase correlation of prepared luminance (device arrays in).
+def _area_downsample(cp, arr, factor: int):
+    """Area-average downsample of ``(..., H, W)`` by an integer ``factor``.
 
-    ``reference_gpu`` is ``(H, W)`` and ``moving_gpu`` is ``(B, H, W)``; both
-    are already high-pass filtered on the device.  Returns one
-    ``(dx, dy, response)`` tuple per moving frame (the GPU twin of the CPU
-    ``_phase_shift``: same response gate, parabolic instead of DFT-upsampled
-    peak refinement).
+    For shapes divisible by ``factor`` this is exactly ``cv2.resize(INTER_AREA)``
+    (a per-block mean); otherwise the trailing partial row/column is dropped
+    (the CPU hierarchical stage uses ``cv2.resize`` to ``H // factor``, so the
+    usable block is identical).  Mirrors the coarse stage of
+    ``cfa.estimate_translation_hierarchical``.
     """
-    reference_fft = cp.fft.rfft2(reference_gpu)
-    moving_fft = cp.fft.rfft2(moving_gpu, axes=(-2, -1))
-    spectra = cp.conj(reference_fft)[None, ...] * moving_fft
+    h = arr.shape[-2] // factor * factor
+    w = arr.shape[-1] // factor * factor
+    block = arr[..., :h, :w]
+    return block.reshape(
+        block.shape[:-2] + (h // factor, factor, w // factor, factor)
+    ).mean(axis=(-3, -1))
+
+
+def _parabolic_refine(cp, surfaces, index, x: int, y: int, width: int, height: int):
+    """Legacy single-scale parabolic peak refinement (the pre-phase-5 path).
+
+    Returns ``(dx, dy)`` for frame ``index`` at the integer peak ``(x, y)``,
+    guarded against non-finite neighbours (falls back to the integer peak).
+    """
+    left = float(surfaces[index, y, (x - 1) % width].item())
+    centre = float(surfaces[index, y, x].item())
+    right = float(surfaces[index, y, (x + 1) % width].item())
+    up = float(surfaces[index, (y - 1) % height, x].item())
+    down = float(surfaces[index, (y + 1) % height, x].item())
+    denom_x = left - 2.0 * centre + right
+    denom_y = up - 2.0 * centre + down
+    if not np.isfinite((left, centre, right, up, down, denom_x, denom_y)).all():
+        dx = float(x)
+        dy = float(y)
+    else:
+        dx = (x + 0.5 * (left - right) / denom_x) if denom_x != 0 else float(x)
+        dy = (y + 0.5 * (up - down) / denom_y) if denom_y != 0 else float(y)
+    dx = (dx + width / 2) % width - width / 2
+    dy = (dy + height / 2) % height - height / 2
+    if not np.isfinite((dx, dy)).all():
+        dx = 0.0
+        dy = 0.0
+    return dx, dy
+
+
+def _refine_peak_dft(row, column, integer_dx: int, integer_dy: int, *, order: int):
+    """DFT-upsampled 1-D refinement on host roll/column profiles.
+
+    Mirrors ``cfa._refine_peak`` (same offsets, same parabola polish) so the
+    GPU hierarchical path agrees with the CPU estimator to float rounding of
+    the downloaded correlation profiles.
+    """
+    offsets = np.arange(-1.0, 1.0 + 1e-9, 1.0 / order)
+    row_fine = _resample_1d(row, offsets)
+    column_fine = _resample_1d(column, offsets)
+    row_peak = int(np.argmax(row_fine))
+    column_peak = int(np.argmax(column_fine))
+
+    def parabola_fine(profile, peak):
+        # Guard the window edges (peak at offset +/-1): fall back to the
+        # fine-grid position itself.  The CPU reference shares the same
+        # parabola helper and would hard-crash in that case; we degrade to
+        # the neighbouring estimate instead of failing the whole batch.
+        samples = profile[max(0, peak - 1) : peak + 2]
+        if len(samples) < 3:
+            return 0.0
+        return _parabolic_offset(samples)
+
+    sub_x = parabola_fine(row_fine, row_peak) / order
+    sub_y = parabola_fine(column_fine, column_peak) / order
+    return (
+        integer_dx + offsets[row_peak] + sub_x,
+        integer_dy + offsets[column_peak] + sub_y,
+    )
+
+
+def _correlate_translations_hierarchical(
+    cp,
+    reference_gpu,
+    moving_gpu,
+    *,
+    window: int = 8,
+    coarse_scale: int = 4,
+    refine_order: int = 32,
+):
+    """Batched hierarchical phase correlation of prepared luminance (device in).
+
+    GPU twin of ``cfa.estimate_translation_hierarchical``: stage 1 runs phase
+    correlation on ``coarse_scale``-downsampled luminance (block-mean, exact
+    for dimensions divisible by the scale), stage 2 selects the full-resolution
+    integer peak inside a ``(2*window+1)**2`` neighbourhood of the coarse
+    prediction (with the same strong-zero-lag origin override), and the peak
+    is refined with the identical DFT-upsampled 1-D profiles as the CPU path
+    (``refine_order`` samples per pixel).  Frames whose coarse stage fails
+    (degenerate/silent fields) fall back to the legacy single-scale parabolic
+    refinement so the pre-phase-5 behavior is preserved per frame.
+
+    Returns one ``(dx, dy, response)`` tuple per moving frame; ``(dx, dy)``
+    are superpixel units (the same frame as the CPU estimator).
+    """
+    batch, height, width = moving_gpu.shape
+
+    # Stage 1: coarse phase correlation on the downsampled luminance.
+    ref_coarse = _area_downsample(cp, reference_gpu, coarse_scale)[None, ...]
+    mov_coarse = _area_downsample(cp, moving_gpu, coarse_scale)
+    spectra_c = cp.conj(cp.fft.rfft2(ref_coarse)) * cp.fft.rfft2(
+        mov_coarse, axes=(-2, -1)
+    )
+    magnitude_c = cp.abs(spectra_c)
+    spectra_c = cp.where(
+        magnitude_c > 0, spectra_c / cp.maximum(magnitude_c, 1e-12), 0
+    )
+    surfaces_c = cp.fft.irfft2(
+        spectra_c, s=ref_coarse.shape[-2:], axes=(-2, -1)
+    )
+    flat_c = surfaces_c.reshape(batch, -1)
+    indices_c = cp.argmax(flat_c, axis=1)
+    peaks_c = cp.take_along_axis(flat_c, indices_c[:, None], axis=1)[:, 0]
+    means_c = cp.mean(flat_c, axis=1)
+    spreads_c = cp.std(flat_c, axis=1)
+    rows_c = indices_c // surfaces_c.shape[-1]
+    columns_c = indices_c % surfaces_c.shape[-1]
+    coarse = cp.asnumpy(
+        cp.stack((rows_c, columns_c, peaks_c, means_c, spreads_c), axis=1)
+    )
+
+    # Stage 2: full-resolution surfaces (shared with the legacy path).
+    spectra = cp.conj(cp.fft.rfft2(reference_gpu))[None, ...] * cp.fft.rfft2(
+        moving_gpu, axes=(-2, -1)
+    )
     magnitude = cp.abs(spectra)
     spectra = cp.where(magnitude > 0, spectra / cp.maximum(magnitude, 1e-12), 0)
     surfaces = cp.fft.irfft2(spectra, s=reference_gpu.shape, axes=(-2, -1))
-    batch, height, width = surfaces.shape
     flat = surfaces.reshape(batch, -1)
     indices = cp.argmax(flat, axis=1)
     peaks = cp.take_along_axis(flat, indices[:, None], axis=1)[:, 0]
@@ -403,42 +526,81 @@ def _correlate_translations(cp, reference_gpu, moving_gpu):
     spreads = cp.std(flat, axis=1)
     rows = indices // width
     columns = indices % width
-    values = cp.asnumpy(
-        cp.stack((rows, columns, peaks, means, spreads), axis=1)
-    )
+    fine = cp.asnumpy(cp.stack((rows, columns, peaks, means, spreads), axis=1))
+
     result = []
-    for index, (row, column, peak, mean, spread) in enumerate(values):
-        x = int(column) % width
-        y = int(row) % height
-        left = float(surfaces[index, y, (x - 1) % width].item())
-        centre = float(surfaces[index, y, x].item())
-        right = float(surfaces[index, y, (x + 1) % width].item())
-        up = float(surfaces[index, (y - 1) % height, x].item())
-        down = float(surfaces[index, (y + 1) % height, x].item())
-        # Guard the parabolic refinement against non-finite neighbours (the
-        # CPU _phase_shift path raises in this case).  Fall back to the integer
-        # peak when the refinement denominator is zero or non-finite.
-        denom_x = left - 2.0 * centre + right
-        denom_y = up - 2.0 * centre + down
-        if not np.isfinite((left, centre, right, up, down, denom_x, denom_y)).all():
-            dx = float(x)
-            dy = float(y)
+    for index in range(batch):
+        c_row, c_col, c_peak, c_mean, c_spread = coarse[index]
+        coarse_ok = (
+            np.isfinite((c_row, c_col, c_peak, c_mean, c_spread)).all()
+            and c_spread > 0
+            and (c_peak - c_mean) / max(float(c_spread), 1e-12) > 0
+        )
+        if not coarse_ok:
+            # Degenerate coarse stage: preserve the legacy single-scale path.
+            x = int(columns[index]) % width
+            y = int(rows[index]) % height
+            dx, dy = _parabolic_refine(cp, surfaces, index, x, y, width, height)
+            peak = float(peaks[index])
+            mean = float(means[index])
+            spread = float(spreads[index])
+            try:
+                response = float((peak - mean) / max(spread, 1e-12))
+            except (TypeError, ValueError, ZeroDivisionError):
+                response = 0.0
+            if not np.isfinite(response) or response <= 0:
+                response = 0.0
+            result.append((dx, dy, response))
+            continue
+
+        # Windowed fine peak around the coarse prediction (mirror of the CPU
+        # hierarchical stage: cyclic window, strong-zero-lag origin override).
+        x0 = int(round(float(c_col) * coarse_scale)) % width
+        y0 = int(round(float(c_row) * coarse_scale)) % height
+        xs = (np.arange(-window, window + 1) + x0) % width
+        ys = (np.arange(-window, window + 1) + y0) % height
+        origin_in_window = 0 in xs and 0 in ys
+        win = surfaces[index][ys][:, xs]
+        wy, wx = np.unravel_index(int(cp.argmax(win)), win.shape)
+        peak_value = float(win[wy, wx])
+        use_origin = False
+        if not origin_in_window:
+            origin_window = surfaces[index][
+                (np.arange(-1, 2)) % height
+            ][:, (np.arange(-1, 2)) % width]
+            if float(cp.max(origin_window)) > peak_value:
+                use_origin = True
+        if use_origin:
+            chosen_value = float(cp.max(origin_window))
+            integer_x = integer_y = 0
         else:
-            dx = (x + 0.5 * (left - right) / denom_x) if denom_x != 0 else float(x)
-            dy = (y + 0.5 * (up - down) / denom_y) if denom_y != 0 else float(y)
-        dx = (dx + width / 2) % width - width / 2
-        dy = (dy + height / 2) % height - height / 2
+            chosen_value = peak_value
+            integer_x = int(xs[wx])
+            integer_y = int(ys[wy])
+        mean = float(means[index])
+        spread = float(spreads[index])
+        if (
+            np.isfinite((mean, spread, chosen_value)).all()
+            and spread > 0
+            and (chosen_value - mean) / max(spread, 1e-12) > 0
+        ):
+            response = float((chosen_value - mean) / max(spread, 1e-12))
+        else:
+            response = 0.0
+
+        # DFT-upsampled 1-D profile refinement (identical to the CPU path).
+        centre_y = integer_y % height
+        centre_x = integer_x % width
+        row = cp.asnumpy(cp.roll(surfaces[index, centre_y, :], -centre_x))
+        column = cp.asnumpy(cp.roll(surfaces[index, :, centre_x], -centre_y))
+        refined_x, refined_y = _refine_peak_dft(
+            row, column, integer_x, integer_y, order=refine_order
+        )
+        dx = (refined_x + width / 2) % width - width / 2
+        dy = (refined_y + height / 2) % height - height / 2
         if not np.isfinite((dx, dy)).all():
             dx = 0.0
             dy = 0.0
-        # Response mirrors the CPU gate: a non-finite or non-positive peak
-        # gives zero confidence instead of NaN.
-        try:
-            response = float((peak - mean) / max(float(spread), 1e-12))
-        except (TypeError, ValueError, ZeroDivisionError):
-            response = 0.0
-        if not np.isfinite(response) or response <= 0:
-            response = 0.0
         result.append((float(dx), float(dy), response))
     return result
 
