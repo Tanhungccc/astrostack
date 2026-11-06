@@ -37,6 +37,7 @@ from astropy.io import fits
 
 DEFAULT_SEED = 20261106
 EXPTIME = 120.0
+SHIFT_PAD = 72  # edge padding for Fourier subpixel shifts (> max drift 60 px)
 
 
 def _header(pattern: str | None = None, *, kind: str | None = None) -> fits.Header:
@@ -90,6 +91,73 @@ def default_truth(seed: int = DEFAULT_SEED) -> dict:
     }
 
 
+def registration_truth(
+    seed: int = DEFAULT_SEED,
+    *,
+    count: int = 14,
+    flux_min: float = 15000.0,
+    flux_max: float = 60000.0,
+) -> dict:
+    """A high-SNR scene for registration gates (G1: SNR >= 20).
+
+    The default scene's stars (300-2000 ADU) peak below the per-pixel noise
+    floor after green-superpixel averaging (~45 ADU at sky 2000), which phase
+    correlation cannot register; these stars peak at 20-100x the noise.
+    Fluxes are chosen so peak amplitudes stay well below typical saturation
+    (max ~2400 ADU above a 2000 ADU sky).  Stars keep >= 30 px margins so
+    the ±60 px drift case never clips them.
+    """
+    rng = np.random.default_rng(seed + 3)
+    h, w = 512, 512
+    stars: list[tuple[float, float, float]] = []
+    while len(stars) < count:
+        x = float(rng.uniform(30.0, w - 30.0))
+        y = float(rng.uniform(30.0, h - 30.0))
+        flux = float(rng.uniform(flux_min, flux_max))
+        if all(math.hypot(x - sx, y - sy) > 40.0 for sx, sy, _ in stars):
+            stars.append((x, y, flux))
+    return {
+        "sky_level": 2000.0,
+        "stars": stars,
+        "star_sigma": 1.6,
+        "gain": 2.0,
+        "read_noise": 6.0,
+    }
+
+
+def canary_truth(
+    seed: int = DEFAULT_SEED,
+    *,
+    count: int = 16,
+    flux_min: float = 250.0,
+    flux_max: float = 900.0,
+) -> dict:
+    """A faint-star scene whose stars survive the 60 px drift window.
+
+    All stars sit in the central band ``[110, 402]`` px so every shifted
+    frame (drift up to ±60 px) still covers them, making the stars usable as
+    registration-smear canaries (flux preservation after stacking).
+    Fluxes are deliberately faint (250-900 ADU integrated) so a registration
+    smear stands out against the sky pedestal.
+    """
+    rng = np.random.default_rng(seed + 7)
+    h, w = 512, 512
+    stars: list[tuple[float, float, float]] = []
+    while len(stars) < count:
+        x = float(rng.uniform(110.0, w - 110.0))
+        y = float(rng.uniform(110.0, h - 110.0))
+        flux = float(rng.uniform(flux_min, flux_max))
+        if all(math.hypot(x - sx, y - sy) > 40.0 for sx, sy, _ in stars):
+            stars.append((x, y, flux))
+    return {
+        "sky_level": 2000.0,
+        "stars": stars,
+        "star_sigma": 1.6,
+        "gain": 2.0,
+        "read_noise": 6.0,
+    }
+
+
 def _scene_image(
     shape: tuple[int, int],
     truth: dict,
@@ -107,9 +175,60 @@ def _scene_image(
         base += amp * np.exp(-0.5 * ((x - cx) ** 2 + (y - cy) ** 2) / (sigma * sigma))
     if not noisy:
         return np.round(base).astype(np.float32)
+    return _add_noise(base, truth, seed)
+
+
+def _add_noise(base: np.ndarray, truth: dict, seed: int) -> np.ndarray:
+    """Independent Poisson-ish + read-noise realization over a clean scene."""
     rng = np.random.default_rng(seed)
     variance = truth["gain"] * base + truth["read_noise"] ** 2
     return (base + rng.normal(0.0, np.sqrt(variance))).astype(np.float32)
+
+
+def _shift_scene(
+    scene: np.ndarray,
+    dx: float,
+    dy: float,
+    *,
+    pad: int = SHIFT_PAD,
+) -> np.ndarray:
+    """Subpixel-translate a scene by (dx, dy) full-resolution pixels.
+
+    Exact for band-limited content: the scene is edge-padded (stars stay
+    >= 30 px from borders, so pad copies contribute only sky), shifted in the
+    Fourier domain, and cropped back to the original shape.  `out[r, c]` is
+    `scene[r - dy, c - dx]`, i.e. a star at scene position (x, y) lands at
+    (x + dx, y + dy).  Deterministic, pure-NumPy, no module-level RNG.
+    """
+    h, w = scene.shape
+    big = np.pad(scene, ((pad, pad), (pad, pad)), mode="edge")
+    H, W = big.shape
+    fy = np.fft.fftfreq(H)[:, None]
+    fx = np.fft.fftfreq(W)[None, :]
+    phase = np.exp(-2.0j * np.pi * (dy * fy + dx * fx))
+    shifted = np.fft.ifft2(np.fft.fft2(big) * phase).real
+    # DFT shift theorem: shifted[r, c] = big[(r - dy) mod H, (c - dx) mod W],
+    # so the original window starts at `pad` exactly (the phase carries the
+    # full, possibly fractional, shift).
+    return shifted[pad : pad + h, pad : pad + w].astype(np.float32)
+
+
+def _render_frame(
+    shape: tuple[int, int],
+    truth: dict,
+    *,
+    noisy: bool,
+    seed: int,
+    shift: tuple[float, float] = (0.0, 0.0),
+) -> np.ndarray:
+    """Clean scene (optionally translated), then the per-frame noise draw."""
+    scene = _scene_image(shape, truth, noisy=False, seed=seed)
+    dx, dy = shift
+    if dx != 0.0 or dy != 0.0:
+        scene = _shift_scene(scene, dx, dy)
+    if noisy:
+        return _add_noise(scene, truth, seed)
+    return scene
 
 
 def sky_mask(
@@ -235,6 +354,45 @@ def _simulate_raw_light(
     return scene * (flat_corrected / flat_mean) + dark
 
 
+def make_frame_shifts(
+    count: int,
+    *,
+    seed: int = DEFAULT_SEED,
+    max_drift: float = 8.0,
+    large_drift: float = 60.0,
+    large_index: int | None = None,
+) -> list[tuple[float, float]]:
+    """Deterministic per-frame full-resolution translations in pixels.
+
+    Returns ``count`` `(dx, dy)` pairs: frame 0 is always ``(0, 0)`` (the
+    registration reference); the rest are drawn from a seeded generator with
+    a mix of fractional and even-integer values in ``[-max_drift,
+    max_drift]``, and one frame carries the large ``±large_drift`` drift
+    (regression for the Nov-5 clip-bug class).  Exact odd-integer shifts are
+    avoided deliberately: the green-superpixel registration grid (diagonal
+    G1/G2 averaging) is only an exact translation of the scene for non-odd
+    integer offsets, while fractional offsets are exact in the continuum.
+    """
+    if count < 1:
+        raise ValueError("need at least one frame")
+    rng = np.random.default_rng(seed)
+    shifts: list[tuple[float, float]] = [(0.0, 0.0)]
+    for _ in range(1, count):
+        dx = float(rng.uniform(-max_drift, max_drift))
+        dy = float(rng.uniform(-max_drift, max_drift))
+        if dx == round(dx) and int(round(dx)) % 2 != 0:
+            # Nudge an odd integer sideways so the pair stays fractional.
+            dx += 0.25 if dx > 0 else -0.25
+        if dy == round(dy) and int(round(dy)) % 2 != 0:
+            dy += 0.25 if dy > 0 else -0.25
+        shifts.append((dx, dy))
+    if large_drift:
+        index = large_index if large_index is not None else max(1, count // 2)
+        sign = 1.0 if int(seed) % 2 == 0 else -1.0
+        shifts[index] = (sign * large_drift, 0.0)
+    return shifts
+
+
 def write_lights(
     dirpath: Path,
     count: int,
@@ -246,6 +404,7 @@ def write_lights(
     calib: dict | None = None,
     seed: int = DEFAULT_SEED,
     prefix: str = "lt",
+    shifts: Sequence[tuple[float, float]] | None = None,
 ) -> list[Path]:
     """Write ``count`` deterministic lights and return their sorted paths.
 
@@ -254,6 +413,13 @@ def write_lights(
     the same scene (sky + stars at fixed positions) — a registered/tracked
     stack — with an independent noise realization per frame.
 
+    ``shifts`` optionally gives per-frame full-resolution translations
+    (``(dx, dy)``, see :func:`make_frame_shifts`); when given, frame
+    ``index`` is the scene translated by ``shifts[index]``.  ``None`` keeps
+    the historical behavior (all frames at the same position).  The ground
+    truth is exactly ``shifts``; the first frame's shift is ignored by
+    registration (it is the reference).
+
     ``calib`` may carry ``bias``/``dark``/``flat_corrected``/``flat_mean``
     arrays (as returned by the master writers); when given, the raw light is
     produced by the inverse-calibration model so the calibrated stack must
@@ -261,11 +427,16 @@ def write_lights(
     """
     if mode not in {"exact-int", "noisy"}:
         raise ValueError(f"unknown generator mode: {mode!r}")
+    if shifts is not None and len(shifts) != count:
+        raise ValueError(f"shifts length {len(shifts)} != count {count}")
     dirpath.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
     for index in range(count):
         frame_seed = seed + 1000 * (index + 1)
-        scene = _scene_image(shape, truth, noisy=mode == "noisy", seed=frame_seed)
+        shift = shifts[index] if shifts is not None else (0.0, 0.0)
+        scene = _render_frame(
+            shape, truth, noisy=mode == "noisy", seed=frame_seed, shift=shift
+        )
         if calib is not None:
             scene = _simulate_raw_light(
                 scene,
@@ -278,6 +449,106 @@ def write_lights(
         _write_fits(path, scene, _header(pattern))
         paths.append(path)
     return sorted(paths)
+
+
+def write_registration_lights(
+    dirpath: Path,
+    count: int,
+    shape: tuple[int, int],
+    truth: dict,
+    *,
+    mode: str,
+    pattern: str = "GRBG",
+    seed: int = DEFAULT_SEED,
+    prefix: str = "rg",
+    shifts: Sequence[tuple[float, float]] | None = None,
+) -> list[Path]:
+    """Write lights whose green-superpixel plane is an EXACT translate.
+
+    The phase-correlation estimator operates on the green-superpixel image
+    (diagonal G1/G2 average).  Building a full-resolution CFA scene and then
+    shifting it subpixel does **not** yield an exact half-resolution translate
+    (two green sites sample different fractional phases), which injects an
+    SNR-invariant ~0.1 px artifact.  This factory instead synthesizes the
+    half-resolution luminance ``L`` directly (stars at half coordinates,
+    ``star_sigma / 2``), shifts it with the same Fourier translate as
+    :func:`_shift_scene`, and stamps every 2x2 block site with ``L`` — so
+    ``grbg_green_superpixels`` returns exactly the translated ``L`` while
+    the full registered/debayered stack is the box-upsampled scene.  ``None``
+    shifts mean all frames share the reference position.
+    """
+    if mode not in {"exact-int", "noisy"}:
+        raise ValueError(f"unknown generator mode: {mode!r}")
+    if shifts is not None and len(shifts) != count:
+        raise ValueError(f"shifts length {len(shifts)} != count {count}")
+    h, w = shape
+    if h % 2 or w % 2:
+        raise ValueError("registration lights need even dimensions")
+    sp_h, sp_w = h // 2, w // 2
+    sigma = truth["star_sigma"] / 2.0
+    base = np.full((sp_h, sp_w), truth["sky_level"], dtype=np.float64)
+    y, x = np.mgrid[0:sp_h, 0:sp_w]
+    for cx, cy, flux in truth["stars"]:
+        amp = flux / (2.0 * math.pi * sigma * sigma)
+        base += amp * np.exp(
+            -0.5 * ((x - cx / 2.0) ** 2 + (y - cy / 2.0) ** 2)
+            / (sigma * sigma)
+        )
+    base = np.round(base).astype(np.float32) if mode == "exact-int" else base.astype(
+        np.float32
+    )
+
+    dirpath.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    for index in range(count):
+        frame_seed = seed + 1000 * (index + 1)
+        dx, dy = (shifts[index] if shifts is not None else (0.0, 0.0))
+        lum = _shift_scene(base, dx / 2.0, dy / 2.0)
+        if mode == "noisy":
+            lum = _add_noise(lum, truth, frame_seed)
+        mosaic = np.empty((h, w), dtype=np.float32)
+        mosaic[0::2, 0::2] = lum
+        mosaic[1::2, 1::2] = lum
+        mosaic[0::2, 1::2] = lum
+        mosaic[1::2, 0::2] = lum
+        path = dirpath / f"{prefix}_{index + 1:05d}.fits"
+        _write_fits(path, mosaic, _header(pattern))
+        paths.append(path)
+    return sorted(paths)
+
+
+def write_shifted_lights(
+    dirpath: Path,
+    count: int,
+    shape: tuple[int, int],
+    truth: dict,
+    *,
+    mode: str,
+    pattern: str | None = None,
+    calib: dict | None = None,
+    seed: int = DEFAULT_SEED,
+    prefix: str = "lt",
+    **shift_kwargs,
+) -> tuple[list[Path], list[tuple[float, float]]]:
+    """Write ``count`` shifted lights and return ``(paths, ground_truth)``.
+
+    Ground truth is the :func:`make_frame_shifts` output the frames were
+    generated from (frame 0 is the ``(0, 0)`` registration reference).
+    """
+    shifts = make_frame_shifts(count, seed=seed, **shift_kwargs)
+    paths = write_lights(
+        dirpath,
+        count,
+        shape,
+        truth,
+        mode=mode,
+        pattern=pattern,
+        calib=calib,
+        seed=seed,
+        prefix=prefix,
+        shifts=shifts,
+    )
+    return paths, shifts
 
 
 # ---------------------------------------------------------------------------
