@@ -83,3 +83,10 @@ PYTHONPATH=src py -3.13 scripts/render_master.py <master.fits> <out.png> --subtr
 - **Benchmark registration thật**: CPU 1.001s/frame vs GPU 1.054s/frame → 0.9×. **Default GPU CHƯA đổi** (wall-neutral). Next: cắt GPU per-frame prep/transfer overhead (batched device prep, stream overlap, giảm D2H profile download) → re-measure bằng `probe_f50_parity.py` → target ≥3× rồi mới flip default.
 - Suite: **857 pass / 0 fail / 4 skip** (py -3.13).
 - Probe chuẩn: `reports/perf_cpu_gpu/probe_f50_parity.py`; gate doc: `docs/14_REGISTRATION_GATES.md` §14b.
+
+## 10. Speed phase step 1 (2026-11-06, commit 985ec1d) — đã xong
+
+- F50 real parity **0.0001px PASS** + speedup **2.1×** (số thật; probe cũ sai do silent-CPU-fallback artifact — đã fix pool-cap guard + probe).
+- Bottleneck đã tách: cosmetic prep ~150ms/frame (networks + class stats sort-based). Batching giúp không đáng kể.
+- **NEXT**: nếu muốn ≥3× để flip default GPU → fused RawKernel (1-pass sorting network cho median/MAD/cross) + selection-based class stats (est. prep 60–80ms/frame → ~3.5×). Chưa làm — chờ quyết định.
+- Suite 860 pass / 0 fail. Docs 14b đã sửa số đúng.
