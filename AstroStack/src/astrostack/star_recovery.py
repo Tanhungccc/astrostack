@@ -866,6 +866,27 @@ def _plane_blend_params(
         return None
     if amplitude < _PER_PLANE_AMP_SIGMA * robust_sigma:
         return None  # no real per-plane evidence: leave this channel alone
+    # Flux-conserving amplitude.  The LSQ refit matches the PEAK, so when
+    # the fitted profile is more compact than the true PSF (its wings sit
+    # below the fit noise; measured on slice 5: 0.43-0.92 of injected
+    # aperture flux) the blend under-adds by V_true/V_shape even though the
+    # core height is right.  Refit the amplitude from the patch's own
+    # integrated excess flux instead: the window sum against the LSQ
+    # pedestal is degenerate with the peak fit (its residuals sum to
+    # zero), so the flux is measured against a robust background — the
+    # patch median, as in aperture photometry.  F = sum(patch - bg) over
+    # the window is the flux the recovery must deposit, and dividing by
+    # the profile's volume gives the amplitude that deposits exactly that.
+    # max() keeps the LSQ estimate when the template is wider than the data
+    # (V large, F/V < A), so a recovery is never reduced below its former
+    # level.
+    V = float(shape[finite].sum())
+    if V > 1e-9:
+        bg = float(np.median(patch[finite]))
+        F = float((patch[finite] - bg).sum())
+        amplitude_flux = F / V
+        if amplitude_flux > 0.0:
+            amplitude = max(float(amplitude), amplitude_flux)
     return {
         "A": float(amplitude),
         "patch_peak": float(np.max(patch[finite])),
