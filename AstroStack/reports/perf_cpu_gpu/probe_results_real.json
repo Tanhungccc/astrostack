@@ -1,0 +1,78 @@
+[
+  {
+    "mode": "decompose",
+    "per_frame_component_s": {
+      "read": 0.0221,
+      "convert": 0.0,
+      "cosmetic": 1.5894,
+      "superpixel": 0.0036,
+      "prepare_phase": 0.0002,
+      "hierarchical": 0.0336
+    },
+    "per_frame_total_s": 1.6489,
+    "last_estimate_sensor_px": [
+      63.41,
+      22.14
+    ],
+    "cfg": {
+      "tag": "real50_decomp"
+    },
+    "child_wall_s": 81.63,
+    "openblas_env": "<unset>"
+  },
+  {
+    "mode": "direct",
+    "cold": {
+      "wall_s": 81.491,
+      "per_frame_s": 1.6631,
+      "n_pairs": 49
+    },
+    "warm": {
+      "wall_s": 79.21,
+      "per_frame_s": 1.6165,
+      "n_pairs": 49
+    },
+    "dx_sensor_px": [
+      0.0,
+      0.1,
+      0.8,
+      1.2,
+      -15.6,
+      -15.4,
+      -15.7
+    ],
+    "dy_sensor_px": [
+      0.2,
+      0.2,
+      0.3,
+      -0.2,
+      -59.3,
+      -59.3,
+      -60.0
+    ],
+    "cfg": {
+      "workers": 1,
+      "tag": "real50_direct_w1"
+    },
+    "child_wall_s": 161.51,
+    "openblas_env": "<unset>"
+  },
+  {
+    "mode": "pipeline",
+    "stack_wall_s": 172.94,
+    "phase_registration_s": 84.9908746000001,
+    "reg_per_frame_s": 1.7345,
+    "phase_inspect_s": 0.026937299997371156,
+    "phase_normalize_s": 0.0,
+    "phase_setup_s": 3.999994078185409e-06,
+    "telemetry_workers": 8,
+    "n_frames": 50,
+    "device": "cpu",
+    "cfg": {
+      "workers": 8,
+      "tag": "real50_pipe_w8"
+    },
+    "child_wall_s": 173.75,
+    "openblas_env": "<unset>"
+  }
+]
