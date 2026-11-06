@@ -24,6 +24,11 @@ from pathlib import Path
 # runs on a worker thread inside this process, so the pin must happen at
 # import time to take effect.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+# Cap Numba prange oversubscription (4 registration workers x N threads) —
+# same min(8, cores-1) cap as cli.py, before any astrostack import.
+os.environ.setdefault(
+    "NUMBA_NUM_THREADS", str(min(8, max(1, (os.cpu_count() or 2) - 1)))
+)
 
 # Force CUDA/CuPy to use ASCII-only temp paths
 _cache_dir = Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir())) / 'AstroStack_cuda_cache'

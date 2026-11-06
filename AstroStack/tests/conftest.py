@@ -9,3 +9,8 @@ stacking are memory-bandwidth-bound on AstroStack's target hardware).
 import os
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+# Cap Numba's prange thread pool like the CLI/GUI entry points (4
+# registration workers x N-thread prange regions otherwise oversubscribe 4x).
+os.environ.setdefault(
+    "NUMBA_NUM_THREADS", str(min(8, max(1, (os.cpu_count() or 2) - 1)))
+)

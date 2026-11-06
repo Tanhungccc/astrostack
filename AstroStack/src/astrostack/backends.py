@@ -541,6 +541,17 @@ class CudaBackend:
         self._device = cp.cuda.Device()
         free_bytes, total_bytes = self._device.mem_info
         self._total_bytes = int(total_bytes)
+        # Prewarm the fused-warp NVRTC kernel once (card 39 §5.2): never
+        # compile inside the tile loop. Best-effort — a compile failure is
+        # reported loudly by the first warp attempt (nvrtc_compile_failed),
+        # which then keeps the host cv2 path.
+        self._warp_compile_ms: float | None = None
+        try:
+            from astrostack.gpu import warp_kernels
+
+            self._warp_compile_ms = warp_kernels.prewarm(cp)
+        except Exception:
+            pass
         if memory_limit_mb is None:
             # Cap the pool at min(90% of total VRAM, tile-based estimate +
             # 256 MiB headroom) so a deliberately small tile does not let
@@ -750,6 +761,58 @@ class CudaBackend:
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("batched moment accumulation", exc) from exc
 
+    def add_frame_batch_device(
+        self,
+        accumulator: tuple[Any, Any],
+        frames_device: Any,
+    ) -> None:
+        """Accumulate a *device* frame batch without any host round-trip.
+
+        Semi-fused path (card 39 §2.1): identical body to
+        :meth:`add_frame_batch` — ``cp.asarray`` on a device fp32 array is
+        a documented no-op passthrough, so the ops (and their float64
+        summation grouping) are bit-identical; only the H2D is gone.
+        """
+        cp = self._cp
+        if not isinstance(frames_device, cp.ndarray):
+            raise BackendError(
+                "add_frame_batch_device requires a device (cupy) batch."
+            )
+        self.add_frame_batch(accumulator, frames_device)
+
+    def add_moment_batch_device(
+        self,
+        accumulator: tuple[Any, Any, Any],
+        frames_device: Any,
+        *,
+        center: np.ndarray | None,
+        spread: np.ndarray | None,
+        sigma_low: float,
+        sigma_high: float,
+    ) -> None:
+        """Accumulate clipped moments for a *device* batch (no H2D).
+
+        Semi-fused path (card 39 §2.1): identical body to
+        :meth:`add_moment_batch` — ``cp.asarray`` on a device fp32 array
+        is a no-op passthrough, so the ops are bit-identical; only the
+        H2D of the warped batch is gone.  ``center``/``spread`` remain
+        host arrays (small per-pixel moment planes from
+        :meth:`finish_moments`).
+        """
+        cp = self._cp
+        if not isinstance(frames_device, cp.ndarray):
+            raise BackendError(
+                "add_moment_batch_device requires a device (cupy) batch."
+            )
+        self.add_moment_batch(
+            accumulator,
+            frames_device,
+            center=center,
+            spread=spread,
+            sigma_low=sigma_low,
+            sigma_high=sigma_high,
+        )
+
     def calibrate_batch(
         self,
         frames: np.ndarray,
@@ -883,7 +946,7 @@ class CudaBackend:
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("GPU registration resampling", exc) from exc
 
-    def fused_grbg_batch(
+    def fused_grbg_prep_batch(
         self,
         frames: np.ndarray,
         *,
@@ -892,12 +955,16 @@ class CudaBackend:
         dark_bias_subtracted: bool,
         flat: np.ndarray | None,
         flat_mean: float | None,
-        maps_x: np.ndarray,
-        maps_y: np.ndarray,
         pattern: str,
         warm_fraction: float,
-    ) -> np.ndarray:
-        """Run GRBG calibration, cosmetic repair, debayer and warp on CUDA."""
+    ) -> Any:
+        """Calibrate, cosmetically repair and debayer a GRBG batch on CUDA.
+
+        First half of :meth:`fused_grbg_batch` (card 39 §2.1): identical
+        math, but the debayered RGB batch ``(B, H, W, 3)`` fp32 stays on
+        the device for the next stage (the Keys-cubic device warp) instead
+        of being warped and downloaded here.
+        """
         cp = self._cp
         try:
             values = cp.asarray(frames, dtype=cp.float32).copy()
@@ -1048,6 +1115,43 @@ class CudaBackend:
             blue = cp.where(blue_sites, centre, cp.where(green_even, vertical,
                                                          cp.where(green_odd, horizontal, diagonal)))
             rgb = cp.stack((red, green, blue), axis=-1)
+            return rgb
+        except (MemoryError, RuntimeError, ValueError, KeyError) as exc:
+            raise _cuda_operation_error("fused GRBG prep batch", exc) from exc
+
+    def fused_grbg_batch(
+        self,
+        frames: np.ndarray,
+        *,
+        bias: np.ndarray | None,
+        dark: np.ndarray | None,
+        dark_bias_subtracted: bool,
+        flat: np.ndarray | None,
+        flat_mean: float | None,
+        maps_x: np.ndarray,
+        maps_y: np.ndarray,
+        pattern: str,
+        warm_fraction: float,
+    ) -> np.ndarray:
+        """Run GRBG calibration, cosmetic repair, debayer and warp on CUDA.
+
+        Thin wrapper kept as the loud host-fallback path (card 39 §3.2):
+        prep on device, then the historical B-spline map_coordinates warp
+        and one D2H download.  New callers use
+        :meth:`fused_grbg_prep_batch` + :meth:`warp_device_batch` instead.
+        """
+        cp = self._cp
+        try:
+            rgb = self.fused_grbg_prep_batch(
+                frames,
+                bias=bias,
+                dark=dark,
+                dark_bias_subtracted=dark_bias_subtracted,
+                flat=flat,
+                flat_mean=flat_mean,
+                pattern=pattern,
+                warm_fraction=warm_fraction,
+            )
 
             from cupyx.scipy import ndimage as cp_ndimage
 
@@ -1089,6 +1193,54 @@ class CudaBackend:
             return cp.asnumpy(output)
         except (MemoryError, RuntimeError, ValueError, KeyError) as exc:
             raise _cuda_operation_error("fused GRBG batch", exc) from exc
+
+    def warp_device_batch(
+        self,
+        rgb_dev: Any,
+        acoeffs: Any,
+        *,
+        out_shape: tuple[int, int],
+        x_start: int,
+        y_start: int,
+        off_x: int,
+        off_y: int,
+        clamp_bounds: tuple[float, float, float, float] | None = None,
+    ) -> Any:
+        """Keys-cubic warp of a device RGB batch; output stays on device.
+
+        Master warp contract ``keys-cubic-a=-0.75`` (== ``cv2.INTER_CUBIC``,
+        card 39 §1): per-tap ``BORDER_CONSTANT`` border handling, finite-
+        mask numerator/denominator, centre-oob -> NaN, ``den > 0`` rule.
+        ``acoeffs`` is ``(B, 8)`` fp32 rows ``[a0..a5, fdx, fdy]`` — the
+        backward affine from global output coordinates plus optional
+        per-frame virtual-dither offsets (clamped into ``clamp_bounds``
+        exactly like the host maps).  One NVRTC kernel launch per call
+        with the frame loop inside; raises :class:`BackendError` (reason
+        ``nvrtc_compile_failed``) when the kernel cannot be built.
+        """
+        try:
+            from astrostack.gpu import warp_kernels
+
+            return warp_kernels.warp_rgb_batch_device(
+                self._cp,
+                rgb_dev,
+                acoeffs,
+                out_shape=out_shape,
+                x_start=x_start,
+                y_start=y_start,
+                off_x=off_x,
+                off_y=off_y,
+                clamp_bounds=clamp_bounds,
+            )
+        except RuntimeError as exc:
+            message = str(exc)
+            if message == "nvrtc_compile_failed":
+                raise BackendError(
+                    "NVRTC could not compile the Keys-cubic warp kernel."
+                ) from exc
+            raise _cuda_operation_error("device warp batch", exc) from exc
+        except (MemoryError, ValueError) as exc:
+            raise _cuda_operation_error("device warp batch", exc) from exc
 
     def create_moment_accumulator(self, shape: tuple[int, ...]) -> tuple[Any, Any, Any]:
         cp = self._cp
@@ -1396,6 +1548,90 @@ class CudaBackend:
             return cp.asnumpy(combined).reshape(frames.shape[1:]).astype(np.float32), rejected_count, finite_total
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("opt_wmean combine", exc) from exc
+
+    def opt_wmean_combine_device(
+        self,
+        frames_device: Any,
+        *,
+        kappa: float = 4.0,
+        gain: float = 1.0,
+        bias: float = 0.0,
+        read_noise: float = 0.0,
+    ) -> tuple[Any, int, int]:
+        """Winsorized optimal weighted mean of a *device* frame buffer.
+
+        Semi-fused buffered path (card 39 §2.1): identical body to
+        :meth:`opt_wmean_combine` (NaN→inf sort, winsorize, PCD weights,
+        float64 sums) minus the host-forcing ``np.asarray`` guard and the
+        final D2H — the combined tile stays on the device.  Rejection-mask
+        sidecars are unsupported here (loud :class:`BackendError`; the
+        caller keeps the host path when a sidecar is requested).
+        Returns ``(combined_device, rejected, finite_total)``.
+        """
+        cp = self._cp
+        if not isinstance(frames_device, cp.ndarray):
+            raise BackendError(
+                "opt_wmean_combine_device requires a device (cupy) buffer."
+            )
+        try:
+            flat = frames_device.reshape(frames_device.shape[0], -1)
+            gpu = flat.astype(cp.float32, copy=False)
+            finite = cp.isfinite(gpu)
+            work = cp.where(finite, gpu, cp.inf).astype(cp.float32, copy=False)
+            work.sort(axis=0)
+            counts = finite.sum(axis=0, dtype=cp.intp)
+            idx_lo = cp.maximum((counts - 1) // 2, 0)[None].astype(cp.intp)
+            idx_hi = (counts // 2)[None].astype(cp.intp)
+            lo = cp.take_along_axis(work, idx_lo, axis=0)[0]
+            hi = cp.take_along_axis(work, idx_hi, axis=0)[0]
+            median = cp.where(counts > 0, 0.5 * (lo + hi), cp.nan).astype(cp.float32)
+            dev = cp.abs(gpu - median)
+            finite_dev = cp.isfinite(dev)
+            work_dev = cp.where(finite_dev, dev, cp.inf).astype(cp.float32, copy=False)
+            work_dev.sort(axis=0)
+            counts_dev = finite_dev.sum(axis=0, dtype=cp.intp)
+            idx_lo_d = cp.maximum((counts_dev - 1) // 2, 0)[None].astype(cp.intp)
+            idx_hi_d = (counts_dev // 2)[None].astype(cp.intp)
+            lo_d = cp.take_along_axis(work_dev, idx_lo_d, axis=0)[0]
+            hi_d = cp.take_along_axis(work_dev, idx_hi_d, axis=0)[0]
+            scale = 1.4826 * cp.where(
+                counts_dev > 0, 0.5 * (lo_d + hi_d), cp.nan
+            )
+            scale = cp.maximum(scale, 1e-6)
+            lower = median - kappa * scale
+            upper = median + kappa * scale
+            clipped = cp.where(finite, cp.clip(gpu, lower, upper), cp.nan)
+            rejected = finite & ((gpu < lower) | (gpu > upper))
+            rejected_count = int(rejected.sum().item())
+            finite_total = int(finite.sum().item())
+            if gain == 0.0 and read_noise == 0.0:
+                weights = cp.ones_like(clipped, dtype=cp.float32)
+            else:
+                work_c = cp.where(cp.isfinite(clipped), clipped, cp.inf).astype(
+                    cp.float32, copy=False
+                )
+                work_c.sort(axis=0)
+                counts_c = cp.isfinite(clipped).sum(axis=0, dtype=cp.intp)
+                idx_lo_c = cp.maximum((counts_c - 1) // 2, 0)[None].astype(cp.intp)
+                idx_hi_c = (counts_c // 2)[None].astype(cp.intp)
+                lo_c = cp.take_along_axis(work_c, idx_lo_c, axis=0)[0]
+                hi_c = cp.take_along_axis(work_c, idx_hi_c, axis=0)[0]
+                level = cp.where(counts_c > 0, 0.5 * (lo_c + hi_c), cp.nan)
+                raw_var = read_noise**2 + gain * cp.maximum(level + bias, 0.0)
+                floor = max(read_noise**2, gain * 1e-6)
+                var = cp.maximum(raw_var, floor)
+                weights = cp.broadcast_to(
+                    (1.0 / var)[None, :], clipped.shape
+                )
+            total = cp.sum(
+                cp.where(finite, clipped * weights, 0.0), axis=0, dtype=cp.float64
+            )
+            wsum = cp.sum(cp.where(finite, weights, 0.0), axis=0, dtype=cp.float64)
+            combined = cp.where(counts > 0, total / cp.maximum(wsum, 1e-12), cp.nan)
+            combined = combined.reshape(frames_device.shape[1:]).astype(cp.float32)
+            return combined, rejected_count, finite_total
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("opt_wmean device combine", exc) from exc
 
     def release(self, accumulator: Any) -> None:
         del accumulator

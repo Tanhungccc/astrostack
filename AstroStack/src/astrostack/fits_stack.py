@@ -2087,6 +2087,65 @@ def _is_identity_map(source_map, shift_tol: float = 0.25) -> bool:
     )
 
 
+def _fused_source_bounds(
+    source_maps: Sequence[np.ndarray],
+    x_start: int,
+    x_end: int,
+    y_start: int,
+    y_end: int,
+    image_shape: tuple[int, int],
+) -> tuple[int, int, int, int]:
+    """Expanded source-tile bounds for the fused CUDA branch.
+
+    Union of every frame's affine-mapped output-tile corners, padded by
+    2 px on the low side / 3 px on the high side and aligned to even
+    extents (CFA class rows), clamped to the mosaic.  Shared by the host
+    fused branch and the PR1 device-warp path so both read identical
+    source regions.
+    """
+    output_corners = np.array(
+        [
+            [x_start, y_start, 1],
+            [x_end - 1, y_start, 1],
+            [x_start, y_end - 1, 1],
+            [x_end - 1, y_end - 1, 1],
+        ],
+        dtype=np.float32,
+    )
+    all_source_corners = np.concatenate(
+        [output_corners @ source_map.T for source_map in source_maps]
+    )
+    source_x_start = max(
+        0, math.floor(float(all_source_corners[:, 0].min())) - 2
+    )
+    source_x_start -= source_x_start % 2
+    source_x_end = min(
+        image_shape[1], math.ceil(float(all_source_corners[:, 0].max())) + 3
+    )
+    if source_x_end < image_shape[1] and source_x_end % 2:
+        source_x_end += 1
+    source_y_start = max(
+        0, math.floor(float(all_source_corners[:, 1].min())) - 2
+    )
+    source_y_start -= source_y_start % 2
+    source_y_end = min(
+        image_shape[0], math.ceil(float(all_source_corners[:, 1].max())) + 3
+    )
+    if source_y_end < image_shape[0] and source_y_end % 2:
+        source_y_end += 1
+    return source_x_start, source_x_end, source_y_start, source_y_end
+
+
+def _warp_buffer_projected_bytes(n_frames: int, rows: int, cols: int) -> int:
+    """Projected device working set for a buffered device-warp tile.
+
+    The ``(N, rows, cols, 3)`` fp32 N-buffer plus the opt_wmean sort
+    workspace profile (~5x the buffer: work/dev/clipped fp32 planes and
+    float64 sums — card 39 §3.4).
+    """
+    return 6 * 4 * 3 * int(n_frames) * int(rows) * int(cols)
+
+
 def _is_programming_error(exc: BaseException) -> bool:
     """True when ``exc`` denotes a bug or invalid input, not a backend failure.
 
@@ -3918,6 +3977,11 @@ def stack_fits(
         "phase_normalize_s": 0.0,
         "phase_registration_s": 0.0,
         "phase_setup_s": 0.0,
+        # Combine-phase timer (PR1 baseline metric, card 40 §3.4): started at
+        # the tile loop below; the pre-dispatch "phases" telemetry event is
+        # emitted before this phase runs, so the measured value is reported
+        # via the "done" event at the end of the run.
+        "phase_combine_s": 0.0,
     }
     _t_inspect = time.perf_counter()
     shape, header = inspect_inputs(paths, calibration_paths)
@@ -4593,6 +4657,7 @@ def stack_fits(
     else:
         header["STACKMTH"] = (method_names[combine], "Stack combination method")
     header["STACKDEV"] = (backend.name.upper(), "Processing backend")
+    header["WARPCON"] = ("keys-cubic-a=-0.75", "Registration warp contract")
     header["BIASCOR"] = (masters["bias"] is not None, "Bias master applied")
     header["DARKCOR"] = (masters["dark"] is not None, "Dark master applied")
     header["FLATCOR"] = (masters["flat"] is not None, "Flat master applied")
@@ -5193,6 +5258,52 @@ def stack_fits(
         opt_prev_rej = 0
         opt_prev_tot = 0
         opt_prev_combiner: object | None = None
+        # PR1 semi-fused device warp (card 39): explicit use_device_warp
+        # predicate, never exception-selected. The fused-branch eligibility
+        # gate mirrors aligned_frame_tiles' CUDA fused branch exactly;
+        # structural blockers (when eligible) are reported loudly once.
+        warp_eligible = (
+            isinstance(backend, CudaBackend)
+            and register_grbg
+            and registration_model == "translation"
+            and not reject_saturated
+            and not cfa_split
+            and not drizzle
+            and shape[0] * shape[1] >= 2_000_000
+            and len({pattern for _path, _estimate, pattern in jobs}) == 1
+        )
+        warp_block_reason: str | None = None
+        if warp_eligible:
+            if normalize != "none":
+                warp_block_reason = "normalize_active"
+            elif sentinel_z_work is not None:
+                warp_block_reason = "sentinel_active"
+            elif combine not in ("mean", "sigma-clip", "opt_wmean"):
+                warp_block_reason = "combiner_unsupported"
+            elif mask_generating:
+                warp_block_reason = "rejection_mask_sidecar_host_path"
+        use_device_warp = (
+            warp_eligible
+            and warp_block_reason is None
+            and os.environ.get("ASTROSTACK_WARP_DEVICE", "1").strip().lower()
+            not in ("0", "false", "off", "no")
+        )
+        if warp_block_reason is not None:
+            _telemetry(
+                {
+                    "event": "gpu_warp_kernel",
+                    "mode": "cpu_cv2_fallback",
+                    "reason": warp_block_reason,
+                    "batch": 0,
+                    "frames": 0,
+                    "identity_frames": 0,
+                    "compile_ms": None,
+                    "launches": 0,
+                    "warp_contract": "keys-cubic-a=-0.75",
+                },
+                output_path,
+            )
+        warp_latched_off = False
         tile_bounds = (
             (
                 y_start,
@@ -5203,6 +5314,11 @@ def stack_fits(
             for y_start in range(0, stack_shape[0], rows_per_tile)
             for x_start in range(0, stack_shape[1], columns_per_tile)
         )
+        # Combine phase begins here (card 40 §3.4): everything from the tile
+        # loop through the final accumulator write is the combine phase the
+        # PR1 "combine >=2x" gate measures. Sentinel analysis and the staged
+        # FITS write stay separate (sentinel_analysis.wall_s, done.elapsed_s).
+        _t_combine = time.perf_counter()
         for tile_index, (tile_y_start, tile_y_end, x_start, x_end) in enumerate(
             tile_bounds,
             start=1,
@@ -5228,6 +5344,48 @@ def stack_fits(
             halvings = 0
             cpu_fallback = False
             sub_y_start = tile_y_start
+            # Per-tile device-warp gate + opt_wmean VRAM pre-gate
+            # (card 39 §3.4): projected buffered peak > 0.8x available
+            # halves chunk_rows once, else loud fallback for this tile.
+            warp_tile_active = (
+                use_device_warp
+                and not warp_latched_off
+                and isinstance(backend, CudaBackend)
+            )
+            if warp_tile_active and combine == "opt_wmean":
+                try:
+                    warp_available = int(0.8 * backend.available_memory())
+                    if (
+                        _warp_buffer_projected_bytes(
+                            len(paths), tile_y_end - tile_y_start, x_end - x_start
+                        )
+                        > warp_available
+                    ):
+                        chunk_rows = max(1, chunk_rows // 2)
+                        if (
+                            _warp_buffer_projected_bytes(
+                                len(paths), chunk_rows, x_end - x_start
+                            )
+                            > warp_available
+                        ):
+                            warp_tile_active = False
+                            warp_latched_off = True
+                            _telemetry(
+                                {
+                                    "event": "gpu_warp_kernel",
+                                    "mode": "cpu_cv2_fallback",
+                                    "reason": "warp_device_buffer_overflow",
+                                    "batch": 0,
+                                    "frames": 0,
+                                    "identity_frames": 0,
+                                    "compile_ms": None,
+                                    "launches": 0,
+                                    "warp_contract": "keys-cubic-a=-0.75",
+                                },
+                                output_path,
+                            )
+                except (BackendError, RuntimeError):
+                    warp_tile_active = False
 
             def aligned_frame_tiles() -> Iterable[np.ndarray]:
                 # Per-frame deterministic sub-pixel dither (indexed by unique
@@ -5253,36 +5411,14 @@ def stack_fits(
                         np.asarray(estimate.source_map, dtype=np.float32)
                         for _path, estimate, _pattern in jobs
                     ]
-                    output_corners = np.array(
-                        [
-                            [x_start, y_start, 1],
-                            [x_end - 1, y_start, 1],
-                            [x_start, y_end - 1, 1],
-                            [x_end - 1, y_end - 1, 1],
-                        ],
-                        dtype=np.float32,
+                    (
+                        source_x_start,
+                        source_x_end,
+                        source_y_start,
+                        source_y_end,
+                    ) = _fused_source_bounds(
+                        source_maps, x_start, x_end, y_start, y_end, shape
                     )
-                    all_source_corners = np.concatenate(
-                        [output_corners @ source_map.T for source_map in source_maps]
-                    )
-                    source_x_start = max(
-                        0, math.floor(float(all_source_corners[:, 0].min())) - 2
-                    )
-                    source_x_start -= source_x_start % 2
-                    source_x_end = min(
-                        shape[1], math.ceil(float(all_source_corners[:, 0].max())) + 3
-                    )
-                    if source_x_end < shape[1] and source_x_end % 2:
-                        source_x_end += 1
-                    source_y_start = max(
-                        0, math.floor(float(all_source_corners[:, 1].min())) - 2
-                    )
-                    source_y_start -= source_y_start % 2
-                    source_y_end = min(
-                        shape[0], math.ceil(float(all_source_corners[:, 1].max())) + 3
-                    )
-                    if source_y_end < shape[0] and source_y_end % 2:
-                        source_y_end += 1
                     batch_size = backend.recommended_batch_size(
                         (source_y_end - source_y_start, source_x_end - source_x_start)
                     )
@@ -5655,6 +5791,205 @@ def stack_fits(
                         for frame in executor.map(prepare, jobs):
                             yield frame
 
+            def _stack_band_device_warp(
+                band_y_start: int, band_y_end: int
+            ) -> tuple[np.ndarray, int, int]:
+                """PR1 semi-fused device band: prep -> Keys warp -> combine.
+
+                Card 39 §2.2: raw tiles are read per batch exactly like the
+                fused host branch, but the warped RGB never leaves the
+                device — the streaming accumulators or the buffered device
+                N-buffer consume it directly.  Returns
+                ``(stacked_tile_host, identity_frames, launches, batch)``.
+                """
+                cp = backend._cp
+                source_maps = [
+                    np.asarray(estimate.source_map, dtype=np.float32)
+                    for _path, estimate, _pattern in jobs
+                ]
+                (
+                    source_x_start,
+                    source_x_end,
+                    source_y_start,
+                    source_y_end,
+                ) = _fused_source_bounds(
+                    source_maps, x_start, x_end, band_y_start, band_y_end, shape
+                )
+                out_h = band_y_end - band_y_start
+                out_w = x_end - x_start
+                batch_size = backend.recommended_batch_size(
+                    (source_y_end - source_y_start, source_x_end - source_x_start)
+                )
+                # (F, 8) affine rows [a0..a5, fdx, fdy]: the backward map in
+                # GLOBAL output coordinates.  The virtual dither stays a
+                # separate per-frame offset (added after the affine minus
+                # origin) so the fp32 rounding order matches the host maps
+                # bit for bit; the kernel clamps dithered rows into the
+                # mosaic exactly like the host np.clip.
+                acoeffs = np.zeros((len(jobs), 8), dtype=np.float32)
+                identity_frames = 0
+                for _i, (_jp, _je, _jt) in enumerate(jobs):
+                    _sm = source_maps[_i]
+                    acoeffs[_i, :6] = _sm.reshape(6)
+                    if virtual_dither and _is_identity_map(_je.source_map):
+                        _fdx, _fdy = _virtual_dither_offset(_i)
+                        acoeffs[_i, 6] = np.float32(_fdx)
+                        acoeffs[_i, 7] = np.float32(_fdy)
+                        identity_frames += 1
+                clamp_bounds = (
+                    np.float32(-source_x_start),
+                    np.float32(shape[1] - 1 - source_x_start),
+                    np.float32(-source_y_start),
+                    np.float32(shape[0] - 1 - source_y_start),
+                )
+                if combine == "opt_wmean":
+                    if (
+                        _warp_buffer_projected_bytes(
+                            len(jobs), out_h, out_w
+                        )
+                        > int(0.8 * backend.available_memory())
+                    ):
+                        raise BackendError("warp_device_buffer_overflow")
+                    warp_buffer = cp.empty(
+                        (len(jobs), out_h, out_w, 3), dtype=cp.float32
+                    )
+                    filled = 0
+                elif combine == "sigma-clip":
+                    if (
+                        3
+                        * 4
+                        * 3
+                        * len(jobs)
+                        * out_h
+                        * out_w
+                        > int(0.8 * backend.available_memory())
+                    ):
+                        raise BackendError("warp_device_buffer_overflow")
+                    warp_buffer = cp.empty(
+                        (len(jobs), out_h, out_w, 3), dtype=cp.float32
+                    )
+                    filled = 0
+                else:
+                    warp_buffer = None
+                if combine == "mean":
+                    acc = backend.create_accumulator((out_h, out_w, 3))
+                else:
+                    acc = None
+                bias_tile = (
+                    None
+                    if masters["bias"] is None
+                    else _read_tile(
+                        masters["bias"], source_y_start, source_y_end,
+                        source_x_start, source_x_end,
+                    )
+                )
+                dark_tile = (
+                    None
+                    if masters["dark"] is None
+                    else _read_tile(
+                        masters["dark"], source_y_start, source_y_end,
+                        source_x_start, source_x_end,
+                    )
+                )
+                flat_tile = (
+                    None
+                    if masters["flat"] is None
+                    else _read_tile(
+                        masters["flat"], source_y_start, source_y_end,
+                        source_x_start, source_x_end,
+                    )
+                )
+                launches = 0
+                for batch_start in range(0, len(jobs), batch_size):
+                    batch_jobs = jobs[batch_start:batch_start + batch_size]
+                    with ThreadPoolExecutor(
+                        max_workers=min(registration_workers, len(batch_jobs))
+                    ) as executor:
+                        raw_frames = list(
+                            executor.map(
+                                lambda job: _read_tile(
+                                    job[0], source_y_start, source_y_end,
+                                    source_x_start, source_x_end,
+                                ),
+                                batch_jobs,
+                            )
+                        )
+                    if equalize_cfa:
+                        batch_pattern = batch_jobs[0][2]
+                        raw_frames = [
+                            _equalize_cfa_gains(frame, batch_pattern)
+                            for frame in raw_frames
+                        ]
+                    rgb_dev = backend.fused_grbg_prep_batch(
+                        np.stack(raw_frames, axis=0),
+                        bias=bias_tile,
+                        dark=dark_tile,
+                        dark_bias_subtracted=dark_bias_subtracted,
+                        flat=flat_tile,
+                        flat_mean=flat_mean,
+                        pattern=batch_jobs[0][2] or "GRBG",
+                        warm_fraction=warm_fraction,
+                    )
+                    a_batch = cp.asarray(
+                        acoeffs[batch_start:batch_start + len(batch_jobs)]
+                    )
+                    warped = backend.warp_device_batch(
+                        rgb_dev,
+                        a_batch,
+                        out_shape=(out_h, out_w),
+                        x_start=x_start,
+                        y_start=band_y_start,
+                        off_x=source_x_start,
+                        off_y=source_y_start,
+                        clamp_bounds=clamp_bounds,
+                    )
+                    launches += 1
+                    if warp_buffer is not None:
+                        n1 = filled + warped.shape[0]
+                        warp_buffer[filled:n1] = warped
+                        filled = n1
+                        del warped
+                    else:
+                        backend.add_frame_batch_device(acc, warped)
+                        del warped
+                del rgb_dev
+                if combine == "mean":
+                    stacked = backend.finish(acc)
+                elif combine == "sigma-clip":
+                    center: np.ndarray | None = None
+                    spread: np.ndarray | None = None
+                    final: np.ndarray | None = None
+                    for _pass in range(sigma_iterations + 1):
+                        acc = backend.create_moment_accumulator(
+                            (out_h, out_w, 3)
+                        )
+                        for _n0 in range(0, len(jobs), batch_size):
+                            backend.add_moment_batch_device(
+                                acc,
+                                warp_buffer[_n0:_n0 + batch_size],
+                                center=center,
+                                spread=spread,
+                                sigma_low=sigma_low,
+                                sigma_high=sigma_high,
+                            )
+                        center, spread = backend.finish_moments(acc)
+                        final = center
+                        del acc
+                    stacked = final
+                else:
+                    combined_dev, rej, tot = backend.opt_wmean_combine_device(
+                        warp_buffer,
+                        kappa=opt_wmean_kappa,
+                        gain=opt_wmean_gain,
+                        bias=opt_wmean_bias,
+                        read_noise=opt_wmean_read_noise,
+                    )
+                    tile_stacker.rejected_samples += rej
+                    tile_stacker.total_samples += tot
+                    stacked = cp.asnumpy(combined_dev)
+                    del combined_dev, warp_buffer
+                return stacked, identity_frames, launches, batch_size
+
             while sub_y_start < tile_y_end:
                 y_start = sub_y_start
                 y_end = min(tile_y_end, sub_y_start + chunk_rows)
@@ -5744,7 +6079,77 @@ def stack_fits(
                         run_kwargs = {"shape": band_shape, "frame_count": len(paths)}
                         if not isinstance(tile_stacker, TileStacker):
                             run_kwargs["rejection_mask"] = band_mask
-                        stacked_tile = tile_stacker.run(frame_source, **run_kwargs)
+                        stacked_tile = None
+                        if warp_tile_active and isinstance(backend, CudaBackend):
+                            # PR1 semi-fused device band (card 39 §2.2).
+                            # OOM propagates to the outer halving handler;
+                            # every other device failure falls back loudly
+                            # to the host fused branch below.
+                            try:
+                                (
+                                    stacked_tile,
+                                    _w_identity,
+                                    _w_launches,
+                                    _w_batch,
+                                ) = _stack_band_device_warp(y_start, y_end)
+                                try:
+                                    from astrostack.gpu import (
+                                        warp_kernels as _warp_kernels,
+                                    )
+
+                                    _w_compile_ms = _warp_kernels.warp_compile_ms()
+                                except Exception:
+                                    _w_compile_ms = None
+                                _telemetry(
+                                    {
+                                        "event": "gpu_warp_kernel",
+                                        "mode": "rawmodule",
+                                        "reason": None,
+                                        "batch": _w_batch,
+                                        "frames": len(paths),
+                                        "identity_frames": _w_identity,
+                                        "compile_ms": _w_compile_ms,
+                                        "launches": _w_launches,
+                                        "warp_contract": "keys-cubic-a=-0.75",
+                                    },
+                                    output_path,
+                                )
+                            except StackError:
+                                raise
+                            except CudaOutOfMemoryError:
+                                raise
+                            except (BackendError, RuntimeError) as _warp_exc:
+                                _reason_lines = (
+                                    str(_warp_exc).strip().splitlines()
+                                )
+                                _reason = (
+                                    _reason_lines[0][:120] if _reason_lines else ""
+                                )
+                                if "NVRTC could not compile" in _reason:
+                                    _reason = "nvrtc_compile_failed"
+                                elif "warp_device_buffer_overflow" in _reason:
+                                    _reason = "warp_device_buffer_overflow"
+                                else:
+                                    _reason = f"warp_device_error: {_reason}"
+                                _telemetry(
+                                    {
+                                        "event": "gpu_warp_kernel",
+                                        "mode": "cpu_cv2_fallback",
+                                        "reason": _reason,
+                                        "batch": 0,
+                                        "frames": 0,
+                                        "identity_frames": 0,
+                                        "compile_ms": None,
+                                        "launches": 0,
+                                        "warp_contract": "keys-cubic-a=-0.75",
+                                    },
+                                    output_path,
+                                )
+                                warp_tile_active = False
+                                warp_latched_off = True
+                                stacked_tile = None
+                        if stacked_tile is None:
+                            stacked_tile = tile_stacker.run(frame_source, **run_kwargs)
                         if sentinel_band_acc is not None:
                             (
                                 band_z_raw,
@@ -5927,6 +6332,8 @@ def stack_fits(
                 f"Processed tile {tile_index}/{total_tiles}{tile_suffix}",
                 flush=True,
             )
+
+        _phases["phase_combine_s"] = time.perf_counter() - _t_combine
 
         if combine == "weighted_sigma_clip" and wsc_total_samples > 0:
             _telemetry(
@@ -6307,6 +6714,9 @@ def stack_fits(
             {
                 "event": "done",
                 "elapsed_s": round(time.monotonic() - started, 3),
+                # Measured after the tile loop (post-registration), so it is
+                # reported here instead of the pre-dispatch "phases" event.
+                "phase_combine_s": round(_phases["phase_combine_s"], 6),
             },
             output_path,
         )

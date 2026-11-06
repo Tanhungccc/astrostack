@@ -16,6 +16,11 @@ from typing import List
 
 # Pin OpenBLAS to a single thread before numpy loads (see cli.py).
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+# Cap Numba prange oversubscription (4 registration workers x N threads) —
+# same min(8, cores-1) cap as cli.py, before any astrostack import.
+os.environ.setdefault(
+    "NUMBA_NUM_THREADS", str(min(8, max(1, (os.cpu_count() or 2) - 1)))
+)
 
 import numpy as np
 
@@ -500,7 +505,12 @@ def _optimize_threads():
     import os
     n = os.cpu_count() or 4
     workers = max(1, n - 1)
-    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+    # OMP pinned to 1 and Numba capped at min(8, cores-1) — same rationale as
+    # cli.py:_optimize_threads (OMP=cores-1 fights the 4-worker registration
+    # pool; Numba prange x 4 workers oversubscribes 4x at the default 32).
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("NUMBA_NUM_THREADS", str(min(8, max(1, n - 1))))
+    for var in ("MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
                 "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ.setdefault(var, str(workers))
 

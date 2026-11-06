@@ -15,6 +15,13 @@ from pathlib import Path
 # multi-threaded BLAS only oversubscribes the host.  Users may still
 # override via the environment variable (setdefault honors it).
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+# Cap Numba's prange thread pool (fast_kernels.py parallel=True regions) at
+# 8: 4 registration workers x 32-thread prange oversubscribes the host 4x.
+# Like OpenBLAS above, Numba reads this at import, so pin it before any
+# astrostack import; users may still override via the environment.
+os.environ.setdefault(
+    "NUMBA_NUM_THREADS", str(min(8, max(1, (os.cpu_count() or 2) - 1)))
+)
 
 from astrostack.backends import BackendError
 from astrostack.calibration import create_master
@@ -872,7 +879,15 @@ def _optimize_threads():
     import os
     n = os.cpu_count() or 4
     workers = max(1, n - 1)
-    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+    # OMP pinned to 1: OMP=cores-1 fights the 4-worker registration pool and
+    # nothing in-repo uses OpenMP.  OPENBLAS stays in the loop below, but the
+    # module-top setdefault("OPENBLAS_NUM_THREADS", "1") already fixed it at
+    # library-load time, so the later setdefault is a no-op (by design).
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    # Cap Numba prange oversubscription (4 registration workers x N threads):
+    # same min(8, cores-1) cap as the module-top pin (card 40 §3 change 1).
+    os.environ.setdefault("NUMBA_NUM_THREADS", str(min(8, max(1, n - 1))))
+    for var in ("MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
                 "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ.setdefault(var, str(workers))
 
@@ -895,6 +910,24 @@ def main(argv: list[str] | None = None) -> int:
             os.environ.pop("ASTROSTACK_ADAPTIVE", None)
         if args.backend_crossover is not None:
             os.environ["ASTROSTACK_BACKEND_CROSSOVER"] = str(args.backend_crossover)
+        # P0 perf skeleton: fingerprint + tier + decision log ONLY (card 40
+        # §2 integration a).  Log-only until the P1-P7 scheduler item; every
+        # probe is guarded so it can never fail a stack.
+        try:
+            from astrostack.perf.capability import collect_fingerprint, fingerprint_key
+            from astrostack.perf.policy import auto_enabled, log_decision, resolve_tier
+
+            _fp = collect_fingerprint()
+            log_decision(
+                {
+                    "event": "perf_tier",
+                    "tier": resolve_tier(_fp),
+                    "fingerprint_key": fingerprint_key(_fp),
+                    "auto": auto_enabled(),
+                }
+            )
+        except Exception:
+            pass
     try:
         if args.command == "stack":
             input_paths = discover_fits_files(args.input_dir)
