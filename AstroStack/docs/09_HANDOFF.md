@@ -90,3 +90,10 @@ PYTHONPATH=src py -3.13 scripts/render_master.py <master.fits> <out.png> --subtr
 - Bottleneck đã tách: cosmetic prep ~150ms/frame (networks + class stats sort-based). Batching giúp không đáng kể.
 - **NEXT**: nếu muốn ≥3× để flip default GPU → fused RawKernel (1-pass sorting network cho median/MAD/cross) + selection-based class stats (est. prep 60–80ms/frame → ~3.5×). Chưa làm — chờ quyết định.
 - Suite 860 pass / 0 fail. Docs 14b đã sửa số đúng.
+
+## 11. GUI FITS viewer research (2026-11-06) — chờ session mới dùng REA
+
+- **Đã làm (chứng cứ):** Siril 1.2.6 source (DND → open_single_image → LINEAR min/max mặc định; GTK3+Cairo LUT 8-bit; histogram lazy; AutoStretch là nút xử lý). ASIFitsView HelpDoc PDF chính thức (AUTO-STRETCH mặc định, không đổi data, auto-debayer theo header, BIN 1/2/4).
+- **Quyết định chờ:** user muốn GUI AstroStack align theo 1 trong 2 (A: ASIFitsView auto-stretch ngay; B: Siril Linear + nút AutoStretch). Chưa chốt.
+- **REA:** zcode registration ALIGNED (npx rea-agents@6.8.0 mcp; Ghidra 12.1.4 OK; Hopper missing) nhưng MCP KHÔNG nạp trong session này → **bắt buộc restart ZCode ở session mới để load REA tools**, rồi `open_binary` ASIFitsView (ASIStudio 1.22 setup exe trong Downloads; AppData\Local\ASIFitsView có config) nếu cần binary-level.
+- **Trạng thái code:** mọi commit clean; suite 863 pass (GPU opt_wmean 3.7×, crop-margin, m_color_planes guard, plate_solve module).
