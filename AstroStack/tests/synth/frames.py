@@ -856,3 +856,157 @@ def plane_sky_levels(stack: np.ndarray, truth: dict) -> list[float]:
     if stack.ndim != 3 or stack.shape[0] != 3:
         raise ValueError("plane_sky_levels expects a (3, H, W) stack")
     return [float(np.median(stack[c][sky_mask(stack.shape[1:], truth)])) for c in range(3)]
+
+
+# ---------------------------------------------------------------------------
+# Star-recovery fixtures (slice 5): known stars with per-frame suppression
+# ---------------------------------------------------------------------------
+
+def snr_to_flux(snr: float, truth: dict) -> float:
+    """Integrated star flux (ADU) for a per-frame peak SNR.
+
+    A star's peak amplitude is ``flux / (2 pi star_sigma^2)``; the per-frame
+    pixel noise at sky level is ``pixel_noise_sigma(truth)``.  Conversion
+    exactly matches ``recovery_truth``'s flux assignment.
+    """
+    return snr * pixel_noise_sigma(truth) * 2.0 * math.pi * truth["star_sigma"] ** 2
+
+
+def recovery_truth(
+    seed: int = DEFAULT_SEED,
+    *,
+    shape: tuple[int, int] = (512, 512),
+    snr_tiers: tuple[float, ...] = (5.0, 6.0, 7.0, 10.0, 20.0),
+    per_tier: int = 4,
+    pair_bright_snr: float = 20.0,
+    pair_faint_snr: float = 5.5,
+    pair_sep: float = 10.0,
+) -> dict:
+    """A sparse known-star field for the star-recovery gates.
+
+    Same noise model as :func:`default_truth` (sky 2000, gain 2, read noise
+    6), but stars are *specified by their per-frame peak SNR* (see
+    :func:`snr_to_flux`) — the physical quantity the recovery/evidence
+    gates are measured in.  The table contains:
+
+    - ``per_tier`` isolated stars per tier (5/6/7/10/20 sigma) with >= 50 px
+      mutual separation (the ``"neighbor must never be treated as noise"``
+      population sits in the 5-7 sigma tiers);
+    - one dedicated bright+faint pair at ``pair_sep`` px (bright
+      ``pair_bright_snr`` sigma, faint ``pair_faint_snr`` sigma) — the
+      explicit "không oan" (do-not-wrong) case: the faint member must
+      survive next to a bright star.
+
+    The returned truth dict mirrors ``default_truth`` (``stars`` is a list
+    of ``(x, y, flux)`` 3-tuples, safe for ``sky_mask``/``_scene_image``)
+    and additionally carries ``snr`` (per-star SNR, aligned with ``stars``)
+    and ``neighbor_pair`` (``{bright, faint, separation}`` star indices).
+    """
+    h, w = shape
+    sky = 2000.0
+    sigma_psf = 1.6
+    gain, read_noise = 2.0, 6.0
+    rng = np.random.default_rng(seed + 23)
+    stars: list[tuple[float, float, float]] = []
+    snr_list: list[float] = []
+    for snr in snr_tiers:
+        placed = 0
+        tries = 0
+        while placed < per_tier and tries < 500:
+            tries += 1
+            x = float(rng.uniform(40.0, w - 40.0))
+            y = float(rng.uniform(40.0, h - 40.0))
+            if all(math.hypot(x - sx, y - sy) > 50.0 for (sx, sy, _), _ in zip(stars, snr_list)):
+                flux = snr_to_flux(snr, {
+                    "sky_level": sky, "gain": gain, "read_noise": read_noise,
+                    "star_sigma": sigma_psf,
+                })
+                stars.append((x, y, float(flux)))
+                snr_list.append(float(snr))
+                placed += 1
+    bright = (120.0, 120.0, float(snr_to_flux(pair_bright_snr, {
+        "sky_level": sky, "gain": gain, "read_noise": read_noise,
+        "star_sigma": sigma_psf,
+    })))
+    faint = (bright[0] + pair_sep, bright[1] + 3.0, float(snr_to_flux(pair_faint_snr, {
+        "sky_level": sky, "gain": gain, "read_noise": read_noise,
+        "star_sigma": sigma_psf,
+    })))
+    idx_b = len(stars)
+    idx_f = idx_b + 1
+    stars.append(bright)
+    stars.append(faint)
+    snr_list.append(float(pair_bright_snr))
+    snr_list.append(float(pair_faint_snr))
+    return {
+        "sky_level": sky,
+        "stars": stars,
+        "star_sigma": sigma_psf,
+        "gain": gain,
+        "read_noise": read_noise,
+        "snr": snr_list,
+        "neighbor_pair": {"bright": idx_b, "faint": idx_f, "separation": float(pair_sep)},
+    }
+
+
+def write_recovery_lights(
+    dirpath: Path,
+    count: int,
+    shape: tuple[int, int],
+    truth: dict,
+    *,
+    seed: int = DEFAULT_SEED,
+    pattern: str = "GRBG",
+    prefix: str = "rc",
+    p_present: float = 0.35,
+    min_frames: int = 3,
+) -> list[Path]:
+    """Write ``count`` CFA lights with per-star AI-suppression.
+
+    Each truth star is *present* in a frame with probability ``p_present``
+    (deterministic, seeded; the Seestar LP denoiser measures ~0.13, but a
+    denser value keeps every frame's star count high enough for the
+    recovery evidence gates); every star appears in at least
+    ``min_frames`` frames (the recovery temporal gates require >= 2).  A
+    frame is the clean scene restricted to that frame's present stars, plus
+    the usual Poisson-ish + read-noise draw (``seed + 1000*(index+1)``).
+    The suppression plan is the ground truth; the star table (``truth``)
+    is NOT modified.
+    """
+    h, w = shape
+    stars = truth["stars"]
+    n_stars = len(stars)
+    rng = np.random.default_rng(seed + 29)
+    plan: list[np.ndarray] = []
+    for _ in range(n_stars):
+        flags = rng.random(count) < p_present
+        if int(flags.sum()) < min_frames:
+            idx = rng.choice(
+                np.flatnonzero(~flags), size=min_frames - int(flags.sum()), replace=False
+            )
+            flags[idx] = True
+        plan.append(flags)
+    dirpath.mkdir(parents=True, exist_ok=True)
+    sigma = truth["star_sigma"]
+    gain = truth["gain"]
+    read_noise = truth["read_noise"]
+    sky = truth["sky_level"]
+    yy, xx = np.mgrid[0:h, 0:w]
+    paths: list[Path] = []
+    for index in range(count):
+        base = np.full((h, w), sky, dtype=np.float64)
+        for i, (cx, cy, flux) in enumerate(stars):
+            if not plan[i][index]:
+                continue
+            amp = flux / (2.0 * math.pi * sigma * sigma)
+            base += amp * np.exp(
+                -0.5 * ((xx - cx) ** 2 + (yy - cy) ** 2) / (sigma * sigma)
+            )
+        frame_seed = seed + 1000 * (index + 1)
+        rng_f = np.random.default_rng(frame_seed)
+        variance = gain * base + read_noise ** 2
+        frame = (base + rng_f.normal(0.0, np.sqrt(variance))).astype(np.float32)
+        path = dirpath / f"{prefix}_{index + 1:05d}.fits"
+        _write_fits(path, frame, _header(pattern))
+        paths.append(path)
+    return sorted(paths)
