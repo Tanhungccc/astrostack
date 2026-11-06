@@ -247,6 +247,191 @@ def sky_mask(
 
 
 # ---------------------------------------------------------------------------
+# Outlier injection (slice 4): cosmic-ray specks + one satellite trail
+# ---------------------------------------------------------------------------
+
+def rejection_truth(seed: int = DEFAULT_SEED) -> dict:
+    """A compact scene for rejection gates (stars kept inside small shapes).
+
+    Same noise model as :func:`default_truth` (gain + read noise), but all
+    stars live inside a 256x256 canvas so the small (256, 256) rejection
+    fixtures are statistically meaningful without 512x512 cost.
+    """
+    rng = np.random.default_rng(seed + 11)
+    stars: list[tuple[float, float, float]] = []
+    while len(stars) < 6:
+        x = float(rng.uniform(30.0, 226.0))
+        y = float(rng.uniform(30.0, 226.0))
+        flux = float(rng.uniform(300.0, 1500.0))
+        if all(math.hypot(x - sx, y - sy) > 45.0 for sx, sy, _ in stars):
+            stars.append((x, y, flux))
+    return {
+        "sky_level": 2000.0,
+        "stars": stars,
+        "star_sigma": 1.6,
+        "gain": 2.0,
+        "read_noise": 6.0,
+    }
+
+
+def pixel_noise_sigma(truth: dict) -> float:
+    """Per-pixel noise std (ADU) at sky level under the Poisson-ish model.
+
+    Matches ``_add_noise``: ``variance = gain * base + read_noise**2``.
+    """
+    return float(
+        np.sqrt(truth["gain"] * truth["sky_level"] + truth["read_noise"] ** 2)
+    )
+
+
+def make_outlier_plan(
+    count: int,
+    shape: tuple[int, int],
+    truth: dict,
+    *,
+    seed: int = DEFAULT_SEED,
+    n_specks: int = 20,
+    sigma_mult: float = 100.0,
+    trail_frame: int | None = None,
+    trail_length: int = 40,
+    trail_width: int = 3,
+) -> dict:
+    """Deterministic outlier-injection plan: CR specks + one satellite trail.
+
+    Returns a dict (the ground truth of the injection)::
+
+        count      int   total frame count
+        shape      (h, w)
+        sigma_mult float  outlier amplitude in units of per-pixel sky noise
+        amplitude  float  absolute ADU amplitude applied (sigma_mult * sigma)
+        specks     list[{"frame", "y", "x", "amplitude"}]  one per pixel,
+                   pairwise disjoint, all on the sky mask
+        trail      {"frame", "r0", "c0", "r1", "c1", "width", "amplitude"}
+                   horizontal box band (r0..r1 x c0..c1, width rows) fully on
+                   the sky mask, length >= 20 px, width <= 3 px; None if the
+                   caller passes trail_length=0.
+
+    All outlier pixels are restricted to ``sky_mask`` (away from stars) and
+    keep a minimum separation, so the residual gates measure rejection of the
+    injected signal, never of scene content.
+    """
+    h, w = shape
+    if h < 32 or w < 64:
+        raise ValueError("outlier plan needs at least 64x64 frames")
+    if trail_width not in (1, 2, 3):
+        raise ValueError("trail width must be 1-3 px")
+    if trail_length < 20:
+        raise ValueError("trail length must be >= 20 px")
+    amp = float(sigma_mult) * pixel_noise_sigma(truth)
+
+    rng = np.random.default_rng(seed)
+    sky = sky_mask(shape, truth)
+    border = np.zeros((h, w), dtype=bool)
+    border[3 : h - 3, 3 : w - 3] = True
+    usable = sky & border
+
+    # Speck positions: greedy uniform draw with a 6 px exclusion radius.
+    ys, xs = np.where(usable)
+    n_usable = ys.size
+    if n_usable < n_specks:
+        raise ValueError("not enough sky pixels for the speck plan")
+    order = rng.permutation(n_usable)
+    chosen: list[tuple[int, int]] = []
+    for idx in order:
+        cand = (int(ys[idx]), int(xs[idx]))
+        if all(math.hypot(cand[0] - y, cand[1] - x) >= 6.0 for y, x in chosen):
+            chosen.append(cand)
+            if len(chosen) >= n_specks:
+                break
+    if len(chosen) < n_specks:
+        raise ValueError("could not place disjoint specks on the sky mask")
+
+    # Each speck lives in its own frame (random permutation of frame indices).
+    speck_frames = [int(f) for f in rng.choice(count, size=n_specks, replace=False)]
+    specks = [
+        {"frame": fi, "y": y, "x": x, "amplitude": amp}
+        for fi, (y, x) in zip(speck_frames, chosen)
+    ]
+
+    trail = None
+    if trail_length and trail_width:
+        if trail_frame is None:
+            used = {s["frame"] for s in specks}
+            trail_frame = next(i for i in range(count) if i not in used)
+        c0 = 8
+        c1 = min(w - 9, c0 + trail_length - 1)
+        if c1 - c0 + 1 < 20:
+            raise ValueError("shape too narrow for the trail")
+        band_rows = [r for r in range(4, h - 4) if np.all(usable[r - trail_width // 2 : r + trail_width // 2 + 1, c0 : c1 + 1])]
+        if not band_rows:
+            raise ValueError("no sky row fits the full trail band")
+        r0 = int(band_rows[rng.integers(0, len(band_rows))])
+        trail = {
+            "frame": int(trail_frame),
+            "r0": r0 - trail_width // 2,
+            "c0": c0,
+            "r1": r0 + trail_width // 2,
+            "c1": c1,
+            "width": trail_width,
+            "amplitude": amp,
+        }
+    return {
+        "count": int(count),
+        "shape": (int(h), int(w)),
+        "sigma_mult": float(sigma_mult),
+        "amplitude": amp,
+        "specks": specks,
+        "trail": trail,
+    }
+
+
+def _outliers_for_frame(plan: dict, frame_index: int) -> tuple[list[dict], dict | None]:
+    """(specks, trail_rect) entries targeting ``frame_index``."""
+    specks = [s for s in plan["specks"] if s["frame"] == frame_index]
+    trail = None
+    t = plan.get("trail")
+    if t is not None and t["frame"] == frame_index:
+        trail = t
+    return specks, trail
+
+
+def apply_outliers(frames: np.ndarray, plan: dict) -> None:
+    """Add the injected outlier signal to an (N, H, W) float32 frame array.
+
+    Mutates in place (outlier amplitude is ADDED on top of scene + noise, as
+    a real CR/satellite is). ``plan`` is a :func:`make_outlier_plan` output.
+    """
+    frames = np.asarray(frames)
+    if frames.ndim != 3 or frames.shape[0] != plan["count"]:
+        raise ValueError("frames must be (N, H, W) with plan['count'] frames")
+    for s in plan["specks"]:
+        frames[s["frame"], s["y"], s["x"]] += s["amplitude"]
+    t = plan.get("trail")
+    if t is not None:
+        frames[t["frame"], t["r0"] : t["r1"] + 1, t["c0"] : t["c1"] + 1] += t["amplitude"]
+
+
+def outlier_ground_truth(plan: dict, shape: tuple[int, int] | None = None) -> dict:
+    """Boolean masks of the injected outliers (the plan's ground truth).
+
+    Returns ``{"specks": (N, H, W) bool, "trail": (H, W) bool,
+    "trail_frame": int | None}``.
+    """
+    h, w = plan["shape"] if shape is None else shape
+    n = plan["count"]
+    specks = np.zeros((n, h, w), dtype=bool)
+    for s in plan["specks"]:
+        specks[s["frame"], s["y"], s["x"]] = True
+    trail = np.zeros((h, w), dtype=bool)
+    trail_frame = None
+    t = plan.get("trail")
+    if t is not None:
+        trail[t["r0"] : t["r1"] + 1, t["c0"] : t["c1"] + 1] = True
+        trail_frame = t["frame"]
+    return {"specks": specks, "trail": trail, "trail_frame": trail_frame}
+
+
+# ---------------------------------------------------------------------------
 # Calibration masters
 # ---------------------------------------------------------------------------
 
@@ -354,6 +539,36 @@ def _simulate_raw_light(
     return scene * (flat_corrected / flat_mean) + dark
 
 
+def make_frame_variation(
+    count: int,
+    *,
+    seed: int = DEFAULT_SEED,
+    scale_lo: float = 0.80,
+    scale_hi: float = 1.30,
+    offset_lo: float = 20.0,
+    offset_hi: float = 100.0,
+) -> dict:
+    """Deterministic per-frame level/scale variation (normalize ground truth).
+
+    Returns ``{"scales": ..., "offsets": ...}`` (float64 arrays of length
+    ``count``): frame 0 is always the identity ``(scale=1, offset=0)`` —
+    it is the normalization reference every other frame is mapped back to.
+    Scales/offsets of the remaining frames are drawn from seeded uniform
+    ranges, asymmetric around the identity so an *unnormalized* mean stack
+    is measurably off (the gate discriminates): mean scale ≈ 1.05, mean
+    offset ≈ 60 ADU.
+    """
+    if count < 1:
+        raise ValueError("need at least one frame")
+    rng = np.random.default_rng(seed + 11)
+    scales = np.ones(count, dtype=np.float64)
+    offsets = np.zeros(count, dtype=np.float64)
+    for index in range(1, count):
+        scales[index] = float(rng.uniform(scale_lo, scale_hi))
+        offsets[index] = float(rng.uniform(offset_lo, offset_hi))
+    return {"scales": scales, "offsets": offsets}
+
+
 def make_frame_shifts(
     count: int,
     *,
@@ -405,6 +620,8 @@ def write_lights(
     seed: int = DEFAULT_SEED,
     prefix: str = "lt",
     shifts: Sequence[tuple[float, float]] | None = None,
+    outliers: dict | None = None,
+    variation: dict | None = None,
 ) -> list[Path]:
     """Write ``count`` deterministic lights and return their sorted paths.
 
@@ -424,19 +641,38 @@ def write_lights(
     arrays (as returned by the master writers); when given, the raw light is
     produced by the inverse-calibration model so the calibrated stack must
     return to the scene.
+
+    ``outliers`` optionally carries a :func:`make_outlier_plan` plan; the
+    injected CR specks / satellite trail are added on top of the rendered
+    frame (scene + noise) right before writing, exactly as a real detector
+    outlier would land.  The plan itself is the ground truth for the gates.
+
+    ``variation`` optionally carries a :func:`make_frame_variation` plan
+    (``scales``/``offsets`` arrays of length ``count``); frame ``index``
+    becomes ``scene * scales[index] + offsets[index]`` (applied before the
+    noise draw, so the noise variance tracks the varied signal).  The plan
+    is the ground truth for the normalize gates — after ``--normalize
+    addscale`` the stack must return to the reference frame's level/scale.
     """
     if mode not in {"exact-int", "noisy"}:
         raise ValueError(f"unknown generator mode: {mode!r}")
     if shifts is not None and len(shifts) != count:
         raise ValueError(f"shifts length {len(shifts)} != count {count}")
+    if variation is not None:
+        if set(variation) != {"scales", "offsets"}:
+            raise ValueError("variation must carry exactly scales and offsets")
+        if len(variation["scales"]) != count or len(variation["offsets"]) != count:
+            raise ValueError("variation arrays must match the frame count")
     dirpath.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
     for index in range(count):
         frame_seed = seed + 1000 * (index + 1)
         shift = shifts[index] if shifts is not None else (0.0, 0.0)
-        scene = _render_frame(
-            shape, truth, noisy=mode == "noisy", seed=frame_seed, shift=shift
-        )
+        scene = _render_frame(shape, truth, noisy=False, seed=frame_seed, shift=shift)
+        if variation is not None:
+            scene = scene * variation["scales"][index] + variation["offsets"][index]
+        if mode == "noisy":
+            scene = _add_noise(scene, truth, frame_seed)
         if calib is not None:
             scene = _simulate_raw_light(
                 scene,
@@ -445,10 +681,62 @@ def write_lights(
                 flat_corrected=calib["flat_corrected"],
                 flat_mean=calib["flat_mean"],
             )
+        if outliers is not None:
+            specks, trail = _outliers_for_frame(outliers, index)
+            if specks or trail is not None:
+                frame = scene.astype(np.float32, copy=True)
+                for s in specks:
+                    frame[s["y"], s["x"]] += s["amplitude"]
+                if trail is not None:
+                    frame[
+                        trail["r0"] : trail["r1"] + 1,
+                        trail["c0"] : trail["c1"] + 1,
+                    ] += trail["amplitude"]
+                scene = frame
         path = dirpath / f"{prefix}_{index + 1:05d}.fits"
         _write_fits(path, scene, _header(pattern))
         paths.append(path)
     return sorted(paths)
+
+
+def write_variable_lights(
+    dirpath: Path,
+    count: int,
+    shape: tuple[int, int],
+    truth: dict,
+    *,
+    mode: str,
+    pattern: str | None = None,
+    calib: dict | None = None,
+    seed: int = DEFAULT_SEED,
+    prefix: str = "vr",
+    shifts: Sequence[tuple[float, float]] | None = None,
+    outliers: dict | None = None,
+    variation: dict | None = None,
+) -> tuple[list[Path], dict]:
+    """Write ``count`` lights with per-frame level/scale variation.
+
+    Returns ``(paths, variation)`` — the ground truth for the normalize
+    gates (see :func:`make_frame_variation`).  When ``variation`` is None a
+    fresh deterministic plan is generated from ``seed``.
+    """
+    if variation is None:
+        variation = make_frame_variation(count, seed=seed)
+    paths = write_lights(
+        dirpath,
+        count,
+        shape,
+        truth,
+        mode=mode,
+        pattern=pattern,
+        calib=calib,
+        seed=seed,
+        prefix=prefix,
+        shifts=shifts,
+        outliers=outliers,
+        variation=variation,
+    )
+    return paths, variation
 
 
 def write_registration_lights(
