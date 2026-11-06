@@ -1297,7 +1297,7 @@ class CudaBackend:
 
         Same semantics as the CPU method; the median/MAD statistics are
         computed with the sort-based device median (NaN→inf) so the whole
-        per-pixel loop stays on the GPU. Falls back to the CPU reference
+        per-pixel loop stays on the GPU.  Falls back to the CPU reference
         only through the caller's normal backend selection; OOM surfaces
         as :class:`CudaOutOfMemoryError`.
         """
@@ -1312,6 +1312,90 @@ class CudaBackend:
             )
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("weighted sigma clipping", exc) from exc
+
+    def opt_wmean_combine(
+        self,
+        frames: np.ndarray,
+        *,
+        kappa: float = 4.0,
+        gain: float = 1.0,
+        bias: float = 0.0,
+        read_noise: float = 0.0,
+        rejection_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, int, int]:
+        """Winsorized optimal weighted mean on CUDA (device-resident).
+
+        Device twin of ``_OptWMeanTileCombiner.run``'s statistic block:
+        per-pixel median + 1.4826*MAD from the sort-based device median
+        (NaN→inf sentinel), winsorized replacement outside ``median ± kappa
+        * scale`` (count preserved), then the inverse-variance weighted mean
+        with ``sigma^2 = read_noise^2 + gain * (level + bias)`` where
+        ``level`` is the winsorized median (1/3 sort passes, same semantics
+        as the CPU path).  Returns ``(combined, rejected, finite_total)``;
+        when ``rejection_mask`` is given it receives the per-sample winsorize
+        flag (bit-identical semantics to the host combiner's mask).
+        """
+        cp = self._cp
+        try:
+            flat = np.asarray(frames, dtype=np.float32).reshape(frames.shape[0], -1)
+            gpu = cp.asarray(flat, dtype=cp.float32)
+            finite = cp.isfinite(gpu)
+            work = cp.where(finite, gpu, cp.inf).astype(cp.float32, copy=False)
+            work.sort(axis=0)
+            counts = finite.sum(axis=0, dtype=cp.intp)
+            idx_lo = cp.maximum((counts - 1) // 2, 0)[None].astype(cp.intp)
+            idx_hi = (counts // 2)[None].astype(cp.intp)
+            lo = cp.take_along_axis(work, idx_lo, axis=0)[0]
+            hi = cp.take_along_axis(work, idx_hi, axis=0)[0]
+            median = cp.where(counts > 0, 0.5 * (lo + hi), cp.nan).astype(cp.float32)
+            dev = cp.abs(gpu - median)
+            finite_dev = cp.isfinite(dev)
+            work_dev = cp.where(finite_dev, dev, cp.inf).astype(cp.float32, copy=False)
+            work_dev.sort(axis=0)
+            counts_dev = finite_dev.sum(axis=0, dtype=cp.intp)
+            idx_lo_d = cp.maximum((counts_dev - 1) // 2, 0)[None].astype(cp.intp)
+            idx_hi_d = (counts_dev // 2)[None].astype(cp.intp)
+            lo_d = cp.take_along_axis(work_dev, idx_lo_d, axis=0)[0]
+            hi_d = cp.take_along_axis(work_dev, idx_hi_d, axis=0)[0]
+            scale = 1.4826 * cp.where(
+                counts_dev > 0, 0.5 * (lo_d + hi_d), cp.nan
+            )
+            scale = cp.maximum(scale, 1e-6)
+            lower = median - kappa * scale
+            upper = median + kappa * scale
+            clipped = cp.where(finite, cp.clip(gpu, lower, upper), cp.nan)
+            rejected = finite & ((gpu < lower) | (gpu > upper))
+            rejected_count = int(rejected.sum().item())
+            finite_total = int(finite.sum().item())
+            if rejection_mask is not None:
+                rejection_mask[...] = cp.asnumpy(rejected).reshape(rejection_mask.shape)
+            if gain == 0.0 and read_noise == 0.0:
+                weights = cp.ones_like(clipped, dtype=cp.float32)
+            else:
+                work_c = cp.where(cp.isfinite(clipped), clipped, cp.inf).astype(
+                    cp.float32, copy=False
+                )
+                work_c.sort(axis=0)
+                counts_c = cp.isfinite(clipped).sum(axis=0, dtype=cp.intp)
+                idx_lo_c = cp.maximum((counts_c - 1) // 2, 0)[None].astype(cp.intp)
+                idx_hi_c = (counts_c // 2)[None].astype(cp.intp)
+                lo_c = cp.take_along_axis(work_c, idx_lo_c, axis=0)[0]
+                hi_c = cp.take_along_axis(work_c, idx_hi_c, axis=0)[0]
+                level = cp.where(counts_c > 0, 0.5 * (lo_c + hi_c), cp.nan)
+                raw_var = read_noise**2 + gain * cp.maximum(level + bias, 0.0)
+                floor = max(read_noise**2, gain * 1e-6)
+                var = cp.maximum(raw_var, floor)
+                weights = cp.broadcast_to(
+                    (1.0 / var)[None, :], clipped.shape
+                )
+            total = cp.sum(
+                cp.where(finite, clipped * weights, 0.0), axis=0, dtype=cp.float64
+            )
+            wsum = cp.sum(cp.where(finite, weights, 0.0), axis=0, dtype=cp.float64)
+            combined = cp.where(counts > 0, total / cp.maximum(wsum, 1e-12), cp.nan)
+            return cp.asnumpy(combined).reshape(frames.shape[1:]).astype(np.float32), rejected_count, finite_total
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("opt_wmean combine", exc) from exc
 
     def release(self, accumulator: Any) -> None:
         del accumulator

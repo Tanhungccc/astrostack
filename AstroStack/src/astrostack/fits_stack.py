@@ -1201,11 +1201,13 @@ class _OptWMeanTileCombiner:
         bias: float,
         read_noise: float,
         kappa: float,
+        backend=None,
     ) -> None:
         self.gain = float(gain)
         self.bias = float(bias)
         self.read_noise = float(read_noise)
         self.kappa = float(kappa)
+        self.backend = backend
         self.rejected_samples = 0
         self.total_samples = 0
 
@@ -1241,6 +1243,23 @@ class _OptWMeanTileCombiner:
                 f"expected {frame_count}."
             )
         flat = frames.reshape(frame_count, -1)
+        backend = self.backend
+        if backend is not None and hasattr(backend, "opt_wmean_combine"):
+            try:
+                combined, rej, tot = backend.opt_wmean_combine(
+                    flat,
+                    kappa=self.kappa,
+                    gain=self.gain,
+                    bias=self.bias,
+                    read_noise=self.read_noise,
+                    rejection_mask=rejection_mask,
+                )
+                self.rejected_samples += rej
+                self.total_samples += tot
+                return combined.reshape(shape).astype(np.float32)
+            except (BackendError, MemoryError, RuntimeError):
+                # Fall back to the host path (pool/OOM or device failure).
+                pass
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             median = np.nanmedian(flat, axis=0)
@@ -1636,6 +1655,7 @@ def _make_tile_combiner(
             bias=opt_wmean_bias,
             read_noise=opt_wmean_read_noise,
             kappa=opt_wmean_kappa,
+            backend=backend,
         )
     if method == "linear-fit":
         return _LinearFitTileCombiner(
