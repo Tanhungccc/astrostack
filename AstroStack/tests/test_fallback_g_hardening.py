@@ -117,6 +117,12 @@ class _FakeCudaBackend(CpuBackend):
     `fits_stack` only needs the backend's CPU-method surface for the paths
     these tests exercise; the fake type identity is enough to drive the GPU
     branches (`use_gpu`, fused-path gating, OOM fallback bookkeeping).
+    Deliberate contract note (PR4+5 warp-contract unification, digest 34
+    four-contract finding): the fake carries no device context
+    (`_cp`), so the per-frame tile route takes the host Keys
+    ``cv2.INTER_CUBIC`` branch of ``_warp_tile_rgb_keys`` — the fake never
+    sees a warp call.  Its former ``remap_rgb`` B-spline stub was retired
+    together with the production method.
     """
 
     def __init__(self) -> None:
@@ -127,21 +133,6 @@ class _FakeCudaBackend(CpuBackend):
 
     def recommended_batch_size(self, _shape: tuple[int, ...]) -> int:
         return 1
-
-    def remap_rgb(self, rgb, map_x, map_y, *, valid=None):
-        import cv2
-
-        aligned = np.empty_like(rgb)
-        for channel in range(3):
-            aligned[..., channel] = cv2.remap(
-                rgb[..., channel],
-                map_x,
-                map_y,
-                interpolation=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=0,
-            )
-        return aligned.astype(np.float32)
 
 
 def _patch_fake_cuda_backend(monkeypatch: pytest.MonkeyPatch) -> None:

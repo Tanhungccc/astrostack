@@ -4,7 +4,7 @@ Python astrophotography stacking app (CLI + PySide6 GUI). Source under `src/astr
 
 ## Runtime policy (2026-11-04)
 
-- **Primary runtime: `py -3.13`** — full stack incl. GPU (cupy-cuda12x 14.2 → RTX 5060), PySide6, onnxruntime-gpu, torch 2.11+cu128, pytest-qt. Full suite: 471 passed / 0 failed / 0 errors (after 2026-11-04 acceptance fixes).
+- **Primary runtime: `py -3.13`** — full stack incl. GPU (cupy-cuda12x 14.2 → RTX 5060), PySide6, onnxruntime-gpu, torch 2.11+cu128. Full suite: 863 passed / 0 failed (2026-11-06).
 - `py -3.15` (newest) — CPU-only bench: no cupy/PySide6/onnxruntime wheels yet (441 passed, 2 GUI errors). Use only to preview future-interpreter drift.
 - `py -3.10` — legacy GPU runtime, keep working but no longer primary.
 - **Never use bare `python`** (resolves to a dep-less 3.13 install).
@@ -27,6 +27,21 @@ Python astrophotography stacking app (CLI + PySide6 GUI). Source under `src/astr
 - `src/astrostack/gui/main_window.py` — GUI, `_load_fits_preview`, `_fits_to_display_array`.
 - `src/astrostack/export.py` — JPG/PNG export with MTF stretch.
 
+## Coding doctrine (2026-11-06 — user standing directive: "sạch, gọn, thuật toán cao cấp")
+
+Full rules: `reports/research_20261106/26_clean_code_doctrine.md` (+ Red corrections `27_doctrine_red_critique.md`). Summary:
+
+1. **Research card trước khi code** — mọi module mới phải có card (template: `reports/research_20261106/28_research_card_p2_pc_path.md`): algorithm + công thức + refs + params có nguồn + file map + interface pure + test plan + perf budget + fallback. PR description = card link.
+2. **Parity/golden tests là bằng chứng sạch chính** — không phải LOC. Mỗi algorithm core: golden-vector test (synthetic input → expected) + CPU/GPU parity khi có 2 backend.
+3. **Math cores pure** (xp-compatible, device-agnostic, không I/O); plumbing nhàm chán được phép (batch/tile/resume determinism là hợp đồng, không merge DRY khi nó đổi số).
+4. **Caps advisory tripwires:** file ≤400/800 LOC, function ≤40/80, complexity ≤8/10, params ≤6 → frozen dataclass. Vượt phải `# CAP-EXCEED(why)` một dòng. Fused kernels (Numba/CuPy) được dài — splitting làm vỡ fusion/compile cache; list exception được đặt tên.
+5. **No silent fallback** — GPU→CPU phải raise/telemetry-loud (`StackError`), không bao giờ nuốt `except Exception` (fits_stack.py:5866 là mô hình đúng).
+6. **Formula + nguồn trong docstring** mọi hàm không tầm thường; docstring là parity contract — có test ghim nó.
+7. **One-algorithm-one-implementation** — dedup CHỈ khi parity chứng minh (repo có 3 stacking engines; `gpu/stacking_gpu.py::StreamingStack` tự ghi non-parity).
+8. **Measure-first** — mọi refactor hiệu năng: benchmark gate, regression >5% = reject; caps không áp dụng ngược cho vectorized one-liners.
+9. Magic constants phải có nguồn comment (số nguồn: paper/Siril source file:line/measured); exception: bit-parity contracts như `np.empty(16)` K≤16.
+10. **CPU trước, GPU sau (make it work → right → fast):** mọi algorithm có CPU reference path trước (golden tests pass) → parity/determinism layer → chỉ sau đó GPU/NVRTC fast path, gate ≥2× measured; CPU path không bao giờ bị xóa (fallback đa máy + parity anchor).
+
 ## Gotchas
 
 - `detect_cfa_pattern` must only classify as Bayer when `BAYERPAT`/`XBAYROFF`/`YBAYROFF` present; mono frames default to None.
@@ -39,6 +54,7 @@ Python astrophotography stacking app (CLI + PySide6 GUI). Source under `src/astr
 - Build output dir must be empty before rebuild.
 - `torch.onnx.export` prints "✅" — needs `PYTHONUTF8=1`; with `python -I` the env var is dropped → cp1252 UnicodeEncodeError.
 - Gaia TAP 500s on wide+faint queries: `query_gaia_field` retries then chunks hexagonally (7 cells R/2); offline cache lookup picks the DENSEST covering field (angular coverage + RA wrap).
+- CUDA C++ policy (ADR 2026-11-07): default route = CuPy RawKernel/RawModule + NVRTC in-source (no SDK; C++17 patch in gpu/__init__.py); T2 gate = ≥2× canary + parity ≤1e-6 + loud fallback; nvcc 13.4 + MSVC 2022 installed (T3 deferred); "naive C slower than NumPy" (2026-11-05) was algorithmic (qsort vs introselect), not language.
 
 ## Testing with real data
 

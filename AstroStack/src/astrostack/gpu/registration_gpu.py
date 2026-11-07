@@ -489,8 +489,9 @@ def prepare_registration_luminance(
     Uniform-pattern batches process the cosmetic stage in VRAM-bounded
     chunks (bit-identical per frame); mixed patterns fall back to the
     per-frame path.
-    ``fused_grbg_batch`` cannot be reused here because its debayer is fused
-    with the registration remap; this is the minimal luminance path instead.
+    The fused debayer+warp batch cannot be reused here because its debayer
+    is fused with the registration remap; this is the minimal luminance path
+    instead.
 
     Only the result is downloaded: a host ``(B, H/2, W/2)`` float32 stack —
     the quarter-sample green-superpixel luminance the CPU phase correlation

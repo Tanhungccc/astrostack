@@ -8,9 +8,12 @@ Covers:
 - ``--cfa-split`` alone still stacks super-pixel planes; ``--drizzle``
   alone still requires ``--register-grbg`` (behaviour preserved).
 - An all-NaN frame in a batch must not poison the stack output: the GPU
-  batch kernels (``calibrate_batch`` / ``fused_grbg_batch`` / drizzle
-  scatter) and the CPU accumulators all skip non-finite samples, so the
-  stacked master stays finite wherever the healthy frames have data.
+  batch kernels (``calibrate_batch`` / the fused prep + Keys device warp
+  / drizzle scatter) and the CPU accumulators all skip non-finite
+  samples, so the stacked master stays finite wherever the healthy
+  frames have data.  (PR4+5 warp-contract unification: the former
+  B-spline ``fused_grbg_batch`` wrapper was retired — every warp route
+  now runs the master Keys a=-0.75 contract.)
 """
 
 from __future__ import annotations
