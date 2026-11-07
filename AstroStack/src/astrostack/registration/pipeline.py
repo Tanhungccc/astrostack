@@ -5,7 +5,11 @@ Registration ladder (plan v5 §2.3, adjudication 25 ruling 1):
 1. star triangle matching + RANSAC affine (primary, ``star_alignment.py``)
 2. relaxed-floor retries (coarse -> full-resolution cascade in
    ``_register_stars``)
-3. WCS / restricted plate-solve bootstrap (separate card, in progress)
+3. WCS / restricted plate-solve bootstrap (``wcs_bootstrap.py``, card 34):
+   only from the star-failure branch — the REFERENCE is plate-solved once
+   (memoized, header RA/DEC seed) and a failing frame is registered by
+   solving IT against the same catalog and composing the two WCSs; a
+   star-match success never triggers a plate solve (task T5 ordering)
 4. hierarchical phase correlation, translation-only, LAST RESORT
    (``phase.py``) — accepted only when the peak/secondary ratio >= 1.5 and
    the response z-score > 0; metadata flags ``translation_only: True``,
@@ -31,7 +35,7 @@ from typing import Optional, Tuple
 import numpy as np
 from scipy import ndimage
 
-from astrostack.errors import PCRegistrationError
+from astrostack.errors import PCRegistrationError, WCSBootstrapError
 from .phase import PCParams, estimate_pc_translation
 from .star_alignment import (
     detect_stars,
@@ -40,6 +44,7 @@ from .star_alignment import (
     compute_affine_transform,
 )
 from .distortion import DistortionModel, apply_distortion_correction
+from .wcs_bootstrap import WCSBootstrapper, relative_wcs
 
 # CAP-EXCEED(file>400): one contract module for ladder + star matcher + warp
 # plumbing (pre-existing size; +90 LOC for the PC last-resort rung, card 41
@@ -53,6 +58,7 @@ class RegistrationMethod(str, Enum):
 
     DFT = "dft"
     STAR_BASED = "star"
+    WCS = "wcs"
     HYBRID = "hybrid"
     AUTO = "auto"
 
@@ -112,6 +118,7 @@ def register_images(
     return_matrix: bool = False,
     use_gpu: bool = False,
     catalog_pixels: np.ndarray | None = None,
+    wcs_bootstrapper: Optional[WCSBootstrapper] = None,
 ) -> RegistrationResult:
     """Register a moving image onto a reference image.
 
@@ -124,7 +131,8 @@ def register_images(
     method : RegistrationMethod or str
         "star" for triangle matching (primary), "dft" for the phase-
         correlation last-resort rung (forced, no star attempt), "hybrid"/
-        "auto" (default) for the full ladder: star matching first, then one
+        "auto" (default) for the full ladder: star matching first, then the
+        WCS plate-solve rung (when ``wcs_bootstrapper`` is provided) and one
         phase-correlation attempt when the star path fails (2° rotation
         veto applies, see module docstring).
     apply_distortion : bool
@@ -137,6 +145,14 @@ def register_images(
         If True, include the full 3x3 transformation matrix in result.
     use_gpu : bool
         Use GPU acceleration if available.
+    wcs_bootstrapper : WCSBootstrapper, optional
+        Card 34 rung 2 (restricted quad-hash plate solve).  Only consulted
+        on the star-failure branch (ladder ordering, task T5): it solves the
+        reference once (header RA/DEC seed) and registers the failing frame
+        through the composed WCS affine.  With a solved reference WCS, every
+        star-registered frame also carries a per-frame relative WCS in
+        ``metadata["relative_wcs"]`` (composed from the existing affine —
+        no plate solve is triggered on the success path).
 
     Returns
     -------
@@ -169,15 +185,25 @@ def register_images(
         )
 
     if method in (RegistrationMethod.AUTO, RegistrationMethod.HYBRID):
-        # Full ladder (card 41 A.5.2/A.5.3): star primary; on failure one
-        # PC attempt with the 2° candidate-rotation veto.  PC failures raise
-        # their typed reason — never a silent (0, 0) pin.
+        # Full ladder (card 41 A.5.2/A.5.3 + card 34 rung 2): star primary;
+        # on failure the WCS plate-solve rung (when wired) and then one PC
+        # attempt with the 2° candidate-rotation veto.  PC failures raise
+        # their typed reason — never a silent (0, 0) pin.  The star path is
+        # called with return_matrix=True so a solved reference WCS can emit
+        # the per-frame relative WCS from the affine; the caller's flag is
+        # honoured afterwards.
         try:
-            return _register_stars(
-                ref, mov, downscale_for_estimation, return_matrix, use_gpu,
+            result = _register_stars(
+                ref, mov, downscale_for_estimation, True, use_gpu,
                 catalog_pixels=catalog_pixels,
             )
         except _ImplausibleStarTransform as exc:
+            if wcs_bootstrapper is not None:
+                wcs_result = _try_wcs_rung(
+                    ref, mov, wcs_bootstrapper, reason="plausibility_failed"
+                )
+                if wcs_result is not None:
+                    return wcs_result
             if abs(exc.rotation_deg) > PC_ROTATION_VETO_DEG:
                 raise
             return _register_phase(
@@ -185,10 +211,28 @@ def register_images(
                 use_gpu=use_gpu,
             )
         except ValueError:
+            if wcs_bootstrapper is not None:
+                wcs_result = _try_wcs_rung(
+                    ref, mov, wcs_bootstrapper, reason="star_match_failed"
+                )
+                if wcs_result is not None:
+                    return wcs_result
             return _register_phase(
                 ref, mov, DEFAULT_PC_PARAMS, reason="star_match_failed",
                 use_gpu=use_gpu,
             )
+        if wcs_bootstrapper is not None and result.transform_matrix is not None:
+            # Per-frame relative WCS via the existing affine (task item 2).
+            # Deliberately NO plate-solve call here: reference_wcs is only
+            # read when a previous rung already solved it (task T5).
+            relative = wcs_bootstrapper.relative_wcs_for_frame(
+                np.asarray(result.transform_matrix, dtype=float)[:2]
+            )
+            if relative is not None:
+                result.metadata["relative_wcs"] = relative
+        if not return_matrix:
+            result.transform_matrix = None
+        return result
 
     if method == RegistrationMethod.STAR_BASED:
         return _register_stars(
@@ -199,12 +243,91 @@ def register_images(
     raise ValueError(f"Unknown registration method: {method}")
 
 
+def _try_wcs_rung(
+    ref: np.ndarray,
+    mov: np.ndarray,
+    bootstrapper: WCSBootstrapper,
+    *,
+    reason: str,
+) -> Optional[RegistrationResult]:
+    """Attempt ladder rung 3 (card 34); None (loud-logged) on typed failure.
+
+    Every :class:`~astrostack.errors.WCSBootstrapError` is caught here — the
+    typed reason is logged and the caller falls through to the PC last
+    resort (task T3: the stack continues WITHOUT WCS, never a silent skip).
+    """
+    try:
+        return _register_via_wcs(ref, mov, bootstrapper, reason=reason)
+    except WCSBootstrapError as exc:
+        logger.warning(
+            "wcs bootstrap rung failed [%s]: %s -- falling through to "
+            "phase correlation",
+            exc.reason,
+            exc,
+        )
+        return None
+
+
+def _register_via_wcs(
+    ref: np.ndarray,
+    mov: np.ndarray,
+    bootstrapper: WCSBootstrapper,
+    *,
+    reason: str,
+) -> RegistrationResult:
+    """Ladder rung 3 (card 34): WCS registration via restricted plate solve.
+
+    The bootstrapper solves the REFERENCE once (memoized, header RA/DEC
+    seed) and the moving frame against the same catalog, then composes the
+    two WCSs into the mov->ref affine (star-path matrix convention, so
+    ``_apply_affine`` and ``translation`` match the other rungs).  Every
+    solver failure raises :class:`~astrostack.errors.WCSBootstrapError` with
+    a typed reason — :func:`_try_wcs_rung` catches it for the ladder.
+    """
+    import time
+
+    started = time.perf_counter()
+    affine, ref_result, mov_solution = bootstrapper.register_pair(ref, mov)
+    wall_ms = (time.perf_counter() - started) * 1000.0
+    matrix = np.vstack((affine, np.array([0.0, 0.0, 1.0])))
+    registered = _apply_affine(mov, matrix)
+    stats = dict(ref_result.stats)
+    stats.update(
+        mov_quads_matched=int(mov_solution.quads_matched),
+        mov_rms_arcsec=round(float(mov_solution.rms_arcsec), 4),
+    )
+    logger.info(
+        "wcs rung accepted [reason=%s]: quads=%d rms=%.3f\" mov_rms=%.3f\" "
+        "wall_ms=%.1f",
+        reason,
+        stats.get("quads_matched", -1),
+        float(stats.get("rms_arcsec", float("nan"))),
+        float(stats.get("mov_rms_arcsec", float("nan"))),
+        wall_ms,
+    )
+    return RegistrationResult(
+        registered_image=registered,
+        translation=(float(affine[0, 2]), float(affine[1, 2])),
+        transform_matrix=matrix,
+        correlation_peak=1.0,
+        confidence=float(mov_solution.confidence),
+        method=RegistrationMethod.WCS,
+        metadata={
+            "wcs": True,
+            "wcs_reason": reason,
+            "relative_wcs": relative_wcs(ref_result.wcs, affine),
+            **stats,
+        },
+    )
+
+
 def register_image_list(
     images: list,
     ref_index: int = 0,
     method: str = "auto",
     progress_callback=None,
     use_gpu: bool = False,
+    wcs_bootstrapper: Optional[WCSBootstrapper] = None,
 ):
     """Register a list of images to a reference image.
     
@@ -251,7 +374,8 @@ def register_image_list(
                 ref, mov,
                 method=method,
                 return_matrix=False,
-                use_gpu=use_gpu
+                use_gpu=use_gpu,
+                wcs_bootstrapper=wcs_bootstrapper,
             )
             registered.append(result.registered_image)
             translations.append(result.translation)
@@ -326,8 +450,9 @@ def _register_stars(
     if attempt is None and downscale > 1:
         attempt = _try(1)
     if attempt is None:
-        # Ladder step 3 (PC last resort) is attempted by register_images when
-        # this propagates under AUTO/HYBRID (card 41 A.5.2).
+        # Ladder rungs 3 (WCS plate solve, card 34) and 4 (PC last resort)
+        # are attempted by register_images when this propagates under
+        # AUTO/HYBRID (card 41 A.5.2).
         raise ValueError("Insufficient stars for triangle matching; registration failed.")
 
     matrix, confidence, used_ds, r_stars, m_stars, matches = attempt

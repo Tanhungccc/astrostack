@@ -4,6 +4,10 @@ This is intentionally a bounded local solver.  It detects bright stars,
 matches scale/rotation-invariant triangle signatures against catalog stars,
 uses RANSAC to reject false correspondences, and emits an Astropy TAN WCS.
 It does not claim blind all-sky solving or remote catalog access.
+
+Moved verbatim from ``celestial/plate_solving.py`` (card 34 §5 file map: the
+module becomes a package; this file keeps the legacy triangle/RANSAC method
+as ``method="triangle"`` — bodies untouched, doctrine 26 §7 one-impl rule).
 """
 
 from __future__ import annotations
@@ -14,8 +18,6 @@ from typing import Iterable
 
 import numpy as np
 from astropy.wcs import WCS
-
-from astrostack.registration.star_alignment import detect_stars
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,10 @@ class PlateSolution:
     rms_arcsec: float
     confidence: float
     method: str = "triangle-ransac"
+    # Quad-hash extras (card 34 §6): defaulted so the triangle constructor
+    # keeps its positional contract.
+    quads_matched: int = 0
+    catalog_id: str = ""
 
 
 def _tangent(catalog: np.ndarray) -> tuple[np.ndarray, float, float]:
@@ -121,6 +127,10 @@ def solve_plate(
     The catalog is local input; no network request is performed.  A
     ``ValueError`` is raised when a reliable solution cannot be established.
     """
+    # Lazy import: registration imports this package back through
+    # registration.wcs_bootstrap, so a module-level edge would be a cycle.
+    from astrostack.registration.star_alignment import detect_stars
+
     image = np.asarray(image)
     catalog = np.asarray(catalog, dtype=float)
     if image.ndim == 3:

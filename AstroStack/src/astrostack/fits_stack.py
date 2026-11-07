@@ -3743,6 +3743,7 @@ def stack_fits(
     sentinel_grouping: str = "random",
     auto_exclude: bool = True,
     keep_ramp_frames: bool = False,
+    wcs_header: dict | None = None,
 ) -> None:
     """Calibrate and combine FITS frames with optional Bayer registration.
 
@@ -5053,6 +5054,14 @@ def stack_fits(
         header["STACKMTH"] = (method_names[combine], "Stack combination method")
     header["STACKDEV"] = (backend.name.upper(), "Processing backend")
     header["WARPCON"] = (WARP_CONTRACT, "Registration warp contract")
+    if wcs_header:
+        # Card 34 WCS bootstrap (task items 2+3): the caller solves the
+        # reference frame and passes the WCSBOOT/WCS key block from
+        # ``registration.wcs_bootstrap.wcs_to_header``; keys land verbatim
+        # on the stack header.  No WCS here means NO WCS keys — a failed
+        # bootstrap must never emit a stale or partial WCS.
+        for key, value in wcs_header.items():
+            header[key.upper()] = value
     header["BIASCOR"] = (masters["bias"] is not None, "Bias master applied")
     header["DARKCOR"] = (masters["dark"] is not None, "Dark master applied")
     header["FLATCOR"] = (masters["flat"] is not None, "Flat master applied")
