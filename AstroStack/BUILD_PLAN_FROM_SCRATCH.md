@@ -54,6 +54,7 @@ Gate P2: synthetic <0.2px; F50 real; WCS bootstrap residual <1″; parity.
 
 ### 2.10 Denoise/deconv — giữ v4 (+ ghi chú Siril: deconvolution family đầy đủ = Richardson-Lucy, Wiener, **Split-Bregman** (`deconvBregman.cpp`), **blind phase-retrieval** (`phaseRetrieval.cpp` + `estimate_kernel.cpp`); denoise DA3D + NlBayes + wavelet; Anscombe).
 ### 2.11 Star detect/recover — giữ v4 (+ loại sat 65535 khỏi detection; ghi chú Siril: detect threshold median+5σ + Gaussian blur rồi **verify bằng PSF fit Moffat/Gaussian 8-param LM** (`star_finder.c`, `PSF.c`) — mọi sao đều fit → sub-pixel pos/FWHM/flux; filters `synthstar` (tạo sao giả — template/recovery-validation) + `unpurple` (khử purple fringing = đúng class "sao đổi màu" chromatic-suspect) + `scnr` (selective color noise reduction)).
++ **AMEND 2026-11-07 (digests 41–43, star-quality wave)**: 3 họ đo size (FWHM / HFR-flux / HFR-gravity) chỉ trùng khi Gaussian; moment bậc 2 phân kỳ với Moffat β≤2.5 → dùng HFR gravity-center + aperture cut. ASIF tilt = 4 quadrant + center zone, stat = mean top-75% sizes, ≥21 sao, arrow `d_k = R·(1+(q_k−q̄)/q̄)` — **aberration của ASIF chỉ là 9 crop visual, không thuật toán** → AstroStack vượt bằng plane-fit + per-zone HFR classifier. Weight stack chuẩn ngành = `n_stars·snr/HFR²` (ASTAP/Siril) thay ideal-FWHM exp(); `quality/tilt.py:_estimate_fwhm` (2.355·std) SAI cần thay. **astrometry.net (41)**: detection model-light CỐ Ý (không PSF fit — xác nhận split của AstroStack: cheap seeding + PSF fit riêng cho quality); constants simplexy dpsf=1.0/plim=8/saddle=5σ; noise = pair-diff estimator không phải std. Chi tiết: `reports/research_20261107/41,42,43`.
 ### 2.12 Star removal — giữ v4 (không bundle StarNet weights [20]).
 
 ---
@@ -118,6 +119,7 @@ Per-stage PASS/WARN/FAIL (block/warn/inform) với threshold đo được (bản
 ---
 
 ## 10. Tài liệu (25 digest + 8 repo + 4 evidence REA)
+- **Biểu đồ chính thức (heart × plan, 1 file duy nhất):** `.archify/architecture-astrostack-heart-plan-20261107-141356/astrostack-heart-plan.html` — archify 3.2.0, PASS 4 gates (validate/deliver/check/browser-check); biểu thị §2.13 + §11 kèm card "Tài liệu chi tiết" trỏ các INDEX. Bản cũ: `heart-20261107-121600`, `workflow-plan-20261107-133542` (tham chiếu, không dùng).
 01–25; `_src/...`; `siril-master/`; bổ sung 2026-11-07: `reports/research_20261107/siril_full_rea_dissection.md` + `research/astro-stackers/_reports/*.md` (Siril/DSS/ASTAP/OpenSkyStacker/AstraLite/Nightlight/SerStacker) + `reports/research_20261107/{R1..R9,29..38}_*.md` (reports/cards 2026-11-07). Citation: Zackay & Ofek 2017 = arXiv:1512.06872/79; synthetic photometry = Montegriffo 2022 (arXiv:2206.06215); "Weiler 2022 A&A 666 A158" không tồn tại; Trujillo 2001 (arXiv:astro-ph/0109067); Lupton 2004 (arXiv:astro-ph/0312483); Brown & Lowe 2007 IJCV; Rippa 1999; Lebrun IPOL 2013; Pierazzo IPOL 2017; Mäkitalo-Foi 2013 (arXiv:1109.6743); Ballesteros 2012 (arXiv:1201.1809); Pecaut & Mamajek 2013 (arXiv:1307.2657); Casagrande & VandenBerg 2014/2018; Cardelli 1989; Young 1994.
 
 ---
@@ -140,6 +142,9 @@ Per-stage PASS/WARN/FAIL (block/warn/inform) với threshold đo được (bản
 14. ⏳ OPEN PCC/SPCC (C34/R7; **bug Ballesteros B−V cho BP−RP phải fix teff_gspphot**).
 15. ⏳ OPEN Exe rebuild 3.13 + REA-verify + THIRD_PARTY_NOTICES + release (**R9: pyinstaller chưa cài 3.13; nvidia-cufft-cu12 thiếu → crash rebuild; smoke exe bắt buộc**).
 16. ⏳ OPEN (Tail) Siril-inspired gated bởi §2.14: PSF-fit-first detect + unpurple (Lab chroma-difference, KHÔNG hue band) / scnr (REJECT min-form) / synthstar validation / dark golden-section / MPP.
+17. ⏳ OPEN **Star-size HFR core** (digests 42-43, dual-purpose stack+GUI): vectorized gravity-center HFR (ASTAP/nightlight style, ~100× rẻ hơn PSF fit) + saturated-star exclusion Siril-style; weight stack `n_usable·snr/HFR²` thay `exp(−((FWHM−2.5)/2.5)²)`; fix `quality/tilt.py:_estimate_fwhm` (SAI) + silent except `fits_stack.py:1990`.
+18. ⏳ OPEN **Tilt/aberration analysis module** (digest 43): 4-quadrant + center zone (mean top-75%, gate ≥21 sao) → VƯỢT ASIF bằng plane-fit slope (px/px → arcmin) + per-zone HFR aberration classifier (ASIF chỉ 9 crop visual); JSON sidecar sau stack; GUI report card.
+19. ⏳ OPEN **astrometry.net simplexy detection + annotation** (digest 41 ✅ — đọc C source thật, local copy `_src/astrometry_net/`): BORROW = dsigma noise estimator (pair-diff 52% quantile — thay `np.std` tại `detection/source_extraction.py:16`), plim-in-smoothed-σ threshold, saddle deblend ≥5σ, **log-odds Bayes verify** cho plate_solve (thay median-NN score tại `plate_solve.py:72-85`) + logistic-weighted refine; ADAPT = dmedsmooth background (10× rẻ hơn mesh_background) + annotation filter 2% field + grid exit-point labels; SKIP = index-file machinery (single-field Gaia đủ), dcen3x3 làm centroid cuối.
 
 ### 11.1 Execution log 2026-11-07 (chu trình prep-card → code → parity → suite → commit)
 | PR | Commit | Kết quả đo được |
