@@ -1,99 +1,110 @@
-# Handoff — chốt phiên 2026-11-06 (cuối)
+# Handoff — BÁO CÁO CHỐT PHIÊN 2026-11-07 (cho user xác nhận)
 
-## 1. Trạng thái repo
+> Báo cáo consolidated toàn phiên: **display ASIFitsView-alignment + MCP installs +
+> star-quality research wave + cards**. Mọi con số đều đo/verified, nguồn ghi trong từng mục.
+
+## 0. Trạng thái repo
 
 | Hạng mục | Giá trị |
 |---|---|
-| Git | HEAD = `8e237eb` (sau 14 commit trong phiên); working tree chỉ còn `reports/acceptance_825/.astrostack-telemetry.jsonl` (bẩn mỗi run — bỏ qua) |
-| Full suite | `py -3.13 -m pytest -q` → **854 passed / 4 skipped / 0 failed** |
-| Runtime chính | `py -3.13` (numba 0.68.1, cupy-cuda12x, PySide6) |
-| Hardware | Ryzen 9 8940HX (16c/32t) · RAM 15.3GB · RTX 5060 8GB |
-| Lệnh cấm | `python` thường. Dùng `py -3.13` |
+| Git | HEAD ~`3c19f7b`; **working tree CHƯA commit** — chứa work của nhiều session AI song song (display của tôi + P0/PR1-5 của session khác đã report DONE 910 tests). **Chờ user đồng bộ rồi commit** |
+| Tests (phần tôi) | `test_preview.py` 18/18 + `test_gui_status.py` — **33/33 pass** (run cuối); test dft từng fail do edits concurrent — đã xanh sau khi session kia sửa |
+| Runtime | `py -3.13` (numba, cupy-cuda12x RTX 5060, PySide6) — lệnh cấm `python` |
+| Environment | MCP mới: `arxiv`, `env-doctor`, `duckdb` (đã register `~/.zcode/cli/config.json`, JSON validated, **cần restart ZCode để load tools**) |
 
-## 2. Chuỗi commit trong phiên (tất cả đã verify)
+## 1. Phần A — Display pipeline (ASIFitsView-aligned) — TRẠNG THÁI CUỐI
 
-| Commit | Nội dung |
-|---|---|
-| `0e2f37b` | **P0**: CUDA sigma-clip batch-local → global two-pass (parity max\|Δ\|=0, false-rej 12.7×→1.0×) |
-| `93a15a5` · `8a3b...` | Docs: CPU+GPU research + risk audit + baseline |
-| `98cf238` | Cleanup: proto_*.jpg (27.4MB) |
-| `edfe39a` | **Slice 1** golden-master corridor (synthetic fixtures, calibration full-chain, provenance) |
-| `4931807` | **Slice 2** registration gates (G1 0.019px; canary 16/16; GPU parity 0.066px) |
-| `d8f4b51` | **Sentinel Step 2+3** gate-pass (core offender scoring; residual −0.21σ; order-deterministic) |
-| `b1de136` | OpenBLAS pin + registration workers cap ≤4 |
-| `8ffda6d` | Numba median kernel (median 11.4×, cosmetic 2.75×) |
-| `4ad3b76` | **Slices 3-4** normalize+combine + rejection gates |
-| `b6e6a75` | GPU cosmetic kernel (34.6×) + fix pool-cap OOM |
-| `77c02eb` · `49ab91f` | **Slice 5** star-recovery gates + fix blend flux (A=max(A_lsq,F/V); bright flux 0.731→0.909) |
-| `85c963b` | **Slice 6** drizzle+denoise gates; Phase 3 prefetch negative-result (reverted) |
-| `cfac53f` · `8e237eb` | GPU registration wiring tests; Slice 7 validation (parity chưa đạt → chưa đổi default) |
+### 1.1 Hành trình (4 vòng user phản hồi — bài học đã chốt thành 7 rules STANDING)
+Đốm trắng (white point p99.9 clip hot pixel) → fix p99.99 → stats panel (phát hiện bug
+`ndarray` không có `__dict__` — mọi setattr im lặng fail từ trước, GUI re-read FITS mỗi render
+→ cache per-file) → REA ASIFitsView nhiều vòng (4 lần sửa: domain raw, dấu black, byte-config,
+**12-bit ×16 scaling**) → **verify bằng cách chạy thật app + log runtime + screenshot** →
+side-by-side khớp.
 
-## 3. Kết quả đo (đáng tin)
-
-- **Slides 1-6 gate PASS**: synthetic golden-master corridor (data model → calibration → registration → normalize/combine → rejection → star recovery → drizzle/denoise).
-- Registration: G1 shift err 0.019px (60px drift 0.029); canary 16/16 sao; CPU/GPU parity ≤0.066px.
-- Star recovery: vị trí 20/20; phantom 0; neighbor 5.5σ@10px aperture 0.866; bright flux median 0.909. *Còn 8/16 sao chưa blend (temporal gap gate) → min flux 0.433.*
-- Rejection: CR speck mean 0.151σ; trail band −0.031σ; clean false-rej 0.1108% (theory 0.27%); CPU/GPU |Δ|=0.
-- Perf: GPU cosmetic 0.0565s/frame (34.6×); GPU registration 0.157s/frame (CPU 0.898s); end-to-end 50-frame GPU stack **267.6s** (OPT-WMEAN, PHASE).
-- GPU registration parity chưa đạt (max|Δ| ~1950 ADU star-core) — GPU dùng single-scale PHASE, CPU dùng hierarchical + DFT-upsampled.
-
-## 4. User đánh giá mắt (ngày 2026-11-06)
-
-- **S1 (mean + cfa-split, 50 frames thật) — KHÔNG ỔN** (user reject, chưa nói chi tiết).
-- **Directive mới (bắt buộc)**: chỉ làm **50 frame** đến khi mọi bước xử lý ảnh xong; **mỗi bước phải dừng trình preview để user xem mắt trước khi sang bước kế**. Không tự chạy 150/825. Hiện tại đang ở S1 (validation_f50_stepwise/).
-- User muốn **cập nhật lại phương pháp qua session mới** — chưa chốt phương pháp thay thế.
-
-## 5. VẤN ĐỀ MỞ (ưu tiên cho session mới)
-
-1. **Cập nhật phương pháp stepwise** — S1 mean/cfa-split bị reject; cần đề xuất lại (có thể xem ảnh gốc trước, điều chỉnh render/display, hoặc đổi thứ tự bước).
-2. **GPU registration parity**: port hierarchical + DFT-upsampled sang GPU để đạt parity → mới đổi `--device auto` default → cuda.
-3. Star-recovery còn 8/16 sao chưa blend được (temporal gap gate loại) → min aperture flux 0.433.
-4. Sigma-clip divergence flagged (CPU 582 vs GPU 1 rejects tại σ=1.6) — chưa điều tra.
-5. `cfa._refine_peak` / `_parabolic_offset` ValueError ở biên ảnh (chưa fix).
-
-## 6. File mới / chưa commit
-
-- `tests/synth/frames.py` + `tests/test_firststep_*.py` (slices 1-6) + `tests/test_sentinel_*.py` — đã commit.
-- `reports/acceptance_825/validation_f50/` — 50-frame GPU stack + render + core crop (chờ mắt).
-- `reports/acceptance_825/validation_f50_stepwise/` — S1_mean.fits + preview + core (bị reject).
-- `reports/acceptance_825/validation_slice7/` — contact sheet CPU vs GPU.
-- `reports/perf_cpu_gpu/PHASE1-4_*.md` — các kết quả benchmark.
-
-## 7. Lệnh nhanh
-
+### 1.2 Mô hình display ASIFitsView (REA + runtime-log VERIFIED)
 ```
-py -3.13 -m pytest -q
-PYTHONPATH=src py -3.13 -m astrostack.cli stack <frames> <out> --device cuda \
-  --register-grbg --registration-model translation --combine opt_wmean \
-  --star-recovery --star-recovery-detect-mode psf_fdr --overwrite --tile-mb 64
-PYTHONPATH=src py -3.13 scripts/render_master.py <master.fits> <out.png> --subtract-bg 100 --stretch mtf
+debayer → gray-world AWB (R,B scale về mean G) → histogram 4096-bin (exclude bin 0)
+→ median + 1.4826·MAD → black = median − 2.8σ → midtones GIẢI MTF để median → screen 0.15
+(m = 0.85t/(0.7t+0.15)) → white = full scale → LUT 65536 → >>8 screen (linear, no gamma)
 ```
+- **On-open CÓ auto-stretch + AWB** — chứng cứ: runtime log `autoStretch minValue 18659 /
+  midValue 29244` = (median−2.8σ)·16 với median_raw 1301 → **data 12-bit được scale ×16**
+  (white hiệu dụng 4096, không phải 65535). File sáng (avg 22743) cũng 12-bit scaled.
+- Tilt của ASIF: 4 quadrant + center zone, stat = mean top-75%, ≥21 sao,
+  arrow `d_k = R·(1+(q_k−q̄)/q̄)` — không arcmin. **"Aberration detection" = 9 crop
+  visual, KHÔNG thuật toán** → AstroStack vượt được.
+- `convertRaw16ToRaw8` = `>>8` thuần (không gamma); Reset stretch = linear identity {0,0.5,1}.
 
-## 8. Quy ước bắt buộc
+### 1.3 Đã ship trong AstroStack
+- **Modes**: `auto` (default = AWB + autoStretch + 12-bit×16) · `native` (linear >>8) ·
+  `manual` (2 slider %lo/%hi) · `linear` · `ghs` — + checkboxes **Mono**, **Auto-WB**
+- **Stats panel**: min/max/avg/std per R-G-B/L dưới histogram (kiểu ASIF), cache per-file
+- Fix cũ giữ nguyên: white-point display (7068→191 px clip), export path giữ 99.9 (test ghim)
+- **Evidence**: `reports/preview_speckle/side_by_side_live.png` (cùng file 051941: AstroStack
+  vs ASIFitsView LIVE — khớp mây/nền/sky 69 vs 60), `native_vs_auto_m45.png`,
+  `speckle_before_after.png`, `modes_*.png`
 
-- Cập nhật `08_PROGRESS.md` mỗi phiên; không `git add` FITS; chạy full suite trước khi báo xong.
-- **GPU batch check** cho mọi phương pháp mới.
-- **Chỉ 50 frame** + mắt người gate mỗi bước (directive mới); không chạy 150/825 trước khi duyệt hết.
-- Không chạy GPU tests trùng GPU stack.
+## 2. Phần B — MCP installs (ngoài repo)
 
-## 9. Phiên 2026-11-06 — gate kỹ thuật speed-phase (đã commit)
+| Server | Điểm | Trạng thái |
+|---|---|---|
+| `arxiv` (0.8.2) | 5/5 research-card payoff (BibTeX/LaTeX/citation graph) | ✅ probe OK, registered |
+| `env-doctor` (1.30.0) | CUDA12/RTX5060 diagnostics | ✅ probe OK, registered |
+| `duckdb` (0.1.0) | SQL trên benchmark CSV/Parquet | ✅ probe OK, registered |
+| craft-anything | KHÔNG cài (user chọn) — verdict đã ghi memory | — |
 
-- Commits: `90f2a7c` (GPU registration hierarchical), sigma-clip tight-parity tests, star-recovery doc, `e2c4d2c` (fused warp cubic order=3).
-- **F50 real parity PASS**: CPU vs GPU hierarchical worst |Δ| = 0.0000 px (49 frames NGC7293) — mở khóa slice-7 blocker (GPU ≠ CPU determinants).
-- **Benchmark registration thật**: CPU 1.001s/frame vs GPU 1.054s/frame → 0.9×. **Default GPU CHƯA đổi** (wall-neutral). Next: cắt GPU per-frame prep/transfer overhead (batched device prep, stream overlap, giảm D2H profile download) → re-measure bằng `probe_f50_parity.py` → target ≥3× rồi mới flip default.
-- Suite: **857 pass / 0 fail / 4 skip** (py -3.13).
-- Probe chuẩn: `reports/perf_cpu_gpu/probe_f50_parity.py`; gate doc: `docs/14_REGISTRATION_GATES.md` §14b.
+## 3. Phần C — Star-quality research wave (`reports/research_20261107/`, 3/3 digests + 3 cards)
 
-## 10. Speed phase step 1 (2026-11-06, commit 985ec1d) — đã xong
+| Digest | Nội dung | Kết luận chính |
+|---|---|---|
+| 41 ✅ | astrometry.net (C source thật, local copy `_src/`) | simplexy constants (dpsf=1.0/plim=8/saddle=5σ); **negative: detection KHÔNG có PSF fit**; borrow dsigma pair-diff noise + saddle deblend + **log-odds Bayes verify** plate-solve + dmedsmooth (10× rẻ); SKIP index-files |
+| 42 ✅ | Star size (siril/ASTAP/DSS/nightlight/astra_lite — file:line) | 3 họ size chỉ trùng khi Gaussian; Moffat β≤2.5 moment phân kỳ → HFR gravity-center + aperture cut; weight chuẩn `n·snr/HFR²`; **phát hiện `quality/tilt.py:_estimate_fwhm` SAI** (2.355·std) |
+| 43 ✅ | REA tilt/aberration (decompile-verified) | xem §1.2 — aberration = visual-only |
 
-- F50 real parity **0.0001px PASS** + speedup **2.1×** (số thật; probe cũ sai do silent-CPU-fallback artifact — đã fix pool-cap guard + probe).
-- Bottleneck đã tách: cosmetic prep ~150ms/frame (networks + class stats sort-based). Batching giúp không đáng kể.
-- **NEXT**: nếu muốn ≥3× để flip default GPU → fused RawKernel (1-pass sorting network cho median/MAD/cross) + selection-based class stats (est. prep 60–80ms/frame → ~3.5×). Chưa làm — chờ quyết định.
-- Suite 860 pass / 0 fail. Docs 14b đã sửa số đúng.
+**Cards viết xong (chờ duyệt):** `44_research_card_hfr_core.md` (item 17) ·
+`45_research_card_tilt_aberration.md` (item 18) · `46_research_card_simplexy_annotation.md`
+(item 19) — đủ 11 sections: domain contract, golden tests, perf budget, fallback loud,
+open questions gắn gate (cần đo frames50).
 
-## 11. GUI FITS viewer research (2026-11-06) — chờ session mới dùng REA
+**PLAN/REPORT đã cập nhật**: `BUILD_PLAN_FROM_SCRATCH.md` §2.11 amended + build order items
+17-19; `docs/08_PROGRESS.md` rows; `INDEX.md` đầy đủ.
 
-- **Đã làm (chứng cứ):** Siril 1.2.6 source (DND → open_single_image → LINEAR min/max mặc định; GTK3+Cairo LUT 8-bit; histogram lazy; AutoStretch là nút xử lý). ASIFitsView HelpDoc PDF chính thức (AUTO-STRETCH mặc định, không đổi data, auto-debayer theo header, BIN 1/2/4).
-- **Quyết định chờ:** user muốn GUI AstroStack align theo 1 trong 2 (A: ASIFitsView auto-stretch ngay; B: Siril Linear + nút AutoStretch). Chưa chốt.
-- **REA:** zcode registration ALIGNED (npx rea-agents@6.8.0 mcp; Ghidra 12.1.4 OK; Hopper missing) nhưng MCP KHÔNG nạp trong session này → **bắt buộc restart ZCode ở session mới để load REA tools**, rồi `open_binary` ASIFitsView (ASIStudio 1.22 setup exe trong Downloads; AppData\Local\ASIFitsView có config) nếu cần binary-level.
-- **Trạng thái code:** mọi commit clean; suite 863 pass (GPU opt_wmean 3.7×, crop-margin, m_color_planes guard, plate_solve module).
+## 4. Phần D — Tự kiểm điểm (STANDING memory `hard-topic-investigation-lessons.md`)
+
+7 rules rút từ 4 vòng sai: (1) domain contract trước công thức, (2) runtime log > decompile,
+(3) mỗi assumption 1 falsification observable, (4) cấm tự vệ bằng số sinh từ model bị nghi,
+(5) DONE = side-by-side tham chiếu thật, (6) test tolerance = precision phương pháp,
+(7) capture vệ sinh (đã xóa 1 file chụp trúng browser cá nhân).
+
+## 5. Files thay đổi (phần display của phiên này — chưa commit)
+
+- `src/astrostack/preview.py` — white-point, `channel_stats`, `asif_*` (params/LUT/render),
+  modes auto/native/manual, stats cache helpers
+- `src/astrostack/stretch.py` — `shadows_value`/`highlights_value` explicit (export giữ 99.9)
+- `src/astrostack/gui/main_window.py` — combo modes, Mono/Auto-WB checkboxes, manual %lo/%hi,
+  stats label + `_load_linear_meta` cache, reset
+- `src/astrostack/gui/post_worker.py` — passthrough mono/awb/manual
+- `tests/test_preview.py` — 18 tests (7 mới: white-point pin, export-default pin,
+  channel_stats, midtones golden, params golden, LUT monotonic, 12-bit window, native >>8,
+  AWB neutralize)
+- `docs/08_PROGRESS.md`, `BUILD_PLAN_FROM_SCRATCH.md`, `docs/09_HANDOFF.md` (file này)
+- `reports/preview_speckle/*` (8 PNG evidence), `reports/research_20261107/*` (digests+cards)
+- Ngoài repo: `~/.zcode/cli/config.json` (+3 MCP), `~/AppData/.../memory/*` (4 memory files)
+
+## 6. CHỜ USER XÁC NHẬN (3 quyết định)
+
+1. **COMMIT**: display work (preview/stretch/gui/tests/docs) — tree còn trộn work session
+   khác (P0/PR1-5 đã report 910 tests). Đề xuất: commit riêng phần display của tôi
+   sau khi session kia commit phần của họ, hoặc user gộp 1 commit.
+2. **CARDS 44/45/46**: duyệt (hoặc sửa) → thứ tự code đề xuất 44 → 45 → 46.
+3. **RESTART ZCode** để load 3 MCP mới.
+
+## 7. Parked / chưa pin (không chặn)
+
+- Vị trí phép ×16 trong code ASIF (nghi `runDeBayer` RAW16 wrapper FUN_180012020) — hành vi
+  đã khớp render thật.
+- AWB channel-mapping: gray-world R,B→G là assumption chuẩn khớp stats (3 avg bằng nhau) —
+  pin byte cần decompile `runAutoWhiteBalance` (chỉ làm nếu so màu lệch).
+- `getStretchParams_seestar` biến thể tồn tại trong DLL, exe đường display không dùng —
+  đã ghi, chưa đào.
+- ASIFitsView app đang mở trên desktop (PID 4940) — user tự đóng khi thấy phù hợp.
