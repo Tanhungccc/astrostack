@@ -24,6 +24,8 @@ os.environ.setdefault(
 
 import numpy as np
 
+# CAP-EXCEED(card 35 --bg-* flag block added to the stack subcommand; the
+# argparse wiring stays beside the other stack flags by design).
 logger = logging.getLogger(__name__)
 
 
@@ -101,6 +103,125 @@ def _parse_rl_args(iters, psf):
     return iters, psf
 
 
+# Card 35 (C35) --bg-* flag defaults.  With every flag at its default the
+# post-stack background pass does not run at all, so the default output is
+# byte-identical to the pre-card behaviour ("--bg-model poly = today").
+_BG_DEFAULTS = {
+    "bg_model": "poly",
+    "bg_order": 2,
+    "bg_samples": 20,
+    "bg_random": False,
+    "bg_grad_descent": False,
+    "bg_smoothing": 0.5,
+    "bg_border": 0,
+}
+
+
+def _parse_bg_args(args):
+    """Validate the --bg-* flags; raises ValueError when out of range."""
+    if not (1 <= args.bg_order <= 4):
+        raise ValueError("--bg-order must be between 1 and 4 (Siril poly "
+                         "degrees 1-4)")
+    if args.bg_samples < 1:
+        raise ValueError("--bg-samples must be at least 1")
+    if not (0.0 <= args.bg_smoothing <= 1.0):
+        raise ValueError("--bg-smoothing must be in [0, 1] (Siril UI range)")
+    if args.bg_border < 0:
+        raise ValueError("--bg-border must be >= 0")
+
+
+def _bg_custom_requested(args) -> bool:
+    """True when the user opted into the card-35 post-stack background pass
+    (any --bg-* flag off its default).  ``--bg-smoothing`` only affects
+    ``--bg-model rbf``, which already triggers on its own."""
+    return (
+        args.bg_model != _BG_DEFAULTS["bg_model"]
+        or args.bg_order != _BG_DEFAULTS["bg_order"]
+        or args.bg_samples != _BG_DEFAULTS["bg_samples"]
+        or args.bg_random
+        or args.bg_grad_descent
+        or args.bg_border != _BG_DEFAULTS["bg_border"]
+    )
+
+
+def _apply_bg_model_to_fits(path: Path, args) -> dict:
+    """Post-stack background extraction pass on the main output FITS
+    (card 35 / item 22: ``--bg-model rbf`` + the --bg-* sampling knobs).
+
+    Reads the stacked FITS (channels-first (3,H,W) as written by the
+    pipeline, channels-last tolerated), fits the chosen model per channel on
+    shared luminance samples via ``background.extract_background`` and
+    subtracts it (Siril ``remove_gradient`` SUBTRACT: ``img - bg + bg_mean``,
+    clipped at 0).  RBF failure raises loudly (StackError) — never a silent
+    poly fallback (doctrine 5); the poly-degenerate case falls back to the
+    explicit global per-channel median (card §10) with a printed notice.
+
+    Stamps BGPROC/BGSAMP provenance cards and returns a telemetry dict.
+    """
+    from astropy.io import fits as _fits
+
+    from astrostack.background import extract_background, subtract_background
+
+    with _fits.open(path, mode="readonly", memmap=False) as hdul:
+        data = np.asarray(hdul[0].data, dtype=np.float32)
+        header = hdul[0].header.copy()
+
+    bg, meta = extract_background(
+        data,
+        model=args.bg_model,
+        order=args.bg_order,
+        samples=args.bg_samples,
+        smoothing=args.bg_smoothing,
+        correction="subtract",
+        random=args.bg_random,
+        grad_descent=args.bg_grad_descent,
+        border=args.bg_border,
+    )
+    if bg is None:
+        # Poly degenerate (too few samples / ill-conditioned): explicit
+        # global per-channel median fallback (card §10, v4 pattern).
+        print(
+            f"Background: poly fit degenerate ({meta.get('reason')}); "
+            "falling back to global per-channel median subtraction"
+        )
+        if data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3:
+            chans = range(3)
+            shape = (3, 1, 1)
+        elif data.ndim == 3 and data.shape[-1] == 3 and data.shape[0] != 3:
+            chans = range(3)
+            shape = (1, 1, 3)
+        else:
+            chans = None
+            shape = None
+        if chans is None:
+            finite = data[np.isfinite(data)]
+            meds = float(np.median(finite)) if finite.size else 0.0
+        else:
+            meds = np.array(
+                [
+                    float(np.median(data[c][np.isfinite(data[c])]))
+                    if np.any(np.isfinite(data[c])) else 0.0
+                    for c in chans
+                ],
+                dtype=np.float32,
+            ).reshape(shape)
+        cleaned = np.clip(data - meds, 0.0, None).astype(np.float32)
+        meta = {**meta, "fallback": "global_median", "n_samples": 0}
+        proc_tag = "GMED"
+        n_samples = 0
+    else:
+        cleaned = subtract_background(data, bg, meta["bg_mean"])
+        proc_tag = "RBF-TPS" if args.bg_model == "rbf" else f"POLY{args.bg_order}"
+        n_samples = meta["n_samples"]
+
+    header["BGPROC"] = (proc_tag, "Card-35 background extraction model")
+    header["BGSAMP"] = (int(n_samples), "Background samples used")
+    _fits.PrimaryHDU(data=cleaned.astype(np.float32), header=header).writeto(
+        path, overwrite=True
+    )
+    return meta
+
+
 def cmd_info(args):
     """Show system and GPU information."""
     print("\n=== AstroStack System Information ===")
@@ -176,9 +297,14 @@ def cmd_stack(args):
             rl_iters, rl_psf = _parse_rl_args(
                 args.deconv_iters, args.deconv_psf
             )
+        _parse_bg_args(args)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+    if args.bg_model == "poly" and args.bg_smoothing != _BG_DEFAULTS["bg_smoothing"]:
+        print("NOTE: --bg-smoothing applies to --bg-model rbf only; "
+              "ignored for poly")
     
     # The integrated pipeline uses CuPy; native CUDA is reported separately.
     use_gpu = args.gpu
@@ -279,6 +405,25 @@ def cmd_stack(args):
         pipeline = IntegratedPipeline(config)
         result = pipeline.process(input_files, output_path=Path(args.output),
                                   progress_callback=progress if not args.quiet else None)
+        # Card 35 (C35/item 22): opt-in post-stack background extraction on
+        # the main output.  With every --bg-* flag at its default nothing
+        # runs here — the output is byte-identical to the pre-card behaviour.
+        # RBF failure raises StackError (loud, suggests --bg-model poly);
+        # poly-degenerate falls back to the global median with a notice.
+        if _bg_custom_requested(args):
+            out_path = Path(args.output)
+            if not out_path.is_file():
+                raise RuntimeError(
+                    f"Background pass: output FITS not found: {out_path}"
+                )
+            bg_meta = _apply_bg_model_to_fits(out_path, args)
+            print(
+                f"  Background ({bg_meta.get('model')}): "
+                f"{bg_meta.get('n_samples')} samples, "
+                f"{bg_meta.get('time_ms', 0.0):.0f} ms"
+                + (" [global-median fallback]"
+                   if bg_meta.get("fallback") else "")
+            )
         print()
         print("\n=== Processing Complete ===")
         print(f"  Used:    {result.processed_count} frames")
@@ -672,6 +817,34 @@ def main(argv=None):
                    help="RL iterations, 1..200 (default 15)")
     p.add_argument("--deconv-psf", type=int, default=None,
                    help="RL Gaussian PSF size, odd 3..61 (default 15)")
+    # Card 35 (C35) background-extraction options — all OFF by default
+    # (--bg-model poly = today's behaviour: no extra post-stack pass).
+    p.add_argument("--bg-model", choices=["poly", "rbf"], default="poly",
+                   help="Background model for the opt-in post-stack pass: "
+                        "poly (default; Siril weighted 2-D polynomial) or "
+                        "rbf (Siril thin-plate spline k=0.5*r^2*log(r^2), "
+                        "smoothing-mapped, evaluated on a 1/4 grid + "
+                        "bilinear). rbf failures are loud (StackError) — "
+                        "retry with --bg-model poly")
+    p.add_argument("--bg-order", type=int, default=2,
+                   help="Polynomial order 1-4 for --bg-model poly "
+                        "(default 2)")
+    p.add_argument("--bg-samples", type=int, default=20,
+                   help="Sample-count target for background placement "
+                        "(default 20; grid uses ceil(sqrt(n)) lines/side)")
+    p.add_argument("--bg-random", action="store_true",
+                   help="Random-quadrant sample placement (seeded, "
+                        "deterministic) instead of the even grid")
+    p.add_argument("--bg-grad-descent", action="store_true",
+                   help="Snap samples to local dark spots via patch-median "
+                        "gradient descent (max 100 steps, Siril/SetiAstro "
+                        "AutoDBE style)")
+    p.add_argument("--bg-smoothing", type=float, default=0.5,
+                   help="RBF smoothing 0-1 (default 0.5 = Siril s = "
+                        "1e-4*mean(K); rbf model only)")
+    p.add_argument("--bg-border", type=int, default=0,
+                   help="Exclude this many pixels around the frame edge "
+                        "from background sampling (default 0 = off)")
     p.set_defaults(func=cmd_stack)
 
     # quality (single file)
