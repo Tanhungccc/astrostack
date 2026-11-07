@@ -1,20 +1,38 @@
-"""Main registration pipeline combining DFT and star-based methods.
+"""Registration pipeline: star-based primary + phase-correlation last resort.
 
-Auto-selects algorithm based on image characteristics and combines
-estimates for robustness. Applies transformation to full-resolution
-imagery with proper handling of coordinate spaces.
+Registration ladder (plan v5 §2.3, adjudication 25 ruling 1):
+
+1. star triangle matching + RANSAC affine (primary, ``star_alignment.py``)
+2. relaxed-floor retries (coarse -> full-resolution cascade in
+   ``_register_stars``)
+3. WCS / restricted plate-solve bootstrap (separate card, in progress)
+4. hierarchical phase correlation, translation-only, LAST RESORT
+   (``phase.py``) — accepted only when the peak/secondary ratio >= 1.5 and
+   the response z-score > 0; metadata flags ``translation_only: True``,
+   confidence capped < 0.5; skipped when the failed star attempt shows a
+   candidate rotation > 2°
+5. reject with a typed reason (``pc_flat_field``, ``pc_no_peak``,
+   ``pc_ratio_below_gate``, ``pc_shift_out_of_bounds``) — a frame that fails
+   every rung is never stacked (``register_image_list`` returns it as a
+   documented reject entry, never a silent ``(0, 0)`` pin).
+
+``method="dft"`` forces rung 4 directly (single call, no star attempt).
+Transformations are applied to full-resolution imagery with proper handling
+of coordinate spaces.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import logging
 from typing import Optional, Tuple
 
 import numpy as np
 from scipy import ndimage
 
-# Phase correlation (DFT) removed; star-based RANSAC is the only path.
+from astrostack.errors import PCRegistrationError
+from .phase import PCParams, estimate_pc_translation
 from .star_alignment import (
     detect_stars,
     build_triangle_patterns,
@@ -22,6 +40,12 @@ from .star_alignment import (
     compute_affine_transform,
 )
 from .distortion import DistortionModel, apply_distortion_correction
+
+# CAP-EXCEED(file>400): one contract module for ladder + star matcher + warp
+# plumbing (pre-existing size; +90 LOC for the PC last-resort rung, card 41
+# A.5 — the ladder branches must see the same _apply_affine the star path
+# warps with).
+logger = logging.getLogger(__name__)
 
 
 class RegistrationMethod(str, Enum):
@@ -31,6 +55,34 @@ class RegistrationMethod(str, Enum):
     STAR_BASED = "star"
     HYBRID = "hybrid"
     AUTO = "auto"
+
+
+# PC ladder-run parameters (card 41 A.6: levels (4,1), fine_window 8,
+# refine_order 32, guizar1d, hann True, peak_ratio_min 1.5, saturation_mask
+# False, max_shift_frac 0.5, plane green).
+DEFAULT_PC_PARAMS = PCParams()
+
+# Rotation veto (card 28 §7.6, Q15 provisional): a failed star candidate
+# with |rot| beyond this means the field is rotating — translation-only PC
+# output would smear stars, so PC is skipped and the failure propagates.
+PC_ROTATION_VETO_DEG = 2.0
+
+# PC confidence cap (card 41 A.5.2 "capped < 0.5"): downstream plausibility
+# gates must treat PC results as low-confidence telemetry, never as a
+# star-grade solution.
+PC_CONFIDENCE_CAP = 0.49
+
+
+class _ImplausibleStarTransform(ValueError):
+    """Star solution failed the plausibility guard.
+
+    Carries the rejected candidate's rotation so the ladder can apply the
+    2° veto before attempting phase correlation (card 41 A.5.3).
+    """
+
+    def __init__(self, message: str, rotation_deg: float):
+        super().__init__(message)
+        self.rotation_deg = float(rotation_deg)
 
 
 @dataclass
@@ -70,9 +122,11 @@ def register_images(
     mov : np.ndarray
         Moving image to align (same shape as ref).
     method : RegistrationMethod or str
-        "dft" for FFT cross-correlation, "star" for triangle matching,
-        or "hybrid" to use star-based if sufficient stars detected, else DFT.
-        "auto" (default) auto-selects based on image complexity.
+        "star" for triangle matching (primary), "dft" for the phase-
+        correlation last-resort rung (forced, no star attempt), "hybrid"/
+        "auto" (default) for the full ladder: star matching first, then one
+        phase-correlation attempt when the star path fails (2° rotation
+        veto applies, see module docstring).
     apply_distortion : bool
         If True and distortion_model is provided, correct distortion.
     distortion_model : DistortionModel, optional
@@ -82,12 +136,18 @@ def register_images(
     return_matrix : bool
         If True, include the full 3x3 transformation matrix in result.
     use_gpu : bool
-        Use GPU acceleration if available (DFT via cuFFT).
+        Use GPU acceleration if available.
 
     Returns
     -------
     RegistrationResult
         Registered image plus alignment metadata.
+
+    Raises
+    ------
+    astrostack.errors.PCRegistrationError
+        When the phase-correlation rung is reached and fails its gates
+        (typed reasons; never a silent ``(0, 0)``).
     """
     if isinstance(method, str):
         method = RegistrationMethod(method)
@@ -102,32 +162,41 @@ def register_images(
     if apply_distortion and distortion_model is not None:
         mov = apply_distortion_correction(mov, distortion_model)
 
-    # Auto-select method if requested.  Star/RANSAC is the safe default for
-    # astro frames; DFT remains available only when explicitly selected or
-    # when star detection/matching cannot produce a solution.
-    if method == RegistrationMethod.AUTO:
-        method = RegistrationMethod.STAR_BASED
-
-    # Perform registration (star-based only; phase correlation removed)
     if method == RegistrationMethod.DFT:
-        raise ValueError("DFT/phase registration removed; use star-based.")
-    elif method == RegistrationMethod.STAR_BASED:
-        result = _register_stars(
-            ref, mov, downscale_for_estimation, return_matrix, use_gpu,
-            catalog_pixels=catalog_pixels,
+        # Rung 4 forced: PC only, no star attempt (card 41 A.5.1).
+        return _register_phase(
+            ref, mov, DEFAULT_PC_PARAMS, reason="forced", use_gpu=use_gpu
         )
-    elif method == RegistrationMethod.HYBRID:
-        # Star-based only; no DFT fallback.
-        result = _register_stars(
-            ref, mov, downscale_for_estimation, return_matrix, use_gpu,
-            catalog_pixels=catalog_pixels,
-        )
-    else:
-        raise ValueError(f"Unknown registration method: {method}")
 
-    # (phase correlation removed)
-        result.method = method
-    return result
+    if method in (RegistrationMethod.AUTO, RegistrationMethod.HYBRID):
+        # Full ladder (card 41 A.5.2/A.5.3): star primary; on failure one
+        # PC attempt with the 2° candidate-rotation veto.  PC failures raise
+        # their typed reason — never a silent (0, 0) pin.
+        try:
+            return _register_stars(
+                ref, mov, downscale_for_estimation, return_matrix, use_gpu,
+                catalog_pixels=catalog_pixels,
+            )
+        except _ImplausibleStarTransform as exc:
+            if abs(exc.rotation_deg) > PC_ROTATION_VETO_DEG:
+                raise
+            return _register_phase(
+                ref, mov, DEFAULT_PC_PARAMS, reason="plausibility_failed",
+                use_gpu=use_gpu,
+            )
+        except ValueError:
+            return _register_phase(
+                ref, mov, DEFAULT_PC_PARAMS, reason="star_match_failed",
+                use_gpu=use_gpu,
+            )
+
+    if method == RegistrationMethod.STAR_BASED:
+        return _register_stars(
+            ref, mov, downscale_for_estimation, return_matrix, use_gpu,
+            catalog_pixels=catalog_pixels,
+        )
+
+    raise ValueError(f"Unknown registration method: {method}")
 
 
 def register_image_list(
@@ -156,24 +225,30 @@ def register_image_list(
     -------
     tuple
         (registered_images, translations)
+
+    Reject contract (card 41 A.5.4 / card 28 §10.3): a frame that fails
+    every ladder rung is a documented REJECT entry — the reason is logged,
+    the frame is NOT added to ``registered_images`` (it is never stacked
+    unaligned), and ``translations`` carries a ``None`` sentinel at that
+    position for the caller to filter.  No silent ``(0, 0)`` pin.
     """
     if len(images) < 1:
         raise ValueError("Need at least 1 image")
-    
+
     ref = images[ref_index]
     registered = [ref.copy()]  # Reference stays as-is
-    translations = [(0.0, 0.0)]
-    
+    translations: list = [(0.0, 0.0)]
+
     for i, mov in enumerate(images):
         if i == ref_index:
             continue
-        
+
         if progress_callback:
             progress_callback(f"Registration {i+1}/{len(images)}", i / len(images))
-        
+
         try:
             result = register_images(
-                ref, mov, 
+                ref, mov,
                 method=method,
                 return_matrix=False,
                 use_gpu=use_gpu
@@ -182,11 +257,10 @@ def register_image_list(
             translations.append(result.translation)
         except Exception as e:
             import logging
-            logging.warning(f"Registration failed for frame {i}: {e}")
-            # Keep original image and record zero translation on failure
-            registered.append(mov)
-            translations.append((0.0, 0.0))
-    
+            logging.warning(f"Registration rejected for frame {i}: {e}")
+            # Documented reject entry: no image, None sentinel (card 41 A.5.4).
+            translations.append(None)
+
     return registered, translations
 
 
@@ -252,8 +326,8 @@ def _register_stars(
     if attempt is None and downscale > 1:
         attempt = _try(1)
     if attempt is None:
-        # No phase-correlation fallback: star geometry is the only supported
-        # deep-sky registration path.
+        # Ladder step 3 (PC last resort) is attempted by register_images when
+        # this propagates under AUTO/HYBRID (card 41 A.5.2).
         raise ValueError("Insufficient stars for triangle matching; registration failed.")
 
     matrix, confidence, used_ds, r_stars, m_stars, matches = attempt
@@ -320,8 +394,9 @@ def _register_stars(
             if sup_refine >= sup_coarse and sup_refine > 0:
                 matrix, confidence, used_ds = r_matrix, r_conf, 1
                 final_stars = (rr_stars, rm_stars, r_matches)
-    # Sanity-check the transform; if implausible, fall back to DFT (which
-    # the caller will reject rather than corrupting the stack).
+    # Sanity-check the transform; if implausible, the ladder (AUTO/HYBRID)
+    # may attempt PC with the candidate-rotation veto (card 41 A.5.3) — the
+    # typed carry of the rotation makes that veto possible.
     m = np.asarray(matrix, dtype=float)
     if m.shape == (3, 3):
         linear = m[:2, :2]
@@ -332,7 +407,9 @@ def _register_stars(
         if (abs(rot) > 45.0 or scale < 0.7 or scale > 1.3
                 or abs(dx) > 0.8 * w or abs(dy) > 0.8 * h
                 or confidence < 0.05):
-            raise ValueError("Implausible star transform; registration failed.")
+            raise _ImplausibleStarTransform(
+                "Implausible star transform; registration failed.", rot
+            )
 
     catalog_info = {}
     if catalog_pixels is not None:
@@ -377,6 +454,122 @@ def _register_stars(
                 float(median_residual) if np.isfinite(median_residual) else None
             ),
             **catalog_info,
+        },
+    )
+
+
+def _register_phase(
+    ref: np.ndarray,
+    mov: np.ndarray,
+    params: PCParams = DEFAULT_PC_PARAMS,
+    *,
+    reason: str,
+    use_gpu: bool = False,
+) -> RegistrationResult:
+    """Ladder rung 4: hierarchical phase correlation, translation-only.
+
+    Wraps :func:`astrostack.registration.phase.estimate_pc_translation`
+    (CPU) or its GPU twin ``gpu.registration_gpu.pc_translation_batch``
+    (when ``use_gpu`` and the GPU is available — no CPU downgrade: a GPU
+    failure propagates, doctrine no-silent-fallback).  The result carries
+    the peak/secondary ratio in ``correlation_peak`` (legacy constant 1.0
+    repurposed, card 41 A.3), a confidence capped < 0.5 (card 41 A.5.2) and
+    the PC metadata contract (card 28 §5).  PC gate failures raise
+    :class:`~astrostack.errors.PCRegistrationError` — never a silent
+    ``(0, 0)``.
+
+    Sign convention (card 28 §7.9 A1 trap, verified empirically): the
+    estimate is the MEASURED displacement ``d`` of mov content relative to
+    ref.  The star path's matrix is the mov->ref CORRECTION
+    (``t = -d`` — verified: ``compute_affine_transform`` returns
+    ``t = -d`` for a known displacement, and ``_apply_affine`` warping
+    ``cv2.warpAffine`` moves content by ``+t``), so ``_register_phase``
+    negates the measured displacement EXACTLY ONCE when building
+    ``transform_matrix`` / ``translation`` — the warped mov lands back on
+    ref, pinned end-to-end by ``test_pc_wrap_sign_end_to_end``.
+
+    The GPU twin runs the same (4, 1)/window-8/order-32 scheme; custom
+    ``params`` dispatch to the CPU estimator (documented boundary, the GPU
+    batch exposes no param surface yet).
+    """
+    import time
+
+    started = time.perf_counter()
+    if use_gpu:
+        from astrostack.gpu.registration_gpu import pc_translation_batch
+
+        records = pc_translation_batch(ref, mov, hann=params.hann)
+        dx, dy, response, ratio = records[0]
+        level_used, subpixel = 1, params.subpixel
+        hann_effective = params.hann
+        # The GPU batch reports raw gate evidence; enforce the same gates the
+        # CPU estimator enforces internally (typed reasons, no silent pass).
+        # ratio = inf (no positive secondary) dominates absolutely and passes
+        # the formula; only NaN fails (mirrors phase.estimate_pc_translation).
+        if np.isnan(ratio) or not np.isfinite((dx, dy, response)).all() or response <= 0:
+            raise PCRegistrationError(
+                "pc_no_peak", f"GPU record response_z={response!r}"
+            )
+        if ratio < params.peak_ratio_min:
+            raise PCRegistrationError(
+                "pc_ratio_below_gate",
+                f"GPU record ratio={ratio:.3f} < {params.peak_ratio_min:g}",
+            )
+    else:
+        estimate = estimate_pc_translation(ref, mov, params)
+        dx, dy = estimate.dx, estimate.dy
+        response = estimate.response_z
+        ratio = estimate.peak_ratio
+        level_used = estimate.level_used
+        subpixel = estimate.subpixel_method
+        hann_effective = estimate.hann
+    wall_ms = (time.perf_counter() - started) * 1000.0
+
+    conf = min(
+        1.0,
+        0.5 * float(ratio) + 0.5 * min(1.0, float(response) / 10.0),
+    )
+    conf = min(conf, PC_CONFIDENCE_CAP)
+
+    # mov->ref correction (star-path contract): the measured displacement is
+    # negated exactly once here; _apply_affine's warp then moves the content
+    # by -d, landing mov back on ref (card 28 §7.9, golden vector 10).
+    matrix = np.array([[1.0, 0.0, -float(dx)], [0.0, 1.0, -float(dy)]])
+    registered = _apply_affine(mov, matrix)
+
+    # Undersampling-bias telemetry (card 41 A.10.3): the accumulated table
+    # is the Q9 debias evidence from real runs.
+    logger.info(
+        "pc accepted [reason=%s]: dx_frac=%.4f dy_frac=%.4f subpixel=%s "
+        "ratio=%.3f response_z=%.2f hann=%s level=%d wall_ms=%.1f",
+        reason,
+        float(dx) / max(ref.shape[1], 1),
+        float(dy) / max(ref.shape[0], 1),
+        subpixel,
+        float(ratio),
+        float(response),
+        hann_effective,
+        level_used,
+        wall_ms,
+    )
+
+    return RegistrationResult(
+        registered_image=registered,
+        # Correction contract (matches the star path): the caller applies
+        # translation as "content moves +(dx, dy)".
+        translation=(-float(dx), -float(dy)),
+        transform_matrix=matrix,
+        correlation_peak=float(ratio),
+        confidence=float(conf),
+        method=RegistrationMethod.DFT,
+        metadata={
+            "pc": True,
+            "translation_only": True,
+            "pc_response_z": float(response),
+            "pc_level": int(level_used),
+            "pc_subpixel": str(subpixel),
+            "pc_hann": bool(hann_effective),
+            "reason": reason,
         },
     )
 

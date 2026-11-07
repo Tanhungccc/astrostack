@@ -764,32 +764,25 @@ class IntegratedPipeline:
         return out
 
     def _ensure_supported_registration(self):
-        """Return the effective registration method, fixing unimplemented picks.
+        """Return the configured registration method (no silent rewrite).
 
-        DFT/phase registration was removed from the registration backends.
-        It used to fall through to a silent ``(0, 0)`` shift — stacking the
-        whole session misaligned while reporting success.  It now falls back
-        to star-based (RANSAC) registration with an explicit note; any other
-        unknown method is a hard error.
+        DFT is a supported method again: it selects the phase-correlation
+        last-resort rung of the registration ladder
+        (``registration/pipeline.py``, plan v5 §2.3 — card 41 V1).  The
+        historic silent rewrite DFT -> star-based (which stacked whole
+        sessions on the wrong backend while reporting success) is gone; any
+        unknown method is still a hard error.
         """
         method = self.config.registration_method
-        if method in (RegistrationMethod.STAR_BASED, RegistrationMethod.AUTO):
+        if method in (
+            RegistrationMethod.AUTO,
+            RegistrationMethod.STAR_BASED,
+            RegistrationMethod.DFT,
+        ):
             return method, None
-        if method == RegistrationMethod.DFT:
-            note = (
-                "registration: DFT method is not implemented — "
-                "used star-based (RANSAC)"
-            )
-            self._fallback_reasons.append(note)
-            self.logger.warning(
-                "DFT registration is disabled; using star-based registration."
-            )
-            # Normalize once so per-frame calls never re-append the note.
-            self.config.registration_method = RegistrationMethod.STAR_BASED
-            return RegistrationMethod.STAR_BASED, note
         raise ValueError(
             f"Registration method {method!r} is not implemented; "
-            "use star-based or auto registration."
+            "use auto, star-based or dft (phase correlation) registration."
         )
 
     def _estimate_shift(
@@ -798,14 +791,22 @@ class IntegratedPipeline:
         mov: np.ndarray,
         use_gpu: bool,
     ) -> tuple[Tuple[float, float], Optional[np.ndarray]]:
-        self._ensure_supported_registration()
+        resolved, _note = self._ensure_supported_registration()
+        # Card 41 V1: the configured method reaches the registration backend
+        # instead of being silently rewritten — star keeps its fast path,
+        # DFT/AUTO resolve to the registration ladder (star primary, PC last
+        # resort behind the ratio gate).
+        method_arg = {
+            RegistrationMethod.STAR_BASED: "star",
+            RegistrationMethod.DFT: "dft",
+        }.get(resolved, "auto")
         try:
             from astrostack.registration import register_images
 
             result = register_images(
                 ref,
                 mov,
-                method="star",
+                method=method_arg,
                 downscale_for_estimation=(
                     1 if getattr(self, "_catalog_reference_pixels", None) is not None
                     else 4
@@ -813,8 +814,18 @@ class IntegratedPipeline:
                 return_matrix=True,
                 catalog_pixels=getattr(self, "_catalog_reference_pixels", None),
             )
-            if getattr(result.method, "value", str(result.method)).lower() != "star":
-                raise ValueError("Star/RANSAC registration did not produce a reliable match")
+            result_method = getattr(result.method, "value", str(result.method)).lower()
+            if result_method not in ("star", "dft"):
+                raise ValueError("Registration did not produce a reliable match")
+            metadata = result.metadata or {}
+            if metadata.get("pc"):
+                # PC ran as the last-resort ladder rung: loud telemetry, no
+                # silent downgrade (card 41 A.5.5).
+                self._fallback_reasons.append(
+                    "registration: star path failed; used phase correlation "
+                    f"(reason={metadata.get('reason')}, "
+                    f"peak_ratio={result.correlation_peak:.2f})"
+                )
             dx, dy = result.translation
             h, w = ref.shape[:2]
             # Sanity check against implausible transforms.

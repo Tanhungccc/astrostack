@@ -8,8 +8,13 @@ from typing import Sequence
 import numpy as np
 
 from astrostack.cfa import _parabolic_offset, _resample_1d
+from astrostack.registration.phase import PC_HANN_MIN_SIDE_PX
 from . import get_cupy, gpu_available
 
+# CAP-EXCEED(file>800): batched GPU twins of the CPU registration/prep path
+# (cosmetic networks, luminance prep, hierarchical correlate + PC ratio) —
+# the batch kernels share device buffers and the sorting-network constants;
+# splitting them would break the VRAM-bounded workspace contract.
 logger = logging.getLogger(__name__)
 
 
@@ -50,10 +55,11 @@ def _remove_background_plane(cp, img):
 
 
 def _window(cp, img):
-    h, w = img.shape
+    """Separable 2-D Hann window, broadcast over any leading batch axes."""
+    h, w = img.shape[-2:]
     wy = cp.hanning(h).astype(cp.float32)[:, None]
     wx = cp.hanning(w).astype(cp.float32)[None, :]
-    return img * wy * wx
+    return img * (wy * wx)
 
 
 
@@ -93,25 +99,16 @@ frame by 2x the offset).
     )
 
 
-def phase_translation_batch(
-    reference: np.ndarray,
-    moving: Sequence[np.ndarray],
-) -> list[tuple[float, float, float]]:
-    """Estimate translations for a bounded batch using cuFFT.
+def _prepare_registration_batch(cp, reference: np.ndarray, moving: Sequence[np.ndarray]):
+    """Device prep shared by the GPU registration entry points.
 
-    Runs the hierarchical two-stage scheme (coarse 1/4-scale guidance +
-    full-res windowed peak with DFT-upsampled refinement) — the GPU twin of
-    ``cfa.estimate_translation_hierarchical`` — with per-frame fallback to
-    the legacy single-scale parabolic refinement on degenerate coarse stages.
+    NaN/Inf -> per-frame nanmedian fill, sigma=3 Gaussian high-pass,
+    zero-mean (the exact CPU ``prepare_phase_image`` recipe minus TELEA
+    inpaint — the GPU twin fills with the nanmedian; parity impact measured
+    <= 0.0001 px).  NO clipping — see cfa.estimate_translation: any clip of
+    the high-pass kills true shifts on Seestar drift (measured 0.5/99.5,
+    symmetric MAD, 99.999 upper).  Phase-only is scale-invariant.
     """
-    if not gpu_available():
-        raise RuntimeError("GPU not available")
-    cp = get_cupy()
-    _raise_pool_cap_if_small(
-        cp,
-        int(reference.shape[0]) * int(reference.shape[1]) * 4,
-        len(moving) + 1,
-    )
     from cupyx.scipy import ndimage as cp_ndimage
 
     def prepare(values):
@@ -121,15 +118,90 @@ def phase_translation_batch(
         image = cp.where(finite, image, med[..., None, None])
         smooth = cp_ndimage.gaussian_filter(image, sigma=(0, 3.0, 3.0))
         highpass = image - smooth
-        # NO clipping — see cfa.estimate_translation: any clip of the
-        # high-pass kills true shifts on Seestar drift (measured 0.5/99.5,
-        # symmetric MAD, 99.999 upper). Phase-only is scale-invariant.
         highpass -= cp.mean(highpass, axis=(-2, -1), keepdims=True)
         return highpass
 
-    reference_gpu = prepare(np.asarray(reference)[None, ...])[0]
-    moving_gpu = prepare(np.stack(moving, axis=0))
+    return prepare(np.asarray(reference)[None, ...])[0], prepare(
+        np.stack(moving, axis=0)
+    )
+
+
+def _apply_hann_window(cp, reference_gpu, moving_gpu):
+    """Apply the separable 2-D Hann window when the frames are large enough.
+
+    Card 41 A.4 guard: the taper is skipped when ``min(H, W) < 512``
+    (card 28 §7.5 — it eats the ±60 px overlap on small frames).
+    """
+    if min(reference_gpu.shape[-2:]) < PC_HANN_MIN_SIDE_PX:
+        return reference_gpu, moving_gpu
+    return _window(cp, reference_gpu), _window(cp, moving_gpu)
+
+
+def phase_translation_batch(
+    reference: np.ndarray,
+    moving: Sequence[np.ndarray],
+    *,
+    hann: bool = False,
+) -> list[tuple[float, float, float]]:
+    """Estimate translations for a bounded batch using cuFFT.
+
+    Runs the hierarchical two-stage scheme (coarse 1/4-scale guidance +
+    full-res windowed peak with DFT-upsampled refinement) — the GPU twin of
+    ``cfa.estimate_translation_hierarchical`` — with per-frame fallback to
+    the legacy single-scale parabolic refinement on degenerate coarse stages.
+
+    ``hann=True`` applies the separable 2-D Hann window (card 41 A.4) to the
+    prepared images before the FFTs; default OFF — the out-of-core GPU path
+    keeps its current behavior in PR2 until card 41 C4 decides the back-port
+    (measured parity was achieved Hann-OFF).  Like the CPU estimator, the
+    window is skipped when ``min(H, W) < 512`` (card 28 §7.5).
+    """
+    if not gpu_available():
+        raise RuntimeError("GPU not available")
+    cp = get_cupy()
+    _raise_pool_cap_if_small(
+        cp,
+        int(reference.shape[0]) * int(reference.shape[1]) * 4,
+        len(moving) + 1,
+    )
+    reference_gpu, moving_gpu = _prepare_registration_batch(cp, reference, moving)
+    if hann:
+        reference_gpu, moving_gpu = _apply_hann_window(cp, reference_gpu, moving_gpu)
     return _correlate_translations_hierarchical(cp, reference_gpu, moving_gpu)
+
+
+def pc_translation_batch(
+    reference: np.ndarray,
+    moving: Sequence[np.ndarray],
+    *,
+    hann: bool = False,
+) -> list[tuple[float, float, float, float]]:
+    """In-memory PC-path batch: GPU twin of the ladder's rung 4.
+
+    Same hierarchical scheme as :func:`phase_translation_batch` plus the
+    peak/secondary ratio computed ON-DEVICE from the retained surfaces batch
+    (card 41 A.3/A.8 — one masked reduction per frame, no full-surface
+    download).  Returns one ``(dx, dy, response_z, peak_ratio)`` record per
+    moving frame.  Gate enforcement (``ratio >= peak_ratio_min`` AND
+    ``response_z > 0``, typed ``PCRegistrationError``) stays with the caller
+    — ``registration.pipeline._register_phase`` applies it identically on
+    the CPU and GPU routes.  ``hann`` follows the same default-OFF + <512 px
+    guard contract as :func:`phase_translation_batch`.
+    """
+    if not gpu_available():
+        raise RuntimeError("GPU not available")
+    cp = get_cupy()
+    _raise_pool_cap_if_small(
+        cp,
+        int(reference.shape[0]) * int(reference.shape[1]) * 4,
+        len(moving) + 1,
+    )
+    reference_gpu, moving_gpu = _prepare_registration_batch(cp, reference, moving)
+    if hann:
+        reference_gpu, moving_gpu = _apply_hann_window(cp, reference_gpu, moving_gpu)
+    return _correlate_translations_hierarchical(
+        cp, reference_gpu, moving_gpu, want_ratios=True
+    )
 
 
 def _to_grbg_batch(cp, values, pattern: str):
@@ -272,7 +344,10 @@ def _cosmetic_mosaic_batch_device(cp, mosaics, warm_fraction: float):
     cosmetic_correction`` sigma fixed at 8.0, hot/cold thresholds unused on
     the registration path): every operation is elementwise over the leading
     batch axis with the same sorting-network order statistics, so each
-    repaired frame is bit-identical to the per-frame path.  Returns the
+    repaired frame is bit-identical to the per-frame path and to the host
+    twin — including the per-frame colour-class MAD floors, whose stacked
+    ``(4, batch)`` layout is read back class-major/frame-minor (card 42
+    reshape fix; batch-repartition invariant per frame).  Returns the
     repaired ``(B, H, W)`` device float32 batch.
     """
     sigma = 8.0
@@ -300,6 +375,13 @@ def _cosmetic_mosaic_batch_device(cp, mosaics, warm_fraction: float):
     )
 
     # Colour-class MAD floor (stride-2 subgrids), as in cosmetic_correction.
+    # ``classes`` stacks the four parity slices class-major over frames: row
+    # ``c * batch + f`` is (class c, frame f).  The floor must therefore be
+    # read back with ``reshape(4, batch).T`` so each frame keeps its OWN
+    # class floors (card 42: the pre-fix ``reshape(batch, 4)`` read the
+    # class-major flatten frame-major and scrambled the floors across frames
+    # for B > 1; batch-repartition invariance is pinned by
+    # ``test_cosmetic_mosaic_batch_bit_identity_across_batch_sizes``).
     classes = cp.stack(
         [
             centre[:, 0::2, 0::2],
@@ -315,7 +397,7 @@ def _cosmetic_mosaic_batch_device(cp, mosaics, warm_fraction: float):
         cp.abs(classes - class_median[:, None])
     ) * 1.4826
     class_mads = cp.nan_to_num(
-        class_mad.reshape(batch, 4), nan=cp.float32(0.0)
+        class_mad.reshape(4, batch).T, nan=cp.float32(0.0)
     )
     row_grid = cp.arange(height)[:, None] % 2
     col_grid = cp.arange(width)[None, :] % 2
@@ -572,6 +654,46 @@ def _refine_peak_dft(row, column, integer_dx: int, integer_dy: int, *, order: in
     )
 
 
+def _peak_secondary_ratio_batch(
+    cp,
+    surfaces,
+    rows,
+    cols,
+    radius: int = 2,
+    peaks=None,
+):
+    """Peak/secondary ratio per frame, computed ON-DEVICE (card 41 A.8).
+
+    ``c_second`` is the max of each surface outside a ``radius`` px
+    (Chebyshev) disk around the wrapped integer peak — one masked ``cp.max``
+    reduction per frame over a disk-masked copy, no full-surface download
+    (the row/column profile downloads elsewhere stay as-is).  ``c_peak`` is
+    ``peaks[index]`` when given (the accepted stage's chosen value —
+    origin-override frames use the origin 3x3 max, mirroring the CPU
+    ``phase.peak_secondary_ratio``) else ``surfaces[index, row, col]``.
+    Returns a host ``(B,)`` float64 array; a non-positive/non-finite
+    secondary means the peak dominates absolutely (ratio = inf).
+    """
+    batch, height, width = surfaces.shape
+    yy, xx = cp.mgrid[0:height, 0:width]
+    ratios = np.empty(batch, dtype=np.float64)
+    for index in range(batch):
+        row = int(rows[index]) % height
+        col = int(cols[index]) % width
+        disk = (cp.abs(yy - row) <= radius) & (cp.abs(xx - col) <= radius)
+        masked = cp.where(disk, cp.float32(-np.inf), surfaces[index])
+        c_second = float(cp.max(masked))
+        if peaks is not None:
+            c_peak = float(peaks[index])
+        else:
+            c_peak = float(surfaces[index, row, col].get())
+        if not np.isfinite(c_second) or c_second <= 0.0:
+            ratios[index] = np.inf
+        else:
+            ratios[index] = c_peak / c_second
+    return ratios
+
+
 def _correlate_translations_hierarchical(
     cp,
     reference_gpu,
@@ -580,6 +702,7 @@ def _correlate_translations_hierarchical(
     window: int = 8,
     coarse_scale: int = 4,
     refine_order: int = 32,
+    want_ratios: bool = False,
 ):
     """Batched hierarchical phase correlation of prepared luminance (device in).
 
@@ -639,6 +762,9 @@ def _correlate_translations_hierarchical(
     fine = cp.asnumpy(cp.stack((rows, columns, peaks, means, spreads), axis=1))
 
     result = []
+    chosen_rows: list[int] = []
+    chosen_cols: list[int] = []
+    chosen_peaks: list[float] = []
     for index in range(batch):
         c_row, c_col, c_peak, c_mean, c_spread = coarse[index]
         coarse_ok = (
@@ -661,6 +787,9 @@ def _correlate_translations_hierarchical(
             if not np.isfinite(response) or response <= 0:
                 response = 0.0
             result.append((dx, dy, response))
+            chosen_rows.append(y)
+            chosen_cols.append(x)
+            chosen_peaks.append(peak)
             continue
 
         # Windowed fine peak around the coarse prediction (mirror of the CPU
@@ -712,12 +841,27 @@ def _correlate_translations_hierarchical(
             dx = 0.0
             dy = 0.0
         result.append((float(dx), float(dy), response))
-    return result
+        chosen_rows.append(integer_y)
+        chosen_cols.append(integer_x)
+        chosen_peaks.append(chosen_value)
+
+    if not want_ratios:
+        return result
+    # Peak/secondary ratio for the ACCEPTED stage's chosen peak, computed
+    # on-device (card 41 A.3/A.8).
+    ratios = _peak_secondary_ratio_batch(
+        cp, surfaces, chosen_rows, chosen_cols, radius=2, peaks=chosen_peaks
+    )
+    return [
+        (dx, dy, response, float(ratios[i]))
+        for i, (dx, dy, response) in enumerate(result)
+    ]
 
 
 __all__ = [
     "translate_image",
     "phase_translation_batch",
+    "pc_translation_batch",
     "prepare_registration_luminance",
     "registration_batch_size",
 ]

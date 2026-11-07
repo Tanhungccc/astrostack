@@ -338,8 +338,10 @@ class WorkflowPlanner:
         # Registration
         if n_lights > 1:
             star_count = analysis.get("mean_star_count", 0)
-            # Star-based (triangle + RANSAC) is the only deep-sky registration
-            # path; phase correlation is legacy and not recommended.
+            # Star-based (triangle + RANSAC) is the primary registration rung;
+            # the auto ladder behind it already falls to hierarchical phase
+            # correlation (translation-only, peak/secondary >= 1.5) as the
+            # last resort when the star path fails — no agent override needed.
             reg_method = "star"
             reg_reason = f"Star field ({star_count} stars avg) → triangle matching + RANSAC"
             steps.append(StepConfig(

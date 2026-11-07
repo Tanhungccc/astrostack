@@ -21,6 +21,23 @@ except Exception:  # pragma: no cover
         raise StackError("RCD module unavailable")
 
 
+# Compat shims — one source of truth (card 41 A.2/V2).  The PC estimator
+# privates were PROMOTED to ``astrostack.registration.phase`` (bodies moved
+# verbatim); these re-exports keep the cfa-level names working, including the
+# cross-module consumer ``gpu/registration_gpu.py`` which imports
+# ``_parabolic_offset``/``_resample_1d`` from here.  phase.py has no
+# module-level cfa import (its FFT dispatch import is lazy), so this edge is
+# acyclic in both import orders.
+from astrostack.registration.phase import (  # noqa: E402
+    _coarse_peak,
+    parabolic_offset as _parabolic_offset,
+    phase_correlate_surface as _correlation_surface,
+    prepare_phase_image as _prepare_phase_image,
+    refine_subpixel_guizar_1d as _refine_peak,
+    resample_1d as _resample_1d,
+)
+
+
 def convert_pattern_to_grbg(mosaic: np.ndarray, pattern: str) -> np.ndarray:
     """Convert any Bayer pattern to GRBG layout."""
     pattern = pattern.upper()
@@ -202,119 +219,6 @@ def _phase_shift_fftw(
     return _phase_shift_core(reference, moving, fft_backend="pyfftw")
 
 
-def _correlation_surface(
-    reference: np.ndarray,
-    moving: np.ndarray,
-    *,
-    fft_backend: str | None = None,
-) -> np.ndarray:
-    """Return the phase-only cross-correlation surface of two images.
-
-    ``surface[i, j]`` is the correlation at a cyclic shift of ``(i, j)`` pixels,
-    so an image that moved by ``(dx, dy)`` peaks at ``(dy, dx)``.
-    """
-    spectra = np.conj(_rfft2(reference, fft_backend)) * _rfft2(
-        moving, fft_backend
-    )
-    magnitude = np.abs(spectra)
-    spectra = np.divide(
-        spectra,
-        magnitude,
-        out=np.zeros_like(spectra),
-        where=magnitude > 0,
-    )
-    return _irfft2(spectra, reference.shape, fft_backend=fft_backend)
-
-
-def _parabolic_offset(values: np.ndarray) -> float:
-    """Sub-sample peak offset of three samples, in units of the sample step."""
-    left, centre, right = (float(value) for value in values)
-    denominator = left - 2.0 * centre + right
-    if denominator == 0.0:
-        return 0.0
-    return float(np.clip(0.5 * (left - right) / denominator, -0.5, 0.5))
-
-
-def _refine_peak(
-    surface: np.ndarray,
-    integer_dx: int,
-    integer_dy: int,
-    *,
-    order: int = 256,
-    half_width: float = 1.0,
-) -> tuple[float, float]:
-    """Refine an integer correlation peak by resampling its 1-D profiles.
-
-    The phase-correlation peak of a smooth, band-limited star field is a broad
-    lobe, so a three-point parabola on the integer grid under-estimates the
-    shift by up to 35 % of a pixel (finding A5).  The row and column through
-    the peak are instead resampled with the DFT at ``order`` points per pixel
-    and the maximum is polished with a parabola on that fine grid.
-    """
-    height, width = surface.shape
-    centre_y = int(round(integer_dy)) % height
-    centre_x = int(round(integer_dx)) % width
-    offsets = np.arange(-half_width, half_width + 1e-9, 1.0 / order)
-
-    row = np.roll(surface[centre_y, :], -centre_x)
-    column = np.roll(surface[:, centre_x], -centre_y)
-    row_fine = _resample_1d(row, offsets)
-    column_fine = _resample_1d(column, offsets)
-
-    row_peak = int(np.argmax(row_fine))
-    column_peak = int(np.argmax(column_fine))
-    sub_x = _parabolic_offset(
-        row_fine[max(0, row_peak - 1) : row_peak + 2]
-    ) / order
-    sub_y = _parabolic_offset(
-        column_fine[max(0, column_peak - 1) : column_peak + 2]
-    ) / order
-    return (
-        integer_dx + offsets[row_peak] + sub_x,
-        integer_dy + offsets[column_peak] + sub_y,
-    )
-
-
-def _resample_1d(values: np.ndarray, offsets: np.ndarray) -> np.ndarray:
-    """Sample a periodic 1-D signal at fractional sample offsets."""
-    count = values.size
-    frequencies = np.fft.fftfreq(count)
-    spectra = np.fft.fft(values)
-    kernel = np.exp(2j * np.pi * np.outer(offsets, frequencies))
-    return np.real(kernel @ spectra)
-
-
-def _prepare_phase_image(image: np.ndarray) -> np.ndarray:
-    """High-pass, zero-mean float32 registration image (shared by estimators).
-
-    NO clipping here — measured failure mode: any percentile/MAD clip of the
-    high-pass (0.5/99.5, symmetric MAD, even 99.999 upper) flattens the
-    brightest star cores into top-hats, the common background/vignetting
-    zero-lag correlation wins, and large true shifts (measured: 60 px on
-    Seestar frames) are reported as (0, 0) — the stack then smears every star
-    into a 40-px trail.  The phase-only correlation is scale-invariant, so
-    outliers are harmless; only zero-mean is required.
-    """
-    values = image.astype(np.float32, copy=True)
-    invalid = ~np.isfinite(values)
-    if np.all(invalid):
-        raise StackError("Registration image contains no valid green CFA samples.")
-    if np.any(invalid):
-        valid_values = values[~invalid]
-        fill = float(np.median(valid_values))
-        values[invalid] = fill
-        values = cv2.inpaint(
-            values,
-            invalid.astype(np.uint8) * 255,
-            inpaintRadius=3,
-            flags=cv2.INPAINT_TELEA,
-        )
-    background = cv2.GaussianBlur(values, (0, 0), sigmaX=3.0)
-    highpass = values - background
-    highpass -= np.mean(highpass, dtype=np.float64)
-    return np.ascontiguousarray(highpass, dtype=np.float32)
-
-
 def estimate_translation(
     reference_green: np.ndarray,
     moving_green: np.ndarray,
@@ -342,27 +246,6 @@ def estimate_translation(
         dx=dx,
         dy=dy,
     )
-
-
-def _coarse_peak(
-    reference: np.ndarray,
-    moving: np.ndarray,
-    *,
-    fft_backend: str | None = None,
-) -> tuple[float, float, float]:
-    """Integer phase-correlation peak (cheap guidance for the hierarchical stage).
-
-    The coarse stage only has to localize the true peak within the fine
-    window, so the subpixel refinement of ``_phase_shift_core`` is skipped.
-    """
-    surface = _correlation_surface(reference, moving, fft_backend=fft_backend)
-    mean = float(np.mean(surface))
-    spread = float(np.std(surface))
-    peak_y, peak_x = np.unravel_index(np.argmax(surface), surface.shape)
-    response = (float(surface[peak_y, peak_x]) - mean) / spread
-    if not np.isfinite((peak_x, peak_y, response)).all() or spread <= 0 or response <= 0:
-        raise StackError("Coarse registration stage could not find a reliable peak.")
-    return float(peak_x), float(peak_y), float(response)
 
 
 def estimate_translation_hierarchical(

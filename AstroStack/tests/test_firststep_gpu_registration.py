@@ -399,3 +399,64 @@ def test_device_probe_gpu_absence_falls_back_to_cpu_same_output(
         fits.getdata(out), fits.getdata(cpu_stack),
         err_msg="auto (probe=no GPU) stack must equal explicit CPU stack",
     )
+
+
+# ---------------------------------------------------------------------------
+# 3. PC-forced GPU/CPU parity (card 41 A.8: E13 sibling, ratio parity too)
+# ---------------------------------------------------------------------------
+
+PC_GPU_PARITY_TOL_PX = 0.05   # |delta dx/dy| CPU estimate vs CUDA batch
+PC_GPU_RATIO_TOL = 0.05       # |delta peak/secondary ratio|
+
+
+@requires_gpu
+def test_gpu_pc_parity_matches_cpu(lights) -> None:
+    """PC-forced parity: pc_translation_batch vs estimate_pc_translation.
+
+    Same registration fixtures; both estimators run on the green-superpixel
+    planes (the exact-translate grid of ``write_registration_lights``).  The
+    GPU ratio is computed ON-DEVICE from the retained surfaces batch
+    (``_peak_secondary_ratio_batch``); the CPU ratio comes from
+    ``phase.peak_secondary_ratio``.  Gates: worst |delta| <= 0.05 px AND
+    ratio parity |delta| <= 0.05 (card 41 A.8).
+    """
+    skip_if_gpu_busy()
+    from astrostack.cfa import grbg_green_superpixels
+    from astrostack.gpu.registration_gpu import pc_translation_batch
+    from astrostack.registration.phase import estimate_pc_translation
+
+    paths, _shifts = lights
+    planes = [
+        grbg_green_superpixels(np.asarray(fits.getdata(p), dtype=np.float32))
+        for p in paths
+    ]
+    reference = planes[0]
+    movings = planes[1:]
+
+    cpu = [estimate_pc_translation(reference, m) for m in movings]
+    gpu = pc_translation_batch(reference, movings, hann=True)
+
+    assert len(gpu) == len(cpu) == len(movings)
+    worst_pos = 0.0
+    worst_ratio = 0.0
+    for index, (c_est, (g_dx, g_dy, g_z, g_ratio)) in enumerate(
+        zip(cpu, gpu), start=1
+    ):
+        assert g_z > 0, f"frame {index}: CUDA response_z {g_z} not positive"
+        dpos = max(abs(c_est.dx - g_dx), abs(c_est.dy - g_dy))
+        dratio = abs(c_est.peak_ratio - g_ratio)
+        worst_pos = max(worst_pos, dpos)
+        worst_ratio = max(worst_ratio, dratio)
+        assert dpos <= PC_GPU_PARITY_TOL_PX, (
+            f"frame {index}: CPU ({c_est.dx:.4f},{c_est.dy:.4f}) vs CUDA "
+            f"({g_dx:.4f},{g_dy:.4f}) delta {dpos:.4f} px"
+        )
+        assert dratio <= PC_GPU_RATIO_TOL, (
+            f"frame {index}: ratio CPU {c_est.peak_ratio:.4f} vs CUDA "
+            f"{g_ratio:.4f} delta {dratio:.4f}"
+        )
+    print(
+        f"\nGPU PC parity: worst |delta| = {worst_pos:.4f} px "
+        f"(tol {PC_GPU_PARITY_TOL_PX}), worst |delta ratio| = "
+        f"{worst_ratio:.4f} (tol {PC_GPU_RATIO_TOL}) on {len(movings)} frames"
+    )

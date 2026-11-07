@@ -57,18 +57,28 @@ def test_process_limiter_is_shared() -> None:
     assert fits_stack._OPEN_FITS_LIMIT is OPEN_FITS_LIMIT
 
 
-def test_advanced_cli_rejects_removed_dft_method(tmp_path) -> None:
+def test_advanced_cli_accepts_dft_last_resort_method(tmp_path, capsys) -> None:
+    """--reg-method dft is the PC last-resort ladder rung again (card 41 A.7).
+
+    The choice was removed while the DFT branch was deleted; PR2 restored it
+    (hierarchical phase correlation behind the peak/secondary >= 1.5 gate),
+    so argparse must ACCEPT "dft" again.  cmd_stack exits 1 gracefully on the
+    empty dir ("no FITS files found") — the pin here is the parse, not the
+    stack run.
+    """
     from astrostack.cli_advanced import main
 
-    with pytest.raises(SystemExit) as excinfo:
-        main(
-            [
-                "stack",
-                str(tmp_path),
-                "-o",
-                str(tmp_path / "out.fits"),
-                "--reg-method",
-                "dft",
-            ]
-        )
-    assert excinfo.value.code == 2
+    code = main(
+        [
+            "stack",
+            str(tmp_path),
+            "-o",
+            str(tmp_path / "out.fits"),
+            "--reg-method",
+            "dft",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "no FITS files found" in captured.err
+    assert "invalid choice" not in captured.err

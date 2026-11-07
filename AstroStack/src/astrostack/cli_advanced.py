@@ -194,10 +194,15 @@ def cmd_stack(args):
     elif args.best:
         mode = ProcessingMode.BEST
 
-    # DFT/phase registration was removed from registration.pipeline, so the
-    # CLI no longer offers it; keeping the choice would raise a bare
-    # ValueError deep inside the pipeline.
-    reg_map = {"auto": RegistrationMethod.AUTO, "star": RegistrationMethod.STAR_BASED}
+    # "dft" = phase correlation, the last-resort translation-only rung of
+    # the registration ladder (peak/secondary ratio >= 1.5 + z > 0 gates;
+    # card 41 A.7).  "auto" runs star first and only falls to PC when the
+    # star path fails.
+    reg_map = {
+        "auto": RegistrationMethod.AUTO,
+        "dft": RegistrationMethod.DFT,
+        "star": RegistrationMethod.STAR_BASED,
+    }
     stack_map = {"average": StackingMethod.AVERAGE, "median": StackingMethod.MEDIAN,
                  "sigma_clip": StackingMethod.SIGMA_CLIP, "weighted": StackingMethod.WEIGHTED}
 
@@ -603,9 +608,10 @@ def main(argv=None):
     p.add_argument("--stack-method", choices=["average", "median", "sigma_clip", "weighted", "winsorized", "linear_fit"],
                    default=None,
                    help="Default: chosen by the AI agent from dataset analysis")
-    p.add_argument("--reg-method", choices=["auto", "star"], default=None,
-                   help="Default: chosen by the AI agent from dataset analysis "
-                        "(DFT was removed; star/RANSAC only)")
+    p.add_argument("--reg-method", choices=["auto", "dft", "star"], default=None,
+                   help="Default: chosen by the AI agent from dataset analysis. "
+                        "dft = FFT phase correlation, last-resort translation-only "
+                        "rung of the auto ladder (peak/secondary >= 1.5)")
     p.add_argument("--quality-threshold", type=float, default=None,
                    help="Default: chosen by the AI agent (keeps ~80%% of frames)")
     p.add_argument("--sigma", type=float, default=4.0)

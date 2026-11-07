@@ -307,10 +307,10 @@ def test_pipeline_raises_on_unknown_registration_method():
         pipe._estimate_shift(ref, ref.copy(), False)
 
 
-def test_pipeline_dft_falls_back_to_star_registration(monkeypatch):
-    """F1: DFT is unimplemented — the pipeline must route through star-based
-    (RANSAC) registration and return the real measured shift, never a silent
-    (0, 0)."""
+def test_pipeline_dft_routes_to_ladder_not_rewritten(monkeypatch):
+    """V1 (card 41): DFT is the PC last-resort rung again — the configured
+    method must reach ``register_images`` unchanged (no silent rewrite to
+    star-based, no config mutation), and a DFT result must be accepted."""
     import numpy as np
     from types import SimpleNamespace
 
@@ -327,21 +327,26 @@ def test_pipeline_dft_falls_back_to_star_registration(monkeypatch):
         calls.append(kwargs)
         return SimpleNamespace(
             translation=(1.5, -0.5),
-            confidence=0.9,
+            confidence=0.49,
             transform_matrix=None,
-            method="star",
-            metadata={},
+            method="dft",
+            correlation_peak=2.0,
+            metadata={"pc": True, "reason": "forced"},
         )
 
     monkeypatch.setattr(registration_mod, "register_images", fake_register_images)
 
-    pipe = IntegratedPipeline(
-        ProcessingConfig(registration_method=RegistrationMethod.DFT)
-    )
+    config = ProcessingConfig(registration_method=RegistrationMethod.DFT)
+    pipe = IntegratedPipeline(config)
     ref = np.zeros((64, 64), dtype=np.float32)
     shift, matrix = pipe._estimate_shift(ref, ref.copy(), False)
 
-    assert calls, "DFT must fall back through star registration"
+    assert calls, "DFT config must reach the registration backend"
+    assert calls[0]["method"] == "dft"
     assert shift == (1.5, -0.5)
     assert matrix is None
-    assert any("DFT" in r for r in pipe._fallback_reasons)
+    # No silent rewrite: config unchanged, no "DFT disabled" note; the PC
+    # rung's last-resort telemetry is logged instead.
+    assert config.registration_method == RegistrationMethod.DFT
+    assert all("DFT" not in r for r in pipe._fallback_reasons)
+    assert any("phase correlation" in r for r in pipe._fallback_reasons)

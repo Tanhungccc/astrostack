@@ -364,3 +364,130 @@ def test_gpu_parity_cpu_vs_cuda(tmp_path: Path, reg_truth: dict) -> None:
 def test_module_wall_clock_under_30s(_module_wall_clock: dict) -> None:
     elapsed = time.perf_counter() - _module_wall_clock["start"]
     assert elapsed < WALL_CLOCK_BUDGET_S
+
+
+# ---------------------------------------------------------------------------
+# PR2 (card 41): PC last-resort gates — G1-PC truth, no-silent-zero, ladder
+# ---------------------------------------------------------------------------
+
+def _superpixel_planes(paths: list[Path]) -> list[np.ndarray]:
+    """Green-superpixel registration planes of the fixture mosaics.
+
+    ``write_registration_lights`` stamps the half-resolution luminance on
+    every Bayer site, so the mosaic is an EXACT translate of its
+    green-superpixel plane only — the estimator is therefore fed the
+    superpixel plane (the same grid the out-of-core estimator uses) and the
+    measured half-res displacement is doubled for the full-res truth
+    comparison (card 41 A.2 plane note: the full-res stamped mosaic carries
+    a measured ~0.7 px sampling-phase artifact for fractional shifts).
+    """
+    from astrostack.cfa import grbg_green_superpixels
+
+    return [
+        grbg_green_superpixels(np.asarray(fits.getdata(p), dtype=np.float32))
+        for p in paths
+    ]
+
+
+def test_g1_pc_truth_under_02px(g1_lights) -> None:
+    """G1-PC: the PC rung recovers 30-frame truth (drift <= 60 px) < 0.2 px."""
+    from astrostack.registration.phase import estimate_pc_translation
+
+    paths, shifts = g1_lights
+    planes = _superpixel_planes(paths)
+    ref = planes[0]
+    errors = []
+    large_index = max(range(len(shifts)), key=lambda i: abs(shifts[i][0]))
+    for index in range(1, N_FRAMES):
+        est = estimate_pc_translation(ref, planes[index])
+        # est is in half-res (superpixel) px; truth is full-res px.
+        err = max(abs(2.0 * est.dx - shifts[index][0]),
+                  abs(2.0 * est.dy - shifts[index][1]))
+        errors.append(err)
+        assert err < 0.2, (
+            f"frame {index}: PC est half-res ({est.dx:.4f},{est.dy:.4f}) vs "
+            f"truth {shifts[index]} (full-res err {err:.4f} px, "
+            f"ratio {est.peak_ratio:.2f})"
+        )
+        assert est.peak_ratio >= 1.5 and est.response_z > 0
+    assert abs(shifts[large_index][0]) == 60.0
+    print(
+        f"\nG1-PC: 30-frame full-res shift error mean={np.mean(errors):.4f} px, "
+        f"max={max(errors):.4f} px (gate 0.2)"
+    )
+
+
+def test_g1_pc_no_silent_zero_shift(g1_lights) -> None:
+    """No accepted PC estimate is the silent (0, 0) pin (clip-bug class)."""
+    from astrostack.registration.phase import estimate_pc_translation
+
+    paths, shifts = g1_lights
+    planes = _superpixel_planes(paths)
+    ref = planes[0]
+    for index in range(1, N_FRAMES):
+        if shifts[index] == (0.0, 0.0):
+            continue
+        est = estimate_pc_translation(ref, planes[index])
+        assert not (est.dx == 0.0 and est.dy == 0.0), (
+            f"frame {index} (truth {shifts[index]}): silent (0, 0) estimate"
+        )
+
+
+def test_ladder_star_fail_falls_to_pc_with_reason() -> None:
+    """Star rung failure (too few stars) -> PC rung accepts with metadata.
+
+    The result must carry method=DFT and the ladder metadata reason; a blank
+    (0-star) pair must raise the TYPED PC reason instead of any (0, 0) pin.
+    Card 41 A.9 words this "3-star frame": with the current matcher a 3-star
+    field can still produce one (garbage, low-confidence) triangle fit that
+    routes to the plausibility/veto branch instead, so the deterministic
+    star_match_failed trigger here is a 2-star frame (detect_stars < 3 ->
+    plain star-rung failure at the card 41 A.5.2 insertion point).
+    """
+    from astrostack.registration import register_images
+    from astrostack.errors import PCRegistrationError
+
+    y, x = np.indices((160, 160), dtype=np.float32)
+    two = np.full((160, 160), 500.0, dtype=np.float32)
+    for cx, cy, flux in ((45.0, 40.0, 30000.0), (110.0, 60.0, 25000.0)):
+        two += flux * np.exp(-(((x - cx) ** 2 + (y - cy) ** 2) / 6.0))
+    moved = np.roll(two, shift=(4, -3), axis=(0, 1))
+    result = register_images(two, moved, method="auto")
+    assert getattr(result.method, "value", str(result.method)) == "dft"
+    assert result.metadata.get("pc") is True
+    assert result.metadata.get("translation_only") is True
+    assert result.metadata.get("reason") == "star_match_failed"
+    assert result.correlation_peak >= 1.5
+    assert result.confidence < 0.5
+
+    blank = np.full((160, 160), 500.0, dtype=np.float32)
+    with pytest.raises(PCRegistrationError) as excinfo:
+        register_images(blank, blank.copy(), method="auto")
+    assert excinfo.value.reason == "pc_no_peak"
+
+
+def test_ladder_rotation_veto_skips_pc() -> None:
+    """A failed star candidate with |rot| > 2 deg vetoes the PC attempt."""
+    import cv2
+
+    from astrostack.registration import register_images
+    from astrostack.errors import PCRegistrationError
+
+    y, x = np.indices((256, 256), dtype=np.float32)
+    img = np.full((256, 256), 500.0, dtype=np.float32)
+    rng = np.random.default_rng(9)
+    for _ in range(14):
+        cx, cy = float(rng.uniform(60, 196)), float(rng.uniform(60, 196))
+        img += float(rng.uniform(25000, 50000)) * np.exp(
+            -(((x - cx) ** 2 + (y - cy) ** 2) / 6.0)
+        )
+    # 60 deg rotation (beyond the 45 deg plausibility bound): the triangle
+    # matcher finds it, the plausibility guard rejects, and the candidate
+    # rotation (60 deg > 2 deg) vetoes PC (card 41 A.5.3) — the failure
+    # propagates as the plausibility error, NOT as a PC attempt.
+    rot = cv2.getRotationMatrix2D((128.0, 128.0), 60.0, 1.0)
+    moved = cv2.warpAffine(img, rot, (256, 256)).astype(np.float32)
+
+    with pytest.raises(ValueError, match="Implausible star transform") as excinfo:
+        register_images(img, moved, method="auto")
+    assert not isinstance(excinfo.value, PCRegistrationError)

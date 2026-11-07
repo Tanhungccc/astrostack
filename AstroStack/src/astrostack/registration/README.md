@@ -12,14 +12,17 @@ out-of-core stacker:
 2. **Distortion Correction** - Brown-Conrady radial/tangential model
 3. **Pipeline** - one entry point (`register_images`) with method selection
 
-DFT/phase-correlation registration was removed from this package: the old
-`dft_correlation` module is gone and `register_images(method="dft")` raises
-`ValueError("DFT/phase registration removed; use star-based.")`. The
-out-of-core translation/similarity models (`--registration-model translation |
-similarity`) live in `astrostack.cfa` (`estimate_translation`) and the ECC
-similarity path, not here. Do not reintroduce a DFT branch in this package;
-the vendored Siril reference for star matching is
-`siril-master/src/registration/matching/match.c`.
+Registration ladder (plan v5 §2.3): (1) star triangle + RANSAC affine
+(primary, `star_alignment.py`); (2) relaxed-floor retries; (3) WCS/restricted
+plate-solve bootstrap (separate card, in progress); (4) **hierarchical phase
+correlation, translation-only, last resort** (`phase.py`) — accepted only
+when the peak/secondary ratio ≥ 1.5 and the response z-score > 0; metadata
+flags `translation_only: True`, confidence capped < 0.5; skipped when the
+failed star attempt shows rotation > 2°; (5) reject with a typed reason
+(`pc_flat_field`, `pc_no_peak`, `pc_ratio_below_gate`, `pc_shift_out_of_bounds`)
+— a frame that fails every rung is never stacked. `--reg-method dft` forces
+rung 4 directly. The former "do not reintroduce a DFT branch" note is
+superseded by BUILD_PLAN v5 §2.3 (adjudication 25 ruling 1).
 
 ## Modules
 
@@ -65,16 +68,19 @@ Unified registration interface.
 
 **Supported Methods:**
 - `RegistrationMethod.STAR_BASED` - force star-based alignment
-- `RegistrationMethod.AUTO` - resolves to star-based
-- `RegistrationMethod.HYBRID` - star-based; no DFT fallback
-- `RegistrationMethod.DFT` - **removed**, raises `ValueError`
+- `RegistrationMethod.AUTO` - full ladder: star primary, phase correlation as
+  last resort (2° rotation veto applies)
+- `RegistrationMethod.HYBRID` - same full ladder as AUTO
+- `RegistrationMethod.DFT` - force the phase-correlation last-resort rung
+  (translation-only, gated)
 
 **Returns:** `RegistrationResult` with:
 - `registered_image` - aligned image
 - `translation` - `(dx, dy)` displacement
 - `transform_matrix` - 3x3 affine matrix (optional)
-- `correlation_peak` - legacy field, always `1.0` (no correlation is computed)
-- `confidence` - unique inlier-pair fraction `[0, 1]`
+- `correlation_peak` - star path: legacy `1.0`; PC path: the peak/secondary
+  ratio of the accepted stage (gate >= 1.5)
+- `confidence` - unique inlier-pair fraction `[0, 1]` (PC results capped < 0.5)
 - `method` - method actually used
 
 ## Usage
@@ -158,8 +164,9 @@ y' = y(1 + k1*r² + k2*r⁴) + p1*(r² + 2y²) + 2*p2*xy
   the pipeline rejects a frame instead of stacking it unaligned
 - **Distortion:** requires matched star pairs; a low-order polynomial may not
   fit complex optics
-- **No DFT:** translation/rotation-only alignment for the out-of-core stack
-  comes from `astrostack.cfa`, not from this package
+- **Phase correlation:** translation-only last resort, gated (peak/secondary
+  ratio >= 1.5, z > 0); rotation/scale for the out-of-core stack come from
+  `astrostack.cfa` / the ECC similarity path, not from this package's PC rung
 
 ## References
 

@@ -47,3 +47,40 @@ def test_auto_registration_accepts_star_registration_result(
     header = fits.getheader(output)
     assert "CLIPX" in header and header["CLIPW"] == 94
     assert output.exists()
+
+
+def test_integrated_pipeline_dft_not_silently_rewritten(tmp_path: Path) -> None:
+    """V1 regression lock (card 41): DFT config reaches the PC rung.
+
+    Historically ``_ensure_supported_registration`` silently rewrote
+    DFT -> STAR_BASED (mutating the config) and ``_estimate_shift``
+    hardcoded ``method="star"``.  Now the configured method reaches the
+    registration backend: DFT selects the phase-correlation last-resort
+    rung of the ladder.  The 3-star frames below are beneath the star
+    rung's inlier floor, so a rewrite would fail registration and drop
+    the frame — the processed count is the behavioral lock.
+    """
+    first = tmp_path / "first.fits"
+    second = tmp_path / "second.fits"
+    output = tmp_path / "stack.fits"
+    _write_star_frame(first)
+    _write_star_frame(second, dx=2, dy=-1)
+
+    config = ProcessingConfig(
+        registration_method=RegistrationMethod.DFT,
+        stacking_method=StackingMethod.AVERAGE,
+        use_cuda=False,
+        export_format="none",
+    )
+    pipeline = IntegratedPipeline(config)
+    result = pipeline.process([first, second], output_path=output)
+
+    assert result.processed_count == 2
+    assert result.rejected_count == 0
+    # The silent rewrite used to MUTATE the config; it must stay DFT.
+    assert config.registration_method == RegistrationMethod.DFT
+    reasons = list(pipeline._fallback_reasons)
+    assert all("DFT method is not implemented" not in r for r in reasons)
+    # The PC rung logged its loud last-resort telemetry.
+    assert any("phase correlation" in r for r in reasons)
+    assert output.exists()

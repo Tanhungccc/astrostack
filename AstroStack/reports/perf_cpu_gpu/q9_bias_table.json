@@ -1,0 +1,43 @@
+{
+  "generator": "tests/test_registration_phase.py::test_pc_bias_sweep_snr_table",
+  "sampling": "FWHM 2.2 px (Seestar), 40 stars, shifts swept [0,1) px at dy=0.4, peak-SNR convention (frames.snr_to_flux)",
+  "gate": "per-axis |bias| < 0.2 px (freeze); 0.05 px = Q9 evidence bar",
+  "rows": [
+    {
+      "snr": 10.0,
+      "bias_x_px": -0.06093868132491783,
+      "bias_y_px": -0.14025730512658882,
+      "max_abs_err_x": 0.36748436887321534,
+      "max_abs_err_y": 0.4411984235692842,
+      "n_accepted": 9,
+      "n_rejected": 1
+    },
+    {
+      "snr": 20.0,
+      "bias_x_px": 0.02019342561162034,
+      "bias_y_px": -0.009091414775892325,
+      "max_abs_err_x": 0.10547511801008225,
+      "max_abs_err_y": 0.1483340245109389,
+      "n_accepted": 10,
+      "n_rejected": 0
+    },
+    {
+      "snr": 50.0,
+      "bias_x_px": -0.00646143831416737,
+      "bias_y_px": -0.0036530991831654315,
+      "max_abs_err_x": 0.046193524504315076,
+      "max_abs_err_y": 0.03834943742105568,
+      "n_accepted": 10,
+      "n_rejected": 0
+    },
+    {
+      "snr": 100.0,
+      "bias_x_px": 0.00016632976663259746,
+      "bias_y_px": -0.0036935156425215833,
+      "max_abs_err_x": 0.022336340554329592,
+      "max_abs_err_y": 0.01952730149192805,
+      "n_accepted": 10,
+      "n_rejected": 0
+    }
+  ]
+}
