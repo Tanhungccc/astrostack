@@ -1001,6 +1001,160 @@ def _run_stats_only(input_paths: list[Path], args: argparse.Namespace) -> int:
     return 0
 
 
+def _wcs_seed_from_header(header) -> tuple[tuple[float, float] | None, float | None]:
+    """Extract the (RA, DEC) seed (deg) + optional pixel scale from a header.
+
+    Accepts the plain ``RA``/``DEC`` float-degrees pair (Seestar raw frames)
+    or an already-solved ``CRVAL1``/``CRVAL2`` tangent point.  Pixel scale
+    comes from ``SCALE`` (arcsec/px) when present; anything else defers to
+    the bootstrapper's frozen nominal default (3.74"/px, card 34 §1).
+    Values outside physical ranges mean "no seed" — a malformed seed must
+    never steer the solver.
+    """
+    try:
+        ra = header.get("RA")
+        dec = header.get("DEC")
+        seed = None
+        if ra is not None and dec is not None:
+            ra, dec = float(ra), float(dec)
+            if 0.0 <= ra < 360.0 and -90.0 <= dec <= 90.0:
+                seed = (ra, dec)
+        if seed is None:
+            crval1 = header.get("CRVAL1")
+            crval2 = header.get("CRVAL2")
+            if crval1 is not None and crval2 is not None:
+                ra, dec = float(crval1), float(crval2)
+                if 0.0 <= ra < 360.0 and -90.0 <= dec <= 90.0:
+                    seed = (ra, dec)
+        scale = None
+        raw_scale = header.get("SCALE")
+        if raw_scale is not None:
+            scale = float(raw_scale)
+            # Sanity band (arcsec/px): the solver's own gate is the Seestar
+            # nominal 3.74"/px ±20 % (card 34 §1); 0.05-100 spans every
+            # consumer camera from long-focal-length planetary (0.05) to
+            # very short lenses (100) without trusting a corrupt header.
+            if not (0.05 <= scale <= 100.0):
+                scale = None
+        return seed, scale
+    except (TypeError, ValueError):
+        return None, None
+
+
+def _wcs_bootstrap_seed(input_paths: list[Path], output_path: Path) -> dict | None:
+    """Bootstrap the stack-header WCS from the FIRST frame (plan item 10).
+
+    Optional-feature contract (doctrine 26 rule 5 distinction): a missing
+    header seed or a missing catalog patch means the WCS feature never
+    ENGAGED — that is an info line + a ``no_header_seed`` / ``no_catalog``
+    ``wcs_bootstrap`` telemetry marker, and the stack proceeds exactly as
+    before.  That is NOT a silent fallback of an engaged feature (the
+    legacy WCS-less stack is the documented default output).  Once the
+    feature IS engaged (seed + real catalog present), failures are typed
+    and loud (:class:`WCSBootstrapError` with its reason on the event) but
+    stay non-fatal for the stack per the item-10 card.
+
+    The catalog is the production offline Gaia DR3 patch cache
+    (``data/catalogs/gaia_dr3/v1/<patch>.parquet`` via
+    ``load_cached_patch``); the builtin synthetic catalog is deliberately
+    NOT acceptable here — it would stamp fabricated astrometry on real
+    stacks.  Returns the ``wcs_to_header`` block for ``stack_fits(
+    wcs_header=...)`` or None (WCS un-engaged).
+    """
+    if not input_paths:
+        return None
+    try:
+        import numpy as np
+        from astropy.io import fits as _fits
+
+        from astrostack.errors import WCSBootstrapError
+        from astrostack.fits_stack import _telemetry
+        from astrostack.registration.wcs_bootstrap import (
+            WCSBootstrapper,
+            wcs_to_header,
+        )
+
+        # The WCS events are telemetry beside the output; stack_fits creates
+        # that directory later, so create it here or the first event is
+        # silently dropped by _telemetry's best-effort contract.
+        output_path = Path(output_path).resolve()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        header = _fits.getheader(input_paths[0])
+        seed, pixel_scale = _wcs_seed_from_header(header)
+        if seed is None:
+            print(
+                "astrostack: WCS bootstrap not engaged: no RA/DEC seed in "
+                f"{input_paths[0].name} (optional feature).",
+                file=sys.stderr,
+                flush=True,
+            )
+            _telemetry(
+                {"event": "wcs_bootstrap", "status": "no_header_seed"},
+                output_path,
+            )
+            return None
+        from astrostack.celestial.catalogs.gaia_patch import load_cached_patch
+
+        try:
+            catalog = load_cached_patch(seed[0], seed[1])
+        except WCSBootstrapError as exc:
+            # Feature un-engaged: no real catalog patch for this field.
+            print(
+                f"astrostack: WCS bootstrap not engaged: {exc} "
+                "(optional feature).",
+                file=sys.stderr,
+                flush=True,
+            )
+            _telemetry(
+                {"event": "wcs_bootstrap", "status": "no_catalog",
+                 "reason": exc.reason},
+                output_path,
+            )
+            return None
+        params = None
+        if pixel_scale is not None:
+            from astrostack.celestial.plate_solving import QuadHashParams
+
+            params = QuadHashParams(pixel_scale_arcsec=pixel_scale)
+        bootstrapper = WCSBootstrapper(
+            seed=seed,
+            catalog=catalog,
+            params=params,
+            telemetry_sink=lambda event: _telemetry(event, output_path),
+        )
+        reference = _fits.getdata(input_paths[0], memmap=False)
+        if reference.ndim == 3:
+            axis = 0 if reference.shape[0] == 3 else -1
+            reference = reference.mean(axis=axis)
+        try:
+            result = bootstrapper.bootstrap_reference(
+                np.asarray(reference, dtype=np.float32)
+            )
+        except WCSBootstrapError as exc:
+            # Engaged-but-failed: the bootstrapper already emitted the typed
+            # ``wcs_bootstrap{status: failed, reason}`` event through the
+            # sink; the stack continues WITHOUT WCS (item-10 card).
+            print(
+                f"astrostack: WCS bootstrap failed ({exc.reason}); "
+                "stacking without WCS keys.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+        solved = wcs_to_header(result)
+        print(
+            "astrostack: WCS bootstrap solved "
+            f"(rms={result.rms_arcsec:.3f}\", quads="
+            f"{result.stats.get('quads_matched')}); WCS keys stamped.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return solved
+    except Exception:  # probe posture: WCS must never fail a stack run
+        return None
+
+
 def _optimize_threads():
     """Maximize CPU throughput for non-GPU machines."""
     import os
@@ -1053,6 +1207,18 @@ def main(argv: list[str] | None = None) -> int:
                     "auto": auto_enabled(),
                 }
             )
+            # Card 33 §4.1 preflight: kick the bounded microbench probe ONCE
+            # per run.  ``policy.auto_enabled(fp)`` IS the collection policy —
+            # a cold cache collects inline (budget 2.0 s) and the existing
+            # ``perf_auto_collect`` JSONL event is emitted by
+            # ``policy.log_decision`` (reused, never duplicated); a warm
+            # cache, ``ASTROSTACK_PERF_AUTO=1`` or ``=0`` short-circuit
+            # without probing.  The return value is deliberately ignored
+            # here: routing is resolved inside stack_fits' planner gate, and
+            # the first-run collect latch armed by THIS call is exactly what
+            # keeps that gate legacy on a cold cache ("first run = collect +
+            # no behavior flip").
+            auto_enabled(_fp)
         except Exception:
             pass
     try:
@@ -1070,9 +1236,16 @@ def main(argv: list[str] | None = None) -> int:
                     f"{available_gb:.2f} GB Available VRAM)",
                     flush=True,
                 )
+            # Plan item 10 (card 34): optional WCS bootstrap from the FIRST
+            # frame, solved ONCE before the stack.  Absence of a seed or a
+            # real catalog patch leaves the feature un-engaged (info line +
+            # marker event); an engaged-but-failed solve is typed and loud
+            # but non-fatal.  None means NO WCS keys on the stack header.
+            wcs_header = _wcs_bootstrap_seed(input_paths, Path(args.output))
             stack_fits(
                 input_paths,
                 args.output,
+                wcs_header=wcs_header,
                 device=args.device,
                 workers=args.workers,
                 tile_mb=tile_mb,

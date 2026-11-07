@@ -2050,6 +2050,128 @@ def _is_out_of_memory(exc: BaseException) -> bool:
     return "out of memory" in str(exc).lower()
 
 
+def _perf_pipeline_stages(
+    *,
+    combine: str,
+    register_grbg: bool,
+    cfa_split: bool,
+    drizzle: bool,
+) -> tuple[str, ...]:
+    """Pipeline-stage names for tile sizing (mirror of cli._infer_pipeline_stages)."""
+    stages: list[str] = []
+    if combine in {
+        "weighted_sigma_clip",
+        "winsorized-sigma",
+        "median",
+        "linear-fit",
+        "gesd",
+        "mad",
+        "median-sigma",
+        "percentile",
+    }:
+        stages.append("wsc")
+    if register_grbg or (cfa_split and drizzle):
+        stages.append("register")
+    if drizzle:
+        stages.append("drizzle")
+    if cfa_split and not drizzle:
+        stages.append("cfa")
+    return tuple(stages)
+
+
+def _perf_resolve_plan_grid(
+    *,
+    shape: tuple[int, int],
+    n_frames: int,
+    stages: tuple[str, ...],
+    device: str,
+    device_info: dict | None,
+    tile_mb_auto: bool,
+) -> tuple[int | None, int | None, dict | None]:
+    """Resolve the frozen perf-planner grid for this run (plan item 9, card 33).
+
+    Gate semantics (``policy.auto_enabled`` with the real fingerprint —
+    the safe-rollout contract, card 33 §4.1/§8): a cold microbench cache
+    collects the probe here (bounded 2 s, budget inside ``auto_enabled``)
+    and returns False, so the FIRST run keeps legacy sizing byte-for-byte
+    ("collect + no behavior flip"); a warm cache (or
+    ``ASTROSTACK_PERF_AUTO=1``) applies the frozen planner tile/batch WHEN
+    the tile differs from the legacy ``device.calculate_optimal_tile_size``
+    reference and the caller did not pin a tile budget (an explicit user
+    ``--tile-mb`` always wins, like every explicit override in this repo).
+    The decision runs BEFORE ``registry.begin_run()`` opens the run scope
+    on purpose: the first-run collect latch must survive into the scope,
+    and ``begin_run`` resets it for the NEXT run only.
+
+    Returns ``(tile_mb_override, batch_pin, telemetry_event)``; a None
+    override means legacy sizing (the byte-identical path).  The batch pin
+    rides the existing ``ASTROSTACK_CUDA_BATCH`` mechanism (the repo's
+    only batch-pinning contract) and only when the user has not pinned it.
+
+    Never raises: a perf-plan failure degrades to legacy sizing and is
+    logged loud in the perf decision log.  That is an observability loss,
+    NOT a silenced engine fallback — legacy sizing remains the documented
+    default posture (same guard convention as the CLI perf preflight).
+    """
+    try:
+        import os as _os
+
+        from astrostack import device as _device
+        from astrostack.perf import policy
+        from astrostack.perf.capability import collect_fingerprint
+        from astrostack.perf.planner import plan as build_plan
+
+        fp = collect_fingerprint()
+        if not policy.auto_enabled(fp):
+            return None, None, None
+        forced = policy.auto_mode() == "on"
+        plan_obj = build_plan(tuple(shape), int(n_frames), tuple(stages), fp)
+        plan_tile_mb = int(plan_obj.tile_mb)
+        try:
+            legacy_tile_mb = int(
+                _device.calculate_optimal_tile_size(
+                    tuple(shape), list(stages), device_info
+                )
+            )
+        except Exception:
+            legacy_tile_mb = None
+        if (
+            not tile_mb_auto
+            or legacy_tile_mb is None
+            or plan_tile_mb == legacy_tile_mb
+        ):
+            # Grid already matches the frozen model (or the caller pinned a
+            # tile budget): nothing to apply, no decision to report.
+            return None, None, None
+        batch_pin = None
+        if (
+            device == "cuda"
+            and plan_obj.device_mode == "cuda"
+            and not _os.environ.get("ASTROSTACK_CUDA_BATCH")
+        ):
+            batch_pin = int(plan_obj.batch)
+        event = {
+            "event": "perf_plan_applied",
+            "tile": plan_tile_mb,
+            "batch": int(plan_obj.batch),
+            "source": "forced" if forced else "cached",
+            "legacy_tile_mb": legacy_tile_mb,
+            "tier": policy.resolve_tier(fp),
+        }
+        policy.log_decision(event)
+        return plan_tile_mb, batch_pin, event
+    except Exception as exc:
+        try:
+            from astrostack.perf import policy as _policy
+
+            _policy.log_decision(
+                {"event": "perf_plan_error", "reason": str(exc)[:200]}
+            )
+        except Exception:
+            pass
+        return None, None, None
+
+
 def _virtual_dither_offset(index: int) -> tuple[float, float]:
     """Deterministic sub-pixel sampling offset for frame ``index``.
 
@@ -2312,22 +2434,155 @@ _CFA_CLASS_LAYOUTS = {
 }
 
 
+def _cfa_gains_from_medians(
+    medians: dict[str, float],
+    reference: str = "green",
+) -> dict[str, float] | None:
+    """Siril ``-equalize_cfa`` gain formula from per-class medians.
+
+    ``gain[class] = reference_level / class_median`` with the reference
+    level = mean of the two usable green class medians (``reference="green"``,
+    the Siril default; ``"red"``/``"blue"`` select that single class).
+    Guard rails (shared with :func:`_equalize_cfa_gains`): a class whose
+    median is NaN/zero/negative keeps gain 1.  Returns ``None`` when no
+    usable reference level exists, meaning "leave the frame unchanged" —
+    never a silent zero gain.
+    """
+    if reference == "green":
+        usable_green = [
+            medians[name]
+            for name in ("G1", "G2")
+            if math.isfinite(medians[name])
+        ]
+        if not usable_green:
+            return None
+        target = sum(usable_green) / len(usable_green)
+    elif reference in {"red", "blue"}:
+        target = medians["R" if reference == "red" else "B"]
+    else:
+        raise StackError(f"Unknown CFA equalization reference: {reference!r}.")
+    if not math.isfinite(target) or target <= 0.0:
+        return None
+    return {
+        name: (
+            float(target / level)
+            if math.isfinite(level) and level > 0.0
+            else 1.0
+        )
+        for name, level in medians.items()
+    }
+
+
+def _apply_cfa_gains_inplace(
+    mosaic: np.ndarray,
+    pattern: str | None,
+    gains: dict[str, float] | None,
+) -> None:
+    """Apply precomputed per-class CFA gains to a raw mosaic, in place.
+
+    ``gains`` comes from :func:`_cfa_gains_from_medians` (whole-frame
+    per-frame estimates since research 47 A3/R50); ``None`` means the
+    frame's reference was unusable and the mosaic stays unchanged.  Gains
+    apply by site parity, so the caller's mosaic must share the frame's
+    Bayer parity origin — every equalize_cfa route reads even-aligned
+    source tiles, where tile-local parity equals mosaic parity.
+    """
+    if pattern is None or not gains:
+        return
+    canonical = str(pattern).strip().upper()
+    if canonical not in _CFA_CLASS_LAYOUTS:
+        raise StackError(f"Unknown Bayer pattern: {pattern!r}.")
+    if mosaic.ndim != 2:
+        raise StackError("CFA equalization requires a 2D mosaic.")
+    for name, gain in gains.items():
+        gain32 = np.float32(gain)
+        if gain32 == np.float32(1.0):
+            continue
+        dr, dc = _CFA_CLASS_LAYOUTS[canonical][name]
+        mosaic[dr::2, dc::2] *= gain32
+
+
+def _apply_cfa_gains(
+    mosaic: np.ndarray,
+    pattern: str | None,
+    gains: dict[str, float] | None,
+) -> np.ndarray:
+    """Copy of ``mosaic`` with per-class CFA gains applied (input untouched).
+
+    Deterministic; the input mosaic is never modified; the result is
+    float32.
+    """
+    out = np.array(mosaic, dtype=np.float32)
+    _apply_cfa_gains_inplace(out, pattern, gains)
+    return out
+
+
+def _estimate_frame_cfa_gains(
+    path: Path,
+    pattern: str | None,
+    shape: tuple[int, int],
+    reference: str = "green",
+) -> dict[str, float] | None:
+    """Whole-frame CFA class gains for one raw frame (research 47 A3/R50).
+
+    Reads the full mosaic once and samples every 4th site of each Bayer
+    parity class (``mosaic[dr::4, dc::4]`` — a 1/4-per-dimension downsample
+    of that class's plane, the CFA analogue of the IKSS ``data[::4, ::4]``
+    whole-frame sampling in :func:`_estimate_frame_normalization`) so the
+    class medians — and therefore the gains — describe the ENTIRE frame.
+    Estimating them from the tile currently being processed instead made
+    the gains tile-dependent (a nebula corner vs a sky corner produced
+    different gains per tile: tile-grid colour steps and destroyed spatial
+    channel structure).  The gains are computed once per frame and applied
+    to every tile of that frame via :func:`_apply_cfa_gains_inplace`.
+
+    Formula and guard rails are exactly :func:`_equalize_cfa_gains`'s
+    (``gain = reference_level / class_median``, green reference = mean of
+    the two usable green class medians; NaN/zero/negative class medians
+    keep gain 1).  Returns ``None`` when no usable reference exists —
+    the caller leaves the frame unchanged.
+    """
+    if pattern is None:
+        return None
+    canonical = str(pattern).strip().upper()
+    if canonical not in _CFA_CLASS_LAYOUTS:
+        raise StackError(f"Unknown Bayer pattern: {pattern!r}.")
+    mosaic = np.asarray(_read_tile(path, 0, shape[0]), dtype=np.float32)
+    height, width = mosaic.shape
+    if height < 2 or width < 2:
+        return None
+    medians: dict[str, float] = {}
+    with warnings.catch_warnings():
+        # An all-NaN class must degrade to gain 1, not raise.
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for name, (dr, dc) in _CFA_CLASS_LAYOUTS[canonical].items():
+            # Every 4th site of this class's parity plane: stride 4 keeps
+            # the site parity (dr + 4i ≡ dr mod 2) while sampling the WHOLE
+            # frame — never a tile-local window.
+            medians[name] = float(np.nanmedian(mosaic[dr::4, dc::4]))
+    return _cfa_gains_from_medians(medians, reference)
+
+
 def _equalize_cfa_gains(
     mosaic: np.ndarray,
     pattern: str | None,
     reference: str = "green",
 ) -> np.ndarray:
-    """Siril ``calibrate -equalize_cfa`` parity for one raw frame.
+    """Siril ``calibrate -equalize_cfa`` parity for one raw mosaic array.
 
-    Computes the median of each Bayer colour class on the raw 2D mosaic
+    Computes the median of each Bayer colour class on the given 2D mosaic
     (parity classes via the same convention as
     ``astrostack.cfa.split_cfa_planes``) and rescales every class by
     ``class_median_of_reference / class_median``, where the reference level
     is the green mean of the two green class medians (``reference="green"``,
     the Siril default; ``"red"``/``"blue"`` select that single class).
-    Applied per frame BEFORE debayer, so per-frame channel drift (H-alpha
-    photons landing on R sites, LP/moisture gradients) no longer smears
-    nebula contrast in the stack.
+
+    R50 (research 47 §2.3): the stacking pipeline no longer calls this
+    per tile — every route now estimates the gains ONCE per frame with
+    :func:`_estimate_frame_cfa_gains` (whole-frame 1/4-downsampled class
+    medians) and applies them with :func:`_apply_cfa_gains_inplace`.  This
+    helper remains the reference "medians from the array you were given"
+    implementation and the unit-test anchor for the gain formula.
 
     Deterministic; the input mosaic is never modified; the result is
     float32.  Guard rails: a class whose median is NaN/zero/negative gets
@@ -2354,31 +2609,10 @@ def _equalize_cfa_gains(
         warnings.simplefilter("ignore", RuntimeWarning)
         for name, (dr, dc) in _CFA_CLASS_LAYOUTS[pattern].items():
             medians[name] = float(np.nanmedian(even[dr::2, dc::2]))
-    if reference == "green":
-        usable_green = [
-            medians[name]
-            for name in ("G1", "G2")
-            if math.isfinite(medians[name])
-        ]
-        if not usable_green:
-            return out
-        target = sum(usable_green) / len(usable_green)
-    elif reference in {"red", "blue"}:
-        target = medians["R" if reference == "red" else "B"]
-    else:
-        raise StackError(f"Unknown CFA equalization reference: {reference!r}.")
-    if not math.isfinite(target) or target <= 0.0:
+    gains = _cfa_gains_from_medians(medians, reference)
+    if gains is None:
         return out
-    for name, level in medians.items():
-        gain = (
-            np.float32(target / level)
-            if math.isfinite(level) and level > 0.0
-            else np.float32(1.0)
-        )
-        if gain == np.float32(1.0):
-            continue
-        dr, dc = _CFA_CLASS_LAYOUTS[pattern][name]
-        out[dr::2, dc::2] *= gain
+    _apply_cfa_gains_inplace(out, pattern, gains)
     return out
 
 
@@ -2758,6 +2992,8 @@ def _prepare_aligned_tile(
     warm_fraction: float = 0.0,
     dark_scale: float = 1.0,
     equalize_cfa: bool = False,
+    cfa_gains_for: Callable[[Path, str | None], dict[str, float] | None]
+    | None = None,
 ) -> np.ndarray:
     height, width = image_shape
     output_region = TileRegion(image_shape, y_start, y_end, x_start, x_end)
@@ -2850,12 +3086,25 @@ def _prepare_aligned_tile(
     if saturation_mask is not None and saturation_counts is not None:
         saturation_counts[path] += int(np.count_nonzero(saturation_mask))
     if equalize_cfa and cfa_pattern:
-        # Siril -equalize_cfa parity, per frame and per tile: equalize the
-        # raw CFA colour-class gains to green BEFORE cosmetic correction and
-        # debayer.  The saturation mask was taken on the raw values first —
-        # sensor saturation is a property of the unmodified data and must
-        # not shift with the class gains.
-        frame_tile = _equalize_cfa_gains(frame_tile, cfa_pattern)
+        # Siril -equalize_cfa parity, per frame: equalize the raw CFA
+        # colour-class gains to green BEFORE cosmetic correction and
+        # debayer.  R50 (research 47 §2.3): the gains are estimated ONCE
+        # per frame from a whole-frame 1/4-downsample read (never from this
+        # tile — tile-local medians made the gains tile-dependent) and
+        # applied here by site parity.  The saturation mask was taken on
+        # the raw values first — sensor saturation is a property of the
+        # unmodified data and must not shift with the class gains.
+        if cfa_gains_for is None:
+            # No silent fallback (doctrine 26 rule 5): a caller that asks
+            # for equalization without wiring the whole-frame gain provider
+            # would silently skip the correction.
+            raise StackError(
+                "equalize_cfa requires the whole-frame per-frame gain "
+                "provider; none was wired by the stacking pipeline."
+            )
+        _apply_cfa_gains_inplace(
+            frame_tile, cfa_pattern, cfa_gains_for(path, cfa_pattern)
+        )
     source_region = TileRegion(
         image_shape,
         source_y_start,
@@ -3035,6 +3284,8 @@ def _prepare_aligned_planes(
     warm_fraction: float,
     dark_scale: float = 1.0,
     equalize_cfa: bool = False,
+    cfa_gains_for: Callable[[Path, str | None], dict[str, float] | None]
+    | None = None,
 ) -> np.ndarray:
     """Narrowband super-pixel path for one output tile.
 
@@ -3131,12 +3382,25 @@ def _prepare_aligned_planes(
     if saturation_mask is not None and saturation_counts is not None:
         saturation_counts[path] += int(np.count_nonzero(saturation_mask))
     if equalize_cfa:
-        # Siril -equalize_cfa parity, per frame and per tile: equalize the
-        # raw CFA colour-class gains to green BEFORE cosmetic correction and
-        # the plane split.  The saturation mask was taken on the raw values
-        # first — sensor saturation is a property of the unmodified data and
-        # must not shift with the class gains.
-        frame_tile = _equalize_cfa_gains(frame_tile, cfa_pattern)
+        # Siril -equalize_cfa parity, per frame: equalize the raw CFA
+        # colour-class gains to green BEFORE cosmetic correction and the
+        # plane split.  R50 (research 47 §2.3): the gains are estimated
+        # ONCE per frame from a whole-frame 1/4-downsample read (never from
+        # this tile — tile-local medians made the gains tile-dependent) and
+        # applied here by site parity.  The saturation mask was taken on
+        # the raw values first — sensor saturation is a property of the
+        # unmodified data and must not shift with the class gains.
+        if cfa_gains_for is None:
+            # No silent fallback (doctrine 26 rule 5): a caller that asks
+            # for equalization without wiring the whole-frame gain provider
+            # would silently skip the correction.
+            raise StackError(
+                "equalize_cfa requires the whole-frame per-frame gain "
+                "provider; none was wired by the stacking pipeline."
+            )
+        _apply_cfa_gains_inplace(
+            frame_tile, cfa_pattern, cfa_gains_for(path, cfa_pattern)
+        )
 
     work = np.asarray(
         backend.calibrate_frame(
@@ -3840,10 +4104,16 @@ def stack_fits(
     ``equalize_cfa`` (CLI ``--equalize-cfa``) is Siril ``calibrate
     -equalize_cfa`` parity: per frame, right after the raw tile is read and
     BEFORE cosmetic correction, the CFA colour-class gains are equalized to
-    the green reference level (``_equalize_cfa_gains``), so per-frame
-    channel drift (H-alpha excess on R sites, LP/moisture gradients) no
-    longer smears nebula contrast in the stack. Requires ``register_grbg``
-    or ``cfa_split``; stamps ``EQCFA = True`` in the header.
+    the green reference level, so per-frame channel drift (H-alpha excess
+    on R sites, LP/moisture gradients) no longer smears nebula contrast in
+    the stack.  R50 (research 47 §2.3): the gains are WHOLE-FRAME per-frame
+    statistics — estimated once per frame by
+    ``_estimate_frame_cfa_gains`` (one full read, every 4th site of each
+    parity class, the CFA analogue of the IKSS sampling) and applied to
+    every tile of that frame by site parity — never re-measured per tile,
+    which made the gains tile-dependent and stamped tile-grid colour steps
+    into the stack. Requires ``register_grbg`` or ``cfa_split``; stamps
+    ``EQCFA = True`` in the header.
 
     ``registration_min_quality`` (CLI ``--registration-min-quality``, Siril
     parity guard) applies only to ``registration_model="similarity"``: when
@@ -4498,6 +4768,43 @@ def stack_fits(
                 patterns = [patterns[i] for i in kept_indices]
                 if frame_weights is not None:
                     frame_weights = frame_weights[kept_indices]
+                # R48/A1 (research 47 §2.1): the E25 splice must re-check the
+                # same minimum-3-frames contract the black/corrupt splice
+                # enforces above (that block had the re-check, this splice
+                # did not — the asymmetry IS the bug).  Without it, a series
+                # that reaches the gate at exactly 3 usable frames and loses
+                # one more to R1/R2 stacks silently with n=2: sigma-clip's
+                # 2-sample sigma makes |dev|/sigma == 1 for every sample, so
+                # "rejection" degenerates into a plain 2-frame mean while the
+                # header still claims SIGLOW/SIGHIGH/SIGITER, and
+                # linear-fit/winsorized crash LATE, after registration.
+                # Same demotion/raise contract, same notice style.
+                if (
+                    combine in _THREE_FRAME_COMBINE_METHODS
+                    and len(paths) < 3
+                ):
+                    if allow_method_fallback:
+                        print(
+                            f"astrostack: notice: '{combine}' needs at least 3 "
+                            f"usable frames and only {len(paths)} remain after "
+                            "the auto-exclusion gate excluded "
+                            f"{len(gated)} frame(s); falling back to 'median'.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        combine = "median"
+                    elif combine in {"sigma-clip", "winsorized-sigma", "weighted_sigma_clip"}:
+                        raise StackError(
+                            "Sigma clipping requires at least 3 usable frames "
+                            "after the auto-exclusion gate excluded "
+                            f"{len(gated)} frame(s)."
+                        )
+                    else:
+                        raise StackError(
+                            "Linear-fit rejection requires at least 3 usable "
+                            "frames after the auto-exclusion gate excluded "
+                            f"{len(gated)} frame(s)."
+                        )
             # Normalize dedup (card 41 §B.1): the gate pass already read the
             # 1/4 downsample of every KEPT frame; hand its per-channel
             # median/MAD pairs to the normalize site below so it never
@@ -4582,6 +4889,34 @@ def stack_fits(
         # auto-weight pre-pass runs concurrently it overlaps phase_weights_s;
         # both are honest wall times (they do not sum to serialized cost).
         _phases["phase_normalize_s"] = time.perf_counter() - _t_norm
+
+    # R50 (research 47 A3 / §2.3): equalize_cfa gains are WHOLE-FRAME
+    # per-frame statistics.  Estimate them once per frame — full read,
+    # 1/4-downsampled per-parity-class medians, the CFA analogue of the
+    # IKSS sampling above — and hand the same gains to every tile of that
+    # frame.  Estimating them per tile instead made the gains tile-dependent
+    # (nebula corner vs sky corner): tile-grid colour steps and destroyed
+    # spatial channel structure.  The cache is per-run (never module-level:
+    # tests and resume overwrite frame files between runs) and the provider
+    # is shared by every equalize route below (per-frame tile prep, planes
+    # prep, fused GPU batch, CUDA identity batch, device-warp batch).
+    # Concurrent first-touch may compute the same frame twice — the result
+    # is deterministic, setdefault keeps one entry, and the loser is
+    # garbage-collected.
+    cfa_gain_cache: dict[Path, dict[str, float] | None] = {}
+    cfa_gain_lock = threading.Lock()
+
+    def _frame_cfa_gains(
+        path: Path, pattern: str | None
+    ) -> dict[str, float] | None:
+        if pattern is None:
+            return None
+        with cfa_gain_lock:
+            if path in cfa_gain_cache:
+                return cfa_gain_cache[path]
+        gains = _estimate_frame_cfa_gains(path, pattern, shape)
+        with cfa_gain_lock:
+            return cfa_gain_cache.setdefault(path, gains)
 
     # ---- Split-half sentinel setup (DESIGN_SENTINEL_STACKING) ----
     # The sentinel is a pure observer on the prepared frame stream: the
@@ -4775,6 +5110,34 @@ def stack_fits(
                 if threads
                 else max(1, (os.cpu_count() or 2) - 1)
             )
+    # Plan item 9 perf wiring (card 33, minimal grid/batch scope): resolve
+    # the frozen planner grid BEFORE the run scope opens below, so the
+    # first-run collect latch survives ``begin_run``'s reset.  With the
+    # default cache-gated auto and a cold cache this is a no-op probe
+    # collect — legacy sizing (byte-identical run).  The OOM-halving ladder
+    # downstream keeps working unchanged: it halves the (possibly
+    # plan-applied) tile and logs every attempt.
+    _plan_tile_mb, _plan_batch_pin, _plan_event = _perf_resolve_plan_grid(
+        shape=shape,
+        n_frames=len(paths),
+        stages=_perf_pipeline_stages(
+            combine=combine,
+            register_grbg=register_grbg,
+            cfa_split=cfa_split,
+            drizzle=drizzle,
+        ),
+        device=device,
+        device_info=device_info,
+        tile_mb_auto=tile_mb_auto,
+    )
+    _plan_batch_prev = None
+    if _plan_batch_pin is not None:
+        _plan_batch_prev = os.environ.get("ASTROSTACK_CUDA_BATCH")
+        os.environ["ASTROSTACK_CUDA_BATCH"] = str(_plan_batch_pin)
+    if _plan_tile_mb is not None:
+        tile_mb = _plan_tile_mb
+    if _plan_event is not None:
+        _telemetry(_plan_event, output_path)
     vram_free_mb = 0
     if device == "cuda":
         try:
@@ -5076,9 +5439,10 @@ def stack_fits(
             "CFA gains equalized per frame (Siril parity)",
         )
         header.add_history(
-            "AstroStack: each frame's raw CFA colour-class medians were "
-            "rescaled to the green reference level before cosmetic "
-            "correction and debayer (Siril calibrate -equalize_cfa parity)."
+            "AstroStack: each frame's WHOLE-FRAME raw CFA colour-class "
+            "medians (1/4-downsampled full read) were rescaled to the "
+            "green reference level before cosmetic correction and debayer "
+            "(Siril calibrate -equalize_cfa parity; research 47 A3/R50)."
         )
     if total_exposure is not None:
         header["TOTALEXP"] = (
@@ -5743,6 +6107,24 @@ def stack_fits(
         # loop through the final accumulator write is the combine phase the
         # PR1 "combine >=2x" gate measures. Sentinel analysis and the staged
         # FITS write stay separate (sentinel_analysis.wall_s, done.elapsed_s).
+        # Card 33 §4.1: ONE run scope brackets the tile loop so per-op
+        # decisions resolve memoized inside it (perf item 9; the P1+ wiring
+        # resolves through registry.resolve — nothing does yet, the scope
+        # only freezes hysteresis + resets the first-run collect latch).
+        # Opened via begin_run/end_run instead of ``with run_scope():`` to
+        # keep this ~1.1k-line loop's indentation untouched (surgical-diff
+        # contract); run_scope() is exactly begin_run + try/finally
+        # end_run.  Known limitation: an exception escaping the loop skips
+        # end_run — harmless today (nothing resolves outside a scope and
+        # the next begin_run resets), revisited by the resolve-wiring PR.
+        _perf_scope_open = False
+        try:
+            from astrostack.perf.registry import begin_run as _perf_begin_run
+
+            _perf_begin_run()
+            _perf_scope_open = True
+        except Exception:
+            _perf_scope_open = False
         _t_combine = time.perf_counter()
         for tile_index, (tile_y_start, tile_y_end, x_start, x_end) in enumerate(
             tile_bounds,
@@ -5911,14 +6293,17 @@ def stack_fits(
                         if equalize_cfa:
                             # Siril -equalize_cfa parity: per-frame class
                             # gains on the host, BEFORE the fused
-                            # calibrate+cosmetic+debayer batch.  This path is
-                            # gated on a single pattern, so one pattern covers
-                            # the whole batch.
-                            batch_pattern = batch_jobs[0][2]
-                            raw_frames = [
-                                _equalize_cfa_gains(frame, batch_pattern)
-                                for frame in raw_frames
-                            ]
+                            # calibrate+cosmetic+debayer batch.  R50
+                            # (research 47 §2.3): the gains are the
+                            # WHOLE-FRAME per-frame estimates (never
+                            # re-measured from this batch's tiles), applied
+                            # in place on the freshly read tiles.
+                            for _b, (_jp, _je, _jpat) in enumerate(batch_jobs):
+                                _apply_cfa_gains_inplace(
+                                    raw_frames[_b],
+                                    _jpat,
+                                    _frame_cfa_gains(_jp, _jpat),
+                                )
                         a_batch = acoeffs[
                             batch_start:batch_start + len(batch_jobs)
                         ]
@@ -6214,13 +6599,21 @@ def stack_fits(
                                 # gains on the host, BEFORE calibration and
                                 # the batched cosmetic pass — matching the
                                 # generic _prepare_aligned_planes ordering.
-                                raw_frames = [
-                                    _equalize_cfa_gains(
-                                        frame,
-                                        job[2],
+                                # R50 (research 47 §2.3): WHOLE-FRAME
+                                # per-frame gains (never re-measured from
+                                # this batch's tiles).  This route reads via
+                                # _cached_read_tile, whose LRU returns the
+                                # CACHED object — so gains apply to a COPY
+                                # (in-place here would double-gain the cache
+                                # entry on the next identical region read).
+                                for _b, (job_path, _je, job_pattern) in enumerate(
+                                    batch_jobs
+                                ):
+                                    raw_frames[_b] = _apply_cfa_gains(
+                                        raw_frames[_b],
+                                        job_pattern,
+                                        _frame_cfa_gains(job_path, job_pattern),
                                     )
-                                    for frame, job in zip(raw_frames, batch_jobs)
-                                ]
                             corrected, _ = _cosmetic_gpu_batch(
                                 backend.calibrate_batch(
                                     np.stack(raw_frames, axis=0),
@@ -6293,6 +6686,7 @@ def stack_fits(
                             warm_fraction=warm_fraction,
                             dark_scale=dark_scale,
                             equalize_cfa=equalize_cfa,
+                            cfa_gains_for=_frame_cfa_gains,
                         )
                     return _prepare_aligned_tile(
                         path,
@@ -6316,6 +6710,7 @@ def stack_fits(
                         warm_fraction=warm_fraction,
                         dark_scale=dark_scale,
                         equalize_cfa=equalize_cfa,
+                        cfa_gains_for=_frame_cfa_gains,
                     )
 
                 if workers == 1:
@@ -6450,11 +6845,18 @@ def stack_fits(
                             )
                         )
                     if equalize_cfa:
-                        batch_pattern = batch_jobs[0][2]
-                        raw_frames = [
-                            _equalize_cfa_gains(frame, batch_pattern)
-                            for frame in raw_frames
-                        ]
+                        # R50 (research 47 §2.3): WHOLE-FRAME per-frame
+                        # gains (never re-measured from this batch's
+                        # tiles), applied in place on the freshly read
+                        # tiles.
+                        for _b, (job_path, _je, job_pattern) in enumerate(
+                            batch_jobs
+                        ):
+                            _apply_cfa_gains_inplace(
+                                raw_frames[_b],
+                                job_pattern,
+                                _frame_cfa_gains(job_path, job_pattern),
+                            )
                     rgb_dev = backend.fused_grbg_prep_batch(
                         np.stack(raw_frames, axis=0),
                         bias=bias_tile,
@@ -6885,6 +7287,17 @@ def stack_fits(
             )
 
         _phases["phase_combine_s"] = time.perf_counter() - _t_combine
+        if _perf_scope_open:
+            try:
+                from astrostack.perf.registry import end_run as _perf_end_run
+
+                _perf_end_run()
+            except Exception:
+                pass
+        if _plan_batch_prev is not None:
+            os.environ["ASTROSTACK_CUDA_BATCH"] = _plan_batch_prev
+        elif _plan_batch_pin is not None:
+            os.environ.pop("ASTROSTACK_CUDA_BATCH", None)
 
         if combine == "weighted_sigma_clip" and wsc_total_samples > 0:
             _telemetry(
@@ -7097,6 +7510,7 @@ def stack_fits(
                         warm_fraction=warm_fraction,
                         dark_scale=dark_scale,
                         equalize_cfa=equalize_cfa,
+                        cfa_gains_for=_frame_cfa_gains,
                         normalize=normalize,
                         norm_locations=(
                             None if norm_coeffs is None else norm_coeffs[0]
