@@ -64,7 +64,7 @@ class RepairContext:
     saturation_limits: dict = field(default_factory=dict)
     reject_saturated: bool = False
     warm_fraction: float = 0.0
-    dark_scale: float = 1.0
+    dark_scale: float | Callable[[Path], float] = 1.0
     equalize_cfa: bool = False
     # R50 (research 47 §2.3): whole-frame per-frame CFA gain provider,
     # wired by fits_stack so repair re-prep applies the SAME per-frame

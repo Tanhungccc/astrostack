@@ -194,6 +194,70 @@ def _estimate_frame_normalization(
     return locations, scales
 
 
+def _estimate_dark_optim_scales(
+    paths: Sequence[Path],
+    dark_path: Path,
+    shape: tuple[int, int],
+    *,
+    bias_path: Path | None = None,
+    params: "DarkOptimParams | None" = None,
+    workers: int | None = None,
+) -> tuple[list[float], int]:
+    """Per-frame noise-minimizing dark scale k0 (card 38 §4 pre-pass).
+
+    One 1/4-downsampled full-frame read per light frame plus one of the
+    dark master (and of the bias master when present), then the pure
+    golden-section core from :mod:`astrostack.quality.dark_optimization`.
+    The read pattern mirrors ``_estimate_frame_normalization`` /
+    ``auto_exclusion.collect_ramp_stats`` exactly (one whole-frame
+    ``_read_tile`` + stride-4 subsample); the E25 gate's read cannot be
+    shared because it discards its samples after the medians, so this is
+    the card's budgeted "one additional downsample read per frame".
+
+    Siril runs ``darkOptimization`` on the bias-subtracted frame
+    (preprocess.c:127-131: bias first, then the optimizer), so the bias
+    master is subtracted from the downsample before the objective when one
+    is supplied; without it the raw pedestal stays (a constant offset only
+    rescales the objective's mean term and cannot move the minimum).
+
+    Thread-pooled exactly like the normalize pre-pass; each frame's k0 is
+    independent, so pooling cannot change any result.  Returns the k0 per
+    path in input order and the total objective evaluation count; the pure
+    core raises :class:`StackError` on degenerate frames (doctrine 26 §5:
+    no silent path — a failed optimization aborts the run).
+    """
+    from astrostack.quality.dark_optimization import (
+        DarkOptimParams,
+        golden_section_dark_scale_traced,
+    )
+
+    params = params or DarkOptimParams()
+    workers = workers or _cpu_worker_count()
+    height, _width = shape
+    dark_data = _read_tile(dark_path, 0, height)
+    dark_ds = dark_data[:, ::4, ::4] if dark_data.ndim == 3 else dark_data[::4, ::4]
+    bias_ds = None
+    if bias_path is not None:
+        bias_data = _read_tile(bias_path, 0, height)
+        bias_ds = (
+            bias_data[:, ::4, ::4] if bias_data.ndim == 3 else bias_data[::4, ::4]
+        )
+
+    def _frame_k0(path: Path) -> tuple[float, int]:
+        data = _read_tile(path, 0, height)
+        sub = data[:, ::4, ::4] if data.ndim == 3 else data[::4, ::4]
+        if bias_ds is not None:
+            sub = sub - bias_ds
+        return golden_section_dark_scale_traced(sub, dark_ds, params=params)
+
+    if len(paths) <= workers:
+        results = [_frame_k0(path) for path in paths]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_frame_k0, paths))
+    return [k0 for k0, _evals in results], int(sum(evals for _k0, evals in results))
+
+
 def _apply_frame_normalization(
     tiles,
     locations: np.ndarray,
@@ -1683,7 +1747,7 @@ def _drizzle_tile(
     reject_saturated: bool,
     saturation_limits: dict[Path, float],
     warm_fraction: float,
-    dark_scale: float,
+    dark_scale: float | Callable[[Path], float],
     frame_weights: np.ndarray | None,
     rejection_map: np.ndarray | None,
     scale: float,
@@ -2990,7 +3054,7 @@ def _prepare_aligned_tile(
     register_grbg: bool,
     cfa_pattern: str | None,
     warm_fraction: float = 0.0,
-    dark_scale: float = 1.0,
+    dark_scale: float | Callable[[Path], float] = 1.0,
     equalize_cfa: bool = False,
     cfa_gains_for: Callable[[Path, str | None], dict[str, float] | None]
     | None = None,
@@ -3059,6 +3123,11 @@ def _prepare_aligned_tile(
         )
     )
     if dark_tile is not None and dark_scale != 1.0:
+        # dark_scale may be a per-frame resolver (card 38 §4 dark-optim
+        # hook) or the single exposure-ratio scalar — resolve here, once
+        # per tile, exactly where the scalar was applied historically.
+        if callable(dark_scale):
+            dark_scale = dark_scale(path)
         dark_tile = np.asarray(dark_tile, dtype=np.float32) * np.float32(dark_scale)
     flat_tile = (
         None
@@ -3282,7 +3351,7 @@ def _prepare_aligned_planes(
     saturation_counts: dict[Path, int] | None,
     cfa_pattern: str,
     warm_fraction: float,
-    dark_scale: float = 1.0,
+    dark_scale: float | Callable[[Path], float] = 1.0,
     equalize_cfa: bool = False,
     cfa_gains_for: Callable[[Path, str | None], dict[str, float] | None]
     | None = None,
@@ -3355,6 +3424,10 @@ def _prepare_aligned_planes(
         )
     )
     if dark_tile is not None and dark_scale != 1.0:
+        # Per-frame resolver (card 38 §4 dark-optim hook) or scalar — same
+        # resolution contract as _prepare_aligned_tile above.
+        if callable(dark_scale):
+            dark_scale = dark_scale(path)
         dark_tile = np.asarray(dark_tile, dtype=np.float32) * np.float32(dark_scale)
     flat_tile = (
         None
@@ -4007,6 +4080,7 @@ def stack_fits(
     sentinel_grouping: str = "random",
     auto_exclude: bool = True,
     keep_ramp_frames: bool = False,
+    dark_optim: bool = False,
     wcs_header: dict | None = None,
 ) -> None:
     """Calibrate and combine FITS frames with optional Bayer registration.
@@ -4153,6 +4227,21 @@ def stack_fits(
     :class:`StackError` instead of stacking an empty set.  Frames below the
     black/corrupt check's 32x32 statistics floor are gate-exempt (the
     1/4-downsample statistic is undefined for tiny probe frames).
+
+    ``dark_optim`` (CLI ``--dark-optim``) is Siril ``calibrate -opt``
+    parity (card 38 §4): per frame, a golden-section search fits the dark
+    scale ``k0`` in [0, 2] that minimizes the noise objective
+    ``sum(sigma/mean)`` of ``raw - k*dark`` on the centered square
+    (quality/dark_optimization.py; Siril preprocess.c:43-128).  It REQUIRES
+    a bias-subtracted dark master (``dark_bias_subtracted=True``) — a
+    bias-inclusive dark would make the fit chase the bias pedestal — and
+    replaces the single exposure-ratio dark scalar with the per-frame k0
+    when both would apply (loud notice; exposure-ratio remains the default
+    whenever ``dark_optim`` is off).  The k0 pre-pass adds one
+    1/4-downsampled full-frame read per frame after the master load and
+    before the tile loop; ``DRKOPT`` + a per-frame-stats HISTORY line
+    record provenance on the stack, and a ``dark_optim`` telemetry event
+    carries k0 min/median/max, frame count and objective evaluations.
     """
     paths = [Path(path).resolve() for path in input_paths]
     masters = {
@@ -4177,6 +4266,23 @@ def stack_fits(
             raise StackError(f"{kind.capitalize()} master does not exist: {path}")
     if dark_bias_subtracted and masters["dark"] is None:
         raise StackError("--dark-bias-subtracted requires a dark master.")
+    if dark_optim and masters["dark"] is None:
+        raise StackError(
+            "--dark-optim requires a dark master: there is no dark to "
+            "optimize without one."
+        )
+    if dark_optim and not dark_bias_subtracted:
+        # Card 38 §4 frozen gate (Siril FAQ: the optimizer needs a
+        # *calibrated* dark — a bias-inclusive dark would make
+        # raw - k*dark chase the bias pedestal instead of the dark
+        # current).  Same loud arg-validation pattern as the guard above.
+        raise StackError(
+            "dark optimization requires a bias-subtracted dark master "
+            "(--dark-bias-subtracted): the golden-section fit compares "
+            "light noise against dark noise and a bias-inclusive dark "
+            "would make it fit the bias pedestal instead of the dark "
+            "current."
+        )
     if drizzle and cfa_split:
         # Smart routing: super-pixel planes cannot feed the drizzle
         # resampler (drizzle consumes full-resolution registered frames),
@@ -5061,6 +5167,77 @@ def stack_fits(
                 if dark_exposure > 0:
                     dark_scale = light_exposure / dark_exposure
     masters_dark_scale = dark_scale
+    # Dark optimization pre-pass (card 38 §4): after the masters load and
+    # the E25 splice above (the k0 set is the KEPT frame set), before the
+    # tile loop.  One 1/4-downsampled full-frame read per frame; the pure
+    # golden-section core raises on degenerate frames (no silent path).
+    dark_scales: dict[Path, float] | None = None
+    dark_optim_policy_id = "darkopt-v1"
+    dark_optim_evals = 0
+    dark_optim_stats: tuple[float, float, float] | None = None
+    if dark_optim:
+        _t_dopt = time.perf_counter()
+        from astrostack.quality.dark_optimization import DarkOptimParams
+
+        dopt_params = DarkOptimParams()
+        dark_optim_policy_id = dopt_params.policy_id
+        k0_values, dark_optim_evals = _estimate_dark_optim_scales(
+            paths,
+            masters["dark"],
+            shape,
+            bias_path=masters["bias"],
+            params=dopt_params,
+            workers=workers,
+        )
+        dark_scales = dict(zip(paths, k0_values))
+        k0_min = float(min(k0_values))
+        k0_median = float(np.median(k0_values))
+        k0_max = float(max(k0_values))
+        dark_optim_stats = (k0_min, k0_median, k0_max)
+        print(
+            f"astrostack: dark-optim [{dark_optim_policy_id}]: per-frame "
+            f"k0 median {k0_median:.6g} (min {k0_min:.6g}, max {k0_max:.6g}) "
+            f"over {len(paths)} frame(s); {dark_optim_evals} objective "
+            "evaluations.",
+            file=sys.stderr,
+            flush=True,
+        )
+        if masters_dark_scale != 1.0:
+            # Both policies engaged: per-frame k0 REPLACES the single
+            # exposure-ratio scalar (card 38 §4 — Siril -opt semantics: the
+            # fitted scale absorbs the exposure/temperature mismatch per
+            # frame).  Loud about which won and why; the exposure ratio
+            # stays the default whenever --dark-optim is off.
+            print(
+                f"astrostack: notice: --dark-optim replaced the "
+                f"exposure-ratio dark scale {masters_dark_scale:.6g} with "
+                "per-frame k0 values (Siril calibrate -opt semantics: the "
+                "fitted scale already absorbs the exposure/temperature "
+                "mismatch per frame).",
+                file=sys.stderr,
+                flush=True,
+            )
+        _telemetry(
+            {
+                "event": "dark_optim",
+                "policy": dark_optim_policy_id,
+                "k0_median": round(k0_median, 6),
+                "k0_min": round(k0_min, 6),
+                "k0_max": round(k0_max, 6),
+                "frames": len(paths),
+                "objective_evals": dark_optim_evals,
+                "exposure_ratio_suppressed": masters_dark_scale != 1.0,
+            },
+            output_path,
+        )
+        _phases["phase_dark_optim_s"] = time.perf_counter() - _t_dopt
+
+    def _frame_dark_scale(path: Path) -> float:
+        """Per-frame dark scale: dark-optim k0 when engaged, else the
+        single exposure-ratio scalar (card 38 §4 hook contract)."""
+        if dark_scales is not None:
+            return dark_scales[path]
+        return dark_scale
     explicit_device = device
     device_info: dict | None = None
     tile_mb_auto = tile_mb is None
@@ -5428,6 +5605,26 @@ def stack_fits(
     header["BIASCOR"] = (masters["bias"] is not None, "Bias master applied")
     header["DARKCOR"] = (masters["dark"] is not None, "Dark master applied")
     header["FLATCOR"] = (masters["flat"] is not None, "Flat master applied")
+    if dark_optim_stats is not None:
+        # Card 38 §4 provenance: policy id on a typed card, per-frame k0
+        # min/median/max on HISTORY (task contract; per-frame values would
+        # need N cards, the stats pin the run).
+        k0_min, k0_median, k0_max = dark_optim_stats
+        header["DRKOPT"] = (
+            dark_optim_policy_id,
+            "Dark optimization policy id",
+        )
+        header.add_history(
+            f"AstroStack dark-optim: per-frame dark scale k0 "
+            f"min/median/max = {k0_min:.6g}/{k0_median:.6g}/{k0_max:.6g} "
+            f"over {len(paths)} frame(s), {dark_optim_evals} golden-section "
+            "objective evaluations (Siril calibrate -opt parity)."
+        )
+        if masters_dark_scale != 1.0:
+            header.add_history(
+                f"AstroStack dark-optim replaced the exposure-ratio dark "
+                f"scale {masters_dark_scale:.6g} with the per-frame k0 fit."
+            )
     if virtual_dither:
         header["VDITHER"] = (
             True,
@@ -6684,7 +6881,7 @@ def stack_fits(
                             ),
                             cfa_pattern=pattern,
                             warm_fraction=warm_fraction,
-                            dark_scale=dark_scale,
+                            dark_scale=_frame_dark_scale,
                             equalize_cfa=equalize_cfa,
                             cfa_gains_for=_frame_cfa_gains,
                         )
@@ -6708,7 +6905,7 @@ def stack_fits(
                         register_grbg=register_grbg,
                         cfa_pattern=pattern,
                         warm_fraction=warm_fraction,
-                        dark_scale=dark_scale,
+                        dark_scale=_frame_dark_scale,
                         equalize_cfa=equalize_cfa,
                         cfa_gains_for=_frame_cfa_gains,
                     )
@@ -7144,7 +7341,7 @@ def stack_fits(
                             reject_saturated=reject_saturated,
                             saturation_limits=saturation_limits,
                             warm_fraction=warm_fraction,
-                            dark_scale=dark_scale,
+                            dark_scale=_frame_dark_scale,
                             frame_weights=(
                                 frame_weights
                                 if combine in {"weighted", "weighted_sigma_clip"}
@@ -7508,7 +7705,7 @@ def stack_fits(
                         saturation_limits=saturation_limits,
                         reject_saturated=reject_saturated,
                         warm_fraction=warm_fraction,
-                        dark_scale=dark_scale,
+                        dark_scale=_frame_dark_scale,
                         equalize_cfa=equalize_cfa,
                         cfa_gains_for=_frame_cfa_gains,
                         normalize=normalize,

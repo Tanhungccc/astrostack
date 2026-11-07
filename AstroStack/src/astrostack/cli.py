@@ -210,6 +210,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="treat the dark master as already bias-subtracted",
     )
     stack_parser.add_argument(
+        "--dark-optim", action="store_true",
+        help=(
+            "per-frame noise-minimizing dark optimization (Siril calibrate "
+            "-opt parity): a golden-section search fits each frame's dark "
+            "scale k0 in [0, 2] to minimize the calibrated-frame noise; "
+            "requires --dark-bias-subtracted (a bias-inclusive dark would "
+            "make the fit chase the bias pedestal)"
+        ),
+    )
+    stack_parser.add_argument(
         "--flat", type=Path,
         help="optional master flat FITS image",
     )
@@ -1254,6 +1264,7 @@ def main(argv: list[str] | None = None) -> int:
                 dark_path=args.dark,
                 flat_path=args.flat,
                 dark_bias_subtracted=args.dark_bias_subtracted,
+                dark_optim=args.dark_optim,
                 register_grbg=args.register_grbg,
                 cfa_pattern=args.cfa_pattern,
                 registration_model=args.registration_model,
