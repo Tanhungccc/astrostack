@@ -291,6 +291,91 @@ def test_prepare_mixed_patterns_fall_back_to_per_frame() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Device cosmetic twin: batch-repartition invariance (card 42)
+# ---------------------------------------------------------------------------
+
+def _floor_binding_frames(shape: tuple[int, int]) -> list[np.ndarray]:
+    """Three GRBG mosaics designed so the per-frame colour-class MAD floors
+    are distinct AND bind (raise ``same_mad``) at an injected spike pixel.
+
+    Frame f gets a different noise sigma per colour class, and each frame
+    carries one spike sitting in a constant-valued 5x5 patch (zero local
+    MAD, so the class floor alone sets the suspect scale).  Pre-fix, the
+    class floors were scrambled across frames for B > 1 (card 42), so the
+    spike decisions flipped between batched(B=3) and batched(B=1).
+    """
+    height, width = shape
+    # Per-frame (class (0,0), (0,1), (1,0), (1,1)) noise sigmas: the spike
+    # class is tiny so its true floor ~0, while the class it was scrambled
+    # with pre-fix (frame 0 class 1 <- frame 1 class 0, frame 1 class 2 <-
+    # frame 0 class 2, frame 2 class 1 <- frame 0 class 3) is loud.
+    sigmas = [
+        (60.0, 0.05, 8.0, 60.0),
+        (2.0, 60.0, 0.05, 8.0),
+        (8.0, 0.05, 60.0, 2.0),
+    ]
+    # Spike sites: class 1 (even row, odd col), class 2 (odd, even), class 1.
+    spikes = [(30, 33), (31, 30), (32, 35)]
+    frames = []
+    for index in range(3):
+        rng = np.random.default_rng(4200 + index)
+        noise = rng.normal(0.0, 1.0, (height, width)).astype(np.float32)
+        scale = np.empty((height, width), dtype=np.float32)
+        table = sigmas[index]
+        scale[0::2, 0::2] = table[0]
+        scale[0::2, 1::2] = table[1]
+        scale[1::2, 0::2] = table[2]
+        scale[1::2, 1::2] = table[3]
+        mosaic = (100.0 + noise * scale).astype(np.float32)
+        spike_y, spike_x = spikes[index]
+        # Constant 5x5 patch: all 8 stride-2 same-colour neighbours and all
+        # 4 cross-channel neighbours sit at exactly 100, so the local MADs
+        # vanish and the class MAD floor alone gates the spike.
+        mosaic[spike_y - 2:spike_y + 3, spike_x - 2:spike_x + 3] = 100.0
+        mosaic[spike_y, spike_x] = 150.0  # 50 ADU over the local median
+        mosaic[5, 7] = np.nan  # masked site (excluded from every statistic)
+        mosaic[0, 0] = 9000.0  # border hot pixel (NaN-pad corner path)
+        mosaic[height - 1, width - 1] = 8500.0  # opposite-corner hot pixel
+        frames.append(mosaic)
+    return frames
+
+
+@requires_gpu
+def test_cosmetic_mosaic_batch_bit_identity_across_batch_sizes() -> None:
+    """Card 42 T1: the device cosmetic twin must be batch-repartition
+    invariant — ``batched(B=3)[i] == batched(B=1)[i]`` bit for bit.
+
+    Fix and test landed together (card 42 §2): the pre-fix code flattened
+    the stacked colour-class slices class-major/frame-minor
+    (``reshape(4*batch, -1)``) but read them back frame-major
+    (``class_mad.reshape(batch, 4)``), so for B > 1 every frame's
+    colour-class MAD floor was a cross-frame/cross-class scramble while
+    B=1 stayed correct.  On pre-fix semantics this test FAILS on the
+    floor-binding spike pixels (e.g. frame 0's class-1 floor came from
+    frame 1's class-0 noise, suppressing its repair).
+    """
+    cp = registration_gpu.get_cupy()
+    shape = (64, 80)
+    frames = _floor_binding_frames(shape)
+    batched = registration_gpu._cosmetic_mosaic_batch_device(
+        cp, cp.asarray(np.stack(frames, axis=0)), 0.0
+    )
+    for index, mosaic in enumerate(frames):
+        single = registration_gpu._cosmetic_mosaic_batch_device(
+            cp, cp.asarray(mosaic[None, ...]), 0.0
+        )
+        np.testing.assert_array_equal(
+            cp.asnumpy(batched[index]),
+            cp.asnumpy(single[0]),
+            err_msg=(
+                f"frame {index} differs between B=3 and B=1 device cosmetic "
+                "(per-frame class MAD floors are not batch-repartition "
+                "invariant)"
+            ),
+        )
+
+
+# ---------------------------------------------------------------------------
 # End-to-end estimates through _estimate_registrations
 # ---------------------------------------------------------------------------
 

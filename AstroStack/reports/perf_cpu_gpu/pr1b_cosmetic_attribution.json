@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "date": "2026-11-07 05:51",
+  "fixture": "D:\\tapcode\\AstroStack\\reports\\acceptance_825\\canary_work\\frames30",
+  "n_frames": 3,
+  "frame_shape": [
+    2160,
+    2160
+  ],
+  "warm_fraction": 0.0,
+  "cuda_batch_probe": 3,
+  "pool_limit_bytes": 7383023616,
+  "bit_identity": {
+    "prep_seg_vs_mosaic_device_array_equal": false,
+    "nan_pattern_equal": true,
+    "n_differing_pixels": 13,
+    "max_abs_diff": 1050.5
+  },
+  "host_twin": {
+    "cpu_path": "cosmetic_correction(sigma=8) numpy-sort route",
+    "cpu_s_total": 0.69,
+    "cpu_s_per_frame": 0.23,
+    "cpu_vs_mosaic_device_array_equal": false,
+    "cpu_vs_prep_seg_array_equal": true
+  },
+  "timing_s": {
+    "upload": [
+      0.009,
+      0.0091
+    ],
+    "prep_full": [
+      0.6006,
+      0.5991,
+      0.5991
+    ],
+    "prep_full_per_frame": [
+      0.2002,
+      0.1997,
+      0.1997
+    ],
+    "prep_cosmetic_segment": [
+      0.5784,
+      0.5783,
+      0.5782
+    ],
+    "prep_cosmetic_segment_per_frame": [
+      0.1928,
+      0.1928,
+      0.1927
+    ],
+    "mosaic_device": [
+      0.1846,
+      0.1844,
+      0.1846,
+      0.1845,
+      0.1844
+    ],
+    "mosaic_device_per_frame": [
+      0.0615,
+      0.0615,
+      0.0615,
+      0.0615,
+      0.0615
+    ]
+  },
+  "attribution": {
+    "cosmetic_s_per_frame_best": 0.1927,
+    "phase2_device_s_per_frame_best": 0.0615,
+    "expected_speedup": 3.1
+  },
+  "vram_after_bytes_free": 4774166528
+}

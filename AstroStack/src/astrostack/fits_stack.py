@@ -5930,6 +5930,22 @@ def stack_fits(
                         pattern=batch_jobs[0][2] or "GRBG",
                         warm_fraction=warm_fraction,
                     )
+                    # PR1b (card 42): cosmetic-stage telemetry for the device
+                    # prep (payload computed by the backend; this caller owns
+                    # the transport so the event lands in the run's telemetry
+                    # file, same split as the card-39 warp event).
+                    _prep_cosmetic = getattr(
+                        backend, "last_prep_cosmetic", None
+                    )
+                    if _prep_cosmetic is not None:
+                        _telemetry(
+                            {
+                                "event": "gpu_prep_cosmetic",
+                                **_prep_cosmetic,
+                                "frames": len(paths),
+                            },
+                            output_path,
+                        )
                     a_batch = cp.asarray(
                         acoeffs[batch_start:batch_start + len(batch_jobs)]
                     )

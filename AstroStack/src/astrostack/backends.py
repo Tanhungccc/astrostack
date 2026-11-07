@@ -541,6 +541,11 @@ class CudaBackend:
         self._device = cp.cuda.Device()
         free_bytes, total_bytes = self._device.mem_info
         self._total_bytes = int(total_bytes)
+        # PR1b (card 42): telemetry payload of the last fused_grbg_prep_batch
+        # cosmetic stage, read by fits_stack to emit the "gpu_prep_cosmetic"
+        # event (device computes the fields; the caller owns the telemetry
+        # transport, same split as the card-39 warp event).
+        self.last_prep_cosmetic: dict[str, Any] | None = None
         # Prewarm the fused-warp NVRTC kernel once (card 39 §5.2): never
         # compile inside the tile loop. Best-effort — a compile failure is
         # reported loudly by the first warp attempt (nvrtc_compile_failed),
@@ -992,88 +997,36 @@ class CudaBackend:
                 )
 
             height, width = values.shape[1:]
-            finite = cp.isfinite(values)
-            padded = cp.pad(
-                cp.where(finite, values, cp.nan),
-                ((0, 0), (2, 2), (2, 2)),
-                mode="constant",
-                constant_values=cp.nan,
+            # PR1b (card 42): the Phase-2 sorting-network device cosmetic twin
+            # replaces the former CuPy ``nanmedian`` expression graph (~3.1x
+            # faster per frame and no (B, 8, H, W) intermediate stacks).  The
+            # twin peaks ~34x one frame's float32 bytes, so it runs in
+            # VRAM-bounded sub-chunks (``_prep_chunk_size``, clamped to [1, B];
+            # bit-identical per frame — batch-repartition invariance is pinned
+            # by the registration_gpu batch tests).  Any twin failure raises
+            # BackendError via the _cuda_operation_error wrap below — no
+            # in-prep fallback (doctrine 5); the fits_stack tile-loop ladder
+            # handles OOM/fallback loudly with the existing telemetry.
+            from astrostack.gpu.registration_gpu import (
+                _cosmetic_mosaic_batch_device,
+                _prep_chunk_size,
             )
-            same_neighbours = cp.stack(
-                [
-                    padded[:, 2 + dy:2 + dy + height,
-                           2 + dx:2 + dx + width]
-                    for dy, dx in (
-                        (-2, -2), (-2, 0), (-2, 2), (0, -2),
-                        (0, 2), (2, -2), (2, 0), (2, 2),
-                    )
-                ],
-                axis=1,
-            )
-            same_median = cp.nanmedian(same_neighbours, axis=1)
-            same_mad = cp.nanmedian(
-                cp.abs(same_neighbours - same_median[:, None, ...]),
-                axis=1,
-            ) * 1.4826
-            class_mads = cp.empty((values.shape[0], 2, 2), dtype=cp.float32)
-            for row in (0, 1):
-                for col in (0, 1):
-                    sub = values[:, row::2, col::2].reshape(values.shape[0], -1)
-                    class_median = cp.nanmedian(sub, axis=1)
-                    class_mad = cp.nanmedian(
-                        cp.abs(sub - class_median[:, None]),
-                        axis=1,
-                    )
-                    class_mads[:, row, col] = class_mad * 1.4826
-            class_mads = cp.nan_to_num(class_mads, nan=0.0)
-            row_grid = cp.arange(height)[:, None] % 2
-            col_grid = cp.arange(width)[None, :] % 2
-            class_floor = class_mads[:, row_grid, col_grid]
-            same_mad = cp.where(cp.isfinite(same_mad), same_mad, cp.inf)
-            same_mad = cp.maximum(same_mad, class_floor)
-            cross_neighbours = cp.stack(
-                [
-                    padded[:, 1:1 + height, 2:2 + width],
-                    padded[:, 3:3 + height, 2:2 + width],
-                    padded[:, 2:2 + height, 1:1 + width],
-                    padded[:, 2:2 + height, 3:3 + width],
-                ],
-                axis=1,
-            )
-            cross_median = cp.nanmedian(cross_neighbours, axis=1)
-            scale = cp.maximum(same_mad, cp.float32(1e-6))
-            same_max = cp.nanmax(same_neighbours, axis=1)
-            suspect = (
-                finite
-                & cp.isfinite(same_median)
-                & cp.isfinite(cross_median)
-                & (cp.abs(values - same_median) > 8.0 * scale)
-                & (cp.abs(values - cross_median) > 8.0 * scale)
-                & (values > same_median)
-                & (values > cross_median)
-                & (values > same_max)
-            )
-            if warm_fraction > 0:
-                hot_level = same_median + 8.0 * scale
-                warm_level = same_median + warm_fraction * cp.maximum(
-                    hot_level - same_median,
-                    cp.float32(0.0),
+
+            n_frames = int(values.shape[0])
+            chunk = max(1, min(_prep_chunk_size(cp, (height, width)), n_frames))
+            cosmetic_chunks = 0
+            for start in range(0, n_frames, chunk):
+                stop = min(start + chunk, n_frames)
+                values[start:stop] = _cosmetic_mosaic_batch_device(
+                    cp, values[start:stop], warm_fraction
                 )
-                warm = (
-                    finite
-                    & ~suspect
-                    & cp.isfinite(same_median)
-                    & cp.isfinite(cross_median)
-                    & cp.isfinite(warm_level)
-                    & (values > warm_level)
-                    & (values > cross_median + scale)
-                )
-                suspect |= warm
-            values = cp.where(
-                suspect,
-                cp.where(cp.isfinite(same_median), same_median, values),
-                values,
-            )
+                cosmetic_chunks += 1
+            self.last_prep_cosmetic = {
+                "mode": "sortnet_device",
+                "batch": n_frames,
+                "cosmetic_chunks": cosmetic_chunks,
+                "reason": None,
+            }
 
             pattern = pattern.upper()
             if pattern != "GRBG":
