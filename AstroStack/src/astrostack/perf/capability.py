@@ -49,6 +49,11 @@ _ENV_KEYS = (
 
 _LIB_NAMES = ("numpy", "numba", "cupy", "onnxruntime")
 
+# Volatile gpu-payload fields excluded from fingerprint_key (card 33 §4.6):
+# free_mb is a live metric (changes with any other CUDA process or a prior
+# pool init), not machine identity — hashing it guaranteed cache misses.
+_VOLATILE_GPU_KEYS = frozenset({"free_mb"})
+
 
 @dataclass(frozen=True)
 class Fingerprint:
@@ -244,11 +249,36 @@ def collect_fingerprint() -> Fingerprint:
 
 
 def fingerprint_key(fp: Fingerprint) -> str:
-    """sha256 of the canonical JSON dump (sorted keys) — the cache key."""
-    payload = json.dumps(
-        asdict(fp), sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str
+    """sha256 of the canonical keyed payload — the microbench/planner cache key.
+
+    Card 33 §4.6 (critical cache-key fix): the key must use STABLE identity
+    only.  Two fingerprint fields are volatile live state, not machine
+    identity, and must never enter the key:
+
+    - ``gpu.free_mb`` — captured at probe time (gpu/__init__.py memGetInfo);
+      any other CUDA process or a prior pool init changes it, so hashing it
+      churned the key on every tick and guaranteed microbench cache misses.
+    - ``gpu_unavailable_reason`` — a free-form string that may embed runtime
+      error text (cupy import tracebacks).  GPU presence itself stays keyed
+      through the ``gpu`` payload being ``None`` vs a populated dict.
+
+    Both are still stored on the Fingerprint (and in the microbench cache
+    record) for display/telemetry; they are simply excluded from the keyed
+    payload.  What remains keyed is stable identity: CPU model/cores, RAM,
+    DIMM layout, the gpu dict minus ``free_mb`` (name, total_mb, CC, cupy
+    version), library versions and the pinned env vars.
+    """
+    payload = asdict(fp)
+    gpu = payload.get("gpu")
+    if isinstance(gpu, dict):
+        payload["gpu"] = {
+            key: value for key, value in gpu.items() if key not in _VOLATILE_GPU_KEYS
+        }
+    payload.pop("gpu_unavailable_reason", None)
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 _DISK_KIND_CACHE: dict[str, str] = {}

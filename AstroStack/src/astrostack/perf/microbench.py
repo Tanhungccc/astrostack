@@ -9,9 +9,14 @@ GPU side is guarded by ``gpu.gpu_available()`` plus one throwaway
 starves the batched prep unless production-style init re-tunes it to measured
 free VRAM (probe_f50_parity.py:43-51 lesson).
 
-Sizes span [tile_min, tile_max] elements: 512*512 (a 1 MiB f32 tile) and
-2048*2048 (a 16 MiB f32 tile), matching the device.py tile clamp [64, 2048] MiB
-at 4 B/sample.
+Sizes span [tile_min, tile_max] elements: 512*512 (a 1 MiB f32 tile),
+1024*1024 (a 4 MiB f32 tile — card 33 §4.2/§12.2 third probe size, sits
+inside the 4M crossover band to sharpen the fit around the decision
+boundary) and 2048*2048 (a 16 MiB f32 tile), matching the device.py tile
+clamp [64, 2048] MiB at 4 B/sample.  The hard ``budget_s`` deadline is
+checked between (op, size) probes, so the extra size can only truncate
+later probes (which then stay ``None`` -> static crossover), never exceed
+the budget.
 """
 
 from __future__ import annotations
@@ -31,9 +36,11 @@ __all__ = [
     "OP_CLASSES",
     "SIZES",
     "CACHE_TTL_S",
+    "DEFAULT_BUDGET_S",
     "bench_op",
     "run_all",
     "cache_path",
+    "cache_fresh",
     "load_cache",
     "save_cache",
 ]
@@ -46,8 +53,13 @@ OP_CLASSES = (
     "interp_warp",
     "combine_accum",
 )
-SIZES = (512 * 512, 2048 * 2048)
+# Card 33 §4.2: third probe size 1024^2 (1,048,576 elements) — inside the 4M
+# crossover band, sharpens the per-op linear/quadratic fit around the
+# decision boundary at ~0.5 s of the 2 s probe budget (§12.2 gate: the hard
+# deadline below keeps worst-case cost identical).
+SIZES = (512 * 512, 1024 * 1024, 2048 * 2048)
 CACHE_TTL_S = 7 * 24 * 3600.0
+DEFAULT_BUDGET_S = 2.0
 _CACHE_SCHEMA = 1
 
 
@@ -189,6 +201,21 @@ def cache_path() -> Path:
     return policy.perf_dir() / "microbench.json"
 
 
+def cache_fresh() -> bool:
+    """True when a cache file exists and is within TTL (fingerprint-agnostic).
+
+    Used by :func:`policy.auto_enabled` when no fingerprint is supplied (the
+    CLI's zero-arg ``auto`` telemetry line): it cannot verify the fingerprint
+    key match, so it is an optimistic approximation — real routing decisions
+    always go through :func:`load_cache`, which checks the key.
+    """
+    path = cache_path()
+    try:
+        return path.is_file() and (time.time() - path.stat().st_mtime) <= CACHE_TTL_S
+    except Exception:
+        return False
+
+
 def load_cache(fp: Fingerprint) -> dict | None:
     """Fresh (TTL 7 d) results for this exact fingerprint, else None.
 
@@ -230,7 +257,7 @@ def save_cache(fp: Fingerprint, results: dict) -> None:
         pass
 
 
-def run_all(fp: Fingerprint, budget_s: float = 2.0) -> dict:
+def run_all(fp: Fingerprint, budget_s: float = DEFAULT_BUDGET_S) -> dict:
     """Bench every op x size on both devices under ``budget_s``.
 
     Cache-aware: a fresh cache for this fingerprint short-circuits to the

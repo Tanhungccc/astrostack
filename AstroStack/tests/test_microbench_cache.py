@@ -85,6 +85,53 @@ def test_fingerprint_change_is_a_miss(monkeypatch):
     assert calls["n"] > after_save
 
 
+def _gpu_fingerprint(free_mb: float) -> Fingerprint:
+    """GPU-bearing fingerprint; free_mb is the ONLY field that varies."""
+    return Fingerprint(
+        cpu_model="test-cpu",
+        cores_physical=8,
+        cores_logical=16,
+        ram_total_mb=32768,
+        dimm_count=2,
+        dimm_speed_mts=3200,
+        channel_estimate="dual",
+        gpu={
+            "name": "RTX 5060",
+            "device_id": 0,
+            "total_mb": 16384,
+            "free_mb": free_mb,
+            "compute_capability": "12.0",
+            "cupy_version": "14.2",
+        },
+        gpu_unavailable_reason=None,
+        libs={"numpy": "test", "cupy": "14.2"},
+        env={"OPENBLAS_NUM_THREADS": "1"},
+    )
+
+
+def test_cache_hit_across_volatile_free_mb_drift(monkeypatch):
+    """T1 (card 33 §4.6 headline fix): two collections whose ONLY difference is
+    the live free_mb reading must share one cache entry — the second run_all
+    must be a pure cache hit with zero re-probes.
+
+    Pre-fix the key embedded free_mb, so this failed: the second collection
+    re-ran every probe (guaranteed miss every tick free VRAM moved).
+    """
+    calls = {"n": 0}
+
+    def fake_bench_op(op, size, device):
+        calls["n"] += 1
+        return 0.001
+
+    monkeypatch.setattr(micro, "bench_op", fake_bench_op)
+    first = micro.run_all(_gpu_fingerprint(free_mb=7168.0), budget_s=5.0)
+    assert calls["n"] == len(micro.OP_CLASSES) * len(micro.SIZES)
+    # Live free VRAM moved between runs (another app grabbed 6 GB, say).
+    second = micro.run_all(_gpu_fingerprint(free_mb=1024.0), budget_s=5.0)
+    assert calls["n"] == len(micro.OP_CLASSES) * len(micro.SIZES)  # cache hit
+    assert first == second
+
+
 def test_corrupt_cache_is_a_miss_never_a_crash(monkeypatch):
     calls = {"n": 0}
     monkeypatch.setattr(micro, "bench_op", lambda *a: (calls.__setitem__("n", calls["n"] + 1), 0.001)[1])

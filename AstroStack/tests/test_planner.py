@@ -135,3 +135,16 @@ def test_pinned_slab_zero_on_cpu_positive_on_gpu():
     gpu_plan = planner.plan(CANARY_SHAPE, 30, (), _fp(gpu_free_mb=8192))
     assert cpu_plan.pinned_slab_bytes == 0
     assert gpu_plan.pinned_slab_bytes > 0
+
+
+def test_plan_is_frozen_no_midrun_mutation():
+    """Card 33 §3(e): the plan grid is frozen for the whole run — mutating a
+    consumed Plan must raise, so a mid-run backend/tile flip is impossible
+    through the plan object."""
+    import dataclasses
+
+    plan = planner.plan(CANARY_SHAPE, 30, (), _fp(gpu_free_mb=8192))
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        plan.batch = 1
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        plan.grid = (64, 64)
