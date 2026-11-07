@@ -23,6 +23,138 @@ from astrostack.pipeline import TileRegion
 _TILE_MARGIN = 8
 _NOISE_BLUR_SIGMA = 1.0
 
+# Card 36 (item 23) deconvolution flags: Siril-frozen defaults (card §6 —
+# iterations 12, stop 0.002, alpha 1/3000 live in deconvolution.DeconvParams;
+# only the CLI-visible knobs are repeated here).
+_DECONV_MODES = ("none", "rl", "wiener")
+_DECONV_ITERS_DEFAULT = 12
+
+
+def _validate_deconv_args(
+    deconv_mode: str | None,
+    deconv_iters: int,
+    deconv_psf_fwhm: float | None,
+) -> str | None:
+    """Normalize/validate the --deconv-* arguments; None means off."""
+    if deconv_mode is None or deconv_mode == "none":
+        if deconv_psf_fwhm is not None:
+            raise StackError(
+                "--deconv-psf-fwhm requires --deconv-mode rl (or wiener)."
+            )
+        return None
+    if deconv_mode not in _DECONV_MODES:
+        raise StackError(
+            f"Unknown deconv mode {deconv_mode!r}; expected one of "
+            f"{', '.join(_DECONV_MODES)}."
+        )
+    if not (1 <= int(deconv_iters) <= 200):
+        raise StackError("--deconv-iters must be between 1 and 200.")
+    if deconv_psf_fwhm is not None and not (
+        np.isfinite(deconv_psf_fwhm) and deconv_psf_fwhm > 0
+    ):
+        raise StackError("--deconv-psf-fwhm must be a positive number.")
+    return deconv_mode
+
+
+def apply_deconv_to_fits(
+    path: Path,
+    *,
+    mode: str = "rl",
+    iterations: int = 12,
+    psf_fwhm: float | None = None,
+    saturation_threshold: float | None = None,
+) -> dict:
+    """Card-36 deconvolution pass on a saved (3,H,W)/(H,W,3) linear FITS.
+
+    One PSF for the whole frame: the Moffat FWHM is measured on the channel
+    luminance (``quality.psf`` fit) unless ``psf_fwhm`` is given explicitly —
+    when nothing measurable is found this raises ``deconv_no_psf`` instead of
+    self-synthesizing a PSF (card 36 §10.1).  Per-channel FFT deconvolution
+    runs on the full frame (deconvolution is a global Fourier operation and
+    cannot be tiled).  Header stamps DECONV/DECITER/DECFWHM/DECBETA plus a
+    history line; returns the telemetry dict.
+    """
+    # CAP-EXCEED(function 90 > 80: FITS read-modify-write with the shared
+    # PSF measurement, per-channel loop and the four header stamps is one
+    # atomic transaction; splitting it would separate the write from its
+    # provenance cards).
+    from astrostack.deconvolution.rl_deconv import (
+        deconvolve_image,
+        measure_psf_fwhm,
+        split_planes,
+    )
+
+    source = Path(path)
+    with open_fits(source, memmap=False) as hdus:
+        data = np.asarray(hdus[0].data, dtype=np.float32)
+        header = hdus[0].header.copy()
+    planes, layout = split_planes(data)
+
+    measured = None
+    if psf_fwhm is None:
+        lum = np.mean(
+            np.stack(
+                [np.nan_to_num(p, nan=0.0) for p in planes], axis=0
+            ),
+            axis=0,
+        )
+        measured = measure_psf_fwhm(lum)
+        if measured is None:
+            raise StackError(
+                "deconv_no_psf: no usable star found to measure the PSF and "
+                "no explicit --deconv-psf-fwhm was given (card 36 §10.1 "
+                "forbids self-synthesizing one silently)."
+            )
+        psf_fwhm = measured
+
+    out_planes = []
+    telemetry: dict = {}
+    for index, plane in enumerate(planes):
+        out_plane, telemetry = deconvolve_image(
+            plane,
+            mode=mode,
+            iterations=iterations,
+            psf_fwhm=psf_fwhm,
+            saturation_threshold=saturation_threshold,
+        )
+        out_planes.append(out_plane)
+    if measured is not None:
+        # deconvolve_image only sees the resolved FWHM; restore the true
+        # provenance for the summary line / header history.
+        telemetry["psf_source"] = "measured"
+    out = (
+        np.stack(out_planes, axis=0)
+        if layout == "channels-first"
+        else np.stack(out_planes, axis=-1)
+    )
+    if layout == "mono":
+        out = out_planes[0]
+
+    header["DECONV"] = (mode.upper(), "Card-36 deconvolution (FFT RL/Wiener)")
+    header["DECITER"] = (
+        int(telemetry.get("iterations_used", iterations)),
+        "Deconvolution iterations used",
+    )
+    header["DECFWHM"] = (
+        float(telemetry.get("psf_fwhm", psf_fwhm)),
+        "Deconvolution PSF FWHM (px)",
+    )
+    if telemetry.get("psf_beta") is not None:
+        header["DECBETA"] = (
+            float(telemetry["psf_beta"]),
+            "Deconvolution Moffat beta",
+        )
+    header.add_history(
+        f"AstroStack deconvolved the linear stack ({mode}, "
+        f"{telemetry.get('iterations_used', iterations)} iterations, "
+        f"PSF FWHM {psf_fwhm:.2f} px "
+        f"{'measured' if telemetry.get('psf_source') == 'measured' else 'from flag'})"
+    )
+    fits.PrimaryHDU(data=out.astype(np.float32), header=header).writeto(
+        source, overwrite=True
+    )
+    return telemetry
+
 
 def _channel_section(
     hdu: fits.PrimaryHDU,
@@ -784,6 +916,10 @@ def process_background_and_noise(
     transient_mask: bool = False,
     background_model: str = "low-order",
     rbf_smooth: float = 0.0,
+    deconv_mode: str | None = None,
+    deconv_iters: int = 12,
+    deconv_psf_fwhm: float | None = None,
+    deconv_saturation: float | None = None,
 ) -> None:
     """Subtract a robust background surface; optionally shrink noise.
 
@@ -806,7 +942,21 @@ def process_background_and_noise(
     ``None`` keeps the legacy star-masked soft-threshold exactly as before,
     ``"nlm"`` / ``"epf"`` / ``"wavelet"`` delegate to Non-Local Means,
     bilateral, and starlet-wavelet denoise respectively.
+
+    ``deconv_mode`` (card 36 / item 23) runs the FFT Richardson-Lucy or
+    one-pass Wiener deconvolution on the background-subtracted result.
+    ``None``/``"none"`` (default) keeps the output byte-identical to the
+    pre-card behaviour.  The PSF FWHM comes from ``deconv_psf_fwhm`` or is
+    measured on the luminance; with neither, this raises ``deconv_no_psf``
+    (never a silent synthesized Gaussian — card 36 §10.1).  Deconvolution is
+    a global Fourier operation, so it runs on the full frame after the tiled
+    background pass.  Every ``deconv_*`` failure raises ``StackError`` — the
+    output FITS is not written.
     """
+    # CAP-EXCEED(function ~640 > 80, pre-existing and grown by the card-36
+    # deconv block: single staged-write transaction covering bg surface fit,
+    # ghost/transient masks, tiled correction, denoise and deconv — the
+    # all-or-nothing contract keeps them co-located).
     source = Path(input_path).resolve()
     output = Path(output_path).resolve()
     if not source.is_file():
@@ -822,6 +972,9 @@ def process_background_and_noise(
             f"Unknown denoise mode {denoise_mode!r}; "
             "expected 'nlm', 'epf' or 'wavelet'."
         )
+    deconv_mode = _validate_deconv_args(
+        deconv_mode, deconv_iters, deconv_psf_fwhm
+    )
     if output.exists() and not overwrite:
         raise StackError(
             f"Output already exists: {output}. Use --overwrite to replace it."
@@ -869,6 +1022,7 @@ def process_background_and_noise(
                 )
             coefficients: list = []
             noise_sigmas: list[float] = []
+            deconv_meta: dict | None = None
             for channel in range(3):
                 channel_coefficients, noise_sigma = _fit_background_surface(
                     hdu,
@@ -1132,6 +1286,62 @@ def process_background_and_noise(
                         )
                     output_map.flush()
 
+                if deconv_mode is not None:
+                    # Card 36: deconvolution runs on the bg-subtracted,
+                    # still-linear frame, AFTER the tiled background pass and
+                    # BEFORE the FITS is staged — a deconv failure aborts the
+                    # whole command (all-or-nothing, no partial output).
+                    # One PSF for all channels: measured on the luminance.
+                    from astrostack.deconvolution.rl_deconv import (
+                        deconvolve_image,
+                        measure_psf_fwhm,
+                    )
+
+                    if deconv_psf_fwhm is None:
+                        lum = np.mean(
+                            np.stack(
+                                [
+                                    np.nan_to_num(
+                                        np.array(output_map[c], dtype=np.float32),
+                                        nan=0.0,
+                                    )
+                                    for c in range(3)
+                                ],
+                                axis=0,
+                            ),
+                            axis=0,
+                        )
+                        deconv_psf_fwhm = measure_psf_fwhm(lum)
+                        if deconv_psf_fwhm is None:
+                            raise StackError(
+                                "deconv_no_psf: no usable star found to "
+                                "measure the PSF and no --deconv-psf-fwhm "
+                                "was given (card 36 §10.1 forbids "
+                                "self-synthesizing one silently)."
+                            )
+                    deconv_used = 0
+                    for channel in range(3):
+                        plane = np.array(output_map[channel], dtype=np.float32)
+                        deconvolved, telemetry = deconvolve_image(
+                            plane,
+                            mode=deconv_mode,
+                            iterations=deconv_iters,
+                            psf_fwhm=deconv_psf_fwhm,
+                            saturation_threshold=deconv_saturation,
+                        )
+                        output_map[channel] = deconvolved
+                        deconv_used = max(
+                            deconv_used,
+                            int(telemetry.get("iterations_used", 1)),
+                        )
+                    output_map.flush()
+                    deconv_meta = {
+                        "mode": deconv_mode,
+                        "iterations_used": deconv_used,
+                        "psf_fwhm": float(deconv_psf_fwhm),
+                        "psf_source": telemetry.get("psf_source", "measured"),
+                    }
+
                 header = hdu.header.copy()
                 for key in ("BSCALE", "BZERO", "BLANK", "CHECKSUM", "DATASUM"):
                     header.remove(key, ignore_missing=True, remove_all=True)
@@ -1166,6 +1376,26 @@ def process_background_and_noise(
                     ghost_meta["method"] if ghost_meta is not None else "NONE",
                     "Ghost/scattered-light mask applied before background step",
                 )
+                if deconv_meta is not None:
+                    header["DECONV"] = (
+                        deconv_meta["mode"].upper(),
+                        "Card-36 deconvolution (FFT RL/Wiener)",
+                    )
+                    header["DECITER"] = (
+                        int(deconv_meta["iterations_used"]),
+                        "Deconvolution iterations used",
+                    )
+                    header["DECFWHM"] = (
+                        float(deconv_meta["psf_fwhm"]),
+                        "Deconvolution PSF FWHM (px)",
+                    )
+                    header.add_history(
+                        f"AstroStack deconvolved the linear stack "
+                        f"({deconv_meta['mode']}, "
+                        f"{deconv_meta['iterations_used']} iterations, "
+                        f"PSF FWHM {deconv_meta['psf_fwhm']:.2f} px "
+                        f"{deconv_meta['psf_source']})"
+                    )
                 header["TRNSMASK"] = (
                     "YES" if transient_meta is not None else "NONE",
                     "Transient (cosmic-ray/trail) mask applied before background step",
@@ -1269,6 +1499,7 @@ def process_background_and_noise(
                         "event": "postprocess_complete",
                         "denoise": bool(denoise),
                         "denoise_mode": denoise_mode,
+                        "deconv": None if deconv_meta is None else deconv_meta,
                         "ghost_mask": None if ghost_meta is None else {
                             "method": ghost_meta["method"],
                             "coverage": ghost_meta["coverage"],

@@ -442,19 +442,14 @@ def stack_image_arrays(
 
 
 # ── Wave-3: improved Richardson-Lucy (deconvolution/rl_deconv.py) ────────────
-# The orphan module ships a plain fixed-iteration RL.  These helpers are the
-# documented improvement over it: total-variation-aware damping plus an early
-# stop on residual convergence.  Pure numpy, used by the pipeline hook below.
+# Card 36 (item 23): the former in-module spatial RL (chunked residual early
+# stop + exp(-tv_damping*div(grad/|grad|)) damping, O(pixels)*k^2 per
+# iteration, Gibbs at the symm boundary) was replaced by the Siril-parity FFT
+# core (replicate pad + edgetaper, OTF pairs, TV-MULT regularization with the
+# Siril alpha=1/3000 convention, per-pixel mean relative-change early stop
+# 0.002).  The signature and the (image, iterations_used) contract are kept.
 _RL_ITERS_MIN, _RL_ITERS_MAX = 1, 200
 _RL_PSF_MIN, _RL_PSF_MAX = 3, 61
-
-
-def _rl_tv_term(image: np.ndarray, eps: float = 1e-6) -> np.ndarray:
-    """Discrete divergence of the normalized gradient (TV regularizer)."""
-    gx = np.gradient(image, axis=1)
-    gy = np.gradient(image, axis=0)
-    norm = np.sqrt(gx * gx + gy * gy) + eps
-    return np.gradient(gx / norm, axis=1) + np.gradient(gy / norm, axis=0)
 
 
 def improved_rl_deconvolution(
@@ -465,27 +460,29 @@ def improved_rl_deconvolution(
     chunk: int = 3,
     tol: float = 0.005,
 ):
-    """Richardson-Lucy with TV-aware damping and residual early stop.
+    """Richardson-Lucy deconvolution on the card-36 FFT core.
 
-    Improvement over the plain ``apply_rl_deconvolution`` (rl_deconv.py):
+    Same contract as before (channels-last RGB ``(H,W,3)`` or grayscale
+    ``(H,W)`` in; same layout plus the iteration count actually run, max
+    across channels, out) with the synthesized-Gaussian-PSF semantics the
+    pipeline hook has always had (``psf_size`` -> sigma = size/6).  The
+    engine is now ``deconvolution.rl_deconv.deconvolve_rl_fft``: Siril
+    ``fft_richardson_lucy`` parity (deconvolve.hpp:77-177) — replicate pad
+    ``k//2`` + 3 edgetaper passes, OTF/OTF-flip FFT pairs, TV-MULT
+    regularization ``1/(1 - (alpha/2)*w)`` and the Siril early stop
+    ``mean(|de|/|e|) < 0.002``.  ``tv_damping``/``chunk``/``tol`` are
+    accepted for backward compatibility and no longer used (their effects
+    are covered by the core's TV regularization and early stop).
 
-      * early stop on residual convergence — RL runs in small chunks and
-        stops once the data-fidelity residual improves by less than
-        ``tol`` across a chunk, truncating the late iterations that mostly
-        amplify noise (plain RL always runs the full fixed iteration count);
-      * total-variation-aware damping — after each chunk a multiplicative
-        TV step ``exp(-tv_damping * div(grad/|grad|))`` suppresses the
-        ringing / checkerboard pattern that plain RL grows around bright
-        stars.
-
-    Pure numpy, O(pixels) per iteration.  ``iterations`` is clamped to
-    1..200 and ``psf_size`` to an odd value in 3..61 (defensive; callers
-    that want strict validation should check before calling).  Accepts
-    channels-last RGB ``(H,W,3)`` or grayscale ``(H,W)``; returns the same
-    layout plus the number of iterations actually run (max across channels).
+    ``iterations`` is clamped to 1..200 and ``psf_size`` to an odd value in
+    3..61 (defensive; callers that want strict validation should check
+    before calling).
     """
-    from astrostack.deconvolution.rl_deconv import _gaussian_psf
-    from scipy import ndimage
+    from astrostack.deconvolution.rl_deconv import (
+        DeconvParams,
+        _gaussian_psf,
+        deconvolve_rl_fft,
+    )
 
     iterations = int(np.clip(int(iterations), _RL_ITERS_MIN, _RL_ITERS_MAX))
     psf_size = int(psf_size)
@@ -493,48 +490,10 @@ def improved_rl_deconvolution(
         psf_size += 1
     psf_size = int(np.clip(psf_size, _RL_PSF_MIN, _RL_PSF_MAX))
 
-    arr = np.asarray(rgb, dtype=np.float32)
-    mono = arr.ndim == 2
-    if mono:
-        arr = arr[..., None]
-    if arr.ndim != 3:
-        raise ValueError("Expected (H,W) or (H,W,C) image")
-
     psf = _gaussian_psf(psf_size)
-    psf_mirror = psf[::-1, ::-1]
-    out = np.zeros_like(arr, dtype=np.float32)
-    used_max = 0
-    for c in range(arr.shape[2]):
-        img = arr[..., c].astype(np.float64)
-        estimate = np.full_like(img, max(float(img.mean()), 1e-6))
-        resid0 = float(
-            np.linalg.norm(img - ndimage.convolve(estimate, psf, mode="reflect"))
-        )
-        prev_resid = resid0
-        used = 0
-        for it in range(iterations):
-            conv = ndimage.convolve(estimate, psf, mode="reflect")
-            conv = np.where(conv <= 0, 1e-12, conv)
-            estimate *= ndimage.convolve(img / conv, psf_mirror, mode="reflect")
-            estimate = np.clip(estimate, 0, None)
-            used = it + 1
-            if used % chunk == 0:
-                # TV-aware damping: lose the ringing RL just accumulated.
-                damp = tv_damping * _rl_tv_term(estimate)
-                estimate *= np.exp(-np.clip(damp, -0.25, 0.25))
-                estimate = np.clip(estimate, 0, None)
-                resid = float(
-                    np.linalg.norm(
-                        img - ndimage.convolve(estimate, psf, mode="reflect")
-                    )
-                )
-                rel = (prev_resid - resid) / max(resid0, 1e-12)
-                prev_resid = resid
-                if it + 1 >= chunk and rel < tol:
-                    break
-        used_max = max(used_max, used)
-        out[..., c] = estimate.astype(np.float32)
-    return (out[..., 0] if mono else out), used_max
+    params = DeconvParams(iterations=iterations, regtype="tv", mode="mult")
+    out, used = deconvolve_rl_fft(rgb, psf, params=params)
+    return np.asarray(out, dtype=np.float32), int(used)
 
 
 class IntegratedPipeline:

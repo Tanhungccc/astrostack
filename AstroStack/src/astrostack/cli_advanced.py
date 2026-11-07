@@ -103,6 +103,40 @@ def _parse_rl_args(iters, psf):
     return iters, psf
 
 
+def _parse_deconv_args(args):
+    """Resolve --deconv-mode/--deconv-iters/--deconv-psf-fwhm (card 36).
+
+    Returns (mode, iters, fwhm) with mode=None when off; raises ValueError
+    on a conflict with the legacy --deconv-rl hook or out-of-range values.
+    """
+    mode = getattr(args, "deconv_mode", "none") or "none"
+    if args.deconv_rl and mode != "none":
+        raise ValueError(
+            "--deconv-rl and --deconv-mode are two different deconvolution "
+            "paths; pass only one"
+        )
+    if mode == "none":
+        if getattr(args, "deconv_psf_fwhm", None) is not None:
+            raise ValueError("--deconv-psf-fwhm requires --deconv-mode rl|wiener")
+        return None, None, None
+    iters = args.deconv_iters if args.deconv_iters is not None else 12
+    if not (1 <= iters <= 200):
+        raise ValueError("--deconv-iters must be between 1 and 200")
+    fwhm = args.deconv_psf_fwhm
+    if fwhm is not None and not (fwhm > 0):
+        raise ValueError("--deconv-psf-fwhm must be positive")
+    return mode, int(iters), fwhm
+
+
+def _apply_deconv_pass(path: Path, mode: str, iters: int, fwhm):
+    """Card-36 post-stack deconvolution on the output FITS (loud errors)."""
+    from astrostack.postprocess import apply_deconv_to_fits
+
+    return apply_deconv_to_fits(
+        path, mode=mode, iterations=iters, psf_fwhm=fwhm
+    )
+
+
 # Card 35 (C35) --bg-* flag defaults.  With every flag at its default the
 # post-stack background pass does not run at all, so the default output is
 # byte-identical to the pre-card behaviour ("--bg-model poly = today").
@@ -297,6 +331,7 @@ def cmd_stack(args):
             rl_iters, rl_psf = _parse_rl_args(
                 args.deconv_iters, args.deconv_psf
             )
+        deconv_mode, deconv_iters, deconv_fwhm = _parse_deconv_args(args)
         _parse_bg_args(args)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -423,6 +458,27 @@ def cmd_stack(args):
                 f"{bg_meta.get('time_ms', 0.0):.0f} ms"
                 + (" [global-median fallback]"
                    if bg_meta.get("fallback") else "")
+            )
+        # Card 36 (item 23): opt-in post-stack deconvolution on the linear
+        # output FITS.  With --deconv-mode none (default) nothing runs and
+        # the output is byte-identical to the pre-card behaviour.  Errors are
+        # loud (StackError propagates) — deconv_no_psf when no PSF is
+        # measurable and no FWHM was flagged (card 36 §10.1).
+        if deconv_mode is not None:
+            out_path = Path(args.output)
+            if not out_path.is_file():
+                raise RuntimeError(
+                    f"Deconvolution pass: output FITS not found: {out_path}"
+                )
+            deconv_meta = _apply_deconv_pass(
+                out_path, deconv_mode, deconv_iters, deconv_fwhm
+            )
+            print(
+                f"  Deconv ({deconv_mode}): "
+                f"{deconv_meta.get('iterations_used', deconv_iters)} "
+                f"iterations, PSF FWHM "
+                f"{deconv_meta.get('psf_fwhm', 0.0):.2f} px "
+                f"({deconv_meta.get('psf_source', 'measured')})"
             )
         print()
         print("\n=== Processing Complete ===")
@@ -811,12 +867,30 @@ def main(argv=None):
                         "(default 0.5; must be in (0, 1)); >= 1 falls back to "
                         "the plain combination")
     p.add_argument("--deconv-rl", action="store_true",
-                   help="Post-stack Richardson-Lucy deconvolution (improved: "
-                        "TV-aware damping + early stop on residual convergence)")
+                   help="Post-stack Richardson-Lucy deconvolution via the "
+                        "legacy in-pipeline hook (synthesized Gaussian PSF). "
+                        "Mutually exclusive with --deconv-mode")
+    p.add_argument("--deconv-mode", choices=["none", "rl", "wiener"],
+                   default="none",
+                   help="Card-36 deconvolution pass on the linear output "
+                        "FITS (default none = identical to today): rl = FFT "
+                        "Richardson-Lucy (TV-regularized, early stop 0.002, "
+                        "Siril deconvolution.c:171-179 parity), wiener = "
+                        "one-pass Wiener. PSF from --deconv-psf-fwhm or "
+                        "measured (Moffat fit); with neither, the run fails "
+                        "loudly (deconv_no_psf) instead of synthesizing a "
+                        "PSF silently")
     p.add_argument("--deconv-iters", type=int, default=None,
-                   help="RL iterations, 1..200 (default 15)")
+                   help="RL iterations, 1..200 (default 12 with "
+                        "--deconv-mode, 15 with legacy --deconv-rl)")
     p.add_argument("--deconv-psf", type=int, default=None,
-                   help="RL Gaussian PSF size, odd 3..61 (default 15)")
+                   help="Legacy --deconv-rl Gaussian PSF size, odd 3..61 "
+                        "(default 15); ignored by --deconv-mode")
+    p.add_argument("--deconv-psf-fwhm", type=float, default=None,
+                   help="PSF FWHM in pixels for --deconv-mode (Moffat "
+                        "kernel, beta=4.765); default: measured from the "
+                        "stack via quality/psf Moffat fits — if no star is "
+                        "measurable the run raises deconv_no_psf")
     # Card 35 (C35) background-extraction options — all OFF by default
     # (--bg-model poly = today's behaviour: no extra post-stack pass).
     p.add_argument("--bg-model", choices=["poly", "rbf"], default="poly",
