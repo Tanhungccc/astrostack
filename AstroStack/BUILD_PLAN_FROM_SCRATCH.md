@@ -4,11 +4,12 @@
 
 ---
 
-## 0. Baseline (2026-11-06)
-- Suite **863 pass/0 fail**; primary `py -3.13`; Ryzen 9 8940HX 16C/32T, 15.3GB RAM single-channel, RTX 5060 Laptop 8GB GDDR7 (WDDM).
-- Seestar reality [16]: M45 221f dawn ramp 38f (bg 1.3k→35k ADU); NGC7293 825f ổn định; GRBG/BZERO32768/GAIN200/EXP10/no WCS/no AI stamps; `detect_cfa_pattern` khớp 100%; M45 sat 65535 nhiều.
+## 0. Baseline (2026-11-06 — cập nhật 2026-11-07 sau P0–PR5)
+- Suite **974 pass/5 skip/0 fail** (`py -3.13 -m pytest -q`, +111 tests trong ngày thực thi 2026-11-07); primary `py -3.13`; Ryzen 9 8940HX 16C/32T, 15.3GB RAM single-channel, RTX 5060 Laptop 8GB GDDR7 (WDDM).
+- **Canary-30 E2E: 39.25s → 23.18s (1.69×) trong ngày thực thi; combine-phase 27.98 → 6.93s (4.04×); warp contract: 4 → 1 (Keys a=−0.75); H2-1 ĐÓNG.**
+- Seestar reality [16]: M45 221f dawn ramp dài hơn "38f tail" — gradual từ frame ~100 (E25 gate: 61/160 flagged, ρ=1.0); NGC7293 825f ổn định; GRBG/BZERO32768/GAIN200/EXP10/no WCS; `detect_cfa_pattern` khớp 100%.
 - REA CLI hoạt động; ASIFitsView auto-stretch math verified [19]; `dist/AstroStack.exe` stale 3.10 → rebuild 3.13.
-- Open: warp H2-1, OB=31 oversubscription, psf_fdr chậm, chưa SPCC, viewer thiếu.
+- Open: Sentinel redesign (item 2), adaptive scheduler ON (item 9, C33 cache-key fix), WCS bootstrap (item 10, C34 ready), exe rebuild; display slice = WIP session song song (preview/stretch/gui uncommitted).
 
 ---
 
@@ -19,7 +20,7 @@
 
 ## 2. Blueprint thuật toán (v5 — theo adjudication [25])
 
-### 2.1 Calibration [02§1] — giữ v4.
+### 2.1 Calibration [02§1] — giữ v4 (+ ghi chú Siril 2026-11-07: dark-optimization **golden-section search** (`core/preprocess.c:87,193`); flat normalize theo global mean finite-positive; out-of-core tile + disk-backed median cube).
 ### 2.2 Cosmetic/CR [02][04] — giữ v4.
 
 ### 2.3 Registration — ladder ĐƯỢC REORDER (AMEND [25]):
@@ -28,6 +29,7 @@
 3. **Phase-correlation path (PC)** — chỉ last-resort: degenerate/very-faint/large-translation (±60px)/ít sao. Hierarchical FFT + Hann + subpixel (Foroosh/Guizar-Sicairos), peak gate ≥1.5.
 4. Degrade ladder 5 bước → reject có lý do.
 Gate P2: synthetic <0.2px; F50 real; WCS bootstrap residual <1″; parity.
+- Ghi chú Siril: **MPP** (cross-correlation matchTemplate 2-phase, `registration/mpp.cpp`) là phương án star-free cho chuỗi large-drift — chưa trong ladder; xét bổ sung sau PC restore.
 
 ### 2.4 Normalization — AMEND: **quality-gate auto-exclusion** [25][16]:
 - IKSSlite (clip ±6·MAD→median→bwmv·0.991) + additive/multiplicative/scale + overlap-based + RGB equalize.
@@ -39,6 +41,7 @@ Gate P2: synthetic <0.2px; F50 real; WCS bootstrap residual <1″; parity.
 - **1.134 GIỮ NGUYÊN — đảo ngược adjudication #2 [35]:** chứng minh exact — E[Xw²]=0.77847 tại clip z=1.5 → √(1/0.77847)=1.1334 ≈ 1.134. MAD/Sn/Qn chỉ là tùy chọn non-Gaussian.
 - PCD σ maps từ frames đã calibrate; IVW w=1/σ² (hoặc w∝t/(bt+r²)); Kahan/Neumaier + chunk-fixed bitwise; Bayer-domain mode (dwarf3).
 - Matrix giữ: sigma/MAD/median-sigma/percentile/linear-fit/entropy/Stetson/median-kappa-sigma/min/max; artifact masks (Gruen) + rejection maps.
+- Ghi chú Siril: quyền số có **PSF-SNR & wFWHM** (flux ratio matched-stars/noise, `weightingType PSFSNR_WEIGHT`) — bổ sung nguồn khi star-rich đủ.
 
 ### 2.6 Drizzle — giữ v4.
 ### 2.7 Background — giữ v4.
@@ -49,8 +52,8 @@ Gate P2: synthetic <0.2px; F50 real; WCS bootstrap residual <1″; parity.
 - **Anchor = robust median/MAD, KHÔNG μ/σ** (μ sụp trên ramp tail/star-rich M45). Display-only, master-invariant; UI báo cáo quyết định; tùy chọn linear-raw ban đầu.
 - LUT cache + off-thread + 100% + readout + interactive histogram + blink + sRGB + 4×4 dithering.
 
-### 2.10 Denoise/deconv — giữ v4.
-### 2.11 Star detect/recover — giữ v4 (+ loại sat 65535 khỏi detection).
+### 2.10 Denoise/deconv — giữ v4 (+ ghi chú Siril: deconvolution family đầy đủ = Richardson-Lucy, Wiener, **Split-Bregman** (`deconvBregman.cpp`), **blind phase-retrieval** (`phaseRetrieval.cpp` + `estimate_kernel.cpp`); denoise DA3D + NlBayes + wavelet; Anscombe).
+### 2.11 Star detect/recover — giữ v4 (+ loại sat 65535 khỏi detection; ghi chú Siril: detect threshold median+5σ + Gaussian blur rồi **verify bằng PSF fit Moffat/Gaussian 8-param LM** (`star_finder.c`, `PSF.c`) — mọi sao đều fit → sub-pixel pos/FWHM/flux; filters `synthstar` (tạo sao giả — template/recovery-validation) + `unpurple` (khử purple fringing = đúng class "sao đổi màu" chromatic-suspect) + `scnr` (selective color noise reduction)).
 ### 2.12 Star removal — giữ v4 (không bundle StarNet weights [20]).
 
 ---
@@ -64,6 +67,13 @@ Red-team [38] chốt: 3-khối là DAG spine đúng nhưng thiếu. Mô hình ch
 - **B5 Robust Integration (LÕI)** — σ_pred model + determinism (float64 in-kernel BẮT BUỘC; float32+Kahan flip mask 1e-5 [35]) + Sentinel.
 - **B6 Background+Color+Display (GHÉP)** + **V Verification spine (LÕI)** quan sát mọi mũi tên.
 - Fused warp+combine kernel: two-phase gather Keys-taps in registers + inline finite-mask + Neumaier float64; grid (⌈W/32⌉,⌈H/8⌉), affine 6-float smem; ~32–40 regs/thread ~75% occupancy; combine 18.5→5–9s canary, 825f 395→130–200s; semi-fused variant = ship-first [34§2, 35§2].
+
+### 2.14 Ghi chú từ Siril full dissection (2026-11-07) — nguồn tham chiếu
+- Báo cáo: `reports/research_20261107/siril_full_rea_dissection.md` (đã audit vs source clone — thiếu sót liệt kê tại mục tương ứng §2.1/2.3/2.5/2.10/2.11); 7 app reports: `research/astro-stackers/_reports/*.md` (Wave 3).
+- Điểm đã verify vs source: filter family 10+ ops chưa lập bản đồ (`synthstar`, `unpurple`, `scnr`, `banding`, `clahe`, `epf`, `rgradient`, `linear_match`, `cosmetic_correction`, `ght`); deconv Bregman + blind phase-retrieval; dark golden-section opt; MPP; weighting PSF-SNR; PSF-fit-first star detection; demosaic RawTherapee (`demosaicing_rtp.cpp`); warp Lanczos4 + clamp anti-ringing; rejection maps (`_low_rejmap`/`_high_rejmap`); overlap normalization; gradient-descent bg sampling.
+- **`synthstar` + `unpurple` là 2 mục ưu tiên nhất** — chạm thẳng artifact đang mở: spawn sao giả (5S) và "sao đổi màu" (chromatic-suspect).
+- **Decision synthesis R1–R5 (2026-11-07):** (1) HSL-preserve = chuẩn ngành (mọi re-insertion lấy màu từ pixel gốc, không tool nào dùng Gaia/catalog cho màu sao) — giữ `blend_hsl_preserve` từ **raw frames**, Gaia BP−RP chỉ anchor dự phòng lõi bão hòa; 4 guard R1 bắt buộc (pre-clamp, NaN, mask H/S theo SNR, sat guard). (2) **unpurple: thay hue band cứng [0.40,0.99] bằng chroma-difference Lab** (RawTherapee `PF_correct_RT.cc`) — hue band ăn nhầm sao O/B/A thật (hue ≈0.60–0.63 nằm chính giữa band; R5 xác nhận severity HIGH). (3) **SCNR min-form REJECT** (PixInsight gốc cũng cảnh báo magenta cast + planetary nebulae); chỉ Max-Mask amount≤0.5 + preserve lightness + mask OIII nếu cần. (4) **unclip: giữ PSF-model, sửa 2 bug Siril** (copy-back dead-code `synthstar.c:292-300` → ring artifact; rescale toàn ảnh dim 30–70% → bỏ/gate) + gate injection-recovery (flux ±3%, peak ±5%); **chốt convention Moffat** — Siril α=0.6667·FWHM không khớp `FWHM=2α√(2^(1/β)−1)` cho β=4.765 (Trujillo 2001 best fit; dải 2.5–4.7). (5) Lupton 2004: vùng bão hòa → màu annulus (khớp guard R1). Chi tiết: `reports/research_20261107/R1..R5*.md`.
+- **Cards 29–38 (2026-11-07) — trạng thái research đầy đủ:** `29` (Siril star/color filters) `30` (unclip), `31` (unpurple Lab), `32` (overlap norm — **chốt không port**, chỉ cần khi mosaic), `33` (adaptive scheduler — **bug cache-key free_mb volatile**), `34` (plate-solve quad-hash), `35` (background — giữ polynomial + RBF-TPS optional; GraXpert AI từ chối vì CC BY-NC-SA), `36` (denoise/deconv — RL-FFT+TV bước 1, Wiener bước 2, SB bước 3), `37` (stretch — **ghs_curve hiện tại = Siril modasinh, NOT Payne-GHS** → thêm `ghs_payne_curve` option; giữ default byte-exact), `38` (master frames + E25 — **E25 đã implement đầy đủ**; gap: dark golden-section). Chi tiết: `reports/research_20261107/{29..38}_*.md`.
 
 ## 3. Hiệu năng — AMEND: **GPU gate = chỉ H2-1 warp parity** [25]:
 - Sau khi H2-1 pass (warp order=3): **default GPU với telemetry + no-silent-fallback + `--backend cpu`**; không chờ phase xong. Planner = budgeting-only.
@@ -108,27 +118,40 @@ Per-stage PASS/WARN/FAIL (block/warn/inform) với threshold đo được (bản
 ---
 
 ## 10. Tài liệu (25 digest + 8 repo + 4 evidence REA)
-01–25; `_src/...`; `siril-master/`. Citation: Zackay & Ofek 2017 = arXiv:1512.06872/79; synthetic photometry = Montegriffo 2022 (arXiv:2206.06215); "Weiler 2022 A&A 666 A158" không tồn tại.
+01–25; `_src/...`; `siril-master/`; bổ sung 2026-11-07: `reports/research_20261107/siril_full_rea_dissection.md` + `research/astro-stackers/_reports/*.md` (Siril/DSS/ASTAP/OpenSkyStacker/AstraLite/Nightlight/SerStacker) + `reports/research_20261107/{R1..R9,29..38}_*.md` (reports/cards 2026-11-07). Citation: Zackay & Ofek 2017 = arXiv:1512.06872/79; synthetic photometry = Montegriffo 2022 (arXiv:2206.06215); "Weiler 2022 A&A 666 A158" không tồn tại; Trujillo 2001 (arXiv:astro-ph/0109067); Lupton 2004 (arXiv:astro-ph/0312483); Brown & Lowe 2007 IJCV; Rippa 1999; Lebrun IPOL 2013; Pierazzo IPOL 2017; Mäkitalo-Foi 2013 (arXiv:1109.6743); Ballesteros 2012 (arXiv:1201.1809); Pecaut & Mamajek 2013 (arXiv:1307.2657); Casagrande & VandenBerg 2014/2018; Cardelli 1989; Young 1994.
 
 ---
 
-## 11. Next actions — BUILD ORDER 15 items [37] + 3 PRs đầu tiên
+## 11. Next actions — BUILD ORDER 16 items [37] + §2.14 tail — **TRẠNG THÁI 2026-11-07**
 **Build order** (risk-retirement → perf/unlock → hoàn tất B3/B4 trước khi freeze B5 defaults → tail):
-1. P0: baseline + bench harness chuẩn + `perf/` skeleton + R0 BLAS hygiene.
-2. Sentinel offender redesign (mở khóa WIP standing).
-3. Display slice (median/MAD anchor stretch) — eye-gate user.
-4. **PR1 fused warp+combine semi-fused + Keys a=−0.75 unification** — gate ≤1e-5 rel vs cv2.remap, mask identical, batch pinned, ≥2×.
-5. Warp-contract unification (4 kernels coexist — H2-1).
-6. GPU default flip (telemetry + no-silent-fallback).
-7. PR2 PC path restore + peak/secondary ratio gate (card 28).
-8. PR3 E25 auto-exclusion — warn-only = FAIL.
-9. Adaptive scheduler (`perf/` microbench cache).
-10. WCS bootstrap + SIP.
-11. Cosmetic sorting-network kernel (2–4×).
-12. Data-driven combine / proper coadd (E21).
-13. CI gates (digest 22 verdict rules).
-14. PCC/SPCC.
-15. Exe rebuild 3.13 + REA-verify + THIRD_PARTY_NOTICES + release.
+1. ✅ **DONE** P0: baseline + bench harness chuẩn + `perf/` skeleton + R0 BLAS hygiene (commit 668936d).
+2. ⏳ OPEN Sentinel offender redesign (mở khóa WIP standing).
+3. 🔄 WIP Display slice (median/MAD anchor stretch) — session song song (preview/stretch/gui +617 LOC uncommitted).
+4. ✅ **DONE** PR1 fused warp+combine semi-fused + Keys a=−0.75 (668936d; parity 6.6e-7, warp+transport ~200×).
+5. ✅ **DONE** Warp-contract unification (d167445; 4→1 contract; remap_rgb/fused_grbg_batch deleted; kill OOM mid-run contract-mix bug).
+6. ✅ **DONE** GPU default flip verified (d167445; E2E 23.18s, 0 fallback, escapes loud).
+7. ✅ **DONE** PR2 PC path restore + ratio gate (13f0b29; G1-PC 0.0169px, GPU parity 0.0000px).
+8. ✅ **DONE** PR3 E25 auto-exclusion (d167445; M45 61/160 flagged; warn-only bị cấm).
+9. ⏳ OPEN Adaptive scheduler ON (`perf/` microbench cache; **C33: fix cache-key free_mb volatile trước**).
+10. ⏳ OPEN WCS bootstrap + SIP (C34 plate-solve quad-hash **sẵn sàng code**, ≤0.25s/frame, Seestar 3.74″/px seed).
+11. ⏳ OPEN Cosmetic sorting-network kernel — **đánh giá lại: PR1b đã đưa prep xuống 6.9s; PR1c chỉ còn ~1.2s → DEPRIORITIZE**.
+12. ⏳ OPEN Data-driven combine / proper coadd (E21).
+13. ⏳ OPEN CI gates (digest 22 verdict rules).
+14. ⏳ OPEN PCC/SPCC (C34/R7; **bug Ballesteros B−V cho BP−RP phải fix teff_gspphot**).
+15. ⏳ OPEN Exe rebuild 3.13 + REA-verify + THIRD_PARTY_NOTICES + release (**R9: pyinstaller chưa cài 3.13; nvidia-cufft-cu12 thiếu → crash rebuild; smoke exe bắt buộc**).
+16. ⏳ OPEN (Tail) Siril-inspired gated bởi §2.14: PSF-fit-first detect + unpurple (Lab chroma-difference, KHÔNG hue band) / scnr (REJECT min-form) / synthstar validation / dark golden-section / MPP.
+
+### 11.1 Execution log 2026-11-07 (chu trình prep-card → code → parity → suite → commit)
+| PR | Commit | Kết quả đo được |
+|---|---|---|
+| P0 | 668936d | `perf/` 5 module + bench harness + `phase_combine_s` + R0 pins; 39 tests |
+| PR1 | 668936d | NVRTC Keys a=−0.75 warp kernel; parity 9/9 (max 6.6e-7); warp+transport ~200×; E2E −21.6% |
+| PR2 | 13f0b29 | PC ladder rung; G1-PC 0.0169px; GPU parity 0.0000px; V1 lock (hết silent DFT→star) |
+| PR1b | b5c7569 | **bug thật #1**: cosmetic twin B>1 reshape scramble (parity cũ pass ảo) — fix + T1 pin; combine 27.98→6.57s = 4.26× |
+| PR3+PR4/5 | d167445 | E25 gate (loud crash; M45 61/160); warp 4→1 contracts; **bug thật #2**: OOM mid-run contract-mix; GPU default verified |
+| regression fix | d167445 | **bug thật #3** (bắt bởi suite): gate sync làm mất overlap weight∥normalize → gate stats = normalize pre-pass concurrent; 30 targeted + suite xanh |
+| leftovers | b33ce3c | docstrings + AGENTS.md + docs/20 |
+**Bugs thật trong ngày: 3** (đều nhờ parity discipline + full suite). PR1c cosmetic kernel DEPRIORITIZED (chỉ còn ~1.2s tiềm năng).
 
 **Optimization plan status: ĐÃ CÓ** (R0–R6, decision matrix 14 ops, tier T0–T3, kernel catalog, simplification discipline [36] — top-10 wins ~5–10× wall). **3 gaps:** (a) bench harness chuẩn hóa canary-30/50; (b) fused kernel design đã frozen nhưng code = 0 → PR1; (c) `src/astrostack/perf/` package chưa tồn tại.
 5. Docs/08 + memory mỗi phiên; production-team debate mỗi gate.
