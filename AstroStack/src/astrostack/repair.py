@@ -66,6 +66,13 @@ class RepairContext:
     warm_fraction: float = 0.0
     dark_scale: float = 1.0
     equalize_cfa: bool = False
+    # R50 (research 47 §2.3): whole-frame per-frame CFA gain provider,
+    # wired by fits_stack so repair re-prep applies the SAME per-frame
+    # gains the main pass used (per-tile re-estimation here would change
+    # the repaired samples' colour balance).
+    cfa_gains_for: (
+        Callable[[Path, str | None], dict[str, float] | None] | None
+    ) = None
     # Normalization (persisted per-frame coefficients from the main pass).
     normalize: str = "none"
     norm_locations: np.ndarray | None = None
@@ -194,6 +201,7 @@ def _prepare_box_tiles(
                 warm_fraction=context.warm_fraction,
                 dark_scale=context.dark_scale,
                 equalize_cfa=context.equalize_cfa,
+                cfa_gains_for=context.cfa_gains_for,
             )
         else:
             tile = _prepare_aligned_tile(
@@ -216,6 +224,7 @@ def _prepare_box_tiles(
                 warm_fraction=context.warm_fraction,
                 dark_scale=context.dark_scale,
                 equalize_cfa=context.equalize_cfa,
+                cfa_gains_for=context.cfa_gains_for,
             )
         tile = _apply_frame_norm(
             tile,

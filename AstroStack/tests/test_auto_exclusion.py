@@ -76,6 +76,8 @@ def run_stack(
     keep_ramp_frames: bool = False,
     register_grbg: bool = False,
     normalize: str = "none",
+    combine: str = "mean",
+    allow_method_fallback: bool = False,
 ) -> Path:
     """Invoke the out-of-core stack with the deterministic pinned config."""
     stack_fits(
@@ -91,13 +93,13 @@ def run_stack(
         register_grbg=register_grbg,
         cfa_pattern=None,
         registration_model="translation",
-        combine="mean",
+        combine=combine,
         reject_saturated=False,
         warm_fraction=0.0,
         cfa_split=False,
         normalize=normalize,
         auto_weight=False,
-        allow_method_fallback=False,
+        allow_method_fallback=allow_method_fallback,
         rejection_map=None,
         drizzle=False,
         overwrite=True,
@@ -791,3 +793,141 @@ def test_gate_stats_bit_identical_to_normalize_prepass(
     gate_scl = np.stack([np.asarray(s.scales, dtype=np.float64) for s in stats])[:, 0]
     assert np.array_equal(gate_loc, locations)
     assert np.array_equal(gate_scl, scales)
+
+
+# ---------------------------------------------------------------------------
+# R48/A1 (research 47 §2.1) — the E25 splice must re-check the same
+# minimum-3-frames contract the black/corrupt splice enforces.
+#
+# RED-FIRST (2026-11-08): on pre-fix code the E25 splice
+# (paths/patterns/frame_weights re-slice after decide_exclusions) cut the
+# frame list without any minimum-frames re-check, so a series that reached
+# the gate at exactly 3 usable frames and lost one more to R1 stacked
+# SILENTLY with n=2: sigma-clip's 2-sample sigma makes |dev|/sigma == 1 for
+# every sample, so "rejection" degenerated into a plain 2-frame mean while
+# the header still claimed SIGLOW/SIGHIGH/SIGITER (linear-fit/winsorized
+# instead crashed LATE, after registration).  These tests failed on the
+# pre-fix semantics (loud arm: no StackError raised; fallback arm: no
+# demotion notice/telemetry) and pin the post-fix loud contract.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def minframes_paths(tmp_path_factory: Path) -> list[Path]:
+    """R48/A1 fixture: the black/corrupt splice passes at exactly 3 usable
+    frames, then the E25 gate excludes one more -> kept = 2 < 3.
+
+    5 x 64x64 frames (>= 32x32 so the black/corrupt check applies, >= 1024
+    pixels so the gate runs, 16x16 = 256 downsampled samples >= 16 floor):
+    two all-black constant frames (rejected by the black/corrupt splice,
+    whose own min-3 re-check passes at 3), two stable 1000 ADU frames and
+    one 50,000 ADU dawn frame.  Gate stats over the 3 survivors:
+    M* = median(1000, 1000, 50000) = 1000 -> R1 (>10x) excludes the dawn
+    frame -> kept_indices = 2 frames.
+    """
+    out = tmp_path_factory.mktemp("e25_minframes")
+    paths: list[Path] = []
+    for index in range(5):
+        path = out / f"mf_{index:05d}.fits"
+        if index < 2:
+            data = np.zeros((64, 64), dtype=np.float32)
+        elif index < 4:
+            data = np.full((64, 64), 1000.0, dtype=np.float32)
+        else:
+            data = np.full((64, 64), 50000.0, dtype=np.float32)
+        fits.PrimaryHDU(data=data).writeto(path)
+        paths.append(path)
+    return paths
+
+
+def test_minframes_gate_decision_reaches_kept_two(
+    minframes_paths: list[Path],
+) -> None:
+    """Fixture sanity: the frozen rule really leaves 2 kept frames here.
+
+    The pipeline submits the gate AFTER the black/corrupt splice, so the
+    gate only ever sees the 3 survivors (indices 2-4 of the fixture)."""
+    stats = collect_ramp_stats(minframes_paths[2:], (64, 64), workers=1)
+    decision = decide_exclusions(stats)
+    assert decision.kept_indices == (0, 1)
+    assert decision.excluded_indices == (2,)
+
+
+def test_e25_splice_below_min_frames_raises_stack_error(
+    minframes_paths: list[Path], tmp_path: Path
+) -> None:
+    """R48/A1 loud arm: sigma-clip after an E25 splice that leaves < 3
+    frames must raise StackError BEFORE any I/O-heavy phases, exactly like
+    the black/corrupt splice's re-check does (same contract)."""
+    with pytest.raises(StackError, match="[Ss]igma clipping requires at least 3"):
+        run_stack(
+            minframes_paths,
+            tmp_path / "stack.fits",
+            combine="sigma-clip",
+        )
+
+
+def test_e25_splice_below_min_frames_demotes_loudly_with_fallback(
+    minframes_paths: list[Path], tmp_path: Path, capsys
+) -> None:
+    """R48/A1 fallback arm: with allow_method_fallback the same splice
+    demotes to 'median' with the same style notice the black/corrupt splice
+    prints, plus the method_fallback telemetry event — never a silent
+    n=2 sigma-clip run."""
+    out = run_stack(
+        minframes_paths,
+        tmp_path / "stack.fits",
+        combine="sigma-clip",
+        allow_method_fallback=True,
+    )
+    header = fits.getheader(out)
+    assert header["NSTACK"] == 2  # the splice still happened (2 kept frames)
+    err = capsys.readouterr().err
+    assert "needs at least 3" in err
+    assert "falling back to 'median'" in err
+    fallback_events = [
+        event
+        for event in read_telemetry(out)
+        if event.get("event") == "method_fallback"
+    ]
+    assert fallback_events, "method_fallback telemetry event missing"
+    assert fallback_events[-1]["requested"] == "sigma-clip"
+    assert fallback_events[-1]["used"] == "median"
+    assert fallback_events[-1]["frames"] == 2
+
+
+def test_e25_splice_min_frames_guard_does_not_fire_on_normal_gate(
+    ramp_paths: list[Path], tmp_path: Path
+) -> None:
+    """R48/A1 no-false-positive arm: the canonical 30-frame E25 series
+    splices 24 kept frames — far above the minimum — so the guard must be
+    invisible: sigma-clip completes with NSTACK=24 and no demotion."""
+    out = run_stack(
+        ramp_paths,
+        tmp_path / "stack.fits",
+        combine="sigma-clip",
+    )
+    header = fits.getheader(out)
+    assert header["NSTACK"] == N_FRAMES - 6
+    fallback_events = [
+        event
+        for event in read_telemetry(out)
+        if event.get("event") == "method_fallback"
+    ]
+    assert not fallback_events
+
+
+def test_e25_splice_keep_override_never_trips_min_frames_guard(
+    minframes_paths: list[Path], tmp_path: Path
+) -> None:
+    """R48/A1: --keep-ramp-frames splices nothing (audit mode), so the 3
+    pre-splice frames stay and sigma-clip runs legally — the guard must not
+    fire on the override path."""
+    out = run_stack(
+        minframes_paths,
+        tmp_path / "stack.fits",
+        combine="sigma-clip",
+        keep_ramp_frames=True,
+    )
+    header = fits.getheader(out)
+    assert header["NSTACK"] == 3

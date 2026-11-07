@@ -445,3 +445,215 @@ def test_equalize_cfa_requires_registered_or_split_path(tmp_path) -> None:
         stack_fits(
             [path], tmp_path / "out.fits", equalize_cfa=True, overwrite=True
         )
+
+
+# ---------------------------------------------------------------------------
+# R50 (research 47 A3 / §2.3) — equalize_cfa gains must be WHOLE-FRAME
+# per-frame statistics, never per-tile statistics.
+#
+# RED-FIRST (2026-11-08): on pre-fix code every execution path (per-frame
+# tile prep, cfa-split planes, fused GPU batch, CUDA identity batch) passed
+# the TILE being read to ``_equalize_cfa_gains``, so the class medians — and
+# therefore the gains — changed from tile to tile: a tile covering a bright
+# H-alpha corner measured a high R median (small R gain) while a sky tile
+# measured a low R median (large R gain), producing tile-grid colour steps
+# and destroying real spatial R structure.  The digest-prescribed fix
+# estimates the gains ONCE per frame on a full read at 1/4 downsample (the
+# CFA analogue of the IKSS ``data[::4, ::4]`` sampling in
+# ``_estimate_frame_normalization``) and applies the same per-frame gains to
+# every tile by site parity.  The test below failed on pre-fix code (the
+# per-tile gains flattened the R step to the local green level in every
+# tile) and pins the whole-frame contract post-fix.
+# ---------------------------------------------------------------------------
+
+
+def _grbg_mosaic_with_r_step(
+    shape: tuple[int, int],
+    *,
+    red: float,
+    green: float,
+    blue: float,
+    red_top: float,
+    split_row: int,
+) -> np.ndarray:
+    """GRBG mosaic whose R class carries a real spatial step at ``split_row``.
+
+    Base classes are constant (red/green/blue); the R sites of rows
+    ``[0, split_row)`` sit at ``red_top`` instead of ``red`` — the synthetic
+    analogue of an H-alpha region confined to part of the field.
+    """
+    mosaic = _grbg_mosaic(shape, red=red, green=green, blue=blue)
+    mosaic[0:split_row:2, 1::2] = red_top
+    return mosaic
+
+
+def test_estimate_frame_cfa_gains_match_whole_frame_formula(tmp_path) -> None:
+    """Unit pin: the per-frame estimator samples every 4th site of each
+    parity class over the FULL frame and derives gains with the exact Siril
+    formula of ``_equalize_cfa_gains``."""
+    from astrostack.fits_stack import _estimate_frame_cfa_gains
+
+    height, width = 64, 64
+    mosaic = _grbg_mosaic_with_r_step(
+        (height, width),
+        red=100.0, green=200.0, blue=50.0,
+        red_top=400.0, split_row=height // 2,
+    )
+    path = tmp_path / "frame.fit"
+    _write_grbg(path, mosaic)
+
+    gains = _estimate_frame_cfa_gains(path, "GRBG", (height, width))
+
+    assert gains is not None
+    # Whole-frame class medians: R = median(400*half, 100*half) = 250,
+    # G1 = G2 = 200 -> reference 200; B = 50.
+    assert gains["R"] == pytest.approx(200.0 / 250.0, rel=1e-6)
+    assert gains["G1"] == pytest.approx(1.0, abs=1e-6)
+    assert gains["G2"] == pytest.approx(1.0, abs=1e-6)
+    assert gains["B"] == pytest.approx(200.0 / 50.0, rel=1e-6)
+
+
+def test_estimate_frame_cfa_gains_unusable_reference_returns_none(
+    tmp_path,
+) -> None:
+    """Guard rail parity: an all-NaN green reference (unreadable frame)
+    yields ``None`` — the caller leaves the frame unchanged, exactly like
+    ``_equalize_cfa_gains`` does."""
+    from astrostack.fits_stack import _estimate_frame_cfa_gains
+
+    mosaic = _grbg_mosaic((16, 16), red=100.0, green=200.0, blue=50.0)
+    mosaic[0::2, 0::2] = np.nan
+    mosaic[1::2, 1::2] = np.nan
+    path = tmp_path / "dead.fit"
+    _write_grbg(path, mosaic)
+
+    assert _estimate_frame_cfa_gains(path, "GRBG", (16, 16)) is None
+
+
+def test_apply_cfa_gains_leaves_mosaic_input_unmodified() -> None:
+    from astrostack.fits_stack import _apply_cfa_gains
+
+    mosaic = _grbg_mosaic((16, 16), red=100.0, green=200.0, blue=50.0)
+    snapshot = mosaic.copy()
+    out = _apply_cfa_gains(mosaic, "GRBG", {"R": 1.5, "G1": 1.0, "G2": 1.0, "B": 2.0})
+    np.testing.assert_array_equal(mosaic, snapshot)
+    assert _class_medians(out)["R"] == pytest.approx(150.0)
+    assert _class_medians(out)["B"] == pytest.approx(100.0)
+    # None gains (unusable reference) -> unchanged copy.
+    np.testing.assert_array_equal(
+        _apply_cfa_gains(mosaic, "GRBG", None), mosaic
+    )
+
+
+def test_cfa_split_equalize_cfa_gain_is_whole_frame_not_per_tile(
+    tmp_path,
+) -> None:
+    """R50 end-to-end discriminator: an R-class step confined to the top
+    half of the frame must survive whole-frame equalization (one uniform
+    R gain) and must NOT be flattened tile-by-tile to the local green.
+
+    Pre-fix (per-tile medians): every tile pulled its own R class to the
+    local green level, so the stacked R plane was flat (~200 everywhere)
+    and the spatial R structure was silently destroyed.  Post-fix: the
+    whole-frame R median (250) drives one gain (0.8) everywhere, so the
+    top half lands at 320 and the bottom at 80 — the structure survives.
+    """
+    height, width = 256, 256
+    mosaic = _grbg_mosaic_with_r_step(
+        (height, width),
+        red=100.0, green=200.0, blue=50.0,
+        red_top=400.0, split_row=height // 2,
+    )
+    frames_dir = tmp_path / "lights"
+    frames_dir.mkdir()
+    paths = []
+    for index in range(2):
+        path = frames_dir / f"step_{index:02d}.fit"
+        _write_grbg(path, mosaic)
+        paths.append(path)
+
+    equalized = tmp_path / "eq.fits"
+    # tile_mb=1 forces several output tiles (plane rows = 128, ~21-row
+    # tiles): pre-fix each tile re-measured its own class medians.
+    stack_fits(
+        paths,
+        equalized,
+        device="cpu",
+        cfa_split=True,
+        equalize_cfa=True,
+        combine="mean",
+        tile_mb=1,
+        workers=1,
+        overwrite=True,
+    )
+    with fits.open(equalized) as hdus:
+        data = hdus[0].data
+    assert data.shape[0] == 3
+    assert np.isfinite(data).all()
+    plane_h = data.shape[1]
+    top_r = float(np.median(data[0, : plane_h // 4]))
+    bottom_r = float(np.median(data[0, 3 * plane_h // 4 :]))
+    top_g = float(np.median(data[1, : plane_h // 4]))
+    bottom_g = float(np.median(data[1, 3 * plane_h // 4 :]))
+
+    # Whole-frame gains preserve the R step (400*0.8=320 vs 100*0.8=80)
+    # while the green level stays flat at 200.
+    assert top_r == pytest.approx(320.0, abs=1.0)
+    assert bottom_r == pytest.approx(80.0, abs=1.0)
+    assert top_g == pytest.approx(200.0, abs=1.0)
+    assert bottom_g == pytest.approx(200.0, abs=1.0)
+    step = top_r - bottom_r
+    assert step > 200.0, (
+        "R spatial step was flattened: equalize_cfa used per-tile gains "
+        f"(top {top_r}, bottom {bottom_r})"
+    )
+
+
+def test_cuda_cfa_split_multi_tile_equalize_uses_whole_frame_gains(
+    tmp_path,
+) -> None:
+    """R50: the batched CUDA identity path must apply the SAME per-frame
+    whole-frame gains when its source bands do not each cover the full
+    frame (pre-fix each band re-measured its own class medians)."""
+    if importlib.util.find_spec("cupy") is None:
+        pytest.skip("CuPy is not installed.")
+    try:
+        from astrostack.backends import BackendError, CudaBackend
+
+        CudaBackend()
+    except BackendError as exc:
+        pytest.skip(f"CUDA backend not usable: {exc}")
+    except Exception as exc:
+        pytest.skip(f"CUDA backend failed to initialise: {exc}")
+
+    height, width = 256, 256
+    mosaic = _grbg_mosaic_with_r_step(
+        (height, width),
+        red=100.0, green=200.0, blue=50.0,
+        red_top=400.0, split_row=height // 2,
+    )
+    frames_dir = tmp_path / "lights"
+    frames_dir.mkdir()
+    paths = []
+    for index in range(2):
+        path = frames_dir / f"gpu_step_{index:02d}.fit"
+        _write_grbg(path, mosaic)
+        paths.append(path)
+
+    output = tmp_path / "gpu_eq.fits"
+    assert main(
+        [
+            "stack", str(frames_dir), str(output),
+            "--device", "cuda",
+            "--cfa-split", "--equalize-cfa", "--tile-mb", "1",
+            "--overwrite",
+        ]
+    ) == 0
+    with fits.open(output) as hdus:
+        data = hdus[0].data
+    assert np.isfinite(data).all()
+    plane_h = data.shape[1]
+    top_r = float(np.median(data[0, : plane_h // 4]))
+    bottom_r = float(np.median(data[0, 3 * plane_h // 4 :]))
+    assert top_r == pytest.approx(320.0, abs=1.0)
+    assert bottom_r == pytest.approx(80.0, abs=1.0)
