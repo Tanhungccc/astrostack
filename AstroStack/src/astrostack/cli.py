@@ -147,7 +147,15 @@ def _build_parser() -> argparse.ArgumentParser:
     stack_parser.add_argument("output", type=Path)
     stack_parser.add_argument(
         "--device", choices=("auto", "cpu", "cuda"), default="auto",
-        help="processing device; auto selects CUDA when available",
+        help=(
+            "processing device; 'auto' is the GPU-default posture (ADR 32): "
+            "CUDA when a usable GPU is present, with loud telemetry-tagged "
+            "fallbacks to CPU on backend-init failure or mid-run device "
+            "errors.  Escapes: '--device cpu' forces the host path; "
+            "ASTROSTACK_GPU=0 disables CUDA device-wide; "
+            "ASTROSTACK_WARP_DEVICE=0 keeps the GPU stack but runs every "
+            "registration warp on the CPU Keys contract"
+        ),
     )
     stack_parser.add_argument(
         "--backend", dest="device", choices=("auto", "cpu", "cuda"),
@@ -613,6 +621,33 @@ def _build_parser() -> argparse.ArgumentParser:
     stack_parser.add_argument("--filter-round-max", type=float, default=None)
     stack_parser.add_argument("--filter-bkg-min", type=float, default=None)
     stack_parser.add_argument("--filter-bkg-max", type=float, default=None)
+    stack_parser.add_argument(
+        "--auto-exclude",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "E25 dawn-ramp gate (default on): exclude trailing frames whose "
+            "sky level or monotone trend contaminates the stack (card 41 "
+            "PR3). Use --no-auto-exclude to stack every frame regardless."
+        ),
+    )
+    stack_parser.add_argument(
+        "--keep-ramp-frames",
+        action="store_true",
+        help=(
+            "auditable override for --auto-exclude: the gate still runs and "
+            "logs every verdict, but no frame is excluded from the stack"
+        ),
+    )
+    stack_parser.add_argument(
+        "--stats-only",
+        action="store_true",
+        help=(
+            "read-only gate report: print each frame's ramp-gate statistics "
+            "and verdict, emit one telemetry line, and exit without writing "
+            "any FITS output (no stack, no registration)"
+        ),
+    )
 
     postprocess_parser = commands.add_parser(
         "postprocess",
@@ -874,6 +909,98 @@ def _resolve_auto_tile_mb(args: argparse.Namespace) -> int:
     return _device.calculate_optimal_tile_size(None, _infer_pipeline_stages(args))
 
 
+def _run_stats_only(input_paths: list[Path], args: argparse.Namespace) -> int:
+    """``stack --stats-only``: read-only E25 ramp-gate report (card 41 §B.5).
+
+    Runs discovery (already done by the caller) + the bounded 1/4-downsample
+    stats pass + frozen rule v1, prints the per-frame table and writes ONE
+    ``frames_auto_excluded`` telemetry line beside the requested output.
+    Nothing else is written: no output FITS, no registration, no tiles.
+    Read-only on the data; always exits 0 (verification, not a gate).
+    """
+    from astrostack.fits_stack import _telemetry, inspect_inputs
+    from astrostack.quality.auto_exclusion import (
+        ExclusionPolicy,
+        collect_ramp_stats,
+        decide_exclusions,
+        rolling_window_rho,
+    )
+
+    paths = [Path(path).resolve() for path in input_paths]
+    shape, _header = inspect_inputs(paths, [])
+    policy = ExclusionPolicy()
+    stats = collect_ramp_stats(paths, shape, policy=policy)
+    decision = decide_exclusions(stats, policy, apply=False)
+    rolling = rolling_window_rho(stats, policy=policy)
+    print(
+        f"stats-only: {len(stats)} frames, policy {decision.policy_id}, "
+        f"M* = {decision.m_star:.6g} ADU (series median of "
+        f"star-masked medians)",
+        flush=True,
+    )
+    print(
+        f"{'frame':<40} {'masked_median':>14} {'ratio_vs_M*':>12} "
+        f"{'rho_w':>8}  verdict",
+        flush=True,
+    )
+    for verdict, rho in zip(decision.verdicts, rolling):
+        rho_text = (
+            "-"
+            if rho is None or rho != rho  # None = too few frames; NaN = flat window
+            else f"{rho:+.3f}"
+        )
+        ratio_text = (
+            f"{verdict.ratio_vs_ref:11.2f}x"
+            if verdict.ratio_vs_ref == verdict.ratio_vs_ref  # NaN guard
+            else "-"
+        )
+        print(
+            f"{verdict.name:<40} {verdict.median:14.6g} {ratio_text:>12} "
+            f"{rho_text:>8}  {verdict.verdict}",
+            flush=True,
+        )
+    gated = [v for v in decision.verdicts if v.verdict != "KEEP"]
+    print(
+        f"stats-only: {len(gated)} frame(s) flagged for exclusion "
+        f"(R2 {'fired' if decision.r2_fired else 'silent'}, "
+        f"onset index {decision.r2_onset}); nothing written.",
+        flush=True,
+    )
+    _telemetry(
+        {
+            "event": "frames_auto_excluded",
+            "stats_only": True,
+            "count": len(gated),
+            "policy": decision.policy_id,
+            "m_star": round(float(decision.m_star), 6)
+            if decision.m_star == decision.m_star
+            else None,
+            "keep_ramp_frames": False,
+            "r2_fired": decision.r2_fired,
+            "r2_onset": decision.r2_onset,
+            "window_rho": (
+                None if decision.window_rho is None
+                else round(float(decision.window_rho), 6)
+            ),
+            "reasons": [
+                {
+                    "name": v.name,
+                    "median": round(float(v.median), 6),
+                    "ratio_vs_ref": (
+                        round(float(v.ratio_vs_ref), 6)
+                        if v.ratio_vs_ref == v.ratio_vs_ref
+                        else None
+                    ),
+                    "rule": v.rule,
+                }
+                for v in gated
+            ],
+        },
+        Path(args.output).resolve(),
+    )
+    return 0
+
+
 def _optimize_threads():
     """Maximize CPU throughput for non-GPU machines."""
     import os
@@ -932,6 +1059,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "stack":
             input_paths = discover_fits_files(args.input_dir)
             print(f"Found {len(input_paths)} FITS frames.", flush=True)
+            if args.stats_only:
+                return _run_stats_only(input_paths, args)
             tile_mb = args.tile_mb
             if tile_mb == "auto":
                 tile_mb = _resolve_auto_tile_mb(args)
@@ -990,6 +1119,8 @@ def main(argv: list[str] | None = None) -> int:
                 filter_round_max=args.filter_round_max,
                 filter_bkg_min=args.filter_bkg_min,
                 filter_bkg_max=args.filter_bkg_max,
+                auto_exclude=args.auto_exclude,
+                keep_ramp_frames=args.keep_ramp_frames,
                 overwrite=args.overwrite,
                 resume=args.resume,
             )

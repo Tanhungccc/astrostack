@@ -805,6 +805,111 @@ def write_registration_lights(
     return sorted(paths)
 
 
+def ramp_sky_offsets(
+    count: int,
+    truth: dict,
+    *,
+    ramp_start: int,
+    sky_end: float,
+) -> list[float]:
+    """Per-frame background offsets for the E25 dawn-ramp fixture (card 41 B.4).
+
+    Frames ``[0, ramp_start)`` stay at the truth sky level; frames
+    ``[ramp_start, count)`` ramp the BACKGROUND linearly from the truth sky
+    up to ``sky_end`` ADU in ``n_ramp`` equal per-frame steps (the first ramp
+    frame is already one step above the stable level, so the monotone tail
+    starts exactly at ``ramp_start``).  Stars are untouched — they become
+    progressively buried, matching the digest-16 tail signature.  Returned
+    offsets are applied ADDITIVELY to the clean scene before the noise draw
+    so the Poisson variance tracks the brightened sky (write_lights
+    ``variation`` semantics, scales all 1.0).
+    """
+    sky0 = float(truth["sky_level"])
+    if not 0 <= ramp_start < count:
+        raise ValueError(f"ramp_start {ramp_start} must be inside [0, {count})")
+    n_ramp = count - ramp_start
+    offsets = [0.0] * count
+    for k in range(n_ramp):
+        offsets[ramp_start + k] = (k + 1) * (float(sky_end) - sky0) / n_ramp
+    return offsets
+
+
+def write_ramp_lights(
+    dirpath: Path,
+    count: int,
+    shape: tuple[int, int],
+    truth: dict,
+    *,
+    mode: str,
+    ramp_start: int,
+    sky_end: float,
+    pattern: str | None = None,
+    seed: int = DEFAULT_SEED,
+    prefix: str = "rp",
+) -> list[Path]:
+    """Write the E25 dawn-ramp fixture (card 41 §B.4) and return sorted paths.
+
+    ``count`` frames of one static scene (``truth`` sky + stars): frames
+    ``[0, ramp_start)`` at the stable sky, frames ``[ramp_start, count)``
+    with the background ramped linearly to ``sky_end`` ADU while the stars
+    stay unchanged — the tail signature of a series that ran into dawn.
+    Deterministic per the module contract (per-frame seeds, no module RNG).
+
+    ``pattern=None`` writes mono scenes through :func:`write_lights` (the
+    ``variation`` offset mechanism); a CFA ``pattern`` writes
+    :func:`write_registration_lights`-style all-sites-equal mosaics with the
+    ramp applied to the half-resolution luminance before the noise draw, so
+    the gate statistic and the registration path both see the ramp.
+    """
+    offsets = ramp_sky_offsets(count, truth, ramp_start=ramp_start, sky_end=sky_end)
+    if pattern is None:
+        return write_lights(
+            dirpath,
+            count,
+            shape,
+            truth,
+            mode=mode,
+            pattern=None,
+            seed=seed,
+            prefix=prefix,
+            variation={"scales": np.ones(count, dtype=np.float64), "offsets": offsets},
+        )
+    if mode not in {"exact-int", "noisy"}:
+        raise ValueError(f"unknown generator mode: {mode!r}")
+    h, w = shape
+    if h % 2 or w % 2:
+        raise ValueError("registration lights need even dimensions")
+    sky0 = float(truth["sky_level"])
+    sp_h, sp_w = h // 2, w // 2
+    sigma = truth["star_sigma"] / 2.0
+    base = np.full((sp_h, sp_w), sky0, dtype=np.float64)
+    y, x = np.mgrid[0:sp_h, 0:sp_w]
+    for cx, cy, flux in truth["stars"]:
+        amp = flux / (2.0 * math.pi * sigma * sigma)
+        base += amp * np.exp(
+            -0.5 * ((x - cx / 2.0) ** 2 + (y - cy / 2.0) ** 2) / (sigma * sigma)
+        )
+    dirpath.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    for index in range(count):
+        frame_seed = seed + 1000 * (index + 1)
+        lum = base + offsets[index]
+        lum = np.round(lum).astype(np.float32) if mode == "exact-int" else lum.astype(
+            np.float32
+        )
+        if mode == "noisy":
+            lum = _add_noise(lum, truth, frame_seed)
+        mosaic = np.empty((h, w), dtype=np.float32)
+        mosaic[0::2, 0::2] = lum
+        mosaic[1::2, 1::2] = lum
+        mosaic[0::2, 1::2] = lum
+        mosaic[1::2, 0::2] = lum
+        path = dirpath / f"{prefix}_{index + 1:05d}.fits"
+        _write_fits(path, mosaic, _header(pattern))
+        paths.append(path)
+    return sorted(paths)
+
+
 def write_shifted_lights(
     dirpath: Path,
     count: int,

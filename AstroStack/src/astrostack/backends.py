@@ -899,58 +899,6 @@ class CudaBackend:
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("batched frame calibration", exc) from exc
 
-    def remap_rgb(
-        self,
-        rgb_source: np.ndarray,
-        map_x: np.ndarray,
-        map_y: np.ndarray,
-        *,
-        valid: np.ndarray,
-    ) -> np.ndarray:
-        """Resample RGB on CUDA and download only the completed tile.
-
-        ``map_coordinates(order=3)`` (cubic) matches the CPU path's
-        ``cv2.INTER_CUBIC`` — bilinear (order=1) cost ~7% peak flux on
-        subpixel registration, eroding faint 5-7 sigma stars.
-        """
-        cp = self._cp
-        try:
-            from cupyx.scipy import ndimage as cp_ndimage
-
-            source = cp.asarray(rgb_source, dtype=cp.float32)
-            coordinates = cp.stack(
-                (
-                    cp.asarray(map_y, dtype=cp.float32),
-                    cp.asarray(map_x, dtype=cp.float32),
-                )
-            )
-            output = cp.empty((*map_x.shape, 3), dtype=cp.float32)
-            for channel in range(3):
-                channel_values = source[:, :, channel]
-                finite = cp.isfinite(channel_values)
-                numerator = cp_ndimage.map_coordinates(
-                    cp.where(finite, channel_values, 0),
-                    coordinates,
-                    order=3,
-                    mode="constant",
-                    cval=0,
-                )
-                weights = cp_ndimage.map_coordinates(
-                    finite.astype(cp.float32),
-                    coordinates,
-                    order=3,
-                    mode="constant",
-                    cval=0,
-                )
-                safe_weights = cp.where(weights > 0, weights, 1)
-                output[:, :, channel] = cp.where(
-                    weights > 0, numerator / safe_weights, cp.nan
-                )
-            output[~cp.asarray(valid)] = cp.nan
-            return cp.asnumpy(output)
-        except (MemoryError, RuntimeError) as exc:
-            raise _cuda_operation_error("GPU registration resampling", exc) from exc
-
     def fused_grbg_prep_batch(
         self,
         frames: np.ndarray,
@@ -965,10 +913,12 @@ class CudaBackend:
     ) -> Any:
         """Calibrate, cosmetically repair and debayer a GRBG batch on CUDA.
 
-        First half of :meth:`fused_grbg_batch` (card 39 §2.1): identical
-        math, but the debayered RGB batch ``(B, H, W, 3)`` fp32 stays on
-        the device for the next stage (the Keys-cubic device warp) instead
-        of being warped and downloaded here.
+        First half of the fused pipeline (card 39 §2.1): the debayered RGB
+        batch ``(B, H, W, 3)`` fp32 stays on the device for the next stage
+        (the Keys-cubic device warp, :meth:`warp_device_batch`) instead of
+        being warped and downloaded here.  The former second half (the
+        B-spline ``fused_grbg_batch`` wrapper) was retired in PR4+5 — every
+        warp route now runs the master ``keys-cubic-a=-0.75`` contract.
         """
         cp = self._cp
         try:
@@ -1071,81 +1021,6 @@ class CudaBackend:
             return rgb
         except (MemoryError, RuntimeError, ValueError, KeyError) as exc:
             raise _cuda_operation_error("fused GRBG prep batch", exc) from exc
-
-    def fused_grbg_batch(
-        self,
-        frames: np.ndarray,
-        *,
-        bias: np.ndarray | None,
-        dark: np.ndarray | None,
-        dark_bias_subtracted: bool,
-        flat: np.ndarray | None,
-        flat_mean: float | None,
-        maps_x: np.ndarray,
-        maps_y: np.ndarray,
-        pattern: str,
-        warm_fraction: float,
-    ) -> np.ndarray:
-        """Run GRBG calibration, cosmetic repair, debayer and warp on CUDA.
-
-        Thin wrapper kept as the loud host-fallback path (card 39 §3.2):
-        prep on device, then the historical B-spline map_coordinates warp
-        and one D2H download.  New callers use
-        :meth:`fused_grbg_prep_batch` + :meth:`warp_device_batch` instead.
-        """
-        cp = self._cp
-        try:
-            rgb = self.fused_grbg_prep_batch(
-                frames,
-                bias=bias,
-                dark=dark,
-                dark_bias_subtracted=dark_bias_subtracted,
-                flat=flat,
-                flat_mean=flat_mean,
-                pattern=pattern,
-                warm_fraction=warm_fraction,
-            )
-
-            from cupyx.scipy import ndimage as cp_ndimage
-
-            output = cp.empty(
-                (frames.shape[0], maps_x.shape[1], maps_x.shape[2], 3),
-                dtype=cp.float32,
-            )
-            coordinates = cp.stack(
-                (cp.asarray(maps_y, dtype=cp.float32),
-                 cp.asarray(maps_x, dtype=cp.float32))
-            )
-            for index in range(frames.shape[0]):
-                for channel in range(3):
-                    channel_values = rgb[index, :, :, channel]
-                    finite = cp.isfinite(channel_values)
-                    numerator = cp_ndimage.map_coordinates(
-                        cp.where(finite, channel_values, 0),
-                        coordinates[:, index],
-                        order=3,
-                        mode="constant",
-                        cval=0,
-                    )
-                    weights = cp_ndimage.map_coordinates(
-                        finite.astype(cp.float32),
-                        coordinates[:, index],
-                        order=3,
-                        mode="constant",
-                        cval=0,
-                    )
-                    safe_weights = cp.where(weights > 0, weights, 1)
-                    output[index, :, :, channel] = cp.where(
-                        weights > 0, numerator / safe_weights, cp.nan
-                    )
-            valid = (
-                (maps_x >= 0) & (maps_x <= rgb.shape[2] - 1)
-                & (maps_y >= 0) & (maps_y <= rgb.shape[1] - 1)
-            )
-            output[~cp.asarray(valid)] = cp.nan
-            return cp.asnumpy(output)
-        except (MemoryError, RuntimeError, ValueError, KeyError) as exc:
-            raise _cuda_operation_error("fused GRBG batch", exc) from exc
 
     def warp_device_batch(
         self,

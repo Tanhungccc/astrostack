@@ -68,3 +68,37 @@ Each stack is individually sound (aligned, no NaNs, near-identical channel balan
 - `reports/acceptance_825/validation_slice7/cpu_master_render.png`, `gpu_master_render.png` (MTF + sRGB renders, `--subtract-bg 100`)
 - `reports/acceptance_825/validation_slice7/contact_sheet_cpu_vs_gpu.png` (one-page side-by-side, CPU left / GPU right, for the eye gate)
 - `reports/acceptance_825/validation_slice7/{cpu,gpu}_run.log`, `{cpu,gpu}_time.log`, per-output `.astrostack-telemetry.jsonl` + `.registration.json` caches
+
+---
+
+## 7. 2026-11-07 — GPU-default posture audit + flip confirmation (PR4+5)
+
+Runtime: `py -3.13` · GPU: RTX 5060 (idle-gated runs) · Scope: end-to-end posture audit after PR1 (NVRTC Keys warp), PR1b (device cosmetic), PR2 (PC rung), and the **PR4+5 warp-contract unification** (every remaining B-spline route retired — digest 34's four-contract coexistence C1-C4 is down to the documented GUI Lanczos/preview contract plus the single stacking warp contract `keys-cubic-a=-0.75`).
+
+### Posture table (no flags)
+
+| Segment | Before PR4+5 | After PR4+5 |
+|---|---|---|
+| `stack --device` | `auto` → `cuda` when usable (loud CPU continuation on backend-init failure) | unchanged — already GPU-default |
+| Device warp (semi-fused band) | ON when eligible; `ASTROSTACK_WARP_DEVICE=0` kill switch | unchanged; kill switch now routes through the shared `_device_warp_enabled()` predicate |
+| Fused fallback branch (blocked/latched bands) | device prep + **B-spline** `fused_grbg_batch` warp (contract C4!) | device prep + **Keys** `warp_device_batch`; loud per-event telemetry on device-warp failure; host two-remap Keys chain as the CPU finish (`_cpu_keys_warp_batch`) |
+| Per-frame tile route (drizzle, mixed patterns, <2 MP) | **B-spline** `remap_rgb` on CUDA vs Keys `cv2.remap` on CPU (C3-vs-C4 split) | one route: `_warp_tile_rgb_keys` — device NVRTC Keys kernel when eligible, else the same Keys kernel via `cv2.remap INTER_CUBIC`; device failures propagate loud to the band fallback machinery |
+| Device combiner (streaming + opt_wmean/sigma device combine) | ON when the device band runs | unchanged |
+| Device cosmetic (fused prep + cfa_split batch) | ON whenever a CUDA branch runs | unchanged; `gpu_prep_cosmetic` telemetry now also fires from the fused fallback branch |
+| Registration | GPU batch when CUDA + translation + ≥2 MP (size crossover by measurement) | unchanged |
+| Loud fallbacks | `oom_fallback` / `gpu_fallback` / `gpu_warp_kernel(cpu_cv2_fallback)` telemetry + stderr notices; prep failures raise `BackendError` | unchanged + new per-batch warp-fallback events from the fused branch |
+| Telemetry | `gpu_warp_kernel`, `gpu_prep_cosmetic`, `gpu_pool`, `perf_tier` | + `warp_contract_unified` (once per registered run: contract, converted routes, `device_warp_active`) |
+| `WARPCON` header | main stack output only | main stack output **and** rejection-map sidecar (constant `warp_kernels.WARP_CONTRACT`) |
+| `master --device` | `cpu` default, CUDA explicit-only | **unchanged by design** (deviation note): master building is I/O-bound with no measured ≥2× GPU win, so ADR 32's tier ladder forbids an unmeasured promotion |
+| `ASTROSTACK_GPU=0` escape | auto → CPU (silent resolution) | auto → CPU **loudly** (stderr notice; pinned by `tests/test_gpu_defaults.py::test_t3_astrostack_gpu_zero_loud_cpu`) |
+
+### Contract unification (card 39 deviation #4 closed)
+
+- Converted routes (telemetry `routes_converted`): `fused_fallback_batch`, `per_frame_tile`.
+- `CudaBackend.remap_rgb` and `CudaBackend.fused_grbg_batch` (the two B-spline `map_coordinates(order=3)` warps) had **zero remaining callers** after routing and were **deleted outright** (card 39's "keep one release as shim" plan was superseded — nothing left to shim). `fused_grbg_prep_batch` + `warp_device_batch` are the only warp primitives.
+- No test pinned B-spline *values* on the converted routes (the fallback-hardening fake's `remap_rgb` stub was interface-only and was removed with the production method); `tests/test_fallback_g_hardening.py` and `tests/test_smart_routing.py` docstrings now document the deliberate contract change (digest 34 §0 four-contract finding).
+- Gates pinned by `tests/test_gpu_defaults.py` (T1 no-flags device warp + WARPCON; T2 `--backend cpu` host path; T3 `ASTROSTACK_GPU=0` loud CPU; T4 `ASTROSTACK_WARP_DEVICE=0` warp-off/GPU-stack-on) and by `tests/test_fused_warp_parity.py` (kernel ≡ cv2 ≤1e-5 rel; NaN/oob bit-identical; run-twice bitwise; loud nvrtc fallback).
+
+### Default-posture bench (no flags, canary-30)
+
+See `reports/perf_cpu_gpu/pr45_default_posture.json` — fresh-subprocess CLI runs, `ASTROSTACK_CUDA_BATCH=8`, GPU-idle gate, min-of-3 after warmup, zero fallback events expected (build order item 6 gate).

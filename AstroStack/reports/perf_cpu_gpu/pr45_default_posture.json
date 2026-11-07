@@ -1,0 +1,112 @@
+{
+  "schema": 2,
+  "run_date": "2026-11-07",
+  "env": {
+    "OPENBLAS_NUM_THREADS": "1",
+    "NUMBA_NUM_THREADS": "8",
+    "OMP_NUM_THREADS": "1",
+    "ASTROSTACK_CUDA_BATCH": "8",
+    "CUPY_CACHE_DIR": "C:\\Users\\LENOVO\\AppData\\Local\\astrostack\\perf\\cupy_cache"
+  },
+  "fixture": {
+    "dir": "D:\\tapcode\\AstroStack\\reports\\acceptance_825\\canary_work\\frames30",
+    "n_frames": 30,
+    "shape": [
+      3840,
+      2160
+    ],
+    "pattern": "GRBG"
+  },
+  "thresholds": {
+    "gpu_wall_s_max": 45.0,
+    "gpu_registration_s_max": 8.0,
+    "determinism": "bitwise",
+    "fallback_events_max": 0
+  },
+  "runs": [
+    {
+      "device": "cuda",
+      "tag": "r1",
+      "wall_s": 24.042,
+      "phases": {
+        "phase_inspect_s": 0.02405919999910111,
+        "phase_filter_s": 0.0,
+        "phase_weights_s": 0.0,
+        "phase_normalize_s": 0.0,
+        "phase_registration_s": 5.845315799999298,
+        "phase_setup_s": 0.08180749999883119,
+        "phase_combine_s": 7.300493
+      },
+      "combine_write_s": 7.619,
+      "dispatch": {
+        "tile_mb": 64,
+        "workers": 31,
+        "vram_free_mb": 7041
+      },
+      "peak_ram_mb": 1632.6,
+      "peak_vram_mb": 2275.0,
+      "fallback_events": [],
+      "checksum_sha256": "712fa6a1c8f5404cb96b646905b38e2ba2007a10d75a7b263e66e02cd316b529",
+      "ok": true
+    },
+    {
+      "device": "cuda",
+      "tag": "r2",
+      "wall_s": 24.939,
+      "phases": {
+        "phase_inspect_s": 0.022101300000940682,
+        "phase_filter_s": 0.0,
+        "phase_weights_s": 0.0,
+        "phase_normalize_s": 0.0,
+        "phase_registration_s": 6.223190700000487,
+        "phase_setup_s": 0.04891719999977795,
+        "phase_combine_s": 8.917627
+      },
+      "combine_write_s": 9.387,
+      "dispatch": {
+        "tile_mb": 64,
+        "workers": 31,
+        "vram_free_mb": 7041
+      },
+      "peak_ram_mb": 1797.0,
+      "peak_vram_mb": 2275.0,
+      "fallback_events": [],
+      "checksum_sha256": "712fa6a1c8f5404cb96b646905b38e2ba2007a10d75a7b263e66e02cd316b529",
+      "ok": true
+    },
+    {
+      "device": "cuda",
+      "tag": "r3",
+      "wall_s": 23.184,
+      "phases": {
+        "phase_inspect_s": 0.016080299999885028,
+        "phase_filter_s": 0.0,
+        "phase_weights_s": 0.0,
+        "phase_normalize_s": 0.0,
+        "phase_registration_s": 5.897590999999011,
+        "phase_setup_s": 0.05013340000004973,
+        "phase_combine_s": 6.92514
+      },
+      "combine_write_s": 7.275,
+      "dispatch": {
+        "tile_mb": 64,
+        "workers": 31,
+        "vram_free_mb": 7041
+      },
+      "peak_ram_mb": 1583.6,
+      "peak_vram_mb": 2275.0,
+      "fallback_events": [],
+      "checksum_sha256": "712fa6a1c8f5404cb96b646905b38e2ba2007a10d75a7b263e66e02cd316b529",
+      "ok": true
+    }
+  ],
+  "parity": null,
+  "determinism": {
+    "cuda_match": true
+  },
+  "gpu_busy": false,
+  "gpu_warmup_s": 0.073,
+  "host_fingerprint_key": "sha256:748c87d1656b810cda7394131ca823096a41c0fc0d2a8592336cdb8143d3efd9",
+  "tier": "gpu-full",
+  "verdict": "PASS"
+}

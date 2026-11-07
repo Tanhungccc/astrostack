@@ -65,6 +65,7 @@ from astrostack.sentinel import (
     write_sentinel_fits,
 )
 from astrostack.color_calib import color_calibrate
+from astrostack.gpu.warp_kernels import WARP_CONTRACT
 from astrostack.stacking.drizzle import DrizzleResampler, _fill_empty_weight
 from astrostack.stacking.linear_fit_rejection import linear_fit_rejection_stack
 
@@ -1912,6 +1913,9 @@ def _write_rejection_map_fits(
     header["REJN"] = (int(n_rejected), "Rejected sample count")
     header["REJPCT"] = (round(float(pct), 4), "Percentage of rejected samples")
     header["MODE"] = (combine, "Combine method that produced the map")
+    # PR4+5: WARPCON rides every stack output, including this sidecar —
+    # the map documents decisions over samples warped with that contract.
+    header["WARPCON"] = (WARP_CONTRACT, "Registration warp contract")
     fits.PrimaryHDU(data=data, header=header).writeto(
         fits_path, overwrite=True, checksum=True
     )
@@ -2577,6 +2581,162 @@ def _estimate_registrations(
     return estimates
 
 
+def _device_warp_enabled() -> bool:
+    """Master warp kill-switch: device Keys warp ON unless disabled.
+
+    ``ASTROSTACK_WARP_DEVICE`` in {0, false, off, no} disables every device
+    warp route (the semi-fused band, the fused fallback branch and the
+    per-frame tile route) while the rest of the GPU stack (batch prep,
+    calibration, cosmetic, combiners, registration) stays enabled.
+    """
+    return (
+        os.environ.get("ASTROSTACK_WARP_DEVICE", "1").strip().lower()
+        not in ("0", "false", "off", "no")
+    )
+
+
+def _keys_remap_channel(
+    values: np.ndarray,
+    finite: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+) -> np.ndarray:
+    """One Keys-cubic two-remap channel (the CPU reference warp contract).
+
+    Master warp contract ``keys-cubic-a=-0.75`` == ``cv2.INTER_CUBIC``
+    (card 39 §1, cv2 5.0.0-measured): finite-mask numerator/denominator
+    two-remap, ``weights > 0`` rule — the exact chain the NVRTC kernel
+    parity tests pin (tests/test_fused_warp_parity.py).
+    """
+    numerator = cv2.remap(
+        np.where(finite, values, 0.0),
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    weights = cv2.remap(
+        finite.astype(np.float32),
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    return np.where(
+        weights > 0, numerator / np.where(weights > 0, weights, 1), np.nan
+    )
+
+
+def _warp_tile_rgb_keys(
+    backend: CpuBackend | CudaBackend,
+    rgb_source: np.ndarray,
+    source_map: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+    *,
+    x_start: int,
+    y_start: int,
+    off_x: int,
+    off_y: int,
+) -> np.ndarray:
+    """Keys-contract registration resample of one host RGB tile (PR4+5).
+
+    Device route: single-frame NVRTC Keys kernel via
+    :meth:`CudaBackend.warp_device_batch` when the backend owns a device
+    context and the kill switch is off — the in-kernel affine map from
+    ``source_map`` is bit-identical to the host ``map_x``/``map_y`` built
+    here (same fp32 rounding order, PR1 §3.3).  Host route: the same
+    kernel ``cv2.INTER_CUBIC`` evaluates.  Device failures propagate loud
+    to the band fallback machinery (doctrine 5) — never swallowed here.
+    Supersedes the retired B-spline ``remap_rgb`` route (digest 34
+    contract C4; deliberate contract change, telemetry
+    ``warp_contract_unified``).  Dither-free by design (the per-frame
+    route never applies the virtual dither).
+    """
+    cp = getattr(backend, "_cp", None)
+    if cp is not None and _device_warp_enabled():
+        acoeffs = np.zeros((1, 8), dtype=np.float32)
+        acoeffs[0, :6] = np.asarray(source_map, dtype=np.float32).reshape(6)
+        src_dev = cp.asarray(
+            np.ascontiguousarray(rgb_source[None]), dtype=cp.float32
+        )
+        out_dev = backend.warp_device_batch(
+            src_dev,
+            acoeffs,
+            out_shape=tuple(map_x.shape),
+            x_start=x_start,
+            y_start=y_start,
+            off_x=off_x,
+            off_y=off_y,
+        )
+        return cp.asnumpy(out_dev)[0]
+    return cv2.remap(
+        rgb_source,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+
+
+def _cpu_keys_warp_batch(
+    rgb_batch: np.ndarray,
+    acoeffs: np.ndarray,
+    *,
+    out_shape: tuple[int, int],
+    x_start: int,
+    y_start: int,
+    off_x: int,
+    off_y: int,
+    clamp_bounds: tuple[float, float, float, float] | None,
+) -> np.ndarray:
+    """Host Keys two-remap warp of a device-prepped RGB batch.
+
+    Loud-fallback CPU reference of the master warp contract (the exact
+    chain ``_host_cv2_reference`` in tests/test_fused_warp_parity.py
+    pins): per-frame affine map (+ the ``np.clip``-ed virtual-dither
+    offsets, replicating the kernel's clamp semantics), finite-mask
+    numerator/denominator two-remap per channel, centre-out-of-bounds
+    -> NaN.  Replaces the retired B-spline ``fused_grbg_batch`` warp.
+    """
+    out_h, out_w = (int(out_shape[0]), int(out_shape[1]))
+    output_x, output_y = np.meshgrid(
+        np.arange(x_start, x_start + out_w, dtype=np.float32),
+        np.arange(y_start, y_start + out_h, dtype=np.float32),
+    )
+    cl = clamp_bounds if clamp_bounds is not None else (0.0, 0.0, 0.0, 0.0)
+    processed = np.empty(
+        (len(rgb_batch), out_h, out_w, 3), dtype=np.float32
+    )
+    for frame_index, acoeff in enumerate(acoeffs):
+        map_x = (
+            acoeff[0] * output_x + acoeff[1] * output_y
+            + acoeff[2] - np.float32(off_x)
+        )
+        map_y = (
+            acoeff[3] * output_x + acoeff[4] * output_y
+            + acoeff[5] - np.float32(off_y)
+        )
+        if acoeff[6] != 0.0 or acoeff[7] != 0.0:
+            map_x = np.clip(map_x + acoeff[6], cl[0], cl[1])
+            map_y = np.clip(map_y + acoeff[7], cl[2], cl[3])
+        rgb = rgb_batch[frame_index]
+        finite = np.isfinite(rgb)
+        for channel in range(3):
+            processed[frame_index, :, :, channel] = _keys_remap_channel(
+                rgb[:, :, channel], finite[:, :, channel], map_x, map_y
+            )
+        valid = (
+            (map_x >= 0) & (map_x <= rgb.shape[1] - 1)
+            & (map_y >= 0) & (map_y <= rgb.shape[0] - 1)
+        )
+        processed[frame_index][~valid] = np.nan
+    return processed
+
+
 def _prepare_aligned_tile(
     path: Path,
     estimate: RegistrationEstimate,
@@ -2808,27 +2968,21 @@ def _prepare_aligned_tile(
                     )
                     aligned[:, :, channel][weights <= 0] = np.nan
             else:
-                if isinstance(backend, CudaBackend):
-                    aligned = backend.remap_rgb(
-                        rgb_source,
-                        map_x,
-                        map_y,
-                        valid=(
-                            (map_x >= 0)
-                            & (map_x <= rgb_source.shape[1] - 1)
-                            & (map_y >= 0)
-                            & (map_y <= rgb_source.shape[0] - 1)
-                        ),
-                    )
-                else:
-                    aligned = cv2.remap(
-                        rgb_source,
-                        map_x,
-                        map_y,
-                        interpolation=cv2.INTER_CUBIC,
-                        borderMode=cv2.BORDER_CONSTANT,
-                        borderValue=0,
-                    )
+                # PR4+5 warp-contract unification: single Keys route —
+                # device NVRTC kernel when eligible, else cv2 INTER_CUBIC
+                # (the same Keys kernel).  The former CudaBackend.remap_rgb
+                # B-spline route is retired (digest 34 contract C4).
+                aligned = _warp_tile_rgb_keys(
+                    backend,
+                    rgb_source,
+                    source_map,
+                    map_x,
+                    map_y,
+                    x_start=x_start,
+                    y_start=y_start,
+                    off_x=source_x_start,
+                    off_y=source_y_start,
+                )
             source_global_x = map_x + source_x_start
             source_global_y = map_y + source_y_start
             valid = (
@@ -3513,6 +3667,28 @@ def _load_checkpoint(
     return completed_tiles, saturation_pixels
 
 
+def _wrap_name_history(prefix: str, names: Sequence[str], width: int = 68) -> list[str]:
+    """Wrap ``prefix + comma-separated names`` into short HISTORY lines.
+
+    FITS HISTORY cards carry at most 72 characters of text and support no
+    CONTINUE long-string convention, so multi-line wrapping is manual (the
+    same per-frame REG HISTORY pattern the registration cache uses).  The
+    prefix rides every line ("EXCLUDED: a.fits, b.fits").
+    """
+    lines: list[str] = []
+    chunk: list[str] = []
+    for name in names:
+        candidate = ", ".join([*chunk, name])
+        if chunk and len(f"{prefix} {candidate}") > width:
+            lines.append(f"{prefix} " + ", ".join(chunk))
+            chunk = [name]
+        else:
+            chunk.append(name)
+    if chunk:
+        lines.append(f"{prefix} " + ", ".join(chunk))
+    return lines
+
+
 def stack_fits(
     input_paths: Sequence[Path],
     output_path: Path,
@@ -3565,6 +3741,8 @@ def stack_fits(
     sentinel_cap: float | None = None,
     sentinel_seed: int | None = None,
     sentinel_grouping: str = "random",
+    auto_exclude: bool = True,
+    keep_ramp_frames: bool = False,
 ) -> None:
     """Calibrate and combine FITS frames with optional Bayer registration.
 
@@ -3683,6 +3861,27 @@ def stack_fits(
     explicit ``cuda`` (``device="auto"`` silently continues on CPU then).
     One JSON telemetry line per decision is appended to
     ``<output_dir>/.astrostack-telemetry.jsonl``.
+
+    ``auto_exclude`` (CLI ``--auto-exclude/--no-auto-exclude``, default on)
+    enables the E25 dawn-ramp gate (card 41 PR3, adjudication ruling 3):
+    after the ``--filter-*`` block and BEFORE the normalize pre-pass and
+    reference selection, one bounded 1/4-downsample pass measures each
+    frame's star-masked (one-pass sigma-clipped) median, then frozen rule
+    v1 (``astrostack/quality/auto_exclusion.py``: R1 level > 10x the series
+    median-of-medians; R2 monotone Spearman tail over the trailing 12
+    frames with window max > 3x) excludes ramp-contaminated frames from
+    ``paths``/``patterns``/``frame_weights`` — the same splice the filter
+    block performs, so normalize statistics and the ``paths[0]``
+    registration reference only ever see kept frames.  Exclusion is
+    non-destructive: one stderr line per excluded frame, a
+    ``frames_auto_excluded`` telemetry event, and ``NEXCL``/``EXCLPOL``
+    header cards + wrapped ``EXCLUDED:`` HISTORY lines on the stack.
+    ``keep_ramp_frames`` (CLI ``--keep-ramp-frames``) is the explicit
+    auditable override: the gate still runs and logs every verdict but
+    excludes nothing.  A gate that would exclude every frame raises
+    :class:`StackError` instead of stacking an empty set.  Frames below the
+    black/corrupt check's 32x32 statistics floor are gate-exempt (the
+    1/4-downsample statistic is undefined for tiny probe frames).
     """
     paths = [Path(path).resolve() for path in input_paths]
     masters = {
@@ -3761,6 +3960,12 @@ def stack_fits(
     if normalize not in {"none", "add", "mul", "addscale", "mulscale"}:
         raise StackError(
             "normalize must be one of: none, add, mul, addscale, mulscale."
+        )
+    if keep_ramp_frames and not auto_exclude:
+        raise StackError(
+            "--keep-ramp-frames requires the auto-exclusion gate "
+            "(--auto-exclude): there is no gate verdict to keep frames "
+            "against when the gate is disabled."
         )
     if combine not in _STACK_COMBINE_METHODS:
         raise StackError(
@@ -3973,6 +4178,7 @@ def stack_fits(
     _phases: dict[str, float] = {
         "phase_inspect_s": 0.0,
         "phase_filter_s": 0.0,
+        "phase_ramp_gate_s": 0.0,
         "phase_weights_s": 0.0,
         "phase_normalize_s": 0.0,
         "phase_registration_s": 0.0,
@@ -4110,19 +4316,74 @@ def stack_fits(
         except Exception as exc:
             print(f"astrostack: frame filtering skipped: {exc}", file=sys.stderr, flush=True)
         _phases["phase_filter_s"] = time.perf_counter() - _t_filter
+    # E25 dawn-ramp auto-exclusion gate (card 41 PR3, adjudication ruling 3):
+    # runs AFTER the --filter-* block and BEFORE the normalize pre-pass and
+    # reference selection, splicing paths/patterns/frame_weights exactly like
+    # that block does — so the IKSS normalize statistics, the auto-weight
+    # pre-pass and the paths[0] registration reference only ever see kept
+    # frames.  Non-destructive: every verdict is logged; --keep-ramp-frames
+    # audits without excluding.  Frames below the black/corrupt check's own
+    # 32x32 statistics floor are gate-exempt by the same convention
+    # (_frame_rejection_reason: "content statistics are not meaningful for
+    # tiny test or probe frames") — a 1/4 downsample of a 2x2 probe frame
+    # holds one sample and no ramp rule is defined over it.
+    ramp_gate_excluded: list[tuple[str, str, float, float]] = []
+    ramp_gate_policy_id = "ramp-v1"
+    ramp_norm_cache: tuple[np.ndarray, np.ndarray] | None = None
+    _gate_future = None
+    _gate_pool = None
+    _ramp_policy = None
+    if auto_exclude and shape[0] * shape[1] >= _FRAME_REJECTION_MIN_PIXELS:
+        _t_ramp = time.perf_counter()
+        try:
+            from astrostack.quality.auto_exclusion import (
+                ExclusionPolicy,
+                collect_ramp_stats,
+            )
+
+            policy = ExclusionPolicy()
+            ramp_gate_policy_id = policy.policy_id
+            # P1.4 (restored post-PR3): the gate's 1/4-downsample statistics
+            # pass IS the normalize pre-pass (card 41 §B.1 dedup) — submit it
+            # concurrently with the auto-weight pre-pass instead of running it
+            # serially, so one full read of the set stays hidden behind the
+            # other.  The decision/splice resolves at the join below, before
+            # normalize and reference selection consume the frame list.
+            _ramp_policy = policy
+            _gate_pool = ThreadPoolExecutor(max_workers=1)
+            _gate_future = _gate_pool.submit(
+                collect_ramp_stats, paths, shape, policy=policy, workers=workers
+            )
+        except StackError:
+            raise
+        except Exception as exc:
+            # No silent fallback (doctrine 26 rule 5): a gate that cannot be
+            # scheduled must stop the run loudly, never degrade to warn-only
+            # exclusion (adjudication 25 §3).
+            raise StackError(f"auto-exclusion gate failed: {exc}") from exc
     # P1.4: the full-image normalization pre-pass and the auto-weight pre-pass
     # are independent CPU/I-O passes over the same frame set — run them
     # concurrently so one full read of the set is hidden behind the other.
+    # When the E25 gate already measured the kept frames' 1/4 downsample,
+    # the normalize stats come from that cache and no second full read of
+    # the set happens (card 41 §B.1 dedup).
     _norm_future = None
     if normalize != "none":
         _t_norm = time.perf_counter()
-        try:
-            _norm_pool = ThreadPoolExecutor(max_workers=1)
-            _norm_future = _norm_pool.submit(
-                _estimate_frame_normalization, paths, shape, workers
-            )
-        except Exception:
-            _norm_future = None
+        if _gate_future is not None:
+            # E25 dedup: the gate's concurrent stats pass (submitted above)
+            # already reads the kept frames' 1/4 downsample and caches the
+            # per-channel median/MAD pairs; normalize consumes that cache at
+            # the P1.1 site below — no second full read, no second dispatch.
+            pass
+        else:
+            try:
+                _norm_pool = ThreadPoolExecutor(max_workers=1)
+                _norm_future = _norm_pool.submit(
+                    _estimate_frame_normalization, paths, shape, workers
+                )
+            except Exception:
+                _norm_future = None
     if combine in {"weighted", "weighted_sigma_clip"} and weight_source == "uniform":
         if auto_weight:
             # Auto-weight pre-pass (Siril parity P1.2): measure each *kept*
@@ -4164,6 +4425,105 @@ def stack_fits(
                 file=sys.stderr,
                 flush=True,
             )
+    # E25 gate resolution (card 41 §B): join the concurrent gate stats pass,
+    # decide exclusions, and splice the frame list BEFORE normalize and
+    # reference selection consume it.  The join happens after the auto-weight
+    # pre-pass completed, so the two independent I/O pre-passes overlapped
+    # (P1.4).  Auto-weight above ran over the pre-splice set; excluded frames
+    # are typically a small tail, and their weights are sliced off here.
+    if _gate_future is not None:
+        try:
+            from astrostack.quality.auto_exclusion import decide_exclusions
+
+            ramp_stats = _gate_future.result()
+            decision = decide_exclusions(
+                stats=ramp_stats, policy=_ramp_policy, apply=not keep_ramp_frames
+            )
+            gated = [v for v in decision.verdicts if v.verdict != "KEEP"]
+            for v in gated:
+                print(
+                    f"astrostack: auto-exclude [{v.rule}] {v.name}: "
+                    f"median {v.median:.6g} = {v.ratio_vs_ref:.2f}x series "
+                    f"median M*={decision.m_star:.6g}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if gated:
+                applied = "kept (override)" if keep_ramp_frames else "excluded"
+                print(
+                    f"astrostack: auto-exclusion [{decision.policy_id}] "
+                    f"{applied} {len(gated)} of {len(paths)} frame(s) "
+                    f"(M*={decision.m_star:.6g}, "
+                    f"r2={'fired' if decision.r2_fired else 'silent'}).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _telemetry(
+                    {
+                        "event": "frames_auto_excluded",
+                        "count": len(gated),
+                        "policy": decision.policy_id,
+                        "m_star": round(float(decision.m_star), 6),
+                        "keep_ramp_frames": bool(keep_ramp_frames),
+                        "r2_fired": decision.r2_fired,
+                        "r2_onset": decision.r2_onset,
+                        "window_rho": (
+                            None if decision.window_rho is None
+                            else round(float(decision.window_rho), 6)
+                        ),
+                        "reasons": [
+                            {
+                                "name": v.name,
+                                "median": round(float(v.median), 6),
+                                "ratio_vs_ref": (
+                                    round(float(v.ratio_vs_ref), 6)
+                                    if math.isfinite(v.ratio_vs_ref)
+                                    else None
+                                ),
+                                "rule": v.rule,
+                            }
+                            for v in gated
+                        ],
+                    },
+                    output_path,
+                )
+            ramp_gate_excluded = [
+                (v.name, v.rule, float(v.median), float(v.ratio_vs_ref))
+                for v in gated
+            ]
+            if gated and not keep_ramp_frames:
+                kept_indices = list(decision.kept_indices)
+                paths = [paths[i] for i in kept_indices]
+                patterns = [patterns[i] for i in kept_indices]
+                if frame_weights is not None:
+                    frame_weights = frame_weights[kept_indices]
+            # Normalize dedup (card 41 §B.1): the gate pass already read the
+            # 1/4 downsample of every KEPT frame; hand its per-channel
+            # median/MAD pairs to the normalize site below so it never
+            # re-reads the set.  Same reference-degeneracy contract as
+            # _estimate_frame_normalization (non-finite reference -> None).
+            kept_stats = [ramp_stats[i] for i in decision.kept_indices]
+            if kept_stats:
+                loc = np.stack([np.asarray(s.locations, dtype=np.float64) for s in kept_stats])
+                scl = np.stack([np.asarray(s.scales, dtype=np.float64) for s in kept_stats])
+                if loc.ndim == 2 and loc.shape[1] == 1:
+                    loc = loc[:, 0]
+                    scl = scl[:, 0]
+                if np.isfinite(loc[0]).all() and np.isfinite(scl[0]).all():
+                    ramp_norm_cache = (loc, scl)
+        except StackError:
+            raise
+        except Exception as exc:
+            # No silent fallback (doctrine 26 rule 5): a crashed gate that
+            # proceeded would be warn-only exclusion — exactly what the
+            # adjudication forbids.  Per-frame read failures are already
+            # NaN statistics inside collect_ramp_stats; anything escaping
+            # here is a gate failure and must stop the run loudly.
+            raise StackError(f"auto-exclusion gate failed: {exc}") from exc
+        finally:
+            if _gate_pool is not None:
+                _gate_pool.shutdown(wait=True)
+        _phases["phase_ramp_gate_s"] = time.perf_counter() - _t_ramp
     # P1.1: global full-image normalization (Siril -norm=addscale class).
     # Replaces per-tile statistics with per-frame location/scale estimated
     # once on 1/4-downsampled full reads, so a sky gradient cannot create
@@ -4173,7 +4533,11 @@ def stack_fits(
     norm_coeffs = None
     if normalize != "none":
         try:
-            if _norm_future is not None:
+            if ramp_norm_cache is not None:
+                # E25 dedup: stats measured by the gate's shared 1/4-downsample
+                # pass over the kept frames (card 41 §B.1) — no re-read.
+                norm_coeffs = ramp_norm_cache
+            elif _norm_future is not None:
                 norm_coeffs = _norm_future.result()
             else:
                 norm_coeffs = _estimate_frame_normalization(
@@ -4370,6 +4734,17 @@ def stack_fits(
 
         device_info = detect_device()
         device = str(device_info.get("device", "cpu"))
+        if device == "cpu" and os.environ.get(
+            "ASTROSTACK_GPU", "auto"
+        ).strip().lower() in ("0", "false", "off", "no"):
+            # Loud CPU posture (PR4+5): the user's ASTROSTACK_GPU=0 escape
+            # resolved auto to the CPU backend — say so on stderr instead
+            # of silently stacking on CPU.
+            print(
+                "astrostack: ASTROSTACK_GPU=0 — running the CPU backend.",
+                file=sys.stderr,
+                flush=True,
+            )
     try:
         backend = create_backend(device)
     except BackendError:
@@ -4619,6 +4994,26 @@ def stack_fits(
     header["NSTACK"] = (len(paths), "Number of input frames")
     header["NFRAMES"] = (len(paths), "Number of input frames")
     header["NCOMBINE"] = (len(paths), "Number of combined frames")
+    if ramp_gate_excluded:
+        # E25 ramp gate provenance (card 41 §B.3): non-destructive audit —
+        # excluded frame names ride wrapped HISTORY lines beside NEXCL/EXCLPOL.
+        # The --keep-ramp-frames override excluded nothing, so NEXCL must not
+        # claim exclusions: EXCLPOL + a RAMPKEPT history line audit it instead.
+        excluded_names = [name for name, _rule, _m, _r in ramp_gate_excluded]
+        header["EXCLPOL"] = (ramp_gate_policy_id, "Auto-exclusion policy id")
+        if keep_ramp_frames:
+            header.add_history(
+                "AstroStack: the E25 ramp gate flagged "
+                f"{len(excluded_names)} frame(s) but --keep-ramp-frames "
+                "kept every frame in the stack."
+            )
+        else:
+            header["NEXCL"] = (
+                len(excluded_names),
+                "Frames auto-excluded (E25 ramp gate)",
+            )
+            for line in _wrap_name_history("EXCLUDED:", excluded_names):
+                header.add_history(line)
     method_names = {
         "mean": "MEAN",
         "median": "MEDIAN",
@@ -4657,7 +5052,7 @@ def stack_fits(
     else:
         header["STACKMTH"] = (method_names[combine], "Stack combination method")
     header["STACKDEV"] = (backend.name.upper(), "Processing backend")
-    header["WARPCON"] = ("keys-cubic-a=-0.75", "Registration warp contract")
+    header["WARPCON"] = (WARP_CONTRACT, "Registration warp contract")
     header["BIASCOR"] = (masters["bias"] is not None, "Bias master applied")
     header["DARKCOR"] = (masters["dark"] is not None, "Dark master applied")
     header["FLATCOR"] = (masters["flat"] is not None, "Flat master applied")
@@ -5285,8 +5680,7 @@ def stack_fits(
         use_device_warp = (
             warp_eligible
             and warp_block_reason is None
-            and os.environ.get("ASTROSTACK_WARP_DEVICE", "1").strip().lower()
-            not in ("0", "false", "off", "no")
+            and _device_warp_enabled()
         )
         if warp_block_reason is not None:
             _telemetry(
@@ -5299,11 +5693,33 @@ def stack_fits(
                     "identity_frames": 0,
                     "compile_ms": None,
                     "launches": 0,
-                    "warp_contract": "keys-cubic-a=-0.75",
+                    "warp_contract": WARP_CONTRACT,
+                },
+                output_path,
+            )
+        if register_grbg:
+            # PR4+5 warp-contract unification provenance (card 39 §1; digest
+            # 34 four-contract finding): every registration resample route
+            # now runs the single master Keys a=-0.75 contract.  The
+            # converted routes are listed once per run so the deliberate
+            # contract change is loud in telemetry, never silent.
+            _telemetry(
+                {
+                    "event": "warp_contract_unified",
+                    "contract": WARP_CONTRACT,
+                    "routes_converted": [
+                        "fused_fallback_batch",
+                        "per_frame_tile",
+                    ],
+                    "device_warp_active": use_device_warp,
                 },
                 output_path,
             )
         warp_latched_off = False
+        # PR4+5: latch for the fused fallback branch's device Keys warp —
+        # a permanent NVRTC compile failure disables the branch's device
+        # warp for the rest of the run (one loud event, then host Keys).
+        fused_warp_latched_off = False
         tile_bounds = (
             (
                 y_start,
@@ -5380,7 +5796,7 @@ def stack_fits(
                                     "identity_frames": 0,
                                     "compile_ms": None,
                                     "launches": 0,
-                                    "warp_contract": "keys-cubic-a=-0.75",
+                                    "warp_contract": WARP_CONTRACT,
                                 },
                                 output_path,
                             )
@@ -5395,7 +5811,7 @@ def stack_fits(
                     _job_path: _virtual_dither_offset(_i)
                     for _i, (_job_path, _est, _pat) in enumerate(jobs)
                 } if virtual_dither else {}
-                nonlocal stack_pass
+                nonlocal stack_pass, fused_warp_latched_off
                 count_saturations = stack_pass == 0
                 stack_pass += 1
 
@@ -5422,28 +5838,27 @@ def stack_fits(
                     batch_size = backend.recommended_batch_size(
                         (source_y_end - source_y_start, source_x_end - source_x_start)
                     )
-                    output_x, output_y = np.meshgrid(
-                        np.arange(x_start, x_end, dtype=np.float32),
-                        np.arange(y_start, y_end, dtype=np.float32),
+                    # PR4+5 warp-contract unification: this fallback branch
+                    # warps through the SAME Keys a=-0.75 kernel as the
+                    # semi-fused device band (card 39 §1) — the retired
+                    # B-spline fused_grbg_batch wrapper is gone (digest 34
+                    # contract C4).  Affine rows [a0..a5, fdx, fdy] in
+                    # GLOBAL output coordinates replace the eager per-frame
+                    # host maps; the host two-remap cv2 chain is rebuilt
+                    # lazily only on the loud CPU fallback.  The virtual
+                    # dither stays the per-frame offset added after the
+                    # affine minus origin — the kernel clamps dithered rows
+                    # into the mosaic exactly like the former host np.clip.
+                    acoeffs = np.zeros((len(jobs), 8), dtype=np.float32)
+                    for _i, (_jp, _je, _jt) in enumerate(jobs):
+                        acoeffs[_i, :6] = source_maps[_i].reshape(6)
+                    clamp_bounds = (
+                        np.float32(-source_x_start),
+                        np.float32(shape[1] - 1 - source_x_start),
+                        np.float32(-source_y_start),
+                        np.float32(shape[0] - 1 - source_y_start),
                     )
-                    maps_x = np.stack(
-                        [
-                            source_map[0, 0] * output_x
-                            + source_map[0, 1] * output_y
-                            + source_map[0, 2]
-                            - source_x_start
-                            for source_map in source_maps
-                        ]
-                    )
-                    maps_y = np.stack(
-                        [
-                            source_map[1, 0] * output_x
-                            + source_map[1, 1] * output_y
-                            + source_map[1, 2]
-                            - source_y_start
-                            for source_map in source_maps
-                        ]
-                    )
+                    cp = backend._cp
                     bias_tile = (
                         None
                         if masters["bias"] is None
@@ -5468,6 +5883,8 @@ def stack_fits(
                             source_x_start, source_x_end,
                         )
                     )
+                    _warp_launches = 0
+                    _identity_frames = 0
                     for batch_start in range(0, len(jobs), batch_size):
                         batch_jobs = jobs[batch_start:batch_start + batch_size]
                         with ThreadPoolExecutor(
@@ -5493,45 +5910,154 @@ def stack_fits(
                                 _equalize_cfa_gains(frame, batch_pattern)
                                 for frame in raw_frames
                             ]
-                        batch_maps_x = maps_x[batch_start:batch_start + batch_size]
-                        batch_maps_y = maps_y[batch_start:batch_start + batch_size]
+                        a_batch = acoeffs[
+                            batch_start:batch_start + len(batch_jobs)
+                        ]
                         if virtual_dither:
                             # Identity transforms (tracked mount, no measured
                             # shift): apply the deterministic sub-pixel dither
                             # per frame so the remap mixes FPN like real
                             # dithering does.  Real registrations already mix
                             # neighbours through resampling — no dither there.
-                            # Clamp inside the mosaic: edge pixels have no
-                            # neighbour beyond the border.
+                            # The kernel clamps dithered rows into the
+                            # mosaic via clamp_bounds (edge pixels have no
+                            # neighbour beyond the border).
                             for _b, (_jp, _je, _jt) in enumerate(batch_jobs):
                                 if _is_identity_map(_je.source_map):
                                     _fdx, _fdy = _virtual_dither_offset(
                                         batch_start + _b
                                     )
-                                    batch_maps_x[_b] = np.clip(
-                                        batch_maps_x[_b] + np.float32(_fdx),
-                                        -np.float32(source_x_start),
-                                        np.float32(shape[1] - 1 - source_x_start),
-                                    )
-                                    batch_maps_y[_b] = np.clip(
-                                        batch_maps_y[_b] + np.float32(_fdy),
-                                        -np.float32(source_y_start),
-                                        np.float32(shape[0] - 1 - source_y_start),
-                                    )
-                        processed = backend.fused_grbg_batch(
+                                    a_batch[_b, 6] = np.float32(_fdx)
+                                    a_batch[_b, 7] = np.float32(_fdy)
+                                    _identity_frames += 1
+                        rgb_dev = backend.fused_grbg_prep_batch(
                             np.stack(raw_frames, axis=0),
                             bias=bias_tile,
                             dark=dark_tile,
                             dark_bias_subtracted=dark_bias_subtracted,
                             flat=flat_tile,
                             flat_mean=flat_mean,
-                            maps_x=batch_maps_x,
-                            maps_y=batch_maps_y,
                             pattern=batch_jobs[0][2] or "GRBG",
                             warm_fraction=warm_fraction,
                         )
+                        # PR1b cosmetic-stage telemetry for the device prep,
+                        # same caller-owns-transport split as the semi-fused
+                        # band path so both routes report the GPU stage.
+                        _prep_cosmetic = getattr(
+                            backend, "last_prep_cosmetic", None
+                        )
+                        if _prep_cosmetic is not None:
+                            _telemetry(
+                                {
+                                    "event": "gpu_prep_cosmetic",
+                                    **_prep_cosmetic,
+                                    "frames": len(paths),
+                                },
+                                output_path,
+                            )
+                        processed = None
+                        if _device_warp_enabled() and not fused_warp_latched_off:
+                            try:
+                                warped_dev = backend.warp_device_batch(
+                                    rgb_dev,
+                                    cp.asarray(a_batch),
+                                    out_shape=(y_end - y_start, x_end - x_start),
+                                    x_start=x_start,
+                                    y_start=y_start,
+                                    off_x=source_x_start,
+                                    off_y=source_y_start,
+                                    clamp_bounds=clamp_bounds,
+                                )
+                                processed = cp.asnumpy(warped_dev)
+                                del warped_dev, rgb_dev
+                                _warp_launches += 1
+                            except (
+                                BackendError,
+                                RuntimeError,
+                                MemoryError,
+                                ValueError,
+                            ) as _warp_exc:
+                                # Loud fallback (doctrine 5): the device
+                                # Keys warp failed — surface one telemetry
+                                # event, then finish this batch on the host
+                                # two-remap chain below.  Never silent.
+                                # A permanent compile failure latches the
+                                # device warp off for the rest of the run
+                                # (same one-loud-fallback-per-run shape as
+                                # the semi-fused band); transient device
+                                # errors keep retrying per batch, loudly.
+                                _reason_lines = str(_warp_exc).strip().splitlines()
+                                _reason = (
+                                    _reason_lines[0][:120] if _reason_lines else ""
+                                )
+                                if "NVRTC could not compile" in _reason:
+                                    _reason = "nvrtc_compile_failed"
+                                    fused_warp_latched_off = True
+                                elif "warp_device_buffer_overflow" in _reason:
+                                    _reason = "warp_device_buffer_overflow"
+                                else:
+                                    _reason = f"warp_device_error: {_reason}"
+                                _telemetry(
+                                    {
+                                        "event": "gpu_warp_kernel",
+                                        "mode": "cpu_cv2_fallback",
+                                        "reason": _reason,
+                                        "batch": len(batch_jobs),
+                                        "frames": len(paths),
+                                        "identity_frames": 0,
+                                        "compile_ms": None,
+                                        "launches": 0,
+                                        "warp_contract": WARP_CONTRACT,
+                                    },
+                                    output_path,
+                                )
+                        if processed is None:
+                            # ASTROSTACK_WARP_DEVICE=0 posture or loud
+                            # fallback above: finish the device-prepped
+                            # batch on the host Keys two-remap chain — the
+                            # same kernel cv2.INTER_CUBIC evaluates.  No
+                            # B-spline route remains (PR4+5 unification).
+                            rgb_host = cp.asnumpy(rgb_dev)
+                            del rgb_dev
+                            processed = _cpu_keys_warp_batch(
+                                rgb_host,
+                                a_batch,
+                                out_shape=(y_end - y_start, x_end - x_start),
+                                x_start=x_start,
+                                y_start=y_start,
+                                off_x=source_x_start,
+                                off_y=source_y_start,
+                                clamp_bounds=clamp_bounds,
+                            )
+                            del rgb_host
                         for frame in processed:
                             yield frame
+                    if _warp_launches:
+                        # Per-band device-warp event (same shape as the
+                        # semi-fused band's) so the fallback branch's Keys
+                        # warp engagement is visible in telemetry.
+                        try:
+                            from astrostack.gpu import (
+                                warp_kernels as _warp_kernels,
+                            )
+
+                            _w_compile_ms = _warp_kernels.warp_compile_ms()
+                        except Exception:
+                            _w_compile_ms = None
+                        _telemetry(
+                            {
+                                "event": "gpu_warp_kernel",
+                                "mode": "rawmodule",
+                                "reason": None,
+                                "batch": batch_size,
+                                "frames": len(paths),
+                                "identity_frames": _identity_frames,
+                                "compile_ms": _w_compile_ms,
+                                "launches": _warp_launches,
+                                "warp_contract": WARP_CONTRACT,
+                            },
+                            output_path,
+                        )
                     return
 
                 if (
@@ -6126,7 +6652,7 @@ def stack_fits(
                                         "identity_frames": _w_identity,
                                         "compile_ms": _w_compile_ms,
                                         "launches": _w_launches,
-                                        "warp_contract": "keys-cubic-a=-0.75",
+                                        "warp_contract": WARP_CONTRACT,
                                     },
                                     output_path,
                                 )
@@ -6157,7 +6683,7 @@ def stack_fits(
                                         "identity_frames": 0,
                                         "compile_ms": None,
                                         "launches": 0,
-                                        "warp_contract": "keys-cubic-a=-0.75",
+                                        "warp_contract": WARP_CONTRACT,
                                     },
                                     output_path,
                                 )
