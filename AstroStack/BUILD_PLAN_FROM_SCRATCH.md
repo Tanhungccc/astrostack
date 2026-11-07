@@ -159,8 +159,8 @@ Per-stage PASS/WARN/FAIL (block/warn/inform) với threshold đo được (bản
 6. ✅ **DONE** GPU default flip verified (d167445; E2E 23.18s, 0 fallback, escapes loud).
 7. ✅ **DONE** PR2 PC path restore + ratio gate (13f0b29; G1-PC 0.0169px, GPU parity 0.0000px).
 8. ✅ **DONE** PR3 E25 auto-exclusion (d167445; M45 61/160 flagged; warn-only bị cấm).
-9. ⏳ OPEN Adaptive scheduler ON (`perf/` microbench cache; **C33: fix cache-key free_mb volatile trước**).
-10. ⏳ OPEN WCS bootstrap + SIP (C34 plate-solve quad-hash **sẵn sàng code**, ≤0.25s/frame, Seestar 3.74″/px seed).
+9. ✅ **DONE** Adaptive scheduler ON (C33 — cache-key fix + run_scope freeze + cost_model + cache-gated auto; production wire: cli preflight + fits_stack plan grid, byte-identical cold; commits 703ae4f + c31ce3b).
+10. ✅ **DONE** WCS bootstrap (C34 — quad-hash solver + WCSBootstrapper rung-2 + cli seed/wire; solve 6–11ms, rms 0.20–0.24″; SIP gated OFF; commits ed551c6 + c31ce3b).
 11. ⏳ OPEN Cosmetic sorting-network kernel — **đánh giá lại: PR1b đã đưa prep xuống 6.9s; PR1c chỉ còn ~1.2s → DEPRIORITIZE**.
 12. ⏳ OPEN Data-driven combine / proper coadd (E21).
 13. ⏳ OPEN CI gates (digest 22 verdict rules).
@@ -172,9 +172,9 @@ Per-stage PASS/WARN/FAIL (block/warn/inform) với threshold đo được (bản
 19. ⏳ OPEN **astrometry.net simplexy detection + annotation** (digest 41 ✅ — đọc C source thật, local copy `_src/astrometry_net/`): BORROW = dsigma noise estimator (pair-diff 52% quantile — thay `np.std` tại `detection/source_extraction.py:16`), plim-in-smoothed-σ threshold, saddle deblend ≥5σ, **log-odds Bayes verify** cho plate_solve (thay median-NN score tại `plate_solve.py:72-85`) + logistic-weighted refine; ADAPT = dmedsmooth background (10× rẻ hơn mesh_background) + annotation filter 2% field + grid exit-point labels; SKIP = index-file machinery (single-field Gaia đủ), dcen3x3 làm centroid cuối.
 20. ⏳ OPEN **Dark optimization golden-section** (C38.P1 — GAP duy nhất B1): `quality/dark_optimization.py` pure ~150 LOC, objective Σ σ/norm trên 512² tâm, k∈[0,2] tol 1e-3 (~16 evals), per-frame k0 qua 1/4-downsample read (dedup E25), gate loud khi thiếu bias-subtracted dark, ≤60ms/frame.
 21. ⏳ OPEN **Payne GHS + RGBBLEND** (C37 — discovery: ghs_curve hiện tại ≡ Siril modasinh 1e-16): `ghs_payne_curve` opt-in (b=0.5/LP=0/HP=1 default; HP 0.7–0.9 chống star bloat, highlight slope −45%) + `rgb_blend_clip`; legacy byte-exact. Gates: ring SNR ≥ asinh, star flux >1.5×, ΔE2000 ≤2.
-22. ⏳ OPEN **RBF-TPS background** (C35): `--bg-model rbf` (k=r²·log(r)·0.5, smoothing mapping Siril, eval ¼-res+bilinear) + gradient-descent sampling; poly ABE giữ default; REJECT GraXpert AI (license) + PI DBE. Gate: overshoot góc + parity scipy TPS.
+22. ✅ **DONE** RBF-TPS background (C35 — background.py +777, 7 flags `--bg-*`, default poly byte-identical; scipy parity 5.1e-15, boundary gates, M45 E2E 1.9s; commit 3cc5724). GPU fast path = follow-up T2.
 23. ⏳ OPEN **RL-FFT deconvolution** (C36 — lớn nhất): thay 2 bản RL spatial naive = FFT + edgetaper + TV λ=1/3000 + early-stop 0.002 + PSF Moffat β=4.765 đo được; Wiener phase 2, SB phase 3; Anscombe VST chỉ per-frame (KHÔNG cần trên master). Gates G-D1 FWHM ≥25%/flux ±5% · G-D2 ring ≤2% · G-D3 noise ≤1.05×; giữ W1/W2/W3.
-24. ⏳ OPEN **Silent-bug fix queue (audit S1/S2 — digests 47/48, R48–R52)**: (a) E25 splice min-check + loud (R48); (b) normalize×drizzle bypass — trace chính xác rồi fix (R49); (c) `equalize_cfa` global median per-frame (R50); (d) warp-unify 2 nhánh còn lại (R51); (e) postprocess/CLAHE path nhận mono/awb/manual (A2-S2); (f) A5–A10 digest 48 (median-65535 LUT, cache per-tick, docstring, tilt-NaN, fwhm-silent-0). Ưu tiên: (a)+(c) P1 silent ảnh hưởng header/đầu ra; (b) cần trace; (d)/(e)/(f) gộp 1 PR hygiene.
+24. ⏳ OPEN **Silent-bug fix queue (audit S1/S2 — digests 47/48, R48–R52)**: (a) ✅ DONE E25 splice min-check + loud (R48 = digest 47 §2.1; red-first; commit 40cba9d); (b) normalize×drizzle bypass — trace chính xác rồi fix (R49); (c) ✅ DONE equalize_cfa whole-frame per-frame gains (đúng prescription = digest 47 **A3**, không phải "R50" — per-tile → per-frame, red-first; commit 40cba9d); (d) warp-unify 2 nhánh còn lại (R51); (e) postprocess/CLAHE path nhận mono/awb/manual (A2-S2); (f) A5–A10 digest 48 (median-65535 LUT, cache per-tick, docstring, tilt-NaN, fwhm-silent-0). Ưu tiên: (a)+(c) P1 silent ảnh hưởng header/đầu ra; (b) cần trace; (d)/(e)/(f) gộp 1 PR hygiene.
 
 ### 11.1 Execution log 2026-11-07 (chu trình prep-card → code → parity → suite → commit)
 | PR | Commit | Kết quả đo được |
