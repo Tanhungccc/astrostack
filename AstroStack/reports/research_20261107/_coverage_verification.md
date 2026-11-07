@@ -1,0 +1,65 @@
+# Coverage Verification — reports/research_20261107 vs BUILD_PLAN_FROM_SCRATCH.md + diagram candidate (2026-11-07)
+
+Read-only sweep của toàn bộ 27 file trong `reports/research_20261107/`. Với mỗi file: KEY DECISION chính → nơi plan ghi nhận → nơi diagram (`candidate.json`) thể hiện → mức GAP.
+
+**Verification targets:**
+- (a) `BUILD_PLAN_FROM_SCRATCH.md` (Master Plan v5, 162 dòng — §2.13/§2.14/§3/§11)
+- (b) `.archify/architecture-astrostack-heart-plan-20261107-141356/candidate.json` (9 components, 3 cards)
+
+Diagram là biểu đồ high-level (heart × plan): coverage của nó là qua component `queue` ("Kế tiếp + tail"), tag của B2/B6, và card "Tài liệu chi tiết" trỏ INDEX — mỗi dòng dưới ghi cơ chế cụ thể.
+
+## Bảng coverage
+
+| File | Key decision | Plan location | Diagram location | GAP |
+|---|---|---|---|---|
+| `siril_full_rea_dissection.md` | Siril = blueprint đầy đủ; gap AstroStack: color cal, stretch tools, viewer modes; filter family 10+ ops chưa map (`synthstar`/`unpurple`/`scnr` ưu tiên nhất) | §2.14 (trích báo cáo + danh sách verify: Bregman, blind phase-retrieval, dark golden-section, MPP, PSF-SNR weighting, PSF-fit-first detect, demosaic RT, Lanczos clamp, rejection maps, overlap norm, gradient-descent bg) | Card "Tài liệu chi tiết" (BUILD_PLAN §2.14) + queue "Siril tail §2.14" | none |
+| `DSH_PLUGIN_TRIGGERS.md` | (tooling) trigger manifest cho 7 plugin DSH — không phải quyết định build | MISSING — đúng chủ đích: manifest môi trường, không đổi build order/status/defaults | MISSING — cùng lý do | none (N/A) |
+| `R1_HSL_color_safety.md` | `blend_hsl_preserve` đáng làm NHƯNG không port copy-paste; Siril synthstar xóa nền; round-trip 3.87e-7; giữ linear (không sRGB); guards bắt buộc (pre-clamp, NaN, mask H/S theo SNR, sat guard) | §2.14 (1) — "giữ blend_hsl_preserve từ raw frames, Gaia BP−RP chỉ anchor dự phòng; 4 guard R1 bắt buộc (pre-clamp, NaN, mask SNR, sat guard)" | queue "Siril tail §2.14" | none (plan gọn 4/7 guard R1 — 3 còn lại là chi tiết impl, card 30 giữ đủ) |
+| `R2_Risks_and_AB_design.md` | Unclip tích hợp SỚM NHẤT (sửa copy-back dead-code + cấm rescale toàn ảnh + gate injection-recovery flux ±3%/peak ±5%); unpurple KHÔNG default; SCNR REJECT min-form; H/S phải lấy từ raw frames (master không có sao) | §2.14 (1)(2)(3)(4) — unclip sửa 2 bug + gate; SCNR reject + Max-Mask ≤0.5; item 16 tail | queue "Siril tail §2.14" | none (A/B F50 protocol là chi tiết thực thi, quyết định đã vào plan) |
+| `R3_crossplatform_star_color.md` | 11 nền tảng: không tool nào dùng Gaia/catalog tô màu sao khôi phục → HSL-preserve từ raw frames = chuẩn ngành (primary); Gaia BP−RP chỉ anchor dự phòng lõi sat; cat-based KHÔNG khuyến nghị | §2.14 (1) — verbatim | queue "Siril tail §2.14" | none |
+| `R4_internet_fringe_scnr_sat.md` | Unpurple: thay hue band bằng chroma-difference Lab (RT `PF_correct_RT.cc`); SCNR: reject min-form, chỉ Max-Mask ≤0.5 + preserve lightness + mask OIII; unclip: giữ PSF-model, neighborhood-statistics sai cho nguồn điểm | §2.14 (2)(3)(4) — verbatim (kèm nguồn RT) | queue "Siril tail §2.14" | none |
+| `R5_papers_color_psf.md` | O/B/A hue ≈0.60–0.63 nằm chính giữa band [0.40,0.99] → severity HIGH xác nhận; Moffat β fit tự do, lý thuyết 4.765, Siril α=0.6667·FWHM sai convention; Lupton 2004 annulus cho vùng sat; linear + shared stretch bắt buộc | §2.14 (2)(4)(5) + §10 citations (Trujillo 2001, Lupton 2004, Ballesteros 2012, P&M13) | queue "Siril tail §2.14" | none |
+| `R6_platesolve_wcs.md` | Quad-hash tự implement theo ASTAP (tol 0.007), seed RA/DEC header Seestar (3.74″/px), giải 1 ref frame, SIP order-2 chỉ khi residual >1px, Gaia patch offline per-field, fail → StackError loud | §2.3 (2) ladder + §11 item 10 ("C34 quad-hash sẵn sàng code, ≤0.25s/frame, Seestar 3.74″/px seed") | queue: "C34 WCS" | none |
+| `R7_colorcal_pcc_spcc.md` | Phase 0 bắt buộc: `teff_gspphot` thay Ballesteros áp nhầm cho BP−RP; G2V white ref; ngưỡng Siril <5 fail/<20 warn/dev>0.1; SPCC optional online-first | §2.8 + §11 item 14 ("bug Ballesteros B−V cho BP−RP phải fix teff_gspphot") | B6 sublabel "PCC ⏳" | none (ngưỡng + white ref = chi tiết impl của item 14) |
+| `R8_perf_gpu_risks.md` | Không silent fallback trên CLI chính (doctrine giữ); cosmetic = 96.4% chi phí CPU registration; psf_fdr port rẻ (0.5–1.5 ngày) nhưng measured no-benefit; scheduler phải freeze batch/tile (R1.2-1); GPU normalize trước psf_fdr (R6-4) | §3 (targets, R0–R6) + §3.1 (T2 order: cosmetic sorting-network #2) + card 33 §4.4 (`normalize_quality` op = R6-4 target) + item 11 (cosmetic DEPRIORITIZED sau PR1b) | queue "C33 Adaptive" + card "Chu trình" (PR1c deprioritized) | none (R6-5 warp×normalize conflict — xem GAPS FOUND, minor) |
+| `R9_build_release_risks.md` | pyinstaller chưa cài 3.13 (blocker); nvidia-cufft-cu12 thiếu → cupy.fft crash rebuild; hidden torch DLL dependency không ship được; smoke exe bắt buộc (GPU FFT trong exe, không chỉ pytest); THIRD_PARTY_NOTICES + LGPL/NVIDIA EULA | §11 item 15 ("pyinstaller chưa cài 3.13; nvidia-cufft-cu12 thiếu → crash rebuild; smoke exe bắt buộc") + §5 P8 | queue "R9 exe" | none (CI topology self-hosted GPU runner = chi tiết item 13) |
+| `29_research_card_siril_star_color_filters.md` | Q1–Q4 mở → được R1–R5 trả lời; đề xuất gốc (port hue band) bị override bởi synthesis | §2.14 cards line "29 (Siril star/color filters)" + decision synthesis (1)–(5) + item 16 | queue "Siril tail §2.14" | none |
+| `30_research_card_unclip.md` | Sửa dead-code copy-back; `rescale_policy="local"` (KHÔNG global); Moffat chuẩn FWHM=2α√(2^(1/β)−1), β default 4.765; annulus cho 1-channel sat; injection-recovery gate | §2.14 (4) — verbatim (bug copy-back `synthstar.c:292-300`, rescale dim 30–70%, gate flux ±3%/peak ±5%, convention Moffat) | queue "Siril tail §2.14" | none |
+| `31_research_card_unpurple_lab.md` | Detector Lab chroma-difference RT (radius 2, thresh 13, ngưỡng tương đối `C_i > 5·(thresh/33)²·C̄`); L bit-exact; `protect_blue_stars` starmask; raise nếu >2% flagged (no silent) | §2.14 (2) + item 16 ("unpurple Lab chroma-difference, KHÔNG hue band") | queue "Siril tail §2.14" | none |
+| `32_research_card_overlap_norm.md` | **KHÔNG port lúc này** — chỉ có giá trị khi mosaic/full-canvas; spec-only, không code | §2.14 cards line ("32 overlap norm — chốt không port, chỉ cần khi mosaic") | N/A (không vào queue vì không port) | none |
+| `33_research_card_adaptive_scheduler.md` | Cost model per-op + probe cache; decision frozen per-run (không flip mid-run — vỡ resume hash); **bug cache-key `free_mb` volatile phải fix trước** (fingerprint key churn → cache miss garant) | §11 item 9 ("C33: fix cache-key free_mb volatile trước") + §0 | queue "C33 Adaptive" | none |
+| `34_research_card_platesolve_quadhash.md` | Quad-hash 5 ratios, Givens LSQ, clip-and-refit 20px, goniometric sanity, Gaia patch parquet per-field (1–2 MB), ≤0.25s/frame, ready-to-code | §11 item 10 (verbatim số liệu) | queue "C34 WCS" | none |
+| `35_research_card_background_extraction.md` | Giữ polynomial ABE default + ADD RBF-TPS (`--bg-model rbf`) + gradient-descent sampling option; GraXpert AI TỪ CHỐI (CC BY-NC-SA 4.0); không cần DBE spline riêng | §2.14 cards line ("giữ polynomial + RBF-TPS optional; GraXpert AI từ chối") + §2.14 dissection note (gradient-descent bg sampling) | Sẽ là item 20–23 (pending plan edit — "will be covered") | none |
+| `36_research_card_denoise_deconv.md` | Giữ wavelet à trous default; RL-FFT+TV+taper+early-stop bước 1 (mirror Siril stopcriterion 0.002); Wiener bước 2; Split-Bregman bước 3; NL-Bayes/DA3D default OFF; **Anscombe VST KHÔNG cần cho stacked master** (chỉ per-frame path) | §2.10 (family note) + §2.14 cards line ("RL-FFT+TV bước 1, Wiener bước 2, SB bước 3") | Sẽ là item 20–23 (pending plan edit) | none (Anscombe deferral = default freeze bên trong card — xem minor watch) |
+| `37_research_card_stretch_ghs.md` | **`ghs_curve` hiện tại = Siril modasinh (STRETCH_ASINH, identical 1e-16), NOT Payne-GHS**; thêm full Payne-GHS (b, LP, HP, BP) opt-in; giữ default byte-exact; HP<1 = highlight protection (star bloat) là delta đo được nhất | §2.14 cards line (verbatim "ghs_curve hiện tại = Siril modasinh, NOT Payne-GHS → thêm ghs_payne_curve option; giữ default byte-exact") | Sẽ là item 20–23 (pending plan edit) | none |
+| `38_research_card_masterframes_e25.md` | **E25 đã implement đầy đủ**; gap duy nhất = dark golden-section search (opt-in, `[0,2]`, tol 1e-3, 512×512 centered square) | §2.14 cards line ("E25 đã implement đầy đủ; gap: dark golden-section") + §2.1 note Siril + item 16 tail | Sẽ là item 20–23 (pending plan edit) + queue tail | none |
+| `41_astrometry_net_detection.md` | Negative finding: detection KHÔNG PSF fit (model-light cố ý) → xác nhận split AstroStack; BORROW dsigma pair-diff (52% quantile, thay `np.std` `source_extraction.py:16`), plim-in-smoothed-σ, saddle deblend ≥5σ, log-odds Bayes verify + logistic-weighted refine (thay median-NN `plate_solve.py:72-85`); ADAPT dmedsmooth (10× rẻ hơn mesh_background); SKIP index machinery, dcen3x3 cuối | §2.11 AMEND + §11 item 19 (BORROW/ADAPT/SKIP — verbatim kèm file:line đích) | B2 tag "✅ + borrow simplexy" + queue "(19)" | none |
+| `42_star_size_psf.md` | 3 họ đo size (FWHM/HFR-flux/HFR-gravity) chỉ trùng khi Gaussian; moment bậc 2 phân kỳ Moffat β≤2.5 → HFR gravity-center + aperture cut; weight `n·snr/HFR²` thay exp(ideal-FWHM); `quality/tilt.py:_estimate_fwhm` (2.355·std) SAI; silent except `fits_stack.py:1990` vi phạm doctrine; giữ PSF-fit riêng cho GUI/deconv | §2.11 AMEND + §11 item 17 (verbatim: weight, tilt.py fix, silent except fix, ~100× rẻ hơn PSF fit) | queue "(17)" | none (percentile rejection mode + ref-frame-by-quality = chi tiết bên trong item 17 — minor) |
+| `43_asif_tilt_aberration.md` | Tilt = 4 quadrant + center zone, stat = mean top-75%, ≥21 sao, arrow `d_k = R·(1+(q_k−q̄)/q̄)`; **aberration "detection" CHỈ 9 crop visual, KHÔNG thuật toán** → AstroStack vượt bằng plane-fit + per-zone HFR classifier | §2.11 AMEND + §11 item 18 (verbatim) | queue "(18)" | none |
+| `44_research_card_hfr_core.md` | HFR gravity-center vectorized + aperture cut bắt buộc (Moffat β≤2.5 lệch −35% nếu không cut); sat exclusion Siril-style; weight `n_usable·snr/HFR²` | §11 item 17 (verbatim) | queue "(17)" | none |
+| `45_research_card_tilt_aberration.md` | ASIF-parity mode + plane-fit thật (px/px → arcmin chỉ khi có WCS) + curvature/coma classifier (threshold đo trên frames50 — chưa chốt, không fake số) | §11 item 18 (verbatim) | queue "(18)" | none |
+| `46_research_card_simplexy_annotation.md` | 4 borrow (dsigma / plim+saddle / log-odds verify / annotation filters 2% + grid exit labels) + dmedsmooth optional; `--detect-mode legacy|simplexy` default legacy tới khi golden pass | §11 item 19 (verbatim) | queue "(19)" | none |
+| `INDEX.md` | Index của wave (không mang quyết định riêng) — khung dual-purpose stack+GUI | §2.11/§2.14 + §11 items 17–19 | Card "Tài liệu chi tiết" trỏ `reports/research_20261107/INDEX.md` | none |
+
+## Đối chiếu 2 chiều (spot-check plan/diagram ngược về reports)
+
+- §11 item 16 (tail Siril) ← 29/30/31/R2/R4/R5/38: khớp (unpurple Lab, scnr REJECT, synthstar validation, dark golden-section, MPP).
+- §11 items 17/18/19 ← 44/45/46/41/42/43: khớp từng mục, kể cả file:line đích (`source_extraction.py:16`, `plate_solve.py:72-85`, `tilt.py`, `fits_stack.py:1990`).
+- §2.13 B1–B6 + fused kernel ← 33/34/R8: khớp (frozen decisions, cache-key fix, quad-hash, normalize op).
+- Diagram queue sublabel liệt kê: C33 Adaptive · C34 WCS · E21 coadd · CI · R9 exe · (17) (18) (19) · Siril tail §2.14 — khớp §11 items 9-19 + §2.14.
+- Diagram B6 "PCC ⏳" ← R7/item 14; B2 "+ borrow simplexy" ← 41/46; card Tài liệu trỏ INDEX (liệt kê R1–R9 + cards 29–46).
+
+## GAPS FOUND
+
+**Không có material gap.** Không phát hiện quyết định nào thay đổi build order / status / defaults mà thiếu ở CẢ plan LẪN diagram.
+
+Minor watch (không phải gap — chi tiết impl nằm đúng chỗ trong card, không đổi plan-level):
+
+1. **R8 R6-5 — conflict `warp_eligible` × E25 normalize**: fused warp yêu cầu `normalize == none` trong khi E25 auto-exclusion bật normalize → risk mất 2–4× combine trên run E25 (hoặc host remap). Plan ghi E25 ✅ và GPU flip ✅ nhưng chưa ghi risk này/khuyến nghị "mở rộng warp_eligible cho normalize". Nên ghi nhận khi chạm B4/B5 tiếp theo.
+2. **Card 36 — Anscombe VST deferral** ("KHÔNG cần cho stacked master, chỉ per-frame path"): §2.10 liệt kê Anscombe trong family note; quyết định thu hẹp scope nằm trong card (sẽ theo item 20–23).
+3. **R9 §5.2 — CI topology** (self-hosted GPU runner + exe smoke trong CI): item 13/15 cover CI gates + smoke exe; topology 3-job là chi tiết thực thi.
+4. **Digest 42 R3/R4** (percentile rejection mode `--filter-fwhm %`, reference frame chọn theo max n/HFD²): nằm trong phạm vi item 17 nhưng plan không nêu tên riêng.
+
+## Kết luận
+
+27/27 file swept; 26/26 file có quyết định đều được plan ghi nhận (đa số verbatim tại §2.14/§2.11/§11), diagram thể hiện đúng qua queue + tags + docs card. Trạng thái plan (974 pass, items 1-8 ✅) khớp bằng chứng trong reports. Coverage: PASS.

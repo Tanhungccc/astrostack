@@ -109,6 +109,8 @@ Per-stage PASS/WARN/FAIL (block/warn/inform) với threshold đo được (bản
 ---
 
 ## 8. Rủi ro — Risk Register 32 mục [18] (giữ v4 top-10; bổ sung: thresholds cần chứng minh — Q7/Q9; auto-exclusion false-positive ăn sao; proper coadd chi phí khi bật nhầm).
+- **R6-5 (R8, watch):** `warp_eligible` × E25 — fused warp cần `normalize==none` trong khi E25 bật normalize → nếu conflict, combine rơi host remap (mất 2–4×). Xử lý khi làm B4/B5.
+- **F2 ĐÃ FIX (2026-11-07, coverage sweep):** `astrostack-adv --stack-method winsorized|linear_fit` từng silently degrade thành sigma-clip (AUDIT_WIRING §2-F2, sống sót qua 5207355) → giờ loud reject kèm chỉ đường `astrostack stack --combine winsorized-sigma|linear-fit` (guard trước I/O, tests/test_adv_stack_method_loud.py). Coverage sweep 92 reports: research_20261107 0 material gap; legacy 1 gap = F2 (đã fix); digests `_coverage_verification*.md`.
 
 ---
 
@@ -142,6 +144,10 @@ Per-stage PASS/WARN/FAIL (block/warn/inform) với threshold đo được (bản
 14. ⏳ OPEN PCC/SPCC (C34/R7; **bug Ballesteros B−V cho BP−RP phải fix teff_gspphot**).
 15. ⏳ OPEN Exe rebuild 3.13 + REA-verify + THIRD_PARTY_NOTICES + release (**R9: pyinstaller chưa cài 3.13; nvidia-cufft-cu12 thiếu → crash rebuild; smoke exe bắt buộc**).
 16. ⏳ OPEN (Tail) Siril-inspired gated bởi §2.14: PSF-fit-first detect + unpurple (Lab chroma-difference, KHÔNG hue band) / scnr (REJECT min-form) / synthstar validation / dark golden-section / MPP.
+20. ⏳ OPEN **Dark optimization golden-section** (C38.P1 — GAP duy nhất B1): `quality/dark_optimization.py` pure ~150 LOC, objective Σ σ/norm trên 512² tâm, k∈[0,2] tol 1e-3 (~16 evals), per-frame k0 qua 1/4-downsample read (dedup E25), gate loud khi thiếu bias-subtracted dark, ≤60ms/frame.
+21. ⏳ OPEN **Payne GHS + RGBBLEND** (C37 — discovery: ghs_curve hiện tại ≡ Siril modasinh 1e-16): `ghs_payne_curve` opt-in (b=0.5/LP=0/HP=1 default; HP 0.7–0.9 chống star bloat, highlight slope −45%) + `rgb_blend_clip`; legacy byte-exact. Gates: ring SNR ≥ asinh, star flux >1.5×, ΔE2000 ≤2.
+22. ⏳ OPEN **RBF-TPS background** (C35): `--bg-model rbf` (k=r²·log(r)·0.5, smoothing mapping Siril, eval ¼-res+bilinear) + gradient-descent sampling; poly ABE giữ default; REJECT GraXpert AI (license) + PI DBE. Gate: overshoot góc + parity scipy TPS.
+23. ⏳ OPEN **RL-FFT deconvolution** (C36 — lớn nhất): thay 2 bản RL spatial naive = FFT + edgetaper + TV λ=1/3000 + early-stop 0.002 + PSF Moffat β=4.765 đo được; Wiener phase 2, SB phase 3; Anscombe VST chỉ per-frame (KHÔNG cần trên master). Gates G-D1 FWHM ≥25%/flux ±5% · G-D2 ring ≤2% · G-D3 noise ≤1.05×; giữ W1/W2/W3.
 17. ⏳ OPEN **Star-size HFR core** (digests 42-43, dual-purpose stack+GUI): vectorized gravity-center HFR (ASTAP/nightlight style, ~100× rẻ hơn PSF fit) + saturated-star exclusion Siril-style; weight stack `n_usable·snr/HFR²` thay `exp(−((FWHM−2.5)/2.5)²)`; fix `quality/tilt.py:_estimate_fwhm` (SAI) + silent except `fits_stack.py:1990`.
 18. ⏳ OPEN **Tilt/aberration analysis module** (digest 43): 4-quadrant + center zone (mean top-75%, gate ≥21 sao) → VƯỢT ASIF bằng plane-fit slope (px/px → arcmin) + per-zone HFR aberration classifier (ASIF chỉ 9 crop visual); JSON sidecar sau stack; GUI report card.
 19. ⏳ OPEN **astrometry.net simplexy detection + annotation** (digest 41 ✅ — đọc C source thật, local copy `_src/astrometry_net/`): BORROW = dsigma noise estimator (pair-diff 52% quantile — thay `np.std` tại `detection/source_extraction.py:16`), plim-in-smoothed-σ threshold, saddle deblend ≥5σ, **log-odds Bayes verify** cho plate_solve (thay median-NN score tại `plate_solve.py:72-85`) + logistic-weighted refine; ADAPT = dmedsmooth background (10× rẻ hơn mesh_background) + annotation filter 2% field + grid exit-point labels; SKIP = index-file machinery (single-field Gaia đủ), dcen3x3 làm centroid cuối.

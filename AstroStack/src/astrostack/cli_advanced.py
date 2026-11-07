@@ -146,6 +146,21 @@ def cmd_stack(args):
     """Stack images with quality filtering and registration."""
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
 
+    # F2 (AUDIT_WIRING §2-F2): the in-memory GUI pipeline (StreamingStack)
+    # supports mean/weighted/sigma_clip only — accepting winsorized/linear_fit
+    # here silently degraded them to sigma_clip (doctrine 26 rule 5).  The
+    # out-of-core CLI implements both natively; reject loudly BEFORE any
+    # input I/O, with the exact command to use instead.
+    if getattr(args, "stack_method", None) in {"winsorized", "linear_fit"}:
+        raise SystemExit(
+            "astrostack-adv: --stack-method "
+            f"{args.stack_method} is not supported by the in-memory GUI "
+            "pipeline (StreamingStack supports mean/weighted/sigma_clip "
+            "only).  Use the out-of-core CLI instead: astrostack stack ... "
+            "--combine "
+            + ("winsorized-sigma" if args.stack_method == "winsorized" else "linear-fit")
+        )
+
     input_files = _find_fits(args.input)
     if not input_files:
         print(f"Error: no FITS files found", file=sys.stderr)
