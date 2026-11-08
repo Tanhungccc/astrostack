@@ -151,7 +151,8 @@ def _color_asinh_tail(lum, a):
 def _render_array(d, *, stretch="sp-hp", arcsinh=ASINH_FALLBACK,
                   color_asinh=0.0, window="mad", mad_mult=30.0,
                   black_mad=1.0, chroma_sigma=3.0, median_pre=2,
-                  subtract_bg=0.0, crop_margin=0):
+                  subtract_bg=0.0, crop_margin=0, neutralize=True,
+                  scnr_amount=0.5):
     """Render a (3, H, W) float stack to a display (3, H, W) float in [0, 1]."""
     d = np.asarray(d)
     if d.ndim == 2:
@@ -163,6 +164,16 @@ def _render_array(d, *, stretch="sp-hp", arcsinh=ASINH_FALLBACK,
         # reflect padding and edge samples can bias the sky model and the MTF
         # anchors, painting a dark/concave rim on the rendered corners.
         d = d[:, crop_margin:-crop_margin or None, crop_margin:-crop_margin or None]
+
+    if neutralize:
+        # Item 27 default chain: background neutralization -> SCNR -> second
+        # neutralization (two-pass removes the sub-ADU residual SCNR leaves on
+        # the sky, which high-gain stretch curves would otherwise amplify into
+        # a visible tint).  `--no-neutralize` opts out.
+        from astrostack.stretch import neutralize_chain
+
+        d, _ = neutralize_chain(d.transpose(1, 2, 0), scnr_amount=scnr_amount)
+        d = d.transpose(2, 0, 1)
 
     if median_pre:
         d = np.stack([ndimage.median_filter(d[c], size=median_pre) for c in range(3)])
@@ -226,13 +237,13 @@ def _render_array(d, *, stretch="sp-hp", arcsinh=ASINH_FALLBACK,
 def render(master_path, out_path, *, window="mad", mad_mult=30.0, black_mad=1.0,
            arcsinh=ASINH_FALLBACK, chroma_sigma=3.0, median_pre=2, crop=0,
            subtract_bg=0.0, stretch="mtf", color_asinh=0.0, no_srgb=False,
-           crop_margin=0):
+           crop_margin=0, neutralize=True, scnr_amount=0.5):
     d = fits.getdata(master_path).astype(np.float64)
     x = _render_array(
         d, stretch=stretch, arcsinh=arcsinh, color_asinh=color_asinh,
         window=window, mad_mult=mad_mult, black_mad=black_mad,
         chroma_sigma=chroma_sigma, median_pre=median_pre, subtract_bg=subtract_bg,
-        crop_margin=crop_margin,
+        crop_margin=crop_margin, neutralize=neutralize, scnr_amount=scnr_amount,
     )
     if not no_srgb:
         x = np.stack([_apply_srgb(x[c]) for c in range(3)])
@@ -279,6 +290,11 @@ def main() -> int:
                     help="write linear code values instead of sRGB-encoded "
                          "(default: sRGB — monitors decode ~2.2 gamma, so "
                          "linear PNGs look dark)")
+    ap.add_argument("--no-neutralize", action="store_true",
+                    help="skip the default neutralize chain (background "
+                         "neutralization -> SCNR -> neutralize)")
+    ap.add_argument("--scnr-amount", type=float, default=0.5,
+                    help="SCNR amount for the default neutralize chain [0,1]")
     args = ap.parse_args()
 
     stretch = args.stretch
@@ -293,8 +309,9 @@ def main() -> int:
            crop=args.crop, crop_margin=args.crop_margin,
            subtract_bg=args.subtract_bg,
            stretch=stretch, color_asinh=args.color_asinh,
-           no_srgb=args.no_srgb)
-    print(f"rendered {args.out} (stretch={stretch})")
+           no_srgb=args.no_srgb, neutralize=not args.no_neutralize,
+           scnr_amount=args.scnr_amount)
+    print(f"rendered {args.out} (stretch={stretch}, neutralize={not args.no_neutralize})")
     return 0
 
 

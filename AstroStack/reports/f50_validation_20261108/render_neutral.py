@@ -1,10 +1,11 @@
 """Re-render F50 masters with the FULL display chain (user eye-gate feedback
-2026-11-08: the first crops skipped the green-background step — 'nền xanh'.
+2026-11-08: the first crops skipped the green-background step — 'nền xanh').
 
-Chain per preview conventions (src/astrostack/stretch.py):
-  1. background_neutralization  — mode-of-sky-hump pedestal -> neutral grey
-  2. scnr_green(0.5)            — Siril SCNR, blend G toward min(R,B), linear
-  3. render_master.render()     — MTF (mad window) + sRGB encode
+Chain per preview conventions (src/astrostack/stretch.py), item 27 default:
+  1. render_master.render(neutralize=True) — SCNR(0.5) -> neutralize
+     (no-clip, Siril float path) -> subtract_bg=256 (flatten the large-
+     scale per-channel gradient that a whole-frame pedestal cannot see)
+     -> MTF (mad window) + sRGB encode.
 Variant B renders the S5 (star-recovery) master for a like-for-like
 comparison of the recovery star artifacts under the same neutral chain.
 """
@@ -18,7 +19,6 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
 sys.path.insert(0, str(REPO / "src"))
 
-from astrostack.stretch import background_neutralization, scnr_green  # noqa: E402
 import render_master  # noqa: E402
 
 OUT = Path(__file__).resolve().parent
@@ -58,13 +58,9 @@ def bg_medians(rgb: np.ndarray) -> tuple[float, float, float]:
 def process(master: Path, tag: str) -> None:
     rgb = load_rgb(master)
     before = bg_medians(rgb)
-    neutral, pedestals = background_neutralization(rgb)
-    clean = scnr_green(neutral, amount=0.5)
-    after = bg_medians(clean)
-    print(f"{tag}: bg median before {before} -> after {after} "
-          f"(pedestals {tuple(round(p, 2) for p in pedestals)})")
+    print(f"{tag}: bg median before {before}")
     for name, spec in CROPS.items():
-        arr = crop_arr(clean, spec)
+        arr = crop_arr(rgb, spec)
         if arr is None:
             continue
         tmp = OUT / f"_neutral_{tag}_{name}.fits"
@@ -73,6 +69,7 @@ def process(master: Path, tag: str) -> None:
         render_master.render(
             tmp, png, stretch="mtf", window="mad", mad_mult=30.0,
             black_mad=1.0, crop=0, crop_margin=0,
+            neutralize=True, subtract_bg=256.0,
         )
         tmp.unlink()
 

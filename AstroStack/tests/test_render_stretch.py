@@ -133,3 +133,84 @@ def test_sp_hp_keeps_star_flux_and_ring_contrast() -> None:
 
     rc = _ring_contrast(img_sp[1])
     assert rc > 1e-4, f"sp-hp ring contrast {rc:.6f} too small"
+
+
+def test_neutralize_chain_makes_sky_neutral_and_preserves_star() -> None:
+    """Item 27: SCNR -> single neutralize (no-clip) returns sky to ~0 per
+    channel while keeping star chromaticity, and preserves the negative
+    tail (Siril float path) instead of clipping it."""
+    from astrostack.stretch import background_neutralization, neutralize_chain
+
+    rng = np.random.default_rng(27)
+    h = w = 128
+    sky = np.array([1000.0, 1010.0, 1030.0])
+    rgb = np.empty((h, w, 3), dtype=np.float32)
+    for c in range(3):
+        rgb[..., c] = sky[c] + rng.normal(0, 2.0, (h, w))
+    # a warm-ish star bump
+    yy, xx = np.mgrid[0:h, 0:w]
+    r2 = (yy - 64) ** 2 + (xx - 64) ** 2
+    star = np.exp(-r2 / 8.0)
+    rgb[..., 0] += 4000.0 * star
+    rgb[..., 1] += 3200.0 * star
+    rgb[..., 2] += 3600.0 * star
+
+    clean, pedestals = neutralize_chain(rgb, scnr_amount=0.5)
+
+    for c in range(3):
+        med = float(np.median(clean[..., c]))
+        assert abs(med) < 1.0, f"channel {c} sky not ~0: {med:.4f}"
+    assert abs(medians_diff(clean, 0, 1)) < 0.6
+    assert abs(medians_diff(clean, 2, 1)) < 0.6
+    # star survives and keeps its hue order (R > B > G)
+    peak = clean[64, 64]
+    assert peak[0] > peak[2] > peak[1] > 0.0
+    assert len(pedestals) == 3
+
+    # The negative tail must survive below the pedestal (no hard clip).
+    clipped, _ = background_neutralization(rgb)
+    assert clipped.min() >= 0.0
+    noclipped, _ = background_neutralization(rgb, clip_negative=False)
+    assert float(noclipped.min()) < -1.0
+
+
+def medians_diff(rgb, a, b) -> float:
+    return float(
+        np.median(rgb[..., a]) - np.median(rgb[..., b])
+    )
+
+
+def test_render_default_neutralize_kills_sky_tint() -> None:
+    """Default render path (neutralize=True) yields neutral sky in the
+    rendered output; --no-neutralize would keep the tint."""
+    rng = np.random.default_rng(28)
+    h = w = 128
+    # strong cast: R/G/B pedestals far apart (much larger than the noise)
+    sky = np.array([1000.0, 1300.0, 1600.0])
+    d = np.empty((3, h, w), dtype=np.float64)
+    for c in range(3):
+        d[c] = sky[c] + rng.normal(0, 2.0, (h, w))
+    def _sky_ratios(neutralize: bool):
+        rendered = _render_array(d, stretch="mtf", median_pre=0,
+                                 chroma_sigma=0, subtract_bg=0,
+                                 neutralize=neutralize)
+        sky_r = float(np.median(rendered[0, :40, :40]))
+        sky_g = float(np.median(rendered[1, :40, :40]))
+        sky_b = float(np.median(rendered[2, :40, :40]))
+        eps = 1e-6
+        return sky_b / max(sky_g, eps), sky_g / max(sky_r, eps)
+
+    bg_bg, bg_gr = _sky_ratios(True)
+    raw_bg, raw_gr = _sky_ratios(False)
+    # The default neutralize chain must materially flatten the sky tint
+    # versus rendering the raw pedestal offsets directly.
+    tint_neutral = abs(np.log(bg_bg)) + abs(np.log(bg_gr))
+    tint_raw = abs(np.log(raw_bg)) + abs(np.log(raw_gr))
+    # On a strong cast the chain must cut the tint to a small fraction of
+    # the raw render's tint (the raw cast dominates the scene, so its
+    # log-ratio sum is large; a neutral chain reduces it >= 10x).
+    assert tint_raw > 1.0, f"raw tint unexpectedly small: {tint_raw:.3f}"
+    assert tint_neutral < tint_raw * 0.1, (
+        f"neutralize tint {tint_neutral:.3f} not < 10% of raw "
+        f"{tint_raw:.3f} (B/G {bg_bg:.3f}, G/R {bg_gr:.3f})"
+    )

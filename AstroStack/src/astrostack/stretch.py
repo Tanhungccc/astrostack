@@ -78,6 +78,8 @@ def _sky_pedestal(finite: np.ndarray, n_bins: int = 256) -> float:
 
 def background_neutralization(
     rgb: np.ndarray,
+    *,
+    clip_negative: bool = True,
 ) -> tuple[np.ndarray, tuple[float, float, float]]:
     """Remove the per-channel sky pedestal (sky -> neutral grey).
 
@@ -86,9 +88,17 @@ def background_neutralization(
     no-data borders from large registration shifts), and that pedestal is
     subtracted.  All channels are brought to ~0, so the sky is neutral grey
     *without* rescaling anything above it: channel ratios of stars and
-    nebulosity are untouched.  Result is clipped at 0 — negative light does
-    not exist, and keeping it would poison the luminance gain ``K = S(L)/L``
-    and flip the sky's hue.
+    nebulosity are untouched.
+
+    ``clip_negative=True`` (default, backward-compatible) clips the result
+    at 0 — negative light does not exist, and keeping it would poison the
+    luminance gain ``K = S(L)/L`` used by the GHS/asinh stretch paths and
+    flip the sky's hue.  ``clip_negative=False`` (Siril float path) keeps
+    the negative tail below the pedestal: on a high-gain MTF render the
+    clipped floor otherwise lifts the whole sky into a grey plateau and
+    compresses the faintest structure (measured on F50: with clip the
+    rendered darkest sky sits at 0.12–0.20, without it at 0.08 and the
+    cross-channel tint disappears).
 
     Narrowband note (dual-band / H-alpha): the band that carries the nebula
     (usually R) has a fat bright tail that drags a plain median upward, so a
@@ -109,7 +119,8 @@ def background_neutralization(
     out = img.copy()
     for channel, pedestal in enumerate(pedestals):
         out[..., channel] -= pedestal
-    out = np.maximum(out, 0.0)
+    if clip_negative:
+        out = np.maximum(out, 0.0)
     return out.astype(np.float32, copy=False), (
         pedestals[0],
         pedestals[1],
@@ -146,6 +157,32 @@ def asinh_curve(x: np.ndarray, stretch_factor: float = 10.0) -> np.ndarray:
     return (np.arcsinh(a * x) / np.arcsinh(a)).astype(np.float64)
 
 
+def neutralize_chain(
+    rgb: np.ndarray,
+    scnr_amount: float = 0.5,
+) -> tuple[np.ndarray, tuple[float, float, float]]:
+    """Default display neutralizing chain (item 27): SCNR -> neutralize.
+
+    Order follows Siril/PixInsight canon: SCNR (green-cast removal) first on
+    the linear data — it only ever lowers G, so running it before the
+    pedestal subtraction lets the subsequent neutralization place the sky at
+    ~0 on the corrected channels; a second neutralization after SCNR is
+    numerically redundant (measurably identical up to clip/rounding).
+    Neutralization keeps the negative tail (``clip_negative=False``): on a
+    high-gain MTF render a hard floor at 0 lifts the rendered sky into a
+    grey plateau and leaves a cross-channel tint (measured on F50: clipped
+    chain renders sky at 0.12–0.20 with B/G mismatch; no-clip at ~0.08,
+    balanced).  Returns ``(rgb, pedestals)`` of the single neutralization.
+    """
+    img = np.asarray(rgb, dtype=np.float32)
+    if img.ndim != 3 or img.shape[2] != 3:
+        raise ValueError(f"Expected RGB image (H, W, 3), got {img.shape}.")
+    if scnr_amount:
+        img = scnr_green(img, amount=scnr_amount)
+    out, pedestals = background_neutralization(img, clip_negative=False)
+    return out, pedestals
+
+
 def mtf_curve(x: np.ndarray, midtones: float = 0.18) -> np.ndarray:
     """PixInsight/Siril midtones transfer function on [0, 1]."""
     x = np.clip(np.asarray(x, dtype=np.float64), 0.0, 1.0)
@@ -159,12 +196,16 @@ def _shared_normalise(
     image: np.ndarray,
     shadows_percentile: float,
     highlights_percentile: float = 99.9,
+    lo_value: float | None = None,
+    hi_value: float | None = None,
 ) -> tuple[np.ndarray, float, float]:
     """Normalise RGB/grey to [0, 1] with ONE limit pair from the luminance.
 
     Per-channel limits are what bleach colour (each channel stretched to fill
     [0, 1] independently -> everything tends to white).  Limits come from the
-    luminance histogram so channel ratios survive.
+    luminance histogram so channel ratios survive.  ``lo_value``/``hi_value``
+    override the percentile-derived pair (used by the ASIF auto mode, which
+    derives its black point from median - 2.8*sigma_MAD instead).
     """
     img = np.asarray(image, dtype=np.float32)
     if img.ndim == 2:
@@ -176,8 +217,16 @@ def _shared_normalise(
         raise ValueError(f"Expected (H, W) or (H, W, 3), got {img.shape}.")
     if samples.size == 0:
         raise ValueError("No finite pixels to stretch.")
-    lo = float(np.percentile(samples, shadows_percentile))
-    hi = float(np.percentile(samples, highlights_percentile))
+    lo = (
+        float(lo_value)
+        if lo_value is not None
+        else float(np.percentile(samples, shadows_percentile))
+    )
+    hi = (
+        float(hi_value)
+        if hi_value is not None
+        else float(np.percentile(samples, highlights_percentile))
+    )
     if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
         lo = float(np.min(samples))
         hi = float(np.max(samples))
@@ -190,10 +239,13 @@ def color_preserving_stretch(
     image: np.ndarray,
     method: str = "ghs",
     shadows_percentile: float = 3.0,
+    highlights_percentile: float = 99.9,
     stretch_factor: float = 5.0,
     symmetry_point: float = 0.05,
     midtones: float = 0.18,
     neutralize: bool = True,
+    shadows_value: float | None = None,
+    highlights_value: float | None = None,
 ) -> np.ndarray:
     """Stretch to [0, 1] float, preserving colour ratios.
 
@@ -213,7 +265,10 @@ def color_preserving_stretch(
     if neutralize:
         rgb, _ = background_neutralization(np.where(np.isfinite(rgb), rgb, np.nan))
 
-    normed, _, _ = _shared_normalise(rgb, shadows_percentile)
+    normed, _, _ = _shared_normalise(
+        rgb, shadows_percentile, highlights_percentile,
+        lo_value=shadows_value, hi_value=highlights_value,
+    )
     lum = luminance(np.where(np.isfinite(normed), normed, 0.0))
 
     if method == "ghs":
@@ -259,6 +314,7 @@ def stretch_to_8bit(
 __all__ = [
     "luminance",
     "background_neutralization",
+    "neutralize_chain",
     "ghs_curve",
     "asinh_curve",
     "mtf_curve",
