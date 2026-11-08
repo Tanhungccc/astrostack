@@ -55,8 +55,10 @@ width with the raw frame size (equal -> rgb, half -> cfa-split).
 """
 from __future__ import annotations
 
+import json
 import math
 import os
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -83,6 +85,28 @@ from astrostack.faint_detection import (
     psf_area,
     psf_matched_significance,
 )
+# T2-core evidence (card 50): per-frame evidence is measured on the SAME
+# prepared pipeline the stack used — calibration, CFA equalization and the
+# registration warp — so the master and the evidence share one scale (fixes
+# the S1 ``frac≡1`` silent no-op) and one reference frame (fixes the S3
+# ±28 px placement phantoms).  The helpers below are the stack's own
+# plumbing; this module only re-wires them at full-frame granularity.
+from astrostack.errors import StackError
+from astrostack.fits_stack import (
+    _apply_cfa_gains_inplace,
+    _estimate_frame_cfa_gains,
+    _estimate_frame_normalization,
+    _keys_remap_channel,
+    _read_image,
+    _telemetry,
+    RegistrationEstimate,
+)
+
+# Structural WCS failure (card 50 S4): a broken/mismatched WCS must fail
+# loud, never silently empty the Gaia candidate set.  Subclasses ValueError
+# so the CLI's existing `--star-recovery` error wrapping applies.
+class WcsMappingError(ValueError):
+    """Raised when a catalog position cannot be mapped through the WCS."""
 
 
 def _frame_planes(path: Path, cfa_pattern: str) -> np.ndarray:
@@ -160,6 +184,189 @@ def _resolve_master_layout(
             f"(detected {detected!r})"
         )
     return detected
+
+
+# --- T2-core evidence prep (card 50): calibrated + registered frames ------
+# The evidence the recovery blends against must live on the master's own
+# scale and reference frame.  These helpers rebuild ONE frame the same way
+# the stack prepared it (calibration + CFA equalization + the Keys warp),
+# so ``max2 - master`` measures real transient excess instead of a raw-vs-
+# calibrated scale artifact (S1) at positions that agree with the master
+# (S3).  The math mirrors ``CpuBackend.calibrate_frame`` and the stack's
+# resample function verbatim (parity-pinned by tests); only the cosmetic
+# hot-pixel pass is deliberately NOT replayed — hot pixels are already
+# rejected by the transient-fraction gate, and re-filtering the evidence
+# could eat the faint survivor cores recovery exists to save (digest 51
+# D1-4).
+
+
+def _calibrate_mosaic(
+    mosaic: np.ndarray,
+    *,
+    bias: np.ndarray | None,
+    dark: np.ndarray | None,
+    dark_bias_subtracted: bool,
+    flat: np.ndarray | None,
+    flat_mean: float | None,
+) -> np.ndarray:
+    """Calibrate one mosaic, bit-identical to ``CpuBackend.calibrate_frame``.
+
+    Dark subtraction is performed before bias subtraction when the dark is
+    bias-inclusive (``dark_bias_subtracted=False``), matching the stack; a
+    flat divides by ``(flat - bias)`` after rescaling to ``flat_mean`` and
+    yields NaN where the corrected flat is non-positive/non-finite.
+    """
+    calibrated = mosaic.astype(np.float32, copy=True)
+    if dark is not None and not dark_bias_subtracted:
+        calibrated -= dark
+    else:
+        if bias is not None:
+            calibrated -= bias
+        if dark is not None:
+            calibrated -= dark
+    if flat is not None:
+        if flat_mean is None:
+            raise StackError("Flat calibration is missing its normalization mean.")
+        corrected_flat = flat if bias is None else flat - bias
+        valid_flat = np.isfinite(corrected_flat) & (corrected_flat > 0)
+        valid_calibrated = np.isfinite(calibrated) & valid_flat
+        result = np.full(calibrated.shape, np.nan, dtype=np.float32)
+        np.divide(
+            calibrated * flat_mean,
+            corrected_flat,
+            out=result,
+            where=valid_calibrated,
+        )
+        return result
+    return calibrated
+
+
+def _load_calibration_masters(
+    bias_path: Path | None,
+    dark_path: Path | None,
+    flat_path: Path | None,
+    shape: tuple[int, int],
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, float | None]:
+    """Read the calibration masters once (full frame) for the evidence loop.
+
+    ``flat_mean`` is the finite positive mean of ``flat - bias`` exactly as
+    the stack computes it (``CpuBackend.flat_statistics``); a flat with no
+    finite positive pixels after bias correction raises loud (doctrine 5).
+    """
+    bias = None if bias_path is None else np.asarray(
+        _read_image(bias_path, shape), dtype=np.float32
+    )
+    dark = None if dark_path is None else np.asarray(
+        _read_image(dark_path, shape), dtype=np.float32
+    )
+    flat = None if flat_path is None else np.asarray(
+        _read_image(flat_path, shape), dtype=np.float32
+    )
+    flat_mean: float | None = None
+    if flat is not None:
+        corrected = flat if bias is None else flat - bias
+        valid = np.isfinite(corrected) & (corrected > 0)
+        if not valid.any():
+            raise StackError(
+                "Flat master has no finite positive pixels after bias correction."
+            )
+        flat_mean = float(
+            np.sum(corrected, where=valid, dtype=np.float64)
+        ) / int(np.count_nonzero(valid))
+    return bias, dark, flat, flat_mean
+
+
+def _warp_planes_to_master(
+    planes: np.ndarray,
+    source_map,
+) -> np.ndarray:
+    """Warp channels-first (3, H, W) planes onto the master reference frame.
+
+    Uses the same Keys-cubic two-remap contract as the stack's warp
+    (``_keys_remap_channel``); full-frame maps (no tile offset).  Pixels
+    outside the source map to NaN, exactly like the stack's border handling.
+    """
+    height, width = planes.shape[1], planes.shape[2]
+    out_x, out_y = np.meshgrid(
+        np.arange(width, dtype=np.float32),
+        np.arange(height, dtype=np.float32),
+    )
+    map_x = (
+        source_map[0, 0] * out_x
+        + source_map[0, 1] * out_y
+        + source_map[0, 2]
+    )
+    map_y = (
+        source_map[1, 0] * out_x
+        + source_map[1, 1] * out_y
+        + source_map[1, 2]
+    )
+    out = np.empty_like(planes)
+    for c in range(3):
+        ch = planes[c]
+        out[c] = _keys_remap_channel(ch, np.isfinite(ch), map_x, map_y)
+    return out
+
+
+def _prepare_evidence_frame(
+    path: Path,
+    cfa_pattern: str,
+    *,
+    shape: tuple[int, int],
+    bias: np.ndarray | None,
+    dark: np.ndarray | None,
+    dark_bias_subtracted: bool,
+    flat: np.ndarray | None,
+    flat_mean: float | None,
+    gains: dict[str, float] | None,
+    loc: float | np.ndarray | None,
+    scl: float | np.ndarray | None,
+    ref_loc: float | np.ndarray | None,
+    ref_scl: float | np.ndarray | None,
+    normalize_mode: str,
+    source_map,
+) -> np.ndarray:
+    """Prepare ONE frame as registered/calibrated evidence (3, H, W).
+
+    Order matches the stack: CFA class gains (equalize) on the raw mosaic,
+    then calibration, then debayer, then the registration warp, then global
+    per-frame normalization (the exact ``_apply_frame_normalization``
+    formulas: the reference is frame 0 of the kept set).  The cosmetic pass
+    is deliberately skipped (see module note above).  Returns float32
+    channels-first planes in the master's scale and reference frame.
+    """
+    mosaic = np.asarray(_read_image(path, shape), dtype=np.float32)
+    if gains is not None:
+        _apply_cfa_gains_inplace(mosaic, cfa_pattern, gains)
+    calibrated = _calibrate_mosaic(
+        mosaic,
+        bias=bias,
+        dark=dark,
+        dark_bias_subtracted=dark_bias_subtracted,
+        flat=flat,
+        flat_mean=flat_mean,
+    )
+    rgb = debayer_any_pattern(calibrated, cfa_pattern)
+    planes = np.ascontiguousarray(rgb.transpose(2, 0, 1), dtype=np.float32)
+    if source_map is not None:
+        planes = _warp_planes_to_master(planes, source_map)
+    if normalize_mode != "none" and loc is not None and scl is not None:
+        arr = planes
+        loc_i = loc
+        scl_i = scl
+        if arr.ndim == 3 and np.ndim(loc_i) == 1:
+            loc_i = loc_i[:, None, None]
+            scl_i = scl_i[:, None, None]
+        if normalize_mode == "add":
+            arr += (ref_loc - loc_i)
+        elif normalize_mode == "addscale":
+            arr -= loc_i
+            arr *= (ref_scl / scl_i)
+            arr += ref_loc
+        else:  # "mul" | "mulscale"
+            arr *= (ref_scl / scl_i)
+        planes = arr
+    return planes
 
 
 # --- PSF-shaped recovery (psf_sharp=True) --------------------------------
@@ -563,7 +770,11 @@ def _shared_excess(diff0s: list[np.ndarray | None]) -> np.ndarray | None:
         return None
     stack = np.stack(arr)
     finite = np.all(np.isfinite(stack), axis=0)
-    out = np.nanmean(stack, axis=0).astype(np.float32)
+    if not finite.any():
+        return None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        out = np.nanmean(stack, axis=0).astype(np.float32)
     out[~finite] = np.nan
     return out
 
@@ -593,12 +804,23 @@ def _plane_has_excess(
     return bool(np.isfinite(win).any() and float(np.nanmax(win)) > thresh)
 
 
+_WCS_KEEP_KEYS = ("CTYPE1", "CTYPE2", "CRPIX1", "CRPIX2", "CD1_1")
+
+
+def _header_has_wcs(header) -> bool:
+    """Structural WCS presence: the celestial keywords that define a mapping."""
+    return all(key in header for key in _WCS_KEEP_KEYS)
+
+
 def _world_to_pixel(ra: float, dec: float, wcs, header):
     """Map a catalog RA/Dec (deg) to master pixel coordinates.
 
     ``wcs`` (anything exposing ``world_to_pixel``) wins; otherwise a celestial
-    WCS is parsed from the master FITS header.  Returns ``None`` when no WCS
-    is available or the conversion fails (the frame then has no sky mapping).
+    WCS is parsed from the master FITS header.  A structural WCS absence
+    raises :class:`WcsMappingError` (card 50 S4: a broken/mismatched WCS
+    must fail loud, never silently empty the Gaia candidate set).  A
+    per-coordinate conversion failure (position off image / NaN) returns
+    ``None`` — the catalog star is simply not in this frame.
     """
     if wcs is not None:
         try:
@@ -606,6 +828,11 @@ def _world_to_pixel(ra: float, dec: float, wcs, header):
             return tuple(map(float, xy))
         except Exception:
             return None
+    if not _header_has_wcs(header):
+        raise WcsMappingError(
+            "the master header carries no celestial WCS keywords "
+            f"(missing among {_WCS_KEEP_KEYS}) — cannot map Gaia positions"
+        )
     try:
         from astropy.wcs import WCS
 
@@ -641,7 +868,14 @@ def _gaia_position_candidates(
     out: list[list[tuple[int, int]]] = [[] for _ in range(n_planes)]
     if not gaia_catalog:
         return out
+    # Structural WCS failure fails loud (card 50 S4) before any candidate is
+    # silently dropped; per-coordinate failures stay benign.
+    try:
+        _world_to_pixel(float(gaia_catalog[0][0]), float(gaia_catalog[0][1]), wcs, master_header)
+    except WcsMappingError:
+        raise
     seen = set()
+    mapped = 0
     for entry in gaia_catalog:
         ra, dec = float(entry[0]), float(entry[1])
         pix = _world_to_pixel(ra, dec, wcs, master_header)
@@ -655,6 +889,7 @@ def _gaia_position_candidates(
             hgt, wid = diff0.shape
             if not (0 <= y < hgt and 0 <= x < wid):
                 continue
+            mapped += 1
             key = (c, y, x)
             if key in seen:
                 continue
@@ -662,6 +897,12 @@ def _gaia_position_candidates(
             zc = float(z_mf[y, x])
             if np.isfinite(zc) and zc >= z_min_floor:
                 out[c].append((y, x))
+    if mapped == 0:
+        raise WcsMappingError(
+            "no catalog position mapped into the master frame — the WCS "
+            "does not cover the field or is broken; refusing to admit Gaia "
+            "candidates blindly"
+        )
     return out
 
 
@@ -726,7 +967,6 @@ def _frame_patch_evidence(
 def _filter_candidates_by_consistency(
     frame_paths: list[Path],
     prepare_frame,
-    cfa_pattern: str,
     master_shape: tuple[int, ...],
     cands: list[tuple[int, int]],
     workers: int,
@@ -758,7 +998,7 @@ def _filter_candidates_by_consistency(
         for start in range(0, n_frames, chunk):
             batch = frame_paths[start : start + chunk]
             for f_idx, planes in enumerate(
-                pool.map(lambda p: prepare_frame(p, cfa_pattern), batch),
+                pool.map(prepare_frame, batch),
                 start=start,
             ):
                 if planes.shape != master_shape:
@@ -866,27 +1106,13 @@ def _plane_blend_params(
         return None
     if amplitude < _PER_PLANE_AMP_SIGMA * robust_sigma:
         return None  # no real per-plane evidence: leave this channel alone
-    # Flux-conserving amplitude.  The LSQ refit matches the PEAK, so when
-    # the fitted profile is more compact than the true PSF (its wings sit
-    # below the fit noise; measured on slice 5: 0.43-0.92 of injected
-    # aperture flux) the blend under-adds by V_true/V_shape even though the
-    # core height is right.  Refit the amplitude from the patch's own
-    # integrated excess flux instead: the window sum against the LSQ
-    # pedestal is degenerate with the peak fit (its residuals sum to
-    # zero), so the flux is measured against a robust background — the
-    # patch median, as in aperture photometry.  F = sum(patch - bg) over
-    # the window is the flux the recovery must deposit, and dividing by
-    # the profile's volume gives the amplitude that deposits exactly that.
-    # max() keeps the LSQ estimate when the template is wider than the data
-    # (V large, F/V < A), so a recovery is never reduced below its former
-    # level.
-    V = float(shape[finite].sum())
-    if V > 1e-9:
-        bg = float(np.median(patch[finite]))
-        F = float((patch[finite] - bg).sum())
-        amplitude_flux = F / V
-        if amplitude_flux > 0.0:
-            amplitude = max(float(amplitude), amplitude_flux)
+    # Card 50 T2-core: the amplitude is the bounded least-squares PSF
+    # amplitude ONLY (the DAOPHOT/ALLSTAR contract).  The retired
+    # ``max(LSQ, F/V)`` window-sum path inflated the amplitude without
+    # bound — a single contaminated patch pixel (neighbor star wing,
+    # remap-smear outlier) grows ``F`` arbitrarily, and the only cap was
+    # 3x of the contaminated field's own peak (the ×1108 phantom class on
+    # F50).  LSQ with an absorbed pedestal is bounded by construction.
     return {
         "A": float(amplitude),
         "patch_peak": float(np.max(patch[finite])),
@@ -894,6 +1120,52 @@ def _plane_blend_params(
         "finite": finite,
         "kind": geom["kind"],
     }
+
+
+# Post-blend residual gate (card 50 T2-core).  After a blend the residual
+# against the *expected* image (master + added profile) must be pure noise:
+# a too-dark or too-bright patch (or a blend at the wrong position) leaves a
+# structured residual.  The gate is the PSF-filtered z of the residual, not
+# its raw peak — a 9x9 pure-noise patch peaks at ~2.7σ routinely, so a
+# 2-3σ peak gate would false-revert genuine recoveries (digest 53 Attack 3).
+# Revert only when z_res >= 3.5 AND the residual fits a real amplitude
+# (> 0.3x the blended amplitude): a noise ripple never reverts a strong star;
+# a misplaced phantom's residual amplitude ≈ its own flux.
+_RESIDUAL_Z_MIN = 3.5
+_RESIDUAL_AMP_FRAC = 0.3
+
+
+def _residual_gate_fails(
+    region: np.ndarray,
+    before: np.ndarray,
+    addition: np.ndarray,
+    blend: np.ndarray,
+    shape: np.ndarray,
+    amplitude: float,
+) -> bool:
+    """True when the post-blend residual is a structured non-noise source.
+
+    The residual is measured against the state BEFORE this blend plus the
+    addition that was actually applied (``blend`` mask): pixels outside the
+    blend mask stay bit-identical, so an unblended wing contributes zero
+    residual instead of a false negative bump.
+    """
+    effective = np.where(blend, addition, 0.0)
+    resid = region - before - effective
+    finite = np.isfinite(resid)
+    if not finite.any():
+        return False
+    kernel = default_psf_kernel()
+    sigma_map = _local_noise_map(resid, finite)
+    z_res = psf_matched_significance(
+        np.where(finite, resid, 0.0), sigma_map, kernel
+    )
+    z_max = float(np.nanmax(z_res))
+    refit = _refit_amplitude(resid, shape, finite)
+    if refit is None:
+        return z_max >= _RESIDUAL_Z_MIN
+    amp_res = float(refit[0])
+    return z_max >= _RESIDUAL_Z_MIN and amp_res > _RESIDUAL_AMP_FRAC * abs(amplitude)
 
 
 def _apply_blend(
@@ -906,13 +1178,18 @@ def _apply_blend(
 ) -> tuple[int, str] | None:
     """Blend the shared profile into one plane at the given amplitude.
 
-    The amplitude is shared across the channels that showed evidence, so the
-    recovery adds the SAME neutral profile everywhere (a recovered star can
-    never inject a single-channel-only blob or imbalanced color).  It is
+    Each channel blends at its OWN per-plane LSQ amplitude (color-coherent:
+    the same fitted geometry everywhere, the plane's own measured amplitude
+    per channel — so a recovered star keeps its color against the equalized
+    background instead of being forced neutral, S5).  The amplitude is
     capped at ``_AMPLITUDE_CAP`` x the plane's own patch peak, and the
     profile is added only where it exceeds half the robust noise, so patch
-    far-field pixels stay bit-identical.  Returns ``(pixels_blended, kind)``
-    or ``None`` when nothing blendable was written.
+    far-field pixels stay bit-identical.  After blending, the residual gate
+    (``_residual_gate_fails``) re-checks the evidence; a failing blend is
+    reverted (the plane's original pixels are restored) — the DAOPHOT
+    closure: a mis-placed model leaves a dipole residual which the gate
+    flags.  Returns ``(pixels_blended, kind)`` or ``None`` when nothing
+    blendable was written (including reverted blends).
     """
     y0, y1, x0, x1 = window
     amplitude = min(amplitude, _AMPLITUDE_CAP * params["patch_peak"])
@@ -920,10 +1197,14 @@ def _apply_blend(
         return None
     addition = (gain * amplitude) * params["shape"]
     region = out_plane[y0:y1, x0:x1]
+    before = region.copy()
     blend = params["finite"] & (addition > max(0.5 * robust_sigma, 1e-9))
     if not blend.any():
         return None
     np.add(region, addition, out=region, where=blend)
+    if _residual_gate_fails(region, before, addition, blend, params["shape"], amplitude):
+        region[:] = before
+        return None
     return int(blend.sum()), params["kind"]
 
 
@@ -952,6 +1233,19 @@ def recover_suppressed_stars(
     gaia_catalog: list | None = None,
     wcs=None,
     min_color_planes: int | None = None,
+    # Card 50 T2-core evidence: pass the stack's registration estimates (the
+    # ``StackResult.registrations`` from ``stack_fits``) and the calibration
+    # / normalization settings the stack used, and the evidence is prepared
+    # on calibrated + registered frames instead of raw ones (fixes the S1
+    # silent no-op and the S3 ±28 px placement phantoms).
+    registrations: Sequence | None = None,
+    bias_path: Path | str | None = None,
+    dark_path: Path | str | None = None,
+    flat_path: Path | str | None = None,
+    dark_bias_subtracted: bool = False,
+    dark_scale: float = 1.0,
+    normalize: str = "none",
+    equalize_cfa: bool = False,
 ) -> dict:
     """Blend suppressed star flux back into a stacked master.
 
@@ -999,14 +1293,32 @@ def recover_suppressed_stars(
     existing Gaia TAP cache (``query_gaia_field`` in photometric_calib) can
     produce the catalog offline.
 
+    ``registrations`` (card 50 T2-core): pass the stack's registration
+    estimates (``StackResult.registrations``) and the evidence is measured
+    on calibrated + registered frames instead of raws — the S1 ``frac≡1``
+    silent no-op and the S3 ±28 px placement phantoms are fixed by
+    construction.  ``bias_path``/``dark_path``/``flat_path``/
+    ``dark_bias_subtracted``/``dark_scale`` reproduce the stack's
+    calibration; ``normalize`` (none/add/mul/addscale/mulscale) re-applies
+    the per-frame normalization; ``equalize_cfa`` re-applies the per-frame
+    CFA class gains.  When ``registrations`` is None the legacy raw-frame
+    evidence is used, but a detected scale mismatch (median transient
+    fraction > 0.85 with zero blends) raises :class:`StackError` instead of
+    silently doing nothing.  Recovery is opt-in (off by default) until the
+    falsification gate passes: F50 + 20 injected makemoffat stars (5-of-40
+    frames) must yield ≤1.5 px placement error, median flux ratio in
+    [0.8, 1.2] and max flux ratio ≤ 3.
+
     Returns a stats dict: ``sources`` (pixels blended), ``n_stars`` (stars
     recovered; 0 in legacy mode), ``psf_model`` ("moffat" | "gaussian" |
     "none"), per-plane ``max_excess``, ``n_frames``, ``master_layout``,
     ``gain``, ``sigma``, ``cross_frame_min``, ``verified_cells`` (per-plane
-    candidate counts after the consistency gate), ``raw_cells`` (before it)
-    and ``gaia_candidates`` (per-plane counts admitted by the forced-
-    photometry hook).  ``STARNSRC`` records the star count (legacy: blended
-    pixel count); ``STARNCON`` records the verified cell total.
+    candidate counts after the consistency gate), ``raw_cells`` (before it),
+    ``gaia_candidates`` (per-plane counts admitted by the forced-photometry
+    hook), ``evidence`` ("registered-calibrated" | "raw"),
+    ``scale_mismatch_detected`` and ``sidecar`` (path of the JSON position
+    sidecar).  ``STARNSRC`` records the star count (legacy: blended pixel
+    count); ``STARNCON`` records the verified cell total.
     """
     master_path = Path(master_path)
     with fits.open(master_path) as hdul:
@@ -1022,6 +1334,101 @@ def recover_suppressed_stars(
         master.shape, Path(frame_paths[0]), str(master_layout).lower()
     )
     prepare_frame = _FRAME_PREPARERS[layout]
+
+    # T2-core evidence mode (card 50): when the caller hands over the stack's
+    # registration estimates, the evidence is measured on calibrated +
+    # registered frames instead of raws.  The registration map mirrors the
+    # stack warp exactly; calibration masters are loaded once and applied
+    # per frame; CFA gains and normalization coefficients are recomputed
+    # with the stack's own estimators over the kept frame set.
+    evidence_mode = False
+    if registrations is not None:
+        if layout != "rgb":
+            raise StackError(
+                "registered evidence requires the 'rgb' master layout "
+                "(--register-grbg); got "
+                f"{layout!r} — pass registrations=None to use raw evidence"
+            )
+        if len(registrations) != len(frame_paths):
+            raise StackError(
+                f"registration estimates ({len(registrations)}) do not match "
+                f"the frame list ({len(frame_paths)}) — pass the stack's "
+                "StackResult.registrations"
+            )
+        evidence_mode = True
+        shape = (int(master.shape[1]), int(master.shape[2]))
+        bias, dark, flat, flat_mean = _load_calibration_masters(
+            None if bias_path is None else Path(bias_path),
+            None if dark_path is None else Path(dark_path),
+            None if flat_path is None else Path(flat_path),
+            shape,
+        )
+        norm_coeffs = None
+        normalize_mode = str(normalize).lower()
+        if normalize_mode not in ("none", "add", "mul", "addscale", "mulscale"):
+            raise StackError(
+                f"normalize mode must be one of none/add/mul/addscale/"
+                f"mulscale, got {normalize!r}"
+            )
+        if normalize_mode != "none":
+            norm_coeffs = _estimate_frame_normalization(
+                frame_paths, shape, workers=workers
+            )
+            if norm_coeffs is None:
+                raise StackError(
+                    "could not estimate frame normalization coefficients for "
+                    "star-recovery evidence (degenerate frames)"
+                )
+        gains_list: list[dict[str, float] | None] = [None] * len(frame_paths)
+        if equalize_cfa:
+            with ThreadPoolExecutor(max_workers=workers or 4) as pool:
+                gains_list = list(
+                    pool.map(
+                        lambda p: _estimate_frame_cfa_gains(p, cfa_pattern, shape),
+                        frame_paths,
+                    )
+                )
+        if dark_scale != 1.0 and dark is not None:
+            dark = np.asarray(dark, dtype=np.float32) * np.float32(dark_scale)
+        evidence_cfgs = []
+        for i, est in enumerate(registrations):
+            loc = scl = ref_loc = ref_scl = None
+            if norm_coeffs is not None:
+                loc = norm_coeffs[0][i]
+                scl = norm_coeffs[1][i]
+                ref_loc = norm_coeffs[0][0]
+                ref_scl = norm_coeffs[1][0]
+            evidence_cfgs.append(
+                {
+                    "gains": gains_list[i],
+                    "loc": loc,
+                    "scl": scl,
+                    "ref_loc": ref_loc,
+                    "ref_scl": ref_scl,
+                    "source_map": np.asarray(est.source_map, dtype=np.float32)
+                    if isinstance(est, RegistrationEstimate)
+                    else None,
+                }
+            )
+
+        def _prepare_evidence(path: Path, cfg: dict) -> np.ndarray:
+            return _prepare_evidence_frame(
+                path,
+                cfa_pattern,
+                shape=shape,
+                bias=bias,
+                dark=dark,
+                dark_bias_subtracted=dark_bias_subtracted,
+                flat=flat,
+                flat_mean=flat_mean,
+                gains=cfg["gains"],
+                loc=cfg["loc"],
+                scl=cfg["scl"],
+                ref_loc=cfg["ref_loc"],
+                ref_scl=cfg["ref_scl"],
+                normalize_mode=normalize_mode,
+                source_map=cfg["source_map"],
+            )
 
     # High floor for the transient-fraction statistic, from the master's
     # own robust noise.
@@ -1048,9 +1455,17 @@ def recover_suppressed_stars(
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for start in range(0, len(frame_paths), chunk):
             batch = frame_paths[start : start + chunk]
-            for planes in pool.map(
-                lambda p: prepare_frame(p, cfa_pattern), batch
-            ):
+            if evidence_mode:
+                jobs = [
+                    (path, evidence_cfgs[start + i])
+                    for i, path in enumerate(batch)
+                ]
+                iter_planes = pool.map(lambda j: _prepare_evidence(*j), jobs)
+            else:
+                iter_planes = pool.map(
+                    lambda p: prepare_frame(p, cfa_pattern), batch
+                )
+            for planes in iter_planes:
                 if planes.shape != master.shape:
                     continue
                 n_frames += 1
@@ -1064,7 +1479,30 @@ def recover_suppressed_stars(
     n_stars = 0
     moffat_stars = 0
     gaussian_stars = 0
-    stats = {"max_excess": [], "n_frames": n_frames, "master_layout": layout}
+    recovered: list[dict] = []
+    # Honest evidence label: "registered-calibrated" only when the run
+    # actually applied calibration/normalization/equalization (masters
+    # loaded or per-frame transforms active); otherwise "registered" (the
+    # warp alone was applied).  Reported side-by-side with the stats.
+    evidence_label = "raw"
+    if evidence_mode:
+        evidence_label = (
+            "registered-calibrated"
+            if (
+                bias is not None
+                or dark is not None
+                or flat is not None
+                or equalize_cfa
+                or normalize_mode != "none"
+            )
+            else "registered"
+        )
+    stats = {
+        "max_excess": [],
+        "n_frames": n_frames,
+        "master_layout": layout,
+        "evidence": evidence_label,
+    }
     out = master.copy()
 
     # Per-plane excess fields and their thresholds, computed once so the
@@ -1161,9 +1599,12 @@ def recover_suppressed_stars(
 
             stats["raw_cells"] = _coverage(cands)
             # Gaia forced photometry (opt-in): FIXED catalog positions are
-            # admitted without a trials penalty (prior hypotheses) and bypass
-            # the aggregate local-maximum/shape gates; they are still blended
-            # as PSF-shaped sources after the cross-frame consistency pass.
+            # admitted without a trials penalty (prior hypotheses) and skip
+            # the aggregate local-maximum/shape gates — but they are merged
+            # BEFORE the cross-frame consistency pass, so they go through the
+            # SAME per-frame verification and temporal gates as every other
+            # candidate (card 50 S3: the old code appended them after the
+            # filter, bypassing verification entirely).
             if gaia_catalog:
                 if kernel_arr is None:
                     kernel_arr = (
@@ -1174,14 +1615,29 @@ def recover_suppressed_stars(
                     gaia_catalog, wcs, header, diff0s, z_mfs, kernel_arr
                 )
                 stats["gaia_candidates"] = [len(g) for g in gaia_cands]
+                seen = set(cands)
+                for g in gaia_cands:
+                    for pos in g:
+                        if pos not in seen:
+                            seen.add(pos)
+                            cands.append(pos)
             else:
-                gaia_cands = None
                 stats["gaia_candidates"] = [0, 0, 0]
             if cross_frame_min >= 2:
+                if evidence_mode:
+                    path_to_cfg = {
+                        path: cfg for path, cfg in zip(frame_paths, evidence_cfgs)
+                    }
+
+                    def _verifier(path: Path) -> np.ndarray:
+                        return _prepare_evidence(path, path_to_cfg[path])
+
+                else:
+                    def _verifier(path: Path) -> np.ndarray:
+                        return prepare_frame(path, cfa_pattern)
                 cands = _filter_candidates_by_consistency(
                     frame_paths,
-                    prepare_frame,
-                    cfa_pattern,
+                    _verifier,
                     master.shape,
                     cands,
                     workers,
@@ -1190,13 +1646,6 @@ def recover_suppressed_stars(
                 stats["verified_cells"] = _coverage(cands)
             else:
                 stats["verified_cells"] = stats["raw_cells"]
-            if gaia_cands is not None:
-                seen = set(cands)
-                for g in gaia_cands:
-                    for pos in g:
-                        if pos not in seen:
-                            seen.add(pos)
-                            cands.append(pos)
             for yc, xc in cands:
                 fitted = _fit_geometry_on_shared(diff0_shared, yc, xc)
                 if fitted is None:
@@ -1226,26 +1675,42 @@ def recover_suppressed_stars(
                 # or imbalanced-color addition can reach the master.  Planes
                 # whose refit is a noise-floor fraction of the strongest one
                 # (below 1/3) do not set the star's scale.
-                amp_max = max(p["A"] for _, p in plane_params)
-                sig_planes = [
-                    (c, p) for c, p in plane_params if p["A"] >= amp_max / 3.0
-                ]
-                amp_base = float(np.median([p["A"] for _, p in sig_planes]))
+                # Card 50 T2-core (S5): each admitted plane blends at ITS OWN
+                # per-plane LSQ amplitude — the fitted geometry is shared (one
+                # position, one shape), but the plane's own measured
+                # amplitude sets its scale, so a recovered star keeps its
+                # color against the equalized background instead of being
+                # forced neutral.  The per-plane evidence gate and the
+                # ``min_color_planes`` guard still block single-channel-only
+                # blobs.
                 star_blended = False
+                recovered_pos: dict = {"y": int(yc), "x": int(xc), "planes": []}
                 for c, params in plane_params:
                     result = _apply_blend(
-                        out[c], gain, robust_sigmas[c], window, params, amp_base
+                        out[c],
+                        gain,
+                        robust_sigmas[c],
+                        window,
+                        params,
+                        params["A"],
                     )
                     if result is None:
                         continue
                     blended += result[0]
                     star_blended = True
+                    recovered_pos["planes"].append(
+                        [c, round(float(params["A"]), 4)]
+                    )
                     if result[1] == "moffat":
                         moffat_stars += 1
                     else:
                         gaussian_stars += 1
                 if star_blended:
                     n_stars += 1
+                    recovered_pos["kind"] = (
+                        "moffat" if moffat_stars >= gaussian_stars else "gaussian"
+                    )
+                    recovered.append(recovered_pos)
     else:
         for c in range(3):
             diff0 = diff0s[c]
@@ -1273,10 +1738,37 @@ def recover_suppressed_stars(
         stats["psf_model"] = (
             "moffat" if moffat_stars >= gaussian_stars else "gaussian"
         )
-    if blended == 0:
-        return stats
 
-    header["STARREC"] = (True, "Suppressed-star recovery applied")
+    # Card 50 S1: no silent no-op.  When the raw evidence sits on a
+    # different absolute scale than the master (calibration/normalize
+    # mismatch), every pixel passes the transient-fraction gate
+    # (frac ≡ 1) and candidates are rejected wholesale; detect that
+    # signature and fail loud with guidance instead of returning a dead
+    # zero.  Healthy evidence is bimodal: most pixels have frac ≈ 0
+    # (below the master floor), so a median frac near 1.0 with zero
+    # blended stars is the mismatch fingerprint.
+    scale_mismatch = False
+    med_frac = 0.0
+    if not evidence_mode and n_frames >= 3 and np.isfinite(frac).any():
+        med_frac = float(np.nanmedian(frac))
+        scale_mismatch = bool(med_frac > 0.85)
+    stats["scale_mismatch_detected"] = scale_mismatch
+    if scale_mismatch and blended == 0:
+        raise StackError(
+            "star recovery found nothing to blend and its raw-frame evidence "
+            f"is on a different scale than the master (median transient "
+            f"fraction {med_frac:.2f} — nearly every pixel passed the "
+            "transient gate, so no candidate can be admitted) — almost "
+            "certainly a calibration/normalize mismatch.  Pass the stack's "
+            "registration estimates and calibration settings (--bias/"
+            "--dark/--flat/--normalize) so recovery measures evidence on "
+            "calibrated+registered frames."
+        )
+
+    # Card 50 S5/S8: recovery provenance is written even when nothing was
+    # blended (zero-recovery is auditable, never silent), plus the position
+    # sidecar for PCC-exclude / background sampling / audits (Attack 5).
+    header["STARREC"] = (True, "Suppressed-star recovery executed")
     header["STARNGAIN"] = (float(gain), "Recovery blend gain")
     if psf_sharp:
         header["STARNSRC"] = (n_stars, "Recovered stars (PSF-fitted)")
@@ -1287,6 +1779,42 @@ def recover_suppressed_stars(
             int(sum(stats["verified_cells"])),
             "Verified via cross-frame consistency",
         )
+
+    sidecar_path = master_path.with_name(master_path.stem + "_starrrec.json")
+    sidecar = {
+        "version": "2-minimal",
+        "requested": True,
+        "evidence": evidence_label,
+        "master_layout": layout,
+        "psf_model": stats["psf_model"],
+        "n_stars": n_stars,
+        "sources_pixels": int(blended),
+        "scale_mismatch_detected": scale_mismatch,
+        "positions": recovered,
+    }
+    try:
+        tmp_sc = sidecar_path.with_suffix(".json.tmp")
+        tmp_sc.write_text(json.dumps(sidecar, indent=1), encoding="utf-8")
+        os.replace(tmp_sc, sidecar_path)
+    except OSError as exc:
+        raise StackError(
+            f"could not write recovery sidecar {sidecar_path}: {exc}"
+        ) from exc
+    stats["sidecar"] = str(sidecar_path)
+
+    _telemetry(
+        {
+            "event": "star_recovery",
+            "version": "2-minimal",
+            "n_stars": n_stars,
+            "sources_pixels": int(blended),
+            "psf_model": stats["psf_model"],
+            "evidence": evidence_label,
+            "scale_mismatch_detected": scale_mismatch,
+            "sidecar": str(sidecar_path),
+        },
+        master_path,
+    )
 
     if in_place:
         tmp = master_path.with_suffix(".fits.tmp")

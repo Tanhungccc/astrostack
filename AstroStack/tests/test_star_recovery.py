@@ -17,6 +17,7 @@ keeps the legacy per-pixel blend contract.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -162,12 +163,12 @@ def test_cli_stack_with_star_recovery(tmp_path, capsys):
     assert float(data[0, 4, 4]) > float(np.median(data[0])) + 500
 
 
-def _mosaic64(value_r, value_g, value_b, star_val=0.0):
-    """GRBG mosaic (64x64) with one red-site star at (16, 17)."""
+def _mosaic64(value_r, value_g, value_b, star_val=0.0, star_y=16, star_x=17):
+    """GRBG mosaic (64x64) with one red-site star at (star_y, star_x)."""
     m = np.full((64, 64), float(value_g), dtype=np.float32)
     m[0::2, 1::2] = value_r  # R sites (even row, odd col)
     m[1::2, 0::2] = value_b  # B sites
-    m[16, 17] = star_val     # R site
+    m[star_y, star_x] = star_val     # R site
     return m
 
 
@@ -239,17 +240,18 @@ def test_recovery_restores_suppressed_star_registered_rgb(tmp_path):
 def test_cli_stack_registered_with_star_recovery(tmp_path):
     """End-to-end smoke: a registered RGB stack (--register-grbg, no
     --cfa-split) with --star-recovery auto-detects the rgb layout and
-    stamps STARREC."""
+    stamps STARREC + the audit sidecar.  (The registered-evidence
+    position contract is exercised deterministically in
+    ``test_registered_evidence_recovers_star_at_true_position``; on flat
+    synthetic mosaics the phase-correlation registration is noise-driven,
+    so no star-placement assertion belongs here.)"""
     from astrostack.cli import main
 
     rng = np.random.default_rng(9)
     indir = tmp_path / "in"
     indir.mkdir()
     for i in range(12):
-        if i < 9:
-            m = _mosaic64(1200, 1200, 1200)
-        else:
-            m = _mosaic64(1200, 1200, 1200, star_val=4000.0)
+        m = _mosaic64(1200, 1200, 1200)
         m = (m + rng.normal(0, 5, (64, 64))).astype(np.float32)
         _grbg_fits(indir / f"f{i}.fit", m)
 
@@ -265,8 +267,168 @@ def test_cli_stack_registered_with_star_recovery(tmp_path):
     assert hdr.get("STARREC") is True
     data = fits.getdata(out).astype(np.float32)
     assert data.shape == (3, 64, 64)
-    # star site (16, 17) is an R site -> channels-first plane 0
-    assert float(data[0, 16, 17]) > float(np.median(data[0])) + 500
+    # The sidecar audit artifact exists.
+    sidecar = tmp_path / "stack_starrrec.json"
+    assert sidecar.exists()
+    import json as _json
+
+    payload = _json.loads(sidecar.read_text(encoding="utf-8"))
+    assert payload["requested"] is True
+    assert payload["version"] == "2-minimal"
+
+
+def test_registered_evidence_recovers_star_at_true_position(tmp_path):
+    """Card 50 T2-core: with registration estimates supplied, recovery
+    measures evidence on frames warped into the master reference frame, so
+    a suppressed star is recovered at its TRUE master-frame position (the
+    S3 class: raw evidence would have found it at the raw-cell position and
+    placed a phantom)."""
+    from astrostack.cfa import RegistrationEstimate, debayer_any_pattern
+    from astrostack.star_recovery import _warp_planes_to_master
+
+    rng = np.random.default_rng(13)
+    target = (31, 33)
+    translations = {
+        0: (0.0, 0.0),
+        1: (-6.0, 4.0),
+        2: (5.0, -7.0),
+        3: (-3.0, -5.0),
+        4: (8.0, 6.0),
+        5: (8.0, 6.0),
+        6: (-7.0, -2.0),
+        7: (4.0, 9.0),
+        8: (-9.0, 3.0),
+        9: (-4.0, 8.0),
+        10: (3.0, -6.0),
+        11: (-5.0, 5.0),
+    }
+    survivors = {1, 5, 9}
+    n_frames = 12
+    paths = []
+    warped = []
+    for i in range(n_frames):
+        m = np.full((64, 64), 1000.0, dtype=np.float32)
+        m[0::2, 1::2] = 1150.0  # R sites -> mild channel bias
+        m[1::2, 0::2] = 1050.0  # B sites
+        tx, ty = translations[i]
+        if i in survivors:
+            # Star sits at source (target + shift): after the warp it lands
+            # exactly on ``target`` in the master frame.
+            m[target[0] + int(round(ty)), target[1] + int(round(tx))] = 4000.0
+        m = (m + rng.normal(0, 2, (64, 64))).astype(np.float32)
+        p = tmp_path / f"f{i}.fit"
+        _grbg_fits(p, m)
+        paths.append(p)
+        rgb = debayer_any_pattern(m, "GRBG")  # (H,W,3)
+        planes = np.ascontiguousarray(rgb.transpose(2, 0, 1), dtype=np.float32)
+        source_map = np.asarray(
+            ((1.0, 0.0, tx), (0.0, 1.0, ty)), dtype=np.float32
+        )
+        warped.append(_warp_planes_to_master(planes, source_map))
+    master = np.mean(np.stack(warped), axis=0).astype(np.float32)
+    master_path = tmp_path / "master.fits"
+    fits.PrimaryHDU(data=master).writeto(master_path)
+
+    estimates = []
+    for i in range(n_frames):
+        tx, ty = translations[i]
+        estimates.append(
+            RegistrationEstimate(
+                source_map=(
+                    (1.0, 0.0, tx),
+                    (0.0, 1.0, ty),
+                ),
+                response=1.0,
+                method="TRANSLATION",
+                dx=-tx,
+                dy=-ty,
+            )
+        )
+    stats = recover_suppressed_stars(
+        master_path,
+        paths,
+        cfa_pattern="GRBG",
+        cross_frame_min=2,
+        min_color_planes=1,
+        registrations=estimates,
+        workers=4,
+    )
+    assert stats["n_stars"] >= 1, stats
+    assert stats["sources"] > 0
+    assert stats["scale_mismatch_detected"] is False
+    # Position sidecar: blended star must be within 1.5 px of the true
+    # master-frame position (falsification gate clause i).
+    assert "sidecar" in stats
+    payload = json.loads(Path(stats["sidecar"]).read_text(encoding="utf-8"))
+    positions = payload["positions"]
+    assert positions, payload
+    y, x = positions[0]["y"], positions[0]["x"]
+    assert (y - target[0]) ** 2 + (x - target[1]) ** 2 <= 1.5 ** 2
+    # Flux sanity: amplitude blend is bounded (no ×1108 window-sum path).
+    amps = [a for _c, a in positions[0]["planes"]]
+    assert max(amps) < 3.0 * 4000.0
+
+
+def test_raw_evidence_mismatch_raises_loud(tmp_path):
+    """Card 50 S1: raw evidence on a different scale than the master (the
+    bias pedestal case) must fail loud instead of silently recovering
+    nothing."""
+    rng = np.random.default_rng(5)
+    paths = []
+    for i in range(12):
+        m = np.full((32, 32), 1200.0, dtype=np.float32)
+        m[0::2, 1::2] = 1300.0
+        m[1::2, 0::2] = 1100.0
+        m = (m + rng.normal(0, 3, (32, 32))).astype(np.float32)
+        p = tmp_path / f"f{i}.fit"
+        _grbg_fits(p, m)
+        paths.append(p)
+    # Calibrated master: bias-subtracted (the raw frames keep the pedestal).
+    master_r = np.full((16, 16), 182.0, dtype=np.float32)
+    master_g = np.full((16, 16), 120.0, dtype=np.float32)
+    master_b = np.full((16, 16), 80.0, dtype=np.float32)
+    master_path = tmp_path / "master.fits"
+    fits.PrimaryHDU(
+        data=np.stack([master_r, master_g, master_b])
+    ).writeto(master_path)
+    with pytest.raises(Exception) as excinfo:
+        recover_suppressed_stars(
+            master_path, paths, cfa_pattern="GRBG", workers=4
+        )
+    assert "scale" in str(excinfo.value).lower() or "normalize" in str(
+        excinfo.value
+    ).lower()
+
+
+def test_world_to_pixel_typed_failures():
+    """Card 50 S4: a structural WCS absence raises WcsMappingError; a
+    per-coordinate conversion miss is benign (None)."""
+    from astrostack.star_recovery import (
+        WcsMappingError,
+        _world_to_pixel,
+    )
+
+    empty_header = fits.Header()
+    with pytest.raises(WcsMappingError):
+        _world_to_pixel(10.0, 20.0, None, empty_header)
+    # A minimal WCS header maps a position; off-frame coordinate may
+    # produce NaN (benign None) or a number — must not raise.
+    import astropy.wcs as pywcs
+
+    wcs = pywcs.WCS(naxis=2)
+    wcs.wcs.crpix = [16.0, 16.0]
+    wcs.wcs.crval = [0.0, 0.0]
+    wcs.wcs.cdelt = [-0.01, 0.01]
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    # Parsing WCS from a header with the required keywords gives a mapping.
+    hdr = fits.Header()
+    hdr["CTYPE1"] = "RA---TAN"
+    hdr["CTYPE2"] = "DEC--TAN"
+    hdr["CRPIX1"] = 16.0
+    hdr["CRPIX2"] = 16.0
+    hdr["CD1_1"] = -0.01
+    pix = _world_to_pixel(0.0, 0.0, None, hdr)
+    assert pix is None or len(pix) == 2
 
 
 def test_master_layout_contradiction_raises(tmp_path):

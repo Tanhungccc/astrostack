@@ -400,6 +400,25 @@ requested tile. The Bayer pattern is handled by the opt-in registration
 workflow above; do not treat these mosaiced light frames as already registered
 monochrome images.
 
+### Seestar AI star suppression — capture guidance (card 50 T0)
+
+The Seestar's "AI Enhancement"/Light-Pollution Removal mode runs a per-frame
+AI denoiser on the device that crushes faint star flux in most frames; the
+main camera's firmware runs `dnoise_1.rknn` unconditionally on firmware
+3.3.1 (only the wide camera exposes `wide_denoise:false`), so it cannot be
+disabled through the capture protocol. For data meant for stacking:
+
+- Disable AI Enhancement / Light-Pollution Removal in the Seestar app
+  (Settings → Astrophotography) before capture, or use the
+  `save_discrete_ok_frame` sub-mode and stack the subs in AstroStack.
+  This is the #1 fix: configuration beats algorithm.
+- Recovery (`--star-recovery`) exists as a **safety net** for frames that
+  were already recorded with suppression. It is opt-in (off by default)
+  while its falsification gate runs; when used with a registered stack it
+  measures evidence on the stack's own calibrated + registered frames
+  (pass the stack's registration estimates and calibration frames) and
+  writes a `<master>_starrrec.json` position sidecar for audits.
+
 The sample frames also contain exposure, gain, camera temperature, and
 observation-time metadata, but do not include WCS or calibration masters.
 Use `--reject-saturated` when the input contains clipped pixels at the

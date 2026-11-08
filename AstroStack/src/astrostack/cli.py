@@ -569,7 +569,11 @@ def _build_parser() -> argparse.ArgumentParser:
             "LP data): blend the second-max frame excess back into the "
             "master where it exceeds robust noise. Works on --cfa-split "
             "plane stacks and on registered RGB stacks (--register-grbg); "
-            "the master layout is auto-detected from the output resolution"
+            "the master layout is auto-detected from the output resolution. "
+            "On registered stacks the recovery measures evidence on the "
+            "stack's own calibrated+registered frames (card 50 T2-core) and "
+            "writes a <master>_starrrec.json position sidecar. Opt-in, off "
+            "by default, until the falsification gate passes."
         ),
     )
     stack_parser.add_argument(
@@ -577,6 +581,16 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="blend gain for --star-recovery (default 1.0)",
+    )
+    stack_parser.add_argument(
+        "--star-recovery-dark-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "dark scale for --star-recovery registered evidence (multiplies "
+            "the dark master before subtraction; default 1.0 = exposure-"
+            "ratio already applied by the stack)"
+        ),
     )
     stack_parser.add_argument(
         "--star-recovery-min-frames",
@@ -1252,7 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
             # marker event); an engaged-but-failed solve is typed and loud
             # but non-fatal.  None means NO WCS keys on the stack header.
             wcs_header = _wcs_bootstrap_seed(input_paths, Path(args.output))
-            stack_fits(
+            result = stack_fits(
                 input_paths,
                 args.output,
                 wcs_header=wcs_header,
@@ -1315,19 +1329,30 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     stats = recover_suppressed_stars(
                         args.output,
-                        input_paths,
+                        list(result.kept_paths),
                         cfa_pattern=args.cfa_pattern or "GRBG",
                         gain=args.star_recovery_gain,
                         cross_frame_min=args.star_recovery_min_frames,
                         detect_mode=args.star_recovery_detect_mode,
                         min_color_planes=args.star_recovery_min_color_planes,
+                        registrations=result.registrations,
+                        bias_path=args.bias,
+                        dark_path=args.dark,
+                        flat_path=args.flat,
+                        dark_bias_subtracted=args.dark_bias_subtracted,
+                        dark_scale=args.star_recovery_dark_scale,
+                        normalize=args.normalize,
+                        equalize_cfa=args.equalize_cfa,
                     )
                 except ValueError as exc:
                     raise StackError(f"--star-recovery failed: {exc}") from exc
                 print(
-                    f"Star recovery applied ({stats['master_layout']} "
-                    f"layout): {stats['sources']} pixels "
-                    f"blended (gain={stats['gain']})."
+                    f"Star recovery executed ({stats['master_layout']} "
+                    f"layout, {stats['evidence']} evidence): "
+                    f"{stats['sources']} pixels blended, "
+                    f"{stats['n_stars']} stars "
+                    f"(gain={stats['gain']}); sidecar "
+                    f"{stats.get('sidecar')}."
                 )
             if args.palette != "none":
                 if not args.cfa_split:

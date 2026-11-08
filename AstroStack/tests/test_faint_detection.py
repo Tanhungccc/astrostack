@@ -22,6 +22,7 @@ from astrostack.faint_detection import (
     psf_matched_significance,
 )
 from astrostack.star_recovery import (
+    WcsMappingError,
     _gaia_position_candidates,
     recover_suppressed_stars,
 )
@@ -315,8 +316,14 @@ def test_gaia_forced_photometry_fixed_positions():
     )
     assert all(len(c) == 0 for c in cands)
 
-    # no WCS available -> [] (no crash)
-    cands = _gaia_position_candidates(
-        [(150.0, 2.0)], None, header, [resid], [z_mf], kern
-    )
-    assert all(len(c) == 0 for c in cands)
+    # no WCS available -> structural failure fails LOUD (card 50 S4: a
+    # broken/mismatched WCS must never silently empty the Gaia set)
+    with pytest.raises(WcsMappingError):
+        _gaia_position_candidates(
+            [(150.0, 2.0)], None, header, [resid], [z_mf], kern
+        )
+    # all mapped positions off-frame -> loud, not an empty admission
+    with pytest.raises(WcsMappingError):
+        _gaia_position_candidates(
+            [(151.0, 2.0)], WcsOneOutside(), header, [resid], [z_mf], kern
+        )

@@ -20,6 +20,8 @@ import cv2
 import numpy as np
 from astropy.io import fits
 
+from dataclasses import dataclass
+
 from astrostack.atomic_memmap import AtomicMemmap
 from astrostack.backends import BackendError, CpuBackend, CudaBackend, create_backend
 
@@ -4026,6 +4028,22 @@ def _wrap_name_history(prefix: str, names: Sequence[str], width: int = 68) -> li
     return lines
 
 
+@dataclass(frozen=True)
+class StackResult:
+    """What ``stack_fits`` returns after a successful stack.
+
+    ``kept_paths`` is the final light-frame list in stack order after every
+    splice (black/corrupt, ``--filter-*``, E25 auto-exclusion) — the frame
+    population the master was actually built from.  ``registrations``, when
+    registration ran, are the per-frame registration estimates aligned to
+    ``kept_paths`` (the same maps the master was warped with); ``None``
+    when the stack was not registered.
+    """
+
+    kept_paths: tuple[Path, ...]
+    registrations: tuple[RegistrationEstimate, ...] | None = None
+
+
 def stack_fits(
     input_paths: Sequence[Path],
     output_path: Path,
@@ -7930,3 +7948,8 @@ def stack_fits(
                     sentinel_work_path.unlink()
                 except FileNotFoundError:
                     pass
+
+    return StackResult(
+        kept_paths=tuple(paths),
+        registrations=tuple(registrations) if register_grbg else None,
+    )
