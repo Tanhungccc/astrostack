@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -97,23 +98,23 @@ def main() -> int:
     hits = []
     clones = []
     missed = []
+    all_targets = []
     for star in truth["stars"]:
         fid = star["id"]
-        exp_y, exp_x = None, None
-        # Expected master position: world-anchored injections carry the exact
-        # target (star["y"], star["x"]); legacy same-mosaic injections fall
-        # back to the median warped position.
-        if "frame_positions" in star:
-            oy = float(star["y"])
-            ox = float(star["x"])
-        else:
-            outs = []
-            for fr in star["frames"]:
-                name = truth["active_frames"][fr]
-                outs.append(expected_master_pos(name, star["y"], star["x"]))
-            oy = float(np.median([o[0] for o in outs]))
-            ox = float(np.median([o[1] for o in outs]))
-        # nearest blend within 6 px
+        # Truth = OBSERVED warp output (median over the injected frames),
+        # NOT the design target — the registration error stays part of the
+        # measurement (card 54 metric v3).
+        outs = []
+        for fr in star["frames"]:
+            name = truth["active_frames"][fr]
+            outs.append(expected_master_pos(name, star["y"], star["x"]))
+        oy = float(np.median([o[0] for o in outs]))
+        ox = float(np.median([o[1] for o in outs]))
+        design_y = float(star["y"]) if "frame_positions" in star else oy
+        design_x = float(star["x"]) if "frame_positions" in star else ox
+        all_targets.append((oy, ox, design_y, design_x, fid))
+    for oy, ox, design_y, design_x, fid in all_targets:
+        # nearest blend within 8 px of the OBSERVED warp position
         best = None
         best_d2 = 8.0**2
         for b in blends:
@@ -127,25 +128,19 @@ def main() -> int:
         dist = float(np.sqrt(best_d2))
         rec_flux = aperture_flux(g, best["y"], best["x"])
         ratio = rec_flux / prof_flux[fid]
-        hits.append({"id": fid, "dist": dist, "ratio": ratio, "pos": (best["y"], best["x"])})
-    # clones: blends within 8 px of a target but NOT the closest hit
+        hits.append({"id": fid, "dist": dist, "ratio": ratio,
+                     "pos": (best["y"], best["x"]),
+                     "reg_offset_px": math.hypot(oy - design_y, ox - design_x)})
+    # clones: blends within 8 px of an OBSERVED target position but NOT the
+    # closest hit for that target
     for b in blends:
         nearest_target = None
         nd2 = 8.0**2
-        for star in truth["stars"]:
-            if "frame_positions" in star:
-                oy, ox = float(star["y"]), float(star["x"])
-            else:
-                outs = []
-                for fr in star["frames"]:
-                    name = truth["active_frames"][fr]
-                    outs.append(expected_master_pos(name, star["y"], star["x"]))
-                oy = float(np.median([o[0] for o in outs]))
-                ox = float(np.median([o[1] for o in outs]))
+        for oy, ox, _dy, _dx, fid in all_targets:
             d2 = (b["y"] - oy) ** 2 + (b["x"] - ox) ** 2
             if d2 < nd2:
                 nd2 = d2
-                nearest_target = star["id"]
+                nearest_target = fid
         if nearest_target is not None:
             # is this blend itself a hit? (already counted as the nearest
             # blend for its target)
@@ -154,9 +149,27 @@ def main() -> int:
                 continue
             clones.append({"id": nearest_target, "dist": float(np.sqrt(nd2)), "pos": (b["y"], b["x"])})
 
+    # Extra detections (card 54 metric v3): every blend farther than 8 px
+    # from every target is an un-reconciled detection.  It is NOT claimed
+    # as a false positive without a clean-stack baseline, but it must be
+    # reported so the blind spot is explicit.
+    extra = []
+    for b in blends:
+        dmin = min(
+            (b["y"] - oy) ** 2 + (b["x"] - ox) ** 2 for oy, ox, *_ in all_targets
+        )
+        if dmin > 8.0**2:
+            extra.append({"pos": (b["y"], b["x"]), "dist_px": float(np.sqrt(dmin))})
+    extra.sort(key=lambda e: e["dist_px"])
+
     print(f"injected stars: {len(truth['stars'])}")
     print(f"recovered hits: {len(hits)}; missed: {missed}")
     print(f"clone phantoms near targets: {len(clones)}")
+    print(f"extra detections >8px from any target: {len(extra)}")
+    if extra:
+        print(f"  extra dist: min {extra[0]['dist_px']:.1f}px, "
+              f"max {extra[-1]['dist_px']:.1f}px, "
+              f"median {np.median([e['dist_px'] for e in extra]):.1f}px")
     if hits:
         dists = [h["dist"] for h in hits]
         ratios = [h["ratio"] for h in hits]

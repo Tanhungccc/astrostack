@@ -4037,11 +4037,16 @@ class StackResult:
     population the master was actually built from.  ``registrations``, when
     registration ran, are the per-frame registration estimates aligned to
     ``kept_paths`` (the same maps the master was warped with); ``None``
-    when the stack was not registered.
+    when the stack was not registered.  ``normalize_global`` is False when
+    the stack fell back to per-tile normalization (the global full-image
+    coefficients were not computable) — a downstream consumer that re-
+    applies ``--normalize`` on evidence frames must refuse, because the
+    per-tile scale it used is not reproducible here.
     """
 
     kept_paths: tuple[Path, ...]
     registrations: tuple[RegistrationEstimate, ...] | None = None
+    normalize_global: bool = True
 
 
 def stack_fits(
@@ -4963,6 +4968,7 @@ def stack_fits(
     # different backgrounds. Falls back to the historical per-tile helper
     # (with a notice) if the estimate is unavailable.
     norm_coeffs = None
+    normalize_global = True
     if normalize != "none":
         try:
             if ramp_norm_cache is not None:
@@ -4991,6 +4997,7 @@ def stack_fits(
                     output_path,
                 )
             else:
+                normalize_global = False
                 print(
                     "astrostack: notice: full-image normalization stats are "
                     "not computable (reference frame degenerate); falling "
@@ -5000,6 +5007,7 @@ def stack_fits(
                 )
         except Exception as exc:
             norm_coeffs = None
+            normalize_global = False
             print(
                 f"astrostack: notice: full-image normalization skipped "
                 f"({exc}); falling back to per-tile normalization.",
@@ -7952,4 +7960,5 @@ def stack_fits(
     return StackResult(
         kept_paths=tuple(paths),
         registrations=tuple(registrations) if register_grbg else None,
+        normalize_global=normalize_global,
     )

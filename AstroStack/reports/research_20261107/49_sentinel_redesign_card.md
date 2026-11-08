@@ -130,9 +130,9 @@ def _amplitude_width_ratio(work, x1, y1, x2, y2) -> tuple[float, float]: ...
 | `SEED_RHO_TOL` | 2 bins | golden rule width ≤3 px (DESIGN §1d) spreads ≤2 rho bins; measured single-bin deficit (cells@4=0 at A=5) |
 | `RUN_WINDOW` | 20 px | = min_length; sliding coh = z_pix·√(2·window) = 4.0 at A=3.5/N=30 |
 | `RUN_STEP` | 4 px | ≤ window/4 (no skip-over); probe_profile chunk uniformity |
-| `RUN_MIN` | 3.0 | probe_profile: window coherence ≥ 3.0 across all A=3.5 chunks |
-| `CONFIRM_COHERENCE` | 5.0 | unchanged `DEFAULT_COHERENCE_MIN`; measured true-band coh 7.4–8.8 at A=3.5 ⇒ margin |
-| `WIDTH_AMP_RATIO_MIN` | 3.0 | value = existing `DEFAULT_WIDTH_CONTRAST_MIN`; measured thin 3.2–90, wide-bar < 1 |
+| `RUN_MIN` | **0.0** | amended 2026-11-08: window coherence thật (20px, N=30, A=3.5) max ~2.8; floor chỉ sinh candidates (FP control ở confirmation) |
+| `CONFIRM_COHERENCE` | **5.5** | amended 2026-11-08 (card 54): star-field control mở rộng 50 seeds cho 2 FP tại 5.0 (2 sao thẳng hàng); 5.5 → FP 0/50, F1 L=120 giữ 5/5, L=60 giảm còn 1/5 (margin hẹp vốn có) |
+| `WIDTH_AMP_RATIO_MIN` | **1.5** | amended 2026-11-08: post-detrend (filter_size=3) spreading làm thin-trail ratio đo 1.6–2.9; wide-bar vẫn < 1 (reject giữ nguyên) |
 | `REFIT_TOL` / `REFIT_ITERS` | 3.0 px / 2 | probe 3: line drift was THE root cause; 2 iterations converge |
 | keep | z_trig 2.0, z_ext 2.0, min_length 20, cap 1 %, `CORE_MAX_DEV_Z` 3.0, `factor` 3.0 | DESIGN §4 + d8f4b51 (offender floor probe) |
 

@@ -166,10 +166,11 @@ def _render_array(d, *, stretch="sp-hp", arcsinh=ASINH_FALLBACK,
         d = d[:, crop_margin:-crop_margin or None, crop_margin:-crop_margin or None]
 
     if neutralize:
-        # Item 27 default chain: background neutralization -> SCNR -> second
-        # neutralization (two-pass removes the sub-ADU residual SCNR leaves on
-        # the sky, which high-gain stretch curves would otherwise amplify into
-        # a visible tint).  `--no-neutralize` opts out.
+        # Item 27 default chain (card 54): SCNR -> single no-clip
+        # neutralization.  SCNR first (it only lowers G), then the pedestal
+        # subtraction with the negative tail kept — a hard floor would lift
+        # the rendered sky into a grey plateau (measured on F50).
+        # `--no-neutralize` opts out.
         from astrostack.stretch import neutralize_chain
 
         d, _ = neutralize_chain(d.transpose(1, 2, 0), scnr_amount=scnr_amount)

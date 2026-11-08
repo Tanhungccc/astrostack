@@ -810,3 +810,75 @@ def test_psf_sharp_false_keeps_legacy_pixel_blend(tmp_path):
     assert hdr["STARNSRC"] == stats["sources"]
     # background pixels outside the mask stay bit-identical
     assert abs(float(after[0, 2, 2]) - float(mean[0, 2, 2])) < 1e-3
+
+
+def test_residual_gate_reverts_blend_without_evidence():
+    """The post-blend residual gate must revert a blend placed where the
+    evidence field (max2) is empty — a misplaced phantom class — and keep a
+    blend that covers real evidence."""
+    from astrostack.star_recovery import _apply_blend
+    from astrostack.star_removal import _star_shape
+
+    h = w = 48
+    yy, xx = np.mgrid[0:h, 0:w]
+    # master is flat background; evidence (max2) has one star at (24, 24)
+    master = np.full((h, w), 100.0, dtype=np.float32)
+    evidence = master.copy()
+    evidence += 2000.0 * np.exp(-((yy - 24) ** 2 + (xx - 24) ** 2) / 8.0)
+    geom = {"kind": "gaussian", "A": 2000.0, "sigma": 2.0,
+            "xc": 5.0, "yc": 5.0, "B": 0.0}
+    gx, gy = np.mgrid[0:11, 0:11].astype(np.float64)
+    shape = _star_shape(geom, gx, gy)
+    params = {"A": 2000.0, "patch_peak": 2000.0, "shape": shape,
+              "finite": np.isfinite(shape), "kind": "gaussian"}
+
+    # (a) correct placement: blend centered on the evidence -> kept
+    out_ok = master.copy()
+    res_ok = _apply_blend(
+        out_ok, evidence, 1.0, 1e-3, (19, 30, 19, 30), params, 2000.0
+    )
+    assert res_ok is not None, "correct blend must be kept"
+
+    # (b) misplaced placement: blend at (8, 8) where evidence is empty -> revert
+    out_bad = master.copy()
+    geom_bad = dict(geom, xc=5.0, yc=5.0)
+    shape_bad = _star_shape(geom_bad, gx, gy)
+    params_bad = dict(params, shape=shape_bad, finite=np.isfinite(shape_bad))
+    res_bad = _apply_blend(
+        out_bad, evidence, 1.0, 1e-3, (3, 14, 3, 14), params_bad, 2000.0
+    )
+    assert res_bad is None, "misplaced blend with no evidence must revert"
+    assert np.array_equal(out_bad, master), "revert must restore original pixels"
+
+
+def test_normalize_guard_raises_when_stack_fell_back_per_tile(tmp_path):
+    """Card 54 hotfix: recovery must refuse to re-estimate global
+    normalization when the stack fell back to per-tile."""
+    rng = np.random.default_rng(41)
+    paths = []
+    for i in range(8):
+        m = np.full((32, 32), 1000.0, dtype=np.float32)
+        m[0::2, 1::2] = 1100.0
+        m[1::2, 0::2] = 900.0
+        m = (m + rng.normal(0, 2, (32, 32))).astype(np.float32)
+        p = tmp_path / f"f{i}.fit"
+        _grbg_fits(p, m)
+        paths.append(p)
+    from astrostack.cfa import RegistrationEstimate, debayer_any_pattern
+
+    cube = np.stack([fits.getdata(p).astype(np.float32) for p in paths])
+    mean = np.mean(np.stack([debayer_any_pattern(f, "GRBG") for f in cube]), axis=0)
+    mean_path = tmp_path / "master.fits"
+    fits.PrimaryHDU(data=np.ascontiguousarray(mean.transpose(2, 0, 1))).writeto(mean_path)
+
+    identity = RegistrationEstimate(
+        source_map=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+        response=1.0, method="IDENTITY", dx=0.0, dy=0.0,
+    )
+    with pytest.raises(Exception) as excinfo:
+        recover_suppressed_stars(
+            mean_path, paths, cfa_pattern="GRBG", normalize="addscale",
+            registrations=[identity] * len(paths),
+            normalize_global=False, workers=2,
+        )
+    assert "per-tile" in str(excinfo.value)

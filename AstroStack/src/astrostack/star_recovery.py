@@ -1122,10 +1122,12 @@ def _plane_blend_params(
     }
 
 
-# Post-blend residual gate (card 50 T2-core).  After a blend the residual
-# against the *expected* image (master + added profile) must be pure noise:
-# a too-dark or too-bright patch (or a blend at the wrong position) leaves a
-# structured residual.  The gate is the PSF-filtered z of the residual, not
+# Post-blend residual gate (card 50 T2-core).  After a blend the patch is
+# re-checked against the EVIDENCE field (the second-max field ``max2`` the
+# recovery is restoring): if the blend correctly covered the evidence, the
+# remaining evidence ``max2 - out`` is pure noise; if the blend was placed
+# where no evidence exists, or added too little flux, a structured positive
+# residual remains.  The gate is the PSF-filtered z of that residual, not
 # its raw peak — a 9x9 pure-noise patch peaks at ~2.7σ routinely, so a
 # 2-3σ peak gate would false-revert genuine recoveries (digest 53 Attack 3).
 # Revert only when z_res >= 3.5 AND the residual fits a real amplitude
@@ -1137,39 +1139,45 @@ _RESIDUAL_AMP_FRAC = 0.3
 
 def _residual_gate_fails(
     region: np.ndarray,
-    before: np.ndarray,
+    evidence_region: np.ndarray,
     addition: np.ndarray,
-    blend: np.ndarray,
     shape: np.ndarray,
     amplitude: float,
 ) -> bool:
-    """True when the post-blend residual is a structured non-noise source.
+    """True when the blend leaves structured evidence mismatch.
 
-    The residual is measured against the state BEFORE this blend plus the
-    addition that was actually applied (``blend`` mask): pixels outside the
-    blend mask stay bit-identical, so an unblended wing contributes zero
-    residual instead of a false negative bump.
+    ``evidence_region`` is the second-max field patch (``max2``) for this
+    plane — the excess the recovery is restoring.  ``resid = evidence -
+    region`` is (i) positive where evidence is NOT yet covered by the blend
+    (under-add / misplaced), or (ii) negative where the blend added flux
+    with no evidence support (over-add).  Both are structured; the gate is
+    the PSF-filtered z of |resid| plus a proportional amplitude term
+    (digest 53 Attack 3), so a noise-level ripple never reverts a strong
+    star.
     """
-    effective = np.where(blend, addition, 0.0)
-    resid = region - before - effective
+    resid = evidence_region - region
     finite = np.isfinite(resid)
     if not finite.any():
         return False
     kernel = default_psf_kernel()
     sigma_map = _local_noise_map(resid, finite)
     z_res = psf_matched_significance(
-        np.where(finite, resid, 0.0), sigma_map, kernel
+        np.where(finite, np.abs(resid), 0.0), sigma_map, kernel
     )
     z_max = float(np.nanmax(z_res))
     refit = _refit_amplitude(resid, shape, finite)
     if refit is None:
         return z_max >= _RESIDUAL_Z_MIN
     amp_res = float(refit[0])
-    return z_max >= _RESIDUAL_Z_MIN and amp_res > _RESIDUAL_AMP_FRAC * abs(amplitude)
+    return (
+        z_max >= _RESIDUAL_Z_MIN
+        and abs(amp_res) > _RESIDUAL_AMP_FRAC * abs(amplitude)
+    )
 
 
 def _apply_blend(
     out_plane: np.ndarray,
+    evidence_plane: np.ndarray,
     gain: float,
     robust_sigma: float,
     window: tuple[int, int, int, int],
@@ -1185,11 +1193,12 @@ def _apply_blend(
     capped at ``_AMPLITUDE_CAP`` x the plane's own patch peak, and the
     profile is added only where it exceeds half the robust noise, so patch
     far-field pixels stay bit-identical.  After blending, the residual gate
-    (``_residual_gate_fails``) re-checks the evidence; a failing blend is
-    reverted (the plane's original pixels are restored) — the DAOPHOT
-    closure: a mis-placed model leaves a dipole residual which the gate
-    flags.  Returns ``(pixels_blended, kind)`` or ``None`` when nothing
-    blendable was written (including reverted blends).
+    (``_residual_gate_fails``) re-checks the EVIDENCE field (``max2``);
+    a failing blend is reverted (the plane's original pixels are restored)
+    — the DAOPHOT closure: a blend that leaves uncovered evidence (wrong
+    placement or under-add) is flagged.  Returns ``(pixels_blended, kind)``
+    or ``None`` when nothing blendable was written (including reverted
+    blends).
     """
     y0, y1, x0, x1 = window
     amplitude = min(amplitude, _AMPLITUDE_CAP * params["patch_peak"])
@@ -1202,7 +1211,9 @@ def _apply_blend(
     if not blend.any():
         return None
     np.add(region, addition, out=region, where=blend)
-    if _residual_gate_fails(region, before, addition, blend, params["shape"], amplitude):
+    if _residual_gate_fails(
+        region, evidence_plane[y0:y1, x0:x1], addition, params["shape"], amplitude
+    ):
         region[:] = before
         return None
     return int(blend.sum()), params["kind"]
@@ -1246,6 +1257,12 @@ def recover_suppressed_stars(
     dark_scale: float = 1.0,
     normalize: str = "none",
     equalize_cfa: bool = False,
+    # True when the stack actually applied GLOBAL full-image normalization
+    # (StackResult.normalize_global).  When the stack fell back to per-
+    # tile normalization, the per-frame coefficients here are NOT the ones
+    # the master was built with — re-applying a global re-estimate would
+    # silently put the evidence on a wrong scale (hotfix, card 54).
+    normalize_global: bool = True,
 ) -> dict:
     """Blend suppressed star flux back into a stacked master.
 
@@ -1371,6 +1388,15 @@ def recover_suppressed_stars(
                 f"mulscale, got {normalize!r}"
             )
         if normalize_mode != "none":
+            if not normalize_global:
+                raise StackError(
+                    "star recovery requires the stack's GLOBAL full-image "
+                    "normalization, but the stack fell back to per-tile "
+                    "normalization (its per-frame scale is not reproducible "
+                    "here) — re-run the stack with --normalize "
+                    f"{normalize_mode!r} on non-degenerate frames, or run "
+                    "recovery with --normalize none"
+                )
             norm_coeffs = _estimate_frame_normalization(
                 frame_paths, shape, workers=workers
             )
@@ -1688,6 +1714,7 @@ def recover_suppressed_stars(
                 for c, params in plane_params:
                     result = _apply_blend(
                         out[c],
+                        max2[c],
                         gain,
                         robust_sigmas[c],
                         window,
@@ -1818,8 +1845,11 @@ def recover_suppressed_stars(
 
     if in_place:
         tmp = master_path.with_suffix(".fits.tmp")
-        fits.PrimaryHDU(data=out.astype(np.float32), header=header).writeto(tmp)
-        os.replace(tmp, master_path)
+        try:
+            fits.PrimaryHDU(data=out.astype(np.float32), header=header).writeto(tmp)
+            os.replace(tmp, master_path)
+        except OSError as exc:
+            raise StackError(f"could not write recovered master {master_path}: {exc}") from exc
     return stats
 
 

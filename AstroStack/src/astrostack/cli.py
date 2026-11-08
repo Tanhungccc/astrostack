@@ -1343,6 +1343,7 @@ def main(argv: list[str] | None = None) -> int:
                         dark_scale=args.star_recovery_dark_scale,
                         normalize=args.normalize,
                         equalize_cfa=args.equalize_cfa,
+                        normalize_global=result.normalize_global,
                     )
                 except ValueError as exc:
                     raise StackError(f"--star-recovery failed: {exc}") from exc
