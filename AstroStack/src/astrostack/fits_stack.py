@@ -1754,6 +1754,15 @@ def _drizzle_tile(
     rejection_map: np.ndarray | None,
     scale: float,
     pixfrac: float,
+    # Card 54 / item 24(b) (R49): the drizzle path prepares frames exactly
+    # like the stack (calibration + warp) but previously skipped the global
+    # per-frame normalization — with `--drizzle --normalize`, drizzle output
+    # sat on the raw scale while the non-drizzle master was normalized.
+    # When the stack used global coefficients, apply the SAME per-frame
+    # locations/scales here so both routes agree.
+    norm_locations: np.ndarray | None = None,
+    norm_scales: np.ndarray | None = None,
+    normalize_mode: str = "none",
 ) -> np.ndarray:
     """Drizzle one input tile region onto the supersampled output grid.
 
@@ -1818,6 +1827,15 @@ def _drizzle_tile(
             )
             if rejected.any():
                 tile[rejected] = np.nan
+        if normalize_mode != "none" and norm_locations is not None:
+            tile = next(
+                _apply_frame_normalization(
+                    [tile],
+                    norm_locations[index : index + 1],
+                    norm_scales[index : index + 1],
+                    normalize_mode,
+                )
+            )
         linear = source_map[:, :2]
         local_map = np.empty((2, 3), dtype=np.float64)
         local_map[:, :2] = linear
@@ -3261,33 +3279,18 @@ def _prepare_aligned_tile(
             # full-vs-tiled consistency, so this path deliberately stays
             # dither-free.
             if reject_saturated:
+                # Same Keys-cubic two-remap contract as the non-saturated
+                # route (``_keys_remap_channel``, card 54 / item 24(d) warp
+                # unification): NaN where the weights vanish.
                 aligned = np.empty(output_region.shape + (3,), dtype=np.float32)
                 for channel in range(3):
                     channel_values = rgb_source[:, :, channel]
-                    channel_valid = np.isfinite(channel_values).astype(np.float32)
-                    numerator = cv2.remap(
-                        np.where(np.isfinite(channel_values), channel_values, 0.0),
+                    aligned[:, :, channel] = _keys_remap_channel(
+                        channel_values.astype(np.float32),
+                        np.isfinite(channel_values),
                         map_x,
                         map_y,
-                        interpolation=cv2.INTER_CUBIC,
-                        borderMode=cv2.BORDER_CONSTANT,
-                        borderValue=0,
                     )
-                    weights = cv2.remap(
-                        channel_valid,
-                        map_x,
-                        map_y,
-                        interpolation=cv2.INTER_CUBIC,
-                        borderMode=cv2.BORDER_CONSTANT,
-                        borderValue=0,
-                    )
-                    np.divide(
-                        numerator,
-                        weights,
-                        out=aligned[:, :, channel],
-                        where=weights > 0,
-                    )
-                    aligned[:, :, channel][weights <= 0] = np.nan
             else:
                 # PR4+5 warp-contract unification: single Keys route —
                 # device NVRTC kernel when eligible, else cv2 INTER_CUBIC
@@ -3571,28 +3574,16 @@ def _prepare_aligned_planes(
         (y_end - y_start, x_end - x_start, 3), np.nan, dtype=np.float32
     )
     for channel, name in enumerate(("R", "G", "B")):
+        # Same Keys-cubic two-remap contract as the RGB warp
+        # (``_keys_remap_channel``, card 54 / item 24(d) warp unification);
+        # the per-plane ``in_bounds`` mask is applied afterwards.
         plane = planes[name]
-        valid = np.isfinite(plane).astype(np.float32)
-        numerator = cv2.remap(
-            np.where(np.isfinite(plane), plane, 0.0).astype(np.float32),
-            map_x,
-            map_y,
-            interpolation=cv2.INTER_CUBIC,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0,
+        remapped = _keys_remap_channel(
+            plane.astype(np.float32), np.isfinite(plane), map_x, map_y
         )
-        weights = cv2.remap(
-            valid,
-            map_x,
-            map_y,
-            interpolation=cv2.INTER_CUBIC,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0,
-        )
-        ok = in_bounds & (weights > 0)
         aligned[:, :, channel] = np.where(
-            ok, numerator / np.maximum(weights, 1e-12), np.nan
-        )
+            in_bounds, remapped, np.nan
+        ).astype(np.float32)
     return aligned
 
 
@@ -7377,6 +7368,13 @@ def stack_fits(
                             rejection_map=mask_map,
                             scale=drizzle_scale,
                             pixfrac=drizzle_pixfrac,
+                            norm_locations=(
+                                norm_coeffs[0] if norm_coeffs is not None else None
+                            ),
+                            norm_scales=(
+                                norm_coeffs[1] if norm_coeffs is not None else None
+                            ),
+                            normalize_mode=normalize,
                         )
                         band_ky0 = int(math.floor(y_start * drizzle_scale + 0.5))
                         band_ky1 = int(math.floor(y_end * drizzle_scale + 0.5))
