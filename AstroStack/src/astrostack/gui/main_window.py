@@ -1175,10 +1175,54 @@ class PreviewPanel(QWidget):
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Stretch:"))
         self.stretch_combo = QComboBox()
-        self.stretch_combo.addItems(["linear", "asinh", "mtf", "ghs"])
-        self.stretch_combo.setCurrentText("ghs")
+        from astrostack.preview import (
+            DEFAULT_MANUAL_HI_PCT,
+            DEFAULT_MANUAL_LO_PCT,
+            DEFAULT_STRETCH,
+        )
+
+        self.stretch_combo.addItems(["auto", "native", "manual", "linear", "ghs"])
+        self.stretch_combo.setCurrentText(DEFAULT_STRETCH)
         self.stretch_combo.currentTextChanged.connect(self._stretch_changed)
         controls.addWidget(self.stretch_combo)
+        self.mono_check = QCheckBox("Mono")
+        self.mono_check.setToolTip(
+            "Grayscale display: run the same chain on the luminance plane "
+            "(ASIFitsView Mono branch semantics). Display only."
+        )
+        self.mono_check.toggled.connect(self._stretch_changed)
+        controls.addWidget(self.mono_check)
+        self.awb_check = QCheckBox("Auto-WB")
+        from astrostack.preview import DEFAULT_AWB
+
+        self.awb_check.setChecked(DEFAULT_AWB)
+        self.awb_check.setToolTip(
+            "Gray-world auto white balance applied before the auto stretch — "
+            "part of ASIFitsView's on-open look (REA: StretchConfig bytes "
+            "{01,01,01,01}). Display only, FITS untouched."
+        )
+        self.awb_check.toggled.connect(self._stretch_changed)
+        controls.addWidget(self.awb_check)
+        self.manual_lo_spin = QDoubleSpinBox()
+        self.manual_lo_spin.setRange(0.0, 100.0)
+        self.manual_lo_spin.setDecimals(1)
+        self.manual_lo_spin.setSuffix(" %lo")
+        self.manual_lo_spin.setValue(DEFAULT_MANUAL_LO_PCT)
+        self.manual_lo_spin.setToolTip(
+            "Manual window: low percentile mapped to black (linear)."
+        )
+        self.manual_lo_spin.valueChanged.connect(self._stretch_changed)
+        controls.addWidget(self.manual_lo_spin)
+        self.manual_hi_spin = QDoubleSpinBox()
+        self.manual_hi_spin.setRange(0.0, 100.0)
+        self.manual_hi_spin.setDecimals(1)
+        self.manual_hi_spin.setSuffix(" %hi")
+        self.manual_hi_spin.setValue(DEFAULT_MANUAL_HI_PCT)
+        self.manual_hi_spin.setToolTip(
+            "Manual window: high percentile mapped to white (linear)."
+        )
+        self.manual_hi_spin.valueChanged.connect(self._stretch_changed)
+        controls.addWidget(self.manual_hi_spin)
 
         controls.addWidget(QLabel("q:"))
         self.q_spin = QDoubleSpinBox()
@@ -1298,6 +1342,7 @@ class PreviewPanel(QWidget):
 
     def show_fits(self, path: Path):
         self._current_path = path
+        self._load_linear_meta()
         self._render()
 
     def refresh_post_view(self):
@@ -1319,6 +1364,10 @@ class PreviewPanel(QWidget):
             "scnr": float(self.scnr_slider.value()) / 100.0,
             "starless": bool(self.starless_check.isChecked()),
             "starless_strength": float(self.starless_spin.value()),
+            "mono": bool(self.mono_check.isChecked()),
+            "awb": bool(self.awb_check.isChecked()),
+            "manual_lo": float(self.manual_lo_spin.value()),
+            "manual_hi": float(self.manual_hi_spin.value()),
         }
 
     def _sync_knob_labels(self):
@@ -1331,6 +1380,8 @@ class PreviewPanel(QWidget):
             DEFAULT_ASINH_Q,
             DEFAULT_BLACK_POINT,
             DEFAULT_GHS_D,
+            DEFAULT_MANUAL_HI_PCT,
+            DEFAULT_MANUAL_LO_PCT,
             DEFAULT_SCNR,
             DEFAULT_STARLESS,
             DEFAULT_STARLESS_STRENGTH,
@@ -1348,6 +1399,10 @@ class PreviewPanel(QWidget):
             self.scnr_slider.setValue(int(DEFAULT_SCNR * 100))
             self.starless_check.setChecked(DEFAULT_STARLESS)
             self.starless_spin.setValue(DEFAULT_STARLESS_STRENGTH)
+            self.mono_check.setChecked(False)
+            self.awb_check.setChecked(DEFAULT_AWB)
+            self.manual_lo_spin.setValue(DEFAULT_MANUAL_LO_PCT)
+            self.manual_hi_spin.setValue(DEFAULT_MANUAL_HI_PCT)
             self.cfa_combo.setCurrentText("auto")
             self.annotate_check.setChecked(False)
         self.view.clear_annotations()
@@ -1395,6 +1450,51 @@ class PreviewPanel(QWidget):
             logger.error("Linear histogram reload failed", exc_info=True)
             return None
 
+    def _load_linear_meta(self) -> None:
+        """Cache per-file linear data metadata for the histogram panel.
+
+        One ``get_linear_array()`` reload per FILE, not per render: channel
+        status and min/max/avg/std describe the data, which display knobs do
+        not change.  Plain ndarrays carry no attributes (no ``__dict__``),
+        so stashing metadata on the preview array silently never worked and
+        the old fallback re-read the FITS on every slider tick.
+
+        The recompute is keyed on ``(path, cfa_override)`` — the only two
+        things that change what the linear array IS.  Display knobs must not
+        retrigger a full FITS reload + whole-array stats on every debounce
+        tick (digest 48 A6).
+        """
+        cfa_override = (
+            None if self.cfa_combo.currentText() == "auto"
+            else self.cfa_combo.currentText()
+        )
+        key = (self._current_path, cfa_override)
+        if getattr(self, "_linear_meta_key", None) == key:
+            return
+        self._linear_meta_key = key
+        self._linear_stats = None
+        self._linear_status = None
+        try:
+            from astrostack.preview import channel_stats
+
+            raw = self.get_linear_array()
+            if raw is None:
+                return
+            self._linear_stats = channel_stats(raw)
+            if getattr(raw, "ndim", 0) == 3:
+                status = []
+                for c in range(3):
+                    f = np.asarray(raw[..., c]).ravel()
+                    f = f[np.isfinite(f)]
+                    status.append(
+                        "no-data"
+                        if f.size == 0
+                        else ("zero" if np.max(np.abs(f)) <= 0 else "ok")
+                    )
+                self._linear_status = status
+        except Exception:
+            logger.error("Linear metadata computation failed", exc_info=True)
+
     def _render(self):
         if self._current_path is None:
             return
@@ -1430,6 +1530,10 @@ class PreviewPanel(QWidget):
                 scnr_amount=knobs["scnr"],
                 starless=knobs["starless"],
                 starless_strength=knobs["starless_strength"],
+                mono=knobs["mono"],
+                awb=knobs["awb"],
+                manual_lo_pct=knobs["manual_lo"],
+                manual_hi_pct=knobs["manual_hi"],
                 postprocess=self._post_cfg if getattr(self, "_post_cfg", None) else None,
                 clahe=self._clahe if getattr(self, "_clahe", None) else None,
             )
@@ -1437,26 +1541,11 @@ class PreviewPanel(QWidget):
             self.view.set_array(array)
             if self.annotate_check.isChecked():
                 self._refresh_annotations()
-            status = getattr(array, "_astrostack_channel_status", None)
-            if status is None:
-                try:
-                    from astrostack.preview import render_display_uint8
-
-                    raw = self.get_linear_array()
-                    if raw is not None and getattr(raw, "ndim", 0) == 3:
-                        import numpy as _np
-
-                        status = []
-                        for c in range(3):
-                            f = _np.asarray(raw[..., c]).ravel()
-                            f = f[_np.isfinite(f)]
-                            status.append(
-                                "no-data"
-                                if f.size == 0
-                                else ("zero" if _np.max(_np.abs(f)) <= 0 else "ok")
-                            )
-                except Exception:
-                    status = None
+            # Per-file linear metadata (channel status + stats) is cached in
+            # show_fits: plain ndarrays carry no attributes, so stashing on
+            # the preview array never worked, and the old fallback re-read
+            # the FITS on every render.
+            status = getattr(self, "_linear_status", None)
             names = ("R", "G", "B")
             if status is not None and len(status) == 3:
                 self.chan_label.setText(
@@ -1475,6 +1564,7 @@ class PreviewPanel(QWidget):
             else:
                 self.chan_label.setText("mono")
                 self.chan_label.setStyleSheet("color: #7dd3a8; padding-left: 8px;")
+            self.histogram.set_stats(getattr(self, "_linear_stats", None))
         except Exception as exc:
             logger.error(f"Preview failed: {exc}", exc_info=True)
             self._current_array = None
@@ -1490,8 +1580,11 @@ class PreviewPanel(QWidget):
         self._render_timer.start()
 
     def _debounced_render(self):
-        if self._current_path:
-            self.show_fits(self._current_path)
+        # Knob ticks change the display curve, not the data — render in
+        # place; the per-file linear metadata was already computed when the
+        # file was opened (show_fits).  Re-entering show_fits here would
+        # reload the full FITS + channel stats on every tick (digest 48 A6).
+        self._render()
 
     def _annotation_toggled(self, *_):
         enabled = bool(self.annotate_check.isChecked())
@@ -1868,6 +1961,11 @@ class HistogramPanel(QWidget):
         self._coord_label = QLabel("x: —  y: —", self)
         self._coord_label.setStyleSheet("color: #a0a0a0; padding: 2px;")
         layout.addWidget(self._coord_label)
+        self._stats_label = QLabel("", self)
+        self._stats_label.setStyleSheet(
+            "color: #9fb6cc; padding: 2px; font-size: 11px;"
+        )
+        layout.addWidget(self._stats_label)
         self._canvas.mpl_connect("motion_notify_event", self._on_motion)
         self._ax.set_facecolor('#0F131C')
         self._ax.tick_params(colors='#a0a0a0', labelsize=8)
@@ -1884,6 +1982,24 @@ class HistogramPanel(QWidget):
         self._coord_label.setText(
             f"x: {event.xdata:.2f}  y: {event.ydata:.0f}"
         )
+
+    def set_stats(self, stats: dict | None):
+        """Show per-channel data stats (ASIFitsView-style min/max/avg/std).
+
+        ``stats`` maps ``R``/``G``/``B`` (or ``L`` for mono) to
+        ``(min, max, mean, std)`` of the pre-stretch data; ``None``/empty
+        clears the readout.
+        """
+        if not stats:
+            self._stats_label.setText("")
+            return
+        rows = []
+        for name in [key for key in ("R", "G", "B", "L") if key in stats]:
+            lo, hi, avg, std = stats[name]
+            rows.append(
+                f"{name}  min {lo:.0f}  max {hi:.0f}  avg {avg:.1f}  std {std:.1f}"
+            )
+        self._stats_label.setText("\n".join(rows))
 
     def update_histogram(self, data: np.ndarray):
         """Update histogram from image data.

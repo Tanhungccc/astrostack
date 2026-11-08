@@ -265,6 +265,20 @@ def color_preserving_stretch(
     if neutralize:
         rgb, _ = background_neutralization(np.where(np.isfinite(rgb), rgb, np.nan))
 
+    if shadows_value is not None or highlights_value is not None:
+        # Explicit override limits must be sane — the downstream fallback to
+        # min/max is intended for the *derived* percentile pair, not for
+        # caller-supplied values.  A degenerate pair would otherwise change
+        # normalization semantics silently (digest 48 A8).
+        lo_in = shadows_value if shadows_value is not None else 0.0
+        hi_in = highlights_value if highlights_value is not None else 1.0
+        if not np.isfinite(lo_in) or not np.isfinite(hi_in) or hi_in <= lo_in:
+            raise ValueError(
+                f"Invalid shadow/highlight value pair "
+                f"({shadows_value}, {highlights_value}): limits must be "
+                f"finite and strictly increasing."
+            )
+
     normed, _, _ = _shared_normalise(
         rgb, shadows_percentile, highlights_percentile,
         lo_value=shadows_value, hi_value=highlights_value,

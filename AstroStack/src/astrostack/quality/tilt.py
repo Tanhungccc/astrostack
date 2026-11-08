@@ -45,8 +45,16 @@ def _estimate_fwhm(img, x, y, size=11):
     patch = img[y0:y1, x0:x1]
     if patch.size == 0:
         return 0.0
-    # FWHM approx: 2.355 * sigma of gaussian fit via std
-    return float(np.std(patch) * 2.355)
+    # NaN-guard: one NaN in the patch would otherwise propagate through std
+    # into the plane fit and report a silent NaN tilt (digest 48 A9).  Card
+    # 45 replaces this whole estimator (edge-clip + HFR) — keep the guard
+    # there too.  Border-truncated patches naturally read a smaller std;
+    # that bias is the card-45 replacement's job, not a silent NaN.
+    finite = patch[np.isfinite(patch)]
+    if finite.size < 4:
+        return 0.0
+    # FWHM approx: 2.355 * sigma of gaussian fit via std (finite-masked)
+    return float(np.std(finite) * 2.355)
 
 
 __all__ = ["detect_tilt"]

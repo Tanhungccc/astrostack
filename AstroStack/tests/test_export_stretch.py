@@ -56,3 +56,27 @@ def test_rgb_stretch_honors_neutralize_flag() -> None:
     preserved_means = preserved.reshape(-1, 3).mean(axis=0)
     assert preserved_means[2] > preserved_means[1] > preserved_means[0]
     assert not np.array_equal(neutralized, preserved)
+
+
+def test_color_preserving_stretch_rejects_degenerate_explicit_limits() -> None:
+    """Digest 48 A8: explicit shadow/highlight overrides must be validated.
+
+    The old path silently fell back to min/max on a degenerate (hi <= lo)
+    pair, changing normalization semantics without any error.  Caller-
+    supplied limits are a contract — a bad pair must raise loudly.
+    """
+    from astrostack.stretch import color_preserving_stretch
+
+    scene = _blue_sky_scene()
+    with pytest.raises(ValueError, match="strictly increasing"):
+        color_preserving_stretch(
+            scene, shadows_value=0.5, highlights_value=0.5
+        )
+    with pytest.raises(ValueError, match="strictly increasing"):
+        color_preserving_stretch(
+            scene, shadows_value=0.9, highlights_value=0.1
+        )
+    # One-sided overrides still work (the other side defaults).
+    out = color_preserving_stretch(scene, shadows_value=0.05)
+    assert out.shape == scene.shape
+    assert np.all(np.isfinite(out))

@@ -28,6 +28,10 @@ def preview_postprocessed(
     postprocess: dict | None = None,
     clahe: dict | None = None,
     max_dim: int = 2048,
+    mono: bool = False,
+    awb: bool = True,
+    manual_lo_pct: float = 1.0,
+    manual_hi_pct: float = 99.5,
 ) -> np.ndarray:
     """Render a uint8 display array with optional post-process preview."""
     from astrostack.gui.main_window import _load_fits_preview
@@ -42,6 +46,10 @@ def preview_postprocessed(
         scnr_amount=scnr_amount,
         starless=starless,
         starless_strength=starless_strength,
+        mono=mono,
+        awb=awb,
+        manual_lo_pct=manual_lo_pct,
+        manual_hi_pct=manual_hi_pct,
     )
     if not postprocess and not clahe:
         return _load_fits_preview(path, max_dim=max_dim, **base_kwargs)

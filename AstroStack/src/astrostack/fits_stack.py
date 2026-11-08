@@ -2010,6 +2010,7 @@ def _compute_auto_weights(
     shape: tuple[int, int],
     clip_percentile: float = 5.0,
     workers: int | None = None,
+    telemetry_path: Path | None = None,
 ) -> tuple[np.ndarray, list[float]]:
     """Auto-compute per-frame weights from star count, FWHM and SNR.
 
@@ -2022,14 +2023,18 @@ def _compute_auto_weights(
     saturation is excluded deliberately — it is exposure-dependent, not
     image quality, and would bias the weights.
 
-    Returns (weights float64 array, per-frame raw scores).
+    Returns (weights float64 array, per-frame raw scores).  Every frame
+    that ends up zero-weighted is recorded in the JSONL telemetry beside
+    ``telemetry_path`` (when given) with the reason it scored zero —
+    frame quality vs. read failure vs. percentile clip must never be
+    conflated (digest 48 A10).
     """
     from astrostack.quality.quality_score import (
         compute_fwhm_score,
         compute_snr_score,
     )
 
-    def _score_frame(path: Path) -> float:
+    def _score_frame(path: Path) -> tuple[float, str]:
         try:
             h, w = shape
             # Center crop: 50% of each dimension, enough stars + FWHM
@@ -2038,15 +2043,15 @@ def _compute_auto_weights(
             x0, x1 = w // 4, w - w // 4
             crop = _read_tile(path, y0, y1, x0, x1)
             if crop.size < 16:
-                return 0.0
+                return 0.0, "crop-too-small"
             # Normalize for scale-invariant star detection.
             finite = crop[np.isfinite(crop)]
             if finite.size == 0:
-                return 0.0
+                return 0.0, "no-finite-pixels"
             lo, hi = float(finite.min()), float(finite.max())
             span = hi - lo
             if span <= 0:
-                return 0.0
+                return 0.0, "zero-span"
             img = ((crop - lo) / span).astype(np.float64)
             from astrostack.quality.star_detection import detect_and_refine_stars
             stars = detect_and_refine_stars(
@@ -2055,34 +2060,38 @@ def _compute_auto_weights(
             )
             n_stars = len(stars)
             if n_stars == 0:
-                return 0.0
+                return 0.0, "no-stars"
             snr_values = [s.snr for s in stars if s.snr and s.snr > 0]
             snr = float(np.median(snr_values)) if snr_values else 0.0
+            if snr <= 0:
+                return 0.0, "no-snr"
             snr_score = compute_snr_score(snr, min_snr=10.0, max_snr=100.0)
             # FWHM: median of the brightest 20 stars' profile widths.
             fwhm = 0.0
-            if snr > 0:
-                try:
-                    from astrostack.quality.quality_score import (
-                        _median_fwhm_from_stars,
-                    )
-                    fwhm = _median_fwhm_from_stars(stars, img)
-                except Exception:
-                    fwhm = 0.0
+            fwhm_reason: str | None = None
+            try:
+                from astrostack.quality.quality_score import (
+                    _median_fwhm_from_stars,
+                )
+                fwhm = _median_fwhm_from_stars(stars, img)
+            except Exception as exc:
+                fwhm_reason = f"fwhm-failed:{type(exc).__name__}"
             fwhm_score = compute_fwhm_score(fwhm, ideal_fwhm=2.5)
-            return float(n_stars) * fwhm_score * snr_score
-        except Exception:
+            score = float(n_stars) * fwhm_score * snr_score
+            return score, fwhm_reason or ("ok" if score > 0 else "zero-score")
+        except Exception as exc:
             # A frame that fails scoring gets weight 0; never aborts the
-            # whole stack.
-            return 0.0
+            # whole stack — but say WHY in telemetry (digest 48 A10).
+            return 0.0, f"exception:{type(exc).__name__}"
 
     workers = workers or _cpu_worker_count()
-    raw_scores: list[float] = []
     if len(paths) <= workers:
-        raw_scores = [_score_frame(p) for p in paths]
+        scored = [_score_frame(p) for p in paths]
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            raw_scores = list(pool.map(_score_frame, paths))
+            scored = list(pool.map(_score_frame, paths))
+    raw_scores = [score for score, _ in scored]
+    raw_reasons = [reason for _, reason in scored]
     raw = np.asarray(raw_scores, dtype=np.float64)
 
     # Robust normalization + MAD clamp (the "surpass Siril" lever): one
@@ -2105,6 +2114,25 @@ def _compute_auto_weights(
     if clip_percentile and len(raw) > 2:
         cutoff = float(np.percentile(raw, clip_percentile))
         weights = np.where(raw >= cutoff, weights, 0.0)
+        for i in range(len(raw)):
+            if raw[i] < cutoff and raw[i] > 0:
+                raw_reasons[i] = "percentile-clip"
+
+    # Every zero-weighted frame must say why (digest 48 A10): quality
+    # (no stars / no SNR), data (unreadable crop / zero span) or policy
+    # (percentile clip) are distinct causes.
+    if telemetry_path is not None:
+        for i, (w, r) in enumerate(zip(weights, raw_reasons)):
+            if w == 0.0:
+                _telemetry(
+                    {
+                        "event": "auto_weight_zero",
+                        "frame_index": int(i),
+                        "path": str(paths[i]),
+                        "reason": r,
+                    },
+                    telemetry_path,
+                )
 
     return weights, raw_scores
 
@@ -4785,7 +4813,8 @@ def stack_fits(
             # by the same _OpenFitsLimiter as the rest of the stack.
             _t_weights = time.perf_counter()
             frame_weights, auto_raw_scores = _compute_auto_weights(
-                paths, shape, clip_percentile=weight_auto_clip
+                paths, shape, clip_percentile=weight_auto_clip,
+                telemetry_path=output_path,
             )
             _phases["phase_weights_s"] = time.perf_counter() - _t_weights
             weight_source = "auto"

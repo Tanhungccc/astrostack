@@ -50,7 +50,7 @@ def test_auto_weight_and_normalize_prepasses_run_concurrently(tmp_path, monkeypa
     ev_weight = threading.Event()
     ev_norm = threading.Event()
 
-    def fake_auto_weights(paths_, shape_, clip_percentile=0.02):
+    def fake_auto_weights(paths_, shape_, clip_percentile=0.02, telemetry_path=None):
         ev_weight.set()
         assert ev_norm.wait(PASS_TIMEOUT_S), "normalize pass did not start concurrently"
         n = len(paths_)
@@ -99,7 +99,7 @@ def test_auto_weight_and_ramp_gate_stats_run_concurrently(tmp_path, monkeypatch)
     ev_weight = threading.Event()
     ev_gate = threading.Event()
 
-    def fake_auto_weights(paths_, shape_, clip_percentile=0.02):
+    def fake_auto_weights(paths_, shape_, clip_percentile=0.02, telemetry_path=None):
         ev_weight.set()
         assert ev_gate.wait(PASS_TIMEOUT_S), "gate stats pass did not start concurrently"
         n = len(paths_)

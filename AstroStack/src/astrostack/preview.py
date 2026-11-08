@@ -14,7 +14,11 @@ from astrostack.errors import StackError
 from astrostack.representation import ImageLayout, normalize_image_layout
 
 # Preview-chain defaults (single source; GUI reset + tests read these).
-DEFAULT_STRETCH = "ghs"
+# "auto" = ASIFitsView's ON-OPEN display (AWB + auto stretch) — proven by the
+# app's own runtime log: opening a dark M45 raw logged "Hist Auto Stretch" +
+# "autoStretch minValue/midValue" + runStretch before the first paint.
+# "native" = the linear v>>8 view (what the app shows after "Reset stretch").
+DEFAULT_STRETCH = "auto"
 DEFAULT_ASINH_Q = 8.0
 DEFAULT_BLACK_POINT = 0.0
 DEFAULT_SCNR = 0.0
@@ -149,6 +153,243 @@ def prepare_display_image(
     return normalized
 
 
+# ASIFitsView auto-stretch constants — reverse-engineered with Ghidra/REA from
+# ZHistogram.dll (ASIStudio, sha256 b8a3a435e7be94e034a224575ded3cbf) functions
+# FUN_180017700 (autoStretch) and FUN_18001fbc0 (median + MAD), session
+# 2026-11-07.  Same formula family as Siril's MTF auto-level
+# (black = median - 2.8 * sigma_MAD); ASIFitsView additionally SOLVES the
+# midtones so the sky median lands at screen 0.15, which is why its display
+# shows faint nebulosity immediately on any frame.
+ASIF_SHADOW_K = 2.8
+ASIF_MAD_TO_SIGMA = 1.4826
+ASIF_MID_TARGET = 0.15
+ASIF_WHITE = 1.0  # REA: the LUT white anchor is the absolute full scale — no
+# soft clip; values at sensor maximum are the only ones that reach white.
+# REA getHistParam2 passes StretchConfig bytes {01,01,01,01} for colour
+# (0x101 little-endian = two 0x01 bytes): histogram + AUTO-WB computed on
+# open.  The STRETCH itself is NOT applied on open — the ZHistogram object
+# constructs with StretchRange {0, 0.5, 1.0} which hits runStretch's
+# identity shortcut (memcpy), and the user's own histogram-panel stats
+# prove it: channel averages identical post-AWB (22743/22743/22743) and the
+# screenshot brightness matches v>>8 exactly (avg 22743 -> 88/255).  The
+# median->0.15 MTF is the explicit "Auto stretch" action, not the default.
+# So our default mode "native" = AWB + linear >>8, exactly the first paint.
+DEFAULT_AWB = True
+DEFAULT_MANUAL_LO_PCT = 1.0
+DEFAULT_MANUAL_HI_PCT = 99.5
+
+
+def asif_midtones(t: float) -> float:
+    """MTF midtones ``m`` placing input position ``t`` at screen 0.15.
+
+    Inverts ``mtf_curve`` for a fixed output q: m = t(q-1)/((2q-1)t - q)
+    with q = ASIF_MID_TARGET -> m = 0.85 t / (0.7 t + 0.15).
+    REA source: ZHistogram.dll FUN_180017700 (ASIFitsView auto stretch).
+    """
+    t = float(np.clip(t, 0.0, 1.0))
+    if t <= 1e-9:
+        return 0.25  # Siril's fixed midtones when the median sits ON black
+    m = 0.85 * t / (0.7 * t + 0.15)
+    # Siril clamps its solved midtones the same way: an all-saturated frame
+    # solves m -> 1, where asif_lut's MTF denominator collapses and every
+    # entry clips to 0 — a white frame rendering black (digest 48 A5).
+    return float(np.clip(m, 0.02, 0.98))
+
+
+def asif_auto_params(luminance: np.ndarray) -> tuple[float, float, float]:
+    """Auto ``(black, midtones, white)`` — REA-faithful ASIFitsView recipe.
+
+    Histogram of 4096 bins over [0, 65535] with bin 0 EXCLUDED (REA
+    FUN_18001fbc0 — pedestal immunity); median and 1.4826*MAD are taken in
+    bin units and normalised by (bins-1); black = median - 2.8*sigma_MAD;
+    midtones solved so the SHIFTED median t = median - black lands at screen
+    0.15 (REA FUN_180017700); white = absolute full scale (REA
+    FUN_18000a620 LUT).  Because the LUT stretches x' = (x - black)/
+    (white - black), the actual on-screen median is MTF(t/(1 - black)) —
+    above 0.15 whenever black > 0.  REA-faithful: ASIF solves on the shifted
+    value, not the normalised one.  Must be fed the RAW-scale luminance (no
+    pedestal subtraction) — the formula's black point sits below the sky
+    pedestal by design.  Values outside [0, 65535] are clipped before the
+    histogram (never silently dropped) so an outlier cannot shift the
+    solved params (digest 48 A7).
+    """
+    lum = np.clip(np.asarray(luminance, dtype=np.float64), 0.0, 65535.0)
+    finite = lum[np.isfinite(lum)]
+    if finite.size == 0:
+        return 0.0, 0.25, ASIF_WHITE
+    hist, _ = np.histogram(finite, bins=4096, range=(0.0, 65535.0))
+    h1 = hist.astype(np.int64)
+    h1[0] = 0  # exclude bin 0, REA FUN_18001fbc0
+    total = int(h1.sum())
+    if total == 0:
+        return 0.0, 0.25, ASIF_WHITE
+    cum = np.cumsum(h1)
+    med_bin = float(np.searchsorted(cum, total / 2.0))
+    dev = np.zeros(4096, dtype=np.int64)
+    np.add.at(dev, np.abs(np.arange(4096) - int(med_bin)), h1)
+    cum_dev = np.cumsum(dev)
+    mad_bin = float(np.searchsorted(cum_dev, int(dev.sum()) / 2.0))
+    med_n = med_bin / 4095.0
+    mad_n = ASIF_MAD_TO_SIGMA * mad_bin / 4095.0
+    black = min(max(med_n - ASIF_SHADOW_K * mad_n, 0.0), 1.0)
+    t = min(max(med_n - black, 0.0), 1.0)
+    return black, asif_midtones(t), ASIF_WHITE
+
+
+def asif_lut(black: float, midtones: float, white: float) -> np.ndarray:
+    """Build the 65536-entry uint16 display LUT (REA FUN_18000a620).
+
+    For input value v: x = v/65535; x <= black -> 0; x >= white -> 65535;
+    otherwise x' = (x - black)/(white - black) and the MTF curve with
+    ``midtones`` maps x' (input x' = midtones lands at screen 0.5).
+    ``black``/``white`` and the LUT input must live in the SAME domain —
+    for 12-bit content that is the 16x-scaled domain (see the auto branch
+    of :func:`render_display_asif`).
+    """
+    v = np.arange(65536, dtype=np.float64)
+    x = v / 65535.0
+    xp = (x - black) / max(white - black, 1e-12)
+    den = (2.0 * midtones - 1.0) * xp - midtones
+    out = ((midtones - 1.0) * xp) / np.where(np.abs(den) < 1e-12, 1e-12, den)
+    out = np.where(xp <= 0.0, 0.0, np.where(xp >= 1.0, 1.0, out))
+    return (np.clip(np.nan_to_num(out), 0.0, 1.0) * 65535.0).astype(np.uint16)
+
+
+def render_display_asif(
+    data: np.ndarray,
+    *,
+    mono: bool = False,
+    awb: bool = DEFAULT_AWB,
+    stretch: str = "auto",
+    manual_lo_pct: float = DEFAULT_MANUAL_LO_PCT,
+    manual_hi_pct: float = DEFAULT_MANUAL_HI_PCT,
+) -> np.ndarray:
+    """ASIFitsView-faithful display chain (REA-verified).  Display-only.
+
+    Runs on the RAW debayered scale with NO pedestal subtraction and NO
+    background neutralisation — ASIFitsView's histogram statistics expect
+    the sky pedestal to still be present (its black point sits below it).
+    The screen mapping is a 16-bit LUT (see :func:`asif_lut`) applied per
+    pixel, then /257 to 8-bit with no gamma, matching the reference viewer.
+
+    ``awb=True`` mirrors the reference viewer's ON-OPEN default (REA
+    getHistParam2 StretchConfig bytes {01,01,01,01}): gray-world gains from
+    the channel means are applied to the raw image BEFORE the stretch
+    statistics, so the histogram sees the balanced image.
+
+    ``mono=True`` runs the same chain on the luminance plane (the Mono
+    branch semantics).  ``stretch="manual"`` replaces the solved MTF with a
+    linear window between the ``manual_lo_pct``/``manual_hi_pct``
+    percentiles of the luminance (the two-slider mode).
+    """
+    array = np.asarray(data, dtype=np.float32)
+    if array.ndim == 2:
+        planes = array[..., None]
+    elif array.ndim == 3 and array.shape[2] == 3:
+        planes = array
+    else:
+        raise StackError(f"Unsupported display shape {array.shape}.")
+    # Float-domain contract: normalized [0, 1] FITS masters are common and
+    # would map to 0 under a 16-bit LUT (silent all-black — digest 48 A1).
+    # Rescale once here so every mode (auto/native/manual) sees ADU domain.
+    if planes.dtype.kind == "f":
+        fin = planes[np.isfinite(planes)]
+        if fin.size and 0.0 < float(fin.max()) <= 1.0 + 1e-6:
+            planes = planes * (65535.0 / float(fin.max()))
+    source = planes
+    if awb and planes.shape[2] == 3:
+        # REA FUN_1800173b0 + runAutoWhiteBalance: gray-world gains from the
+        # channel means, R and B scaled toward the reference (middle) plane,
+        # applied BEFORE the stretch statistics are computed.  Means must be
+        # finite-masked: one NaN pixel otherwise zeroes the whole R/B plane
+        # (digest 48 A4).
+        means = np.empty(3, dtype=np.float64)
+        for c in range(3):
+            vals = planes[..., c][np.isfinite(planes[..., c])]
+            means[c] = float(np.mean(vals)) if vals.size else 0.0
+        balanced = planes.astype(np.float32)
+        gain_r = means[1] / means[0] if means[0] > 0 else 1.0
+        gain_b = means[1] / means[2] if means[2] > 0 else 1.0
+        balanced[..., 0] = np.clip(balanced[..., 0] * gain_r, 0.0, 65535.0)
+        balanced[..., 2] = np.clip(balanced[..., 2] * gain_b, 0.0, 65535.0)
+        source = balanced
+    lum = (
+        source[..., 0]
+        if source.shape[2] == 1
+        else (
+            0.2126 * source[..., 0]
+            + 0.7152 * source[..., 1]
+            + 0.0722 * source[..., 2]
+        )
+    )
+    if mono:
+        source = lum[..., None]
+    src16 = np.clip(
+        np.nan_to_num(source, nan=0.0, posinf=65535.0, neginf=0.0), 0.0, 65535.0
+    ).astype(np.uint16)
+    if stretch == "native":
+        # ASIFitsView's on-open first paint: the constructed StretchRange
+        # {0, 0.5, 1.0} trips runStretch's identity shortcut, so the AWB'd
+        # 16-bit buffer goes to screen UNCHANGED via v>>8 (REA:
+        # convertRaw16ToRaw8).  No stretch, no gamma.
+        out16 = src16
+    elif stretch == "manual":
+        fin = lum[np.isfinite(lum)]
+        lo = float(np.percentile(fin, manual_lo_pct)) if fin.size else 0.0
+        hi = float(np.percentile(fin, manual_hi_pct)) if fin.size else 1.0
+        if hi <= lo:
+            hi = lo + 1.0
+        out16 = (
+            np.clip((src16.astype(np.float32) - lo) / (hi - lo), 0.0, 1.0)
+            * 65535.0
+        ).astype(np.uint16)
+    else:  # auto
+        # Effective bit-depth: 12-bit content (Seestar raws, median < 4096)
+        # is stretched in a 16x-SCALED domain — ASIFitsView's own runtime
+        # log for a median-1300 raw gave autoStretch min 18659 / mid 29244,
+        # which reconcile with the median-anchored formula only when BOTH
+        # the histogram statistics and the LUT input live on the scaled
+        # data (raw 1301*16 = 20816 -> black 18847 ~= 18659 logged).  The
+        # exact detection line inside ASIFitsView was not pinned; the
+        # median<4096 heuristic reproduces its behaviour on Seestar files.
+        fin_lum = lum[np.isfinite(lum)]
+        med_est = float(np.median(fin_lum)) if fin_lum.size else 65535.0
+        scale = 16.0 if med_est < 4096.0 else 1.0
+        black, mid, white = asif_auto_params(np.clip(lum * scale, 0.0, 65535.0))
+        src_lut = np.clip(src16.astype(np.float32) * scale, 0.0, 65535.0).astype(
+            np.uint16
+        )
+        out16 = asif_lut(black, mid, white)[src_lut]
+    screen = (out16.astype(np.float32) / 257.0).astype(np.uint8)
+    return screen[..., 0] if screen.shape[2] == 1 else screen
+
+
+def channel_stats(data: np.ndarray) -> dict[str, tuple[float, float, float, float]]:
+    """Per-channel ``(min, max, mean, std)`` of finite pixels.
+
+    Keys are ``L`` for mono input, ``R``/``G``/``B`` for channels-last RGB.
+    Data statistics, not display statistics: callers pass pre-stretch
+    arrays, so the readout describes the photons, not the view.
+    """
+    array = np.asarray(data)
+    planes = (
+        {"L": array}
+        if array.ndim == 2
+        else {name: array[..., i] for i, name in enumerate(("R", "G", "B"))}
+    )
+    stats: dict[str, tuple[float, float, float, float]] = {}
+    for name, plane in planes.items():
+        finite = plane[np.isfinite(plane)]
+        if finite.size:
+            stats[name] = (
+                float(np.min(finite)),
+                float(np.max(finite)),
+                float(np.mean(finite)),
+                float(np.std(finite)),
+            )
+    return stats
+
+
 def render_display_uint8(
     data: np.ndarray,
     *,
@@ -160,6 +401,7 @@ def render_display_uint8(
     starless: bool = False,
     starless_strength: float = 1.0,
     ghs_d: float = 5.0,
+    highlights_percentile: float = 99.99,
 ) -> np.ndarray:
     """Apply one shared display stretch to mono or RGB data.
 
@@ -171,6 +413,10 @@ def render_display_uint8(
     - ``black_point`` in [0, 1): fraction of the normalised range pinned to
       black — the left histogram slider.  Cuts skyglow/noise floor; push too
       far and the faintest nebulosity clips with it.
+    - ``highlights_percentile``: white-point percentile of the shared
+      luminance range.  Display default 99.99 keeps raw-frame hot pixels
+      below clipping (measured on a Seestar raw: 7270 → 779 px >= 245);
+      the export path keeps its own 99.9 default via ``stretch.py``.
     - ``starless``: attenuate star cores (morphological star mask +
       inpaint) so faint nebulosity can be stretched without star bloat.
       ``starless_strength`` blends original/inpainted (0 = off).
@@ -268,6 +514,7 @@ def render_display_uint8(
             work if work.shape[2] == 3 else work[..., 0],
             method="ghs",
             shadows_percentile=3.0,
+            highlights_percentile=highlights_percentile,
             stretch_factor=ghs_d,
             symmetry_point=_auto_sp(work),
             neutralize=False,
@@ -315,6 +562,7 @@ def render_display_uint8(
             work if work.shape[2] == 3 else work[..., 0],
             method="ghs",
             shadows_percentile=3.0,
+            highlights_percentile=highlights_percentile,
             stretch_factor=5.0,
             symmetry_point=sp,
             neutralize=False,  # sky already removed above
@@ -590,6 +838,10 @@ def _load_fits_preview(
     scnr_amount: float = 0.0,
     starless: bool = False,
     starless_strength: float = 1.0,
+    mono: bool = False,
+    awb: bool = DEFAULT_AWB,
+    manual_lo_pct: float = DEFAULT_MANUAL_LO_PCT,
+    manual_hi_pct: float = DEFAULT_MANUAL_HI_PCT,
 ) -> np.ndarray:
     """Load FITS and return a uint8 display array (H, W) or (H, W, 3)."""
     with fits.open(Path(path), mode="readonly", memmap=False) as hdul:
@@ -619,12 +871,27 @@ def _load_fits_preview(
 
     if palette:
         # A scientifically palette-mapped image must never be colour-corrected:
-        # SCNR and background neutralization would un-map the SII/Ha/OIII
-        # chemistry the palette exists to show.
+        # SCNR, background neutralization AND gray-world AWB would un-map the
+        # SII/Ha/OIII chemistry the palette exists to show (digest 48 A3 —
+        # the asif branch honoured neither calibrate_color nor scnr before).
         scnr_amount = 0.0
         calibrate_color = False
+        awb = False
     else:
         calibrate_color = True
+
+    # ASIF-faithful modes run on the RAW debayered scale — no pedestal
+    # subtraction, no neutralisation — because ASIFitsView's histogram
+    # statistics expect the sky pedestal to still be present.
+    if stretch in ("auto", "manual", "native"):
+        return render_display_asif(
+            data,
+            mono=mono,
+            awb=awb,
+            stretch=stretch,
+            manual_lo_pct=manual_lo_pct,
+            manual_hi_pct=manual_hi_pct,
+        )
 
     return render_display_uint8(
         data,
