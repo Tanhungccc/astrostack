@@ -16,8 +16,10 @@ against a signal-free twin stack with identical noise realizations.
 Usage:
     py -3.13 scripts/inject_recover_ring.py <out_dir> <n_frames> \
         [--amps 8,16,32] [--combine mean|opt_wmean] \
-        [--denoise-mode off|wavelet] [--size 256] [--bg 1000] \
-        [--sigma 58] [--radius 70] [--fwhm 6] [--seed 0]
+        [--denoise-mode off|wavelet|bm3d|n2v] [--size 256] [--bg 1000] \
+        [--sigma 58] [--radius 70] [--fwhm 6] [--seed 0] \
+        [--chain wavelet,nlm|bm3d,wavelet|...] [--n2v-model f] \
+        [--no-star-mask]
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from astropy.io import fits
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from astrostack.fits_stack import stack_fits  # noqa: E402
+from astrostack.postprocess import epf_denoise, nlmeans_denoise  # noqa: E402
 
 
 def gaussian_annulus(size: int, radius: float, fwhm: float) -> np.ndarray:
@@ -92,6 +95,38 @@ def run_stage(
     return m
 
 
+CHAIN_MEMBERS = ("wavelet", "nlm", "epf", "bm3d", "n2v")
+
+
+def _apply_chain(image: np.ndarray, chain: list[str], *, protect: bool,
+                 n2v_model: Path | None) -> np.ndarray:
+    """Apply an ordered denoise chain to a stacked frame (research B3)."""
+    from astrostack.denoise import bm3d_denoise
+
+    out = np.asarray(image, dtype=np.float32)
+    for name in chain:
+        if name == "wavelet":
+            from astrostack.wavelets import wavelet_denoise
+
+            out = wavelet_denoise(out).astype(np.float32)
+        elif name == "nlm":
+            out = nlmeans_denoise(out, protect_stars=protect)
+        elif name == "epf":
+            out = epf_denoise(out, protect_stars=protect)
+        elif name == "bm3d":
+            out = bm3d_denoise(out, protect_stars=protect)
+        elif name == "n2v":
+            if n2v_model is None or not n2v_model.exists():
+                raise SystemExit("chain member n2v requires --n2v-model <existing.onnx>")
+            from astrostack.ai.onnx_denoise import try_create_denoiser
+
+            denoiser = try_create_denoiser(str(n2v_model), use_gpu=False)
+            if denoiser is None:
+                raise SystemExit("n2v model could not be loaded")
+            out = denoiser.denoise(out).astype(np.float32)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("out_dir", type=Path)
@@ -101,8 +136,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--combine", choices=("mean", "opt_wmean"), default="mean")
     parser.add_argument("--denoise-mode", choices=("off", "wavelet", "bm3d", "n2v"),
                         default="off")
+    parser.add_argument("--chain", type=str, default=None,
+                        help="ordered comma-separated denoise chain, e.g. "
+                             "'wavelet,nlm' or 'bm3d,wavelet' (supersedes "
+                             "--denoise-mode; members: wavelet,nlm,epf,bm3d,n2v)")
+    parser.add_argument("--no-star-mask", action="store_true",
+                        help="disable star-protection blend in chained/legacy "
+                             "denoise (research B3 comparison)")
     parser.add_argument("--n2v-model", type=Path, default=None,
-                        help="ONNX N2V model for --denoise-mode n2v (required there)")
+                        help="ONNX N2V model for --denoise-mode/--chain n2v (required there)")
     parser.add_argument("--size", type=int, default=256)
     parser.add_argument("--bg", type=float, default=1000.0)
     parser.add_argument("--sigma", type=float, default=58.0)
@@ -183,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
             workers=1,
             overwrite=True,
         )
-        if args.denoise_mode in ("wavelet", "bm3d", "n2v"):
+        if args.chain or args.denoise_mode in ("wavelet", "bm3d", "n2v"):
             plain_stack_path = out_dir / f"stack_plain-a{amp:g}.fits"
             stack_fits(
                 plain_paths, plain_stack_path, combine=args.combine,
@@ -195,8 +237,30 @@ def main(argv: list[str] | None = None) -> int:
         m["frac"] = m["amp"] / (amp * truth_mean)
         combine_stats[amp] = m
 
-        # Stage 3: post-stack denoise (wavelet / BM3D / N2V).
-        if args.denoise_mode == "wavelet":
+        # Stage 3: post-stack denoise (chain / wavelet / BM3D / N2V).
+        if args.chain:
+            chain = [s.strip() for s in args.chain.split(",") if s.strip()]
+            bad = [s for s in chain if s not in CHAIN_MEMBERS]
+            if bad:
+                parser.error(f"unknown chain member(s): {bad}")
+            protect = not args.no_star_mask
+            denoised = _apply_chain(
+                stacked, chain, protect=protect, n2v_model=args.n2v_model
+            )
+            m = run_stage(denoised, profile, mask, "after chain")
+            m["frac"] = m["amp"] / (amp * truth_mean)
+            denoise_stats[amp] = m
+            with fits.open(plain_stack_path, memmap=False) as hdus:
+                plain_stacked = np.asarray(hdus[0].data, dtype=np.float32)
+            plain_denoised = _apply_chain(
+                plain_stacked, chain, protect=protect, n2v_model=args.n2v_model
+            )
+            recovered = denoised - plain_denoised
+            rm = float(np.mean(recovered[mask]))
+            tm = float(np.mean((amp * profile)[mask]))
+            frac = rm / tm if abs(tm) > 1e-9 else 1.0
+            print(f"  chain {chain} signal-recovery frac = {frac:6.3f}")
+        elif args.denoise_mode == "wavelet":
             from astrostack.wavelets import atrous_decompose, wavelet_denoise
 
             denoised = wavelet_denoise(stacked)
@@ -229,10 +293,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"    {names[-1]:6s} frac={frac:6.3f}  "
                   f"(truth masked mean={tm:10.4f})")
         elif args.denoise_mode in ("bm3d", "n2v"):
+            protect = not args.no_star_mask
             if args.denoise_mode == "bm3d":
                 from astrostack.denoise import bm3d_denoise
 
-                denoised = bm3d_denoise(stacked)
+                denoised = bm3d_denoise(stacked, protect_stars=protect)
             else:
                 if args.n2v_model is None or not args.n2v_model.exists():
                     raise SystemExit(
@@ -250,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
             with fits.open(plain_stack_path, memmap=False) as hdus:
                 plain_stacked = np.asarray(hdus[0].data, dtype=np.float32)
             if args.denoise_mode == "bm3d":
-                plain_denoised = bm3d_denoise(plain_stacked)
+                plain_denoised = bm3d_denoise(plain_stacked, protect_stars=protect)
             else:
                 plain_denoised = denoiser.denoise(
                     np.asarray(plain_stacked, dtype=np.float32)

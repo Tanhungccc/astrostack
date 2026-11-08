@@ -44,6 +44,17 @@ cosmetic (per-frame) → star-masked W à-trous (W1–W3, k-sigma soft)
 `wavelet→NLM` là chiều không triệt tiêu; `NLM→wavelet` phí wavelet vào
 tương quan; `BM3D∘wavelet` thứ tự nào cũng compound bias.
 
+**Đo thật (harness `--chain`, 6 frames, σ58, star-mask ON):**
+
+| Chain | recovery frac @8 ADU | signal-recovery frac | SNR_den @8 |
+|---|---|---|---|
+| wavelet→NLM (P1) | **0.803** | 0.981 | 70.9 |
+| bm3d→wavelet | 0.754 | 0.852 | 148.3 |
+| nlm→wavelet | 0.590 | 0.754 | 128.1 |
+
+→ Xác nhận: P1 là hướng an toàn nhất; NLM→wavelet là tệ nhất (phí
+wavelet); BM3D→wavelet compound ring bias (0.852 < 0.98).
+
 ## 4. Gate (án lại cho cả 2 mode)
 
 - faint-flux recovery ≥0.90 (inject_recover_ring)
