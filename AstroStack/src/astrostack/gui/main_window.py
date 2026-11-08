@@ -1250,6 +1250,38 @@ class PreviewPanel(QWidget):
         self.ghs_d_spin.valueChanged.connect(self._stretch_changed)
         controls.addWidget(self.ghs_d_spin)
 
+        self.payne_check = QCheckBox("Payne GHS")
+        self.payne_check.setToolTip(
+            "Siril PAYNE_NORMAL GHS (b/LP/HP) instead of the legacy "
+            "modified-asinh curve.  HP<1 preserves star cores."
+        )
+        self.payne_check.stateChanged.connect(self._stretch_changed)
+        controls.addWidget(self.payne_check)
+        self.ghs_b_spin = QDoubleSpinBox()
+        self.ghs_b_spin.setRange(0.0, 15.0)
+        self.ghs_b_spin.setValue(0.5)
+        self.ghs_b_spin.setSingleStep(0.1)
+        self.ghs_b_spin.setToolTip("Payne GHS bias b (concentration of contrast around SP)")
+        self.ghs_b_spin.valueChanged.connect(self._stretch_changed)
+        controls.addWidget(self.ghs_b_spin)
+        self.ghs_lp_spin = QDoubleSpinBox()
+        self.ghs_lp_spin.setRange(0.0, 1.0)
+        self.ghs_lp_spin.setValue(0.0)
+        self.ghs_lp_spin.setSingleStep(0.01)
+        self.ghs_lp_spin.setToolTip("Payne GHS shadow protection LP (linear ramp below it)")
+        self.ghs_lp_spin.valueChanged.connect(self._stretch_changed)
+        controls.addWidget(self.ghs_lp_spin)
+        self.ghs_hp_spin = QDoubleSpinBox()
+        self.ghs_hp_spin.setRange(0.0, 1.0)
+        self.ghs_hp_spin.setValue(1.0)
+        self.ghs_hp_spin.setSingleStep(0.01)
+        self.ghs_hp_spin.setToolTip(
+            "Payne GHS highlight protection HP (linear ramp above it); "
+            "<1 prevents star bloat"
+        )
+        self.ghs_hp_spin.valueChanged.connect(self._stretch_changed)
+        controls.addWidget(self.ghs_hp_spin)
+
         controls.addWidget(QLabel("Black:"))
         self.black_slider = QSlider(_Qt.Orientation.Horizontal)
         self.black_slider.setRange(0, 200)  # 0.000 - 0.200
@@ -1360,6 +1392,12 @@ class PreviewPanel(QWidget):
             "stretch": self.stretch_combo.currentText(),
             "asinh_q": float(self.q_spin.value()),
             "ghs_d": float(self.ghs_d_spin.value()),
+            "ghs_b": (
+                float(self.ghs_b_spin.value())
+                if self.payne_check.isChecked() else None
+            ),
+            "ghs_lp": float(self.ghs_lp_spin.value()),
+            "ghs_hp": float(self.ghs_hp_spin.value()),
             "black": float(self.black_slider.value()) / 1000.0,
             "scnr": float(self.scnr_slider.value()) / 100.0,
             "starless": bool(self.starless_check.isChecked()),
@@ -1391,10 +1429,16 @@ class PreviewPanel(QWidget):
         with _signals_blocked(self.stretch_combo, self.q_spin, self.ghs_d_spin,
                               self.black_slider, self.scnr_slider,
                               self.starless_check, self.starless_spin,
-                              self.cfa_combo, self.annotate_check):
+                              self.cfa_combo, self.annotate_check,
+                              self.payne_check, self.ghs_b_spin,
+                              self.ghs_lp_spin, self.ghs_hp_spin):
             self.stretch_combo.setCurrentText(DEFAULT_STRETCH)
             self.q_spin.setValue(DEFAULT_ASINH_Q)
             self.ghs_d_spin.setValue(DEFAULT_GHS_D)
+            self.payne_check.setChecked(False)
+            self.ghs_b_spin.setValue(0.5)
+            self.ghs_lp_spin.setValue(0.0)
+            self.ghs_hp_spin.setValue(1.0)
             self.black_slider.setValue(int(DEFAULT_BLACK_POINT * 1000))
             self.scnr_slider.setValue(int(DEFAULT_SCNR * 100))
             self.starless_check.setChecked(DEFAULT_STARLESS)
@@ -1526,6 +1570,9 @@ class PreviewPanel(QWidget):
                 mtf_midtones=0.12,
                 cfa_pattern_override=cfa_override,
                 ghs_d=knobs["ghs_d"],
+                ghs_b=knobs["ghs_b"],
+                ghs_lp=knobs["ghs_lp"],
+                ghs_hp=knobs["ghs_hp"],
                 black_point=knobs["black"],
                 scnr_amount=knobs["scnr"],
                 starless=knobs["starless"],

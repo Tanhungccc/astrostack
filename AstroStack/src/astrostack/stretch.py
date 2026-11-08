@@ -157,6 +157,163 @@ def asinh_curve(x: np.ndarray, stretch_factor: float = 10.0) -> np.ndarray:
     return (np.arcsinh(a * x) / np.arcsinh(a)).astype(np.float64)
 
 
+def ghs_payne_curve(
+    x: np.ndarray,
+    D: float,
+    SP: float,
+    b: float = 0.5,
+    LP: float = 0.0,
+    HP: float = 1.0,
+    BP: float = 0.0,
+) -> np.ndarray:
+    """Siril PAYNE_NORMAL generalised hyperbolic stretch on [0, 1].
+
+    Verbatim transcription of Siril ``src/filters/ght.c`` — ``GHTsetup``
+    (B>0 and B==0 branches) and ``GHT`` evaluation: the curve is a
+    piecewise inverse-power/exp kernel with linear shadow (below ``LP``)
+    and highlight (above ``HP``) ramps, normalised so the tone at ``SP``
+    sits at the curve's mid-contrast pivot.
+
+    * ``D`` — stretch strength, (0, 10] (Siril GUI linear units).
+    * ``SP`` — symmetry point in [0, 1] (sky/anchor position).
+    * ``b`` — bias (concentration around SP), [0, 15]; ``b=0`` uses Siril's
+      exp kernel, ``b>0`` the power kernel.  Negative b is rejected loudly —
+      Siril's own validation (``command.c``) restricts B to [0, 15].
+    * ``LP``/``HP`` — linear protection ramps: [0, SP] / [SP, 1].
+      ``HP<1`` compresses the top so star cores keep detail (slope drops
+      ~45% at HP=0.7 — card 37 §4); with ``HP=1`` the curve maps 1 -> 1.
+    * ``BP`` — accepted for signature compatibility; Siril only applies it
+      to the LINEAR type, so it is ignored here (documented, not silent).
+
+    Degenerate normalisation (``q1 - q0 <= 0``) raises loudly — the power
+    bases are positive on their segments by construction for validated
+    inputs, so no NaN path exists.
+
+    Reference: Siril GPLv3 ``ght.c`` (GHTsetup lines 60-141, GHT eval
+    lines 279-346); GHS by D. Payne / M. Cranfield, Siril integration
+    2022.  Measured anchors (card 37): y(0)=0, y(1)=1 at HP=1, y(SP)=
+    0.2751, y(HP)=0.9322 for D=5, b=13, LP=0, SP=0.05, HP=0.7.
+    """
+    xin = np.asarray(x, dtype=np.float64)
+    d = float(D)
+    sp = float(SP)
+    bb = float(b)
+    lp = float(LP)
+    hp = float(HP)
+    if not np.isfinite(d) or d <= 0.0 or d > 10.0:
+        raise ValueError(f"D must be in (0, 10], got {D!r}.")
+    if not np.isfinite(bb) or not 0.0 <= bb <= 15.0:
+        raise ValueError(f"b must be in [0, 15], got {b!r}.")
+    if not np.isfinite(sp) or not 0.0 <= sp <= 1.0:
+        raise ValueError(f"SP must be in [0, 1], got {SP!r}.")
+    if not np.isfinite(lp) or not 0.0 <= lp <= sp:
+        raise ValueError(f"LP must be in [0, SP], got {LP!r}.")
+    if not np.isfinite(hp) or not sp <= hp <= 1.0:
+        raise ValueError(f"HP must be in [SP, 1], got {HP!r}.")
+
+    xin = np.maximum(xin, 0.0)  # GHT: fmaxf(0, (x - BP)/(1 - BP)), BP=0
+
+    if bb == 0.0:
+        # B=0 exp kernel (ght.c GHTsetup B==0 branch).
+        e_lp = float(np.exp(-d * (sp - lp)))
+        q0 = e_lp - d * lp * e_lp
+        e_hp = float(np.exp(-d * (hp - sp)))
+        qwp = 2.0 - e_hp
+        q1 = qwp + d * (1.0 - hp) * e_hp
+        q = 1.0 / (q1 - q0)
+        b1 = d * e_lp * q
+        res1 = -q0 * q + q * np.exp(d * (xin - sp))
+        res2 = (2.0 - q0) * q - q * np.exp(d * (sp - xin))
+        a4 = (qwp - q0 - d * hp * e_hp) * q
+        b4 = d * e_hp * q
+    else:
+        u_lp = 1.0 + d * bb * (sp - lp)
+        u_hp = 1.0 + d * bb * (hp - sp)
+        q_lp = float(u_lp ** (-1.0 / bb))
+        q0 = q_lp - d * lp * float(u_lp ** (-(1.0 + bb) / bb))
+        qwp = 2.0 - float(u_hp ** (-1.0 / bb))
+        q1 = qwp + d * (1.0 - hp) * float(u_hp ** (-(1.0 + bb) / bb))
+        denom = q1 - q0
+        if not np.isfinite(denom) or denom <= 0.0:
+            raise ValueError(
+                f"Payne GHS degenerate normalisation (q1-q0={denom:.3g}) "
+                f"for D={d}, b={bb}, SP={sp}, LP={lp}, HP={hp}."
+            )
+        q = 1.0 / denom
+        b1 = d * float(u_lp ** (-(1.0 + bb) / bb)) * q
+        # Direct PAYNE_NORMAL constants (ght.c B>0 branch) — NOT the
+        # inverse-form set.  Bases are positive on their own segments by
+        # construction (1 + D*b*(SP-x) >= 1, 1 + D*b*(x-SP) >= 1), so the
+        # global pow warnings here are harmless; silence them.
+        with np.errstate(invalid="ignore", divide="ignore"):
+            res1 = -q0 * q + q * (1.0 + d * bb * sp - d * bb * xin) ** (-1.0 / bb)
+            res2 = (2.0 - q0) * q - q * (1.0 - d * bb * sp + d * bb * xin) ** (-1.0 / bb)
+        a4 = (
+            (qwp - q0 - d * hp * float(u_hp ** (-(bb + 1.0) / bb))) * q
+        )
+        b4 = d * float(u_hp ** (-(bb + 1.0) / bb)) * q
+
+    out = np.where(
+        xin < lp,
+        b1 * xin,
+        np.where(xin < sp, res1, np.where(xin < hp, res2, a4 + b4 * xin)),
+    )
+    return out.astype(np.float64)
+
+
+def rgb_blend_clip(
+    rgb: np.ndarray,
+    sf: np.ndarray,
+    tf: np.ndarray,
+    amount: float = 1.0,
+) -> np.ndarray:
+    """Siril RGBBLEND clipping: ``k*sf + (1-k)*tf`` with the largest
+    ``k`` in [0, 1] keeping every channel <= 1.
+
+    ``sf`` is the luminance-gain stretch result (colour-ratio preserving),
+    ``tf`` the per-channel stretch.  Where a channel would clip, the blend
+    pulls it down toward the per-channel curve instead of hard-clipping —
+    this is what prevents colour fringes around nearly-saturated stars
+    (Siril docs §clipping modes; default mode there).  When nothing clips,
+    ``k=1`` and the output equals ``sf`` (equivalent to plain clip).
+
+    Per pixel: upper bounds come from channels with ``sf > tf``
+    (k <= (1 - tf)/(sf - tf)); lower bounds from ``tf > sf`` channels
+    (k >= (tf - 1)/(tf - sf)); k = clip(min_upper, 0, 1) and must satisfy
+    the lower bound or the blend is infeasible (raise — never silently
+    clamp).
+
+    Reference: Siril ``stretching.rst`` RGBBLEND; card 37 §2.5.
+    """
+    rgb_a = np.asarray(rgb, dtype=np.float64)
+    sf_a = np.asarray(sf, dtype=np.float64)
+    tf_a = np.asarray(tf, dtype=np.float64)
+    if rgb_a.shape != sf_a.shape or rgb_a.shape != tf_a.shape:
+        raise ValueError(
+            f"rgb/sf/tf must share shape, got {rgb_a.shape}, "
+            f"{sf_a.shape}, {tf_a.shape}."
+        )
+    if rgb_a.shape[-1] != 3:
+        raise ValueError(f"Expected RGB (…, 3), got {rgb_a.shape}.")
+    if not np.isfinite(amount) or not 0.0 <= amount <= 1.0:
+        raise ValueError(f"amount must be in [0, 1], got {amount!r}.")
+
+    denom = sf_a - tf_a
+    with np.errstate(divide="ignore", invalid="ignore"):
+        upper = np.where(denom > 1e-12, (1.0 - tf_a) / denom, np.inf)
+        lower = np.where(denom < -1e-12, (tf_a - 1.0) / (tf_a - sf_a), -np.inf)
+    k = np.minimum(upper.min(axis=-1), 1.0)
+    k = np.maximum(k, lower.max(axis=-1))
+    if np.any(k > 1.0 + 1e-12):
+        raise ValueError(
+            "RGB-blend infeasible: no k keeps all channels <= 1 "
+            "(per-channel stretch exceeds the gain path at every blend)."
+        )
+    k = np.clip(k, 0.0, 1.0)
+    k = amount * k + (1.0 - amount)
+    return (k[..., None] * sf_a + (1.0 - k[..., None]) * tf_a).astype(np.float64)
+
+
 def neutralize_chain(
     rgb: np.ndarray,
     scnr_amount: float = 0.5,
@@ -246,12 +403,23 @@ def color_preserving_stretch(
     neutralize: bool = True,
     shadows_value: float | None = None,
     highlights_value: float | None = None,
+    ghs_b: float | None = None,
+    ghs_lp: float = 0.0,
+    ghs_hp: float = 1.0,
+    rgb_blend: bool = False,
 ) -> np.ndarray:
     """Stretch to [0, 1] float, preserving colour ratios.
 
     ``method`` is ``"ghs"`` | ``"asinh"`` | ``"mtf"``.  The curve is applied
     to the luminance only; per-pixel gain ``K = S(L)/L`` rescales RGB.
     Grey (H, W) input returns a grey (H, W) stretch.
+
+    Optional Payne GHS (item 21, card 37): when ``ghs_b`` is not None and
+    ``method == "ghs"``, the luminance curve is Siril's PAYNE_NORMAL
+    generalised hyperbolic stretch with bias/shadow/highlight protection
+    (``ghs_payne_curve``) instead of the legacy modified-asinh wrapper.
+    ``rgb_blend=True`` then blends the per-channel stretch (Siril
+    RGBBLEND) so saturated star cores do not fringe colour.
     """
     img = np.asarray(image, dtype=np.float32)
     mono = img.ndim == 2
@@ -261,6 +429,12 @@ def color_preserving_stretch(
         rgb = img
     else:
         raise ValueError(f"Expected (H, W) or (H, W, 3), got {img.shape}.")
+
+    payne = method == "ghs" and ghs_b is not None
+    if ghs_b is not None and method != "ghs":
+        raise ValueError(
+            f"ghs_b is only meaningful with method='ghs', got {method!r}."
+        )
 
     if neutralize:
         rgb, _ = background_neutralization(np.where(np.isfinite(rgb), rgb, np.nan))
@@ -285,7 +459,12 @@ def color_preserving_stretch(
     )
     lum = luminance(np.where(np.isfinite(normed), normed, 0.0))
 
-    if method == "ghs":
+    if payne:
+        stretched_lum = ghs_payne_curve(
+            lum, stretch_factor, symmetry_point,
+            b=ghs_b, LP=ghs_lp, HP=ghs_hp,
+        )
+    elif method == "ghs":
         stretched_lum = ghs_curve(lum, stretch_factor, symmetry_point)
     elif method == "asinh":
         stretched_lum = asinh_curve(lum, stretch_factor)
@@ -297,6 +476,18 @@ def color_preserving_stretch(
     with np.errstate(divide="ignore", invalid="ignore"):
         gain = np.where(lum > 1e-9, stretched_lum / np.maximum(lum, 1e-9), 0.0)
     out = np.clip(normed * gain[..., None], 0.0, 1.0).astype(np.float32)
+    if payne and rgb_blend:
+        # Siril RGBBLEND: blend the luminance-gain result with the
+        # per-channel stretch so saturated cores do not fringe colour.
+        per_channel = np.empty_like(out)
+        for c in range(3):
+            per_channel[..., c] = ghs_payne_curve(
+                normed[..., c], stretch_factor, symmetry_point,
+                b=ghs_b, LP=ghs_lp, HP=ghs_hp,
+            )
+        out = np.clip(
+            rgb_blend_clip(out, out, per_channel), 0.0, 1.0
+        ).astype(np.float32)
     out[~np.isfinite(out)] = 0.0
     if mono:
         return luminance(out)
@@ -311,6 +502,10 @@ def stretch_to_8bit(
     symmetry_point: float = 0.05,
     midtones: float = 0.18,
     neutralize: bool = True,
+    ghs_b: float | None = None,
+    ghs_lp: float = 0.0,
+    ghs_hp: float = 1.0,
+    rgb_blend: bool = False,
 ) -> np.ndarray:
     """Colour-preserving stretch quantised to uint8 (H, W[, 3])."""
     stretched = color_preserving_stretch(
@@ -321,6 +516,10 @@ def stretch_to_8bit(
         symmetry_point=symmetry_point,
         midtones=midtones,
         neutralize=neutralize,
+        ghs_b=ghs_b,
+        ghs_lp=ghs_lp,
+        ghs_hp=ghs_hp,
+        rgb_blend=rgb_blend,
     )
     return np.rint(np.clip(stretched * 255.0, 0.0, 255.0)).astype(np.uint8)
 
@@ -330,6 +529,8 @@ __all__ = [
     "background_neutralization",
     "neutralize_chain",
     "ghs_curve",
+    "ghs_payne_curve",
+    "rgb_blend_clip",
     "asinh_curve",
     "mtf_curve",
     "color_preserving_stretch",

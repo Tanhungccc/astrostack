@@ -32,6 +32,10 @@ def preview_postprocessed(
     awb: bool = True,
     manual_lo_pct: float = 1.0,
     manual_hi_pct: float = 99.5,
+    ghs_b: float | None = None,
+    ghs_lp: float = 0.0,
+    ghs_hp: float = 1.0,
+    rgb_blend: bool = False,
 ) -> np.ndarray:
     """Render a uint8 display array with optional post-process preview."""
     from astrostack.gui.main_window import _load_fits_preview
@@ -50,6 +54,10 @@ def preview_postprocessed(
         awb=awb,
         manual_lo_pct=manual_lo_pct,
         manual_hi_pct=manual_hi_pct,
+        ghs_b=ghs_b,
+        ghs_lp=ghs_lp,
+        ghs_hp=ghs_hp,
+        rgb_blend=rgb_blend,
     )
     if not postprocess and not clahe:
         return _load_fits_preview(path, max_dim=max_dim, **base_kwargs)
@@ -86,6 +94,10 @@ def preview_postprocessed(
         starless=starless,
         starless_strength=starless_strength,
         ghs_d=ghs_d,
+        ghs_b=ghs_b,
+        ghs_lp=ghs_lp,
+        ghs_hp=ghs_hp,
+        rgb_blend=rgb_blend,
     )
 
 

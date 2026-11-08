@@ -799,6 +799,32 @@ def _build_parser() -> argparse.ArgumentParser:
         help="asinh curve strength; larger values lift faint display levels",
     )
     preview_parser.add_argument(
+        "--ghs-b",
+        type=float,
+        default=None,
+        help="Payne GHS bias b (Siril PAYNE_NORMAL); set to enable Payne "
+             "GHS instead of the legacy modified-asinh curve",
+    )
+    preview_parser.add_argument(
+        "--ghs-lp",
+        type=float,
+        default=0.0,
+        help="Payne GHS shadow protection LP in [0, SP] (default: 0)",
+    )
+    preview_parser.add_argument(
+        "--ghs-hp",
+        type=float,
+        default=1.0,
+        help="Payne GHS highlight protection HP in [SP, 1]; <1 preserves star "
+             "cores (default: 1)",
+    )
+    preview_parser.add_argument(
+        "--rgb-blend",
+        action="store_true",
+        help="Siril RGBBLEND clipping when Payne GHS is active (prevents "
+             "colour fringes around saturated star cores)",
+    )
+    preview_parser.add_argument(
         "--overwrite",
         action="store_true",
         help="replace an existing PNG preview",
@@ -1427,6 +1453,10 @@ def main(argv: list[str] | None = None) -> int:
                 stretch=args.stretch,
                 asinh_q=args.asinh_q,
                 overwrite=args.overwrite,
+                ghs_b=args.ghs_b,
+                ghs_lp=args.ghs_lp,
+                ghs_hp=args.ghs_hp,
+                rgb_blend=args.rgb_blend,
             )
             print(f"Preview written to: {args.output.resolve()}")
             return 0

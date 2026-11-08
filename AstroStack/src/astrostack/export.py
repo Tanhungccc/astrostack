@@ -19,6 +19,10 @@ def stretch_to_8bit(
     symmetry_point: float | None = None,
     midtones: float = 0.18,
     neutralize: bool = True,
+    ghs_b: float | None = None,
+    ghs_lp: float = 0.0,
+    ghs_hp: float = 1.0,
+    rgb_blend: bool = False,
 ) -> np.ndarray:
     """Stretch an astro image to 8-bit with colour-ratio preservation.
 
@@ -31,6 +35,10 @@ def stretch_to_8bit(
             estimated from the sky level (median of the luminance).
         midtones: MTF midtone point (legacy 'mtf' path only).
         neutralize: match per-channel sky medians before stretching.
+        ghs_b/ghs_lp/ghs_hp/rgb_blend: optional Payne GHS (item 21, card
+            37) — when ``ghs_b`` is set the GHS curve is Siril PAYNE_NORMAL
+            with shadow/highlight protection; ``rgb_blend`` applies Siril
+            RGBBLEND clipping.
 
     The curve is evaluated once on the luminance; a single per-pixel gain
     rescales R, G and B, so hue/saturation survive (no white-bleached
@@ -97,6 +105,10 @@ def stretch_to_8bit(
         # Sky already removed by background_neutralization above; a second
         # neutralisation would only clip the shadows to black (A7).
         neutralize=False,
+        ghs_b=ghs_b,
+        ghs_lp=ghs_lp,
+        ghs_hp=ghs_hp,
+        rgb_blend=rgb_blend,
     )
     return np.rint(np.clip(stretched * 255.0, 0.0, 255.0)).astype(np.uint8)
 
@@ -112,6 +124,10 @@ def save_jpg_preview(
     stretch_factor: float = 5.0,
     symmetry_point: float | None = None,
     neutralize: bool = True,
+    ghs_b: float | None = None,
+    ghs_lp: float = 0.0,
+    ghs_hp: float = 1.0,
+    rgb_blend: bool = False,
 ) -> Path:
     """Save astro image as JPG with histogram stretch.
 
@@ -138,6 +154,8 @@ def save_jpg_preview(
             midtones=midtones, shadows_percentile=shadows_percentile,
             stretch_factor=stretch_factor, symmetry_point=symmetry_point,
             neutralize=neutralize,
+            ghs_b=ghs_b, ghs_lp=ghs_lp, ghs_hp=ghs_hp,
+            rgb_blend=rgb_blend,
         ).astype(np.uint8)
 
         if saturation_boost != 1.0:
@@ -157,6 +175,8 @@ def save_jpg_preview(
             midtones=midtones, shadows_percentile=shadows_percentile,
             stretch_factor=stretch_factor, symmetry_point=symmetry_point,
             neutralize=False,
+            ghs_b=ghs_b, ghs_lp=ghs_lp, ghs_hp=ghs_hp,
+            rgb_blend=rgb_blend,
         )
     else:
         raise StackError(f"Unsupported image shape: {image.shape}")
@@ -186,6 +206,10 @@ def save_png_preview(
     stretch_factor: float = 5.0,
     symmetry_point: float | None = None,
     neutralize: bool = True,
+    ghs_b: float | None = None,
+    ghs_lp: float = 0.0,
+    ghs_hp: float = 1.0,
+    rgb_blend: bool = False,
 ) -> Path:
     """Save a stretched lossless PNG preview using the same RGB path as JPG."""
     output_path = Path(output_path)
@@ -199,6 +223,8 @@ def save_png_preview(
             stretch_factor=stretch_factor,
             symmetry_point=symmetry_point,
             neutralize=neutralize,
+            ghs_b=ghs_b, ghs_lp=ghs_lp, ghs_hp=ghs_hp,
+            rgb_blend=rgb_blend,
         ).astype(np.uint8)
         if saturation_boost != 1.0:
             hsv = cv2.cvtColor(img_8bit, cv2.COLOR_RGB2HSV).astype(np.float32)
@@ -213,6 +239,8 @@ def save_png_preview(
             stretch_factor=stretch_factor,
             symmetry_point=symmetry_point,
             neutralize=False,
+            ghs_b=ghs_b, ghs_lp=ghs_lp, ghs_hp=ghs_hp,
+            rgb_blend=rgb_blend,
         )
     else:
         raise StackError(f"Unsupported image shape: {image.shape}")

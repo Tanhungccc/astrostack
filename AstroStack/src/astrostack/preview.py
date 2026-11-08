@@ -402,6 +402,10 @@ def render_display_uint8(
     starless_strength: float = 1.0,
     ghs_d: float = 5.0,
     highlights_percentile: float = 99.99,
+    ghs_b: float | None = None,
+    ghs_lp: float = 0.0,
+    ghs_hp: float = 1.0,
+    rgb_blend: bool = False,
 ) -> np.ndarray:
     """Apply one shared display stretch to mono or RGB data.
 
@@ -518,6 +522,10 @@ def render_display_uint8(
             stretch_factor=ghs_d,
             symmetry_point=_auto_sp(work),
             neutralize=False,
+            ghs_b=ghs_b,
+            ghs_lp=ghs_lp,
+            ghs_hp=ghs_hp,
+            rgb_blend=rgb_blend,
         )
         result = np.rint(
             np.nan_to_num(stretched, nan=0.0, posinf=1.0, neginf=0.0) * 255.0
@@ -566,6 +574,10 @@ def render_display_uint8(
             stretch_factor=5.0,
             symmetry_point=sp,
             neutralize=False,  # sky already removed above
+            ghs_b=ghs_b,
+            ghs_lp=ghs_lp,
+            ghs_hp=ghs_hp,
+            rgb_blend=rgb_blend,
         )
         result = np.rint(
             np.nan_to_num(stretched, nan=0.0, posinf=1.0, neginf=0.0) * 255.0
@@ -628,6 +640,10 @@ def create_preview(
     asinh_q: float = 8.0,
     scnr: bool = False,
     overwrite: bool = False,
+    ghs_b: float | None = None,
+    ghs_lp: float = 0.0,
+    ghs_hp: float = 1.0,
+    rgb_blend: bool = False,
 ) -> None:
     source = Path(input_path).resolve()
     output = Path(output_path).resolve()
@@ -730,14 +746,25 @@ def create_preview(
                             / np.arcsinh(asinh_q)
                         )
                     elif stretch == "ghs":
-                        from astrostack.stretch import ghs_curve
+                        if ghs_b is not None:
+                            from astrostack.stretch import ghs_payne_curve
 
-                        # GHS preview must share ONE normalisation across
-                        # channels (per-channel re-normalisation here is what
-                        # bleached colour in the old export path).
-                        normalized = ghs_curve(
-                            normalized, stretch_factor=5.0, symmetry_point=0.08
-                        ).astype(np.float32)
+                            # Payne GHS preview (item 21): shared luminance
+                            # normalisation like legacy, with bias/shadow/
+                            # highlight protection optics.
+                            normalized = ghs_payne_curve(
+                                normalized, 5.0, 0.08,
+                                b=ghs_b, LP=ghs_lp, HP=ghs_hp,
+                            ).astype(np.float32)
+                        else:
+                            from astrostack.stretch import ghs_curve
+
+                            # GHS preview must share ONE normalisation across
+                            # channels (per-channel re-normalisation here is what
+                            # bleached colour in the old export path).
+                            normalized = ghs_curve(
+                                normalized, stretch_factor=5.0, symmetry_point=0.08
+                            ).astype(np.float32)
                     preview[output_y, :, channel] = np.nan_to_num(
                         normalized, nan=0.0, posinf=1.0, neginf=0.0
                     )
@@ -842,6 +869,10 @@ def _load_fits_preview(
     awb: bool = DEFAULT_AWB,
     manual_lo_pct: float = DEFAULT_MANUAL_LO_PCT,
     manual_hi_pct: float = DEFAULT_MANUAL_HI_PCT,
+    ghs_b: float | None = None,
+    ghs_lp: float = 0.0,
+    ghs_hp: float = 1.0,
+    rgb_blend: bool = False,
 ) -> np.ndarray:
     """Load FITS and return a uint8 display array (H, W) or (H, W, 3)."""
     with fits.open(Path(path), mode="readonly", memmap=False) as hdul:
@@ -902,4 +933,9 @@ def _load_fits_preview(
         black_point=black_point,
         starless=starless,
         starless_strength=starless_strength,
+        ghs_d=ghs_d,
+        ghs_b=ghs_b,
+        ghs_lp=ghs_lp,
+        ghs_hp=ghs_hp,
+        rgb_blend=rgb_blend,
     )
