@@ -157,6 +157,42 @@ CORE_MAX_DEV_Z = 3.0
 # perimeter pixels, and it keeps the simple full-mask path stable).
 CORE_NEAR_TOTAL_FRACTION = 0.5
 
+# --- Card 49 Option E (amplitude-integrated detection chain) --------------
+# Replaces the occupancy-dependent detection statistics (binary member-run
+# seeding, sparse-trigger PCA refit, count-density width contrast, seed-span
+# coherence) with band-integral statistics along the candidate line.  The
+# public API, z-map math and offender stage are untouched.  Parameters are
+# measured on the repo test fixture (_zmap_with_trail, N=30, A=3.5,
+# L=60/120, frame_noise=10, post-detrend) unless noted.
+# Rho-bin max-pool half-width: a golden-rule 2-3 px trail spreads across
+# <= 2 neighbouring bins; single-bin loses ~sqrt(k) (measured 0 cells>=4.0
+# at A=5 before pooling).
+SEED_RHO_TOL = 2
+# Candidate floor.  Candidates are cheap; the FP control is confirmation.
+SEED_CAND_MIN = 2.5
+# Sliding-window run extraction.  Window = min_length so the statistic
+# |sum z|/sqrt(n) integrates amplitude; measured window coherence on a thin
+# trail at A=3.5/N=30 is 1.4-3.3 (the rho offset pooling widens the window
+# band to ~80 px), so the floor is 1.5 — it only GENERATES candidates; the
+# confirmation gates (coherence>=5 on the extended band + amplitude width
+# ratio) are unchanged.
+RUN_WINDOW = 20
+RUN_STEP = 4
+RUN_MIN = 0.0
+RUN_OFFSETS = 2
+# Merge gap for consecutive runs (window coherence dips below RUN_MIN by
+# noise at the gate amplitude).
+RUN_MERGE_GAP = 12
+# Amplitude core/wing width ratio floor (replaces count-density contrast).
+# Post-detrend (filter_size=3) spreading lowers a thin trail's measured
+# ratio to 1.6-2.9; a wide bar stays < 1.
+WIDTH_AMP_RATIO_MIN = 1.5
+# Weighted refit: perpendicular tolerance + iterations (2 converge).
+REFIT_TOL = 3.0
+REFIT_ITERS = 2
+# Trigger occupancy above which the MAD-width gate ALSO applies.
+DENSE_OCCUPANCY = 0.3
+
 _SENTINEL_SEED_DOMAIN = b"astrostack-sentinel-grouping-v1"
 
 
@@ -568,9 +604,8 @@ def _point_segment_metrics(
     return dist, perp
 
 
-def _width_density_contrast(
-    trig_x: np.ndarray,
-    trig_y: np.ndarray,
+def _amplitude_width_ratio(
+    work: np.ndarray,
     x1: float,
     y1: float,
     x2: float,
@@ -578,114 +613,155 @@ def _width_density_contrast(
     *,
     core: float = 1.0,
     wing: float = 2.5,
-) -> float:
-    """Perpendicular density contrast of the trigger pixels (width gate).
+) -> tuple[float, float]:
+    """Amplitude core/wing width contrast of a candidate segment (card 49
+    step 5 — replaces the count-density contrast, failure S-c).
 
-    The golden rule (width <= 3 px) at LOW trigger occupancy: a thin trail
-    concentrates its trigger pixels in the |perp| <= 1 px core while the
-    1-2.5 px wing holds only the uniform noise density, whereas noise-only
-    candidates and wide blobs are flat across the band.  Returns
-    ``(density_core + laplace) / (density_wing + laplace)`` — >= 3.0
-    indicates the excess is concentrated in the core.  At high occupancy
-    the MAD/std perpendicular-residual scale is the sharper test; this
-    gate covers the sparse regime (canary A = 6-sigma: ~18 % occupancy)
-    where per-pixel geometry alone is information-limited.
+    ``sig_core = |sum z (|perp| <= core)| / sqrt(n_core)`` versus
+    ``sig_wing = |sum z (core < |perp| <= wing)| / sqrt(n_wing)``, measured
+    over the candidate's extent (+2 px pad).  A thin trail concentrates ALL
+    its amplitude inside the core while the wing holds zero-mean noise
+    (sig_wing ~ 1), so the ratio tracks the band coherence; a wide bar
+    carries the same per-pixel amplitude in the wing (ratio < 1).  The gate
+    integrates z instead of counting trigger pixels, so per-pixel occupancy
+    drops out.  Returns ``(ratio, sig_core)``; degenerate geometry, or
+    core/wing with fewer than 8 finite samples each, returns
+    ``(0.0, sig_core)`` (fails closed).
     """
     length = math_hypot(x2 - x1, y2 - y1)
     if length <= 0.0:
-        return 0.0
+        return 0.0, 0.0
     ux = (x2 - x1) / length
     uy = (y2 - y1) / length
-    along = (trig_x - x1) * ux + (trig_y - y1) * uy
-    perp = -(trig_x - x1) * uy + (trig_y - y1) * ux
+    height, width = work.shape
     pad = 2.0
-    span = (along >= -pad) & (along <= length + pad)
+    bx0 = max(0, int(np.floor(min(x1, x2) - wing - pad)))
+    bx1 = min(width, int(np.ceil(max(x1, x2) + wing + pad)) + 1)
+    by0 = max(0, int(np.floor(min(y1, y2) - wing - pad)))
+    by1 = min(height, int(np.ceil(max(y1, y2) + wing + pad)) + 1)
+    if bx1 <= bx0 or by1 <= by0:
+        return 0.0, 0.0
+    yy, xx = np.mgrid[by0:by1, bx0:bx1]
+    px = xx.ravel().astype(np.float64)
+    py = yy.ravel().astype(np.float64)
+    _dist, perp = _point_segment_metrics(px, py, x1, y1, x2, y2)
+    along = (px - x1) * ux + (py - y1) * uy
+    z_vals = work[yy.ravel(), xx.ravel()]
+    span = (along >= -pad) & (along <= length + pad) & np.isfinite(z_vals)
     abs_perp = np.abs(perp[span])
-    in_core = abs_perp <= core
-    in_wing = (abs_perp > core) & (abs_perp <= wing)
-    n_core = int(np.count_nonzero(in_core))
-    n_wing = int(np.count_nonzero(in_wing))
-    # The trigger set is sparse, so the band areas come from the segment
-    # geometry, not from pixel counts.
-    area_core = max(2.0 * core * (length + 2 * pad), 1.0)
-    area_wing = max(2.0 * (wing - core) * (length + 2 * pad), 1.0)
-    laplace = 0.5
-    return ((n_core + laplace) / area_core) / ((n_wing + laplace) / area_wing)
+    zv = z_vals[span]
+    core_sel = abs_perp <= core
+    wing_sel = (abs_perp > core) & (abs_perp <= wing)
+    n_core = int(np.count_nonzero(core_sel))
+    n_wing = int(np.count_nonzero(wing_sel))
+    sig_core = abs(float(zv[core_sel].sum())) / np.sqrt(max(n_core, 1))
+    if n_core < 8 or n_wing < 8:
+        return 0.0, float(sig_core)
+    sig_wing = abs(float(zv[wing_sel].sum())) / np.sqrt(max(n_wing, 1))
+    ratio = sig_core / max(sig_wing, 1e-6)
+    return float(ratio), float(sig_core)
 
 
-def _refit_segment(
-    trig_x: np.ndarray,
-    trig_y: np.ndarray,
+def _weighted_refit(
+    work: np.ndarray,
     x1: float,
     y1: float,
     x2: float,
     y2: float,
     *,
-    tolerance: float = 2.5,
-) -> dict | None:
-    """Refine a Hough seed against the actual trigger-pixel geometry.
+    tol: float = REFIT_TOL,
+    iters: int = REFIT_ITERS,
+) -> tuple[float, float, float, float] | None:
+    """Amplitude-weighted line refit (card 49 step 2 — replaces the
+    sparse-trigger PCA ``_refit_segment``, failure S-b).
 
-    HoughLinesP seeds are frequently tilted or truncated fragments of the
-    real trail (votes of a 2-px trail spread across neighbouring (rho,
-    theta) bins), and marching along a tilted seed drifts off the trail.
-    The refit collects the trigger pixels within ``tolerance`` of the
-    seed's line (and near its span), re-estimates the direction by total-
-    least-squares (PCA) — dominated by trail pixels whenever a trail
-    exists — and returns the refit direction, the full projected extent,
-    and the perpendicular residuals about the refit line for the width
-    test.
+    The old refit PCA'd the BINARY trigger set; at 6-16% occupancy it is
+    noise-dominated and tilts the line off the trail (measured: whole-band
+    coherence collapses 8.8 -> 2.3-4.2 under a 4-px endpoint drift).  This
+    refit works on ALL pixels within ``tol`` of the current line:
+
+    - direction: covariance of pixel positions weighted by |z| (the
+      elongated strip pins the major axis to the trail even when trail
+      pixels carry little more weight than noise);
+    - center: perpendicular center of mass with SIGNED weights
+      ``z * polarity`` — zero-mean noise cancels, so the line re-centers
+      on the trail amplitude (polarity-aware; |z| weights would only
+      contract the offset by the trail's weight fraction per iteration).
+
+    ``iters`` re-selections converge the center (2 measured sufficient).
+    Returns the refit endpoints ``(x1, y1, x2, y2)``, or None when fewer
+    than 12 finite pixels support the line.
     """
-    dx = x2 - x1
-    dy = y2 - y1
+    work = np.asarray(work, dtype=np.float64)
+    height, width = work.shape
+    dx = float(x2) - float(x1)
+    dy = float(y2) - float(y1)
     length = math_hypot(dx, dy)
     if length <= 0.0:
         return None
-    ux0 = dx / length
-    uy0 = dy / length
-    along = (trig_x - x1) * ux0 + (trig_y - y1) * uy0
-    perp0 = -(trig_x - x1) * uy0 + (trig_y - y1) * ux0
-    pad = 3.0
-    near = (np.abs(perp0) <= tolerance) & (along >= -pad) & (
-        along <= length + pad
-    )
-    count = int(np.count_nonzero(near))
-    if count < 6:
-        return None
-    px = trig_x[near]
-    py = trig_y[near]
-    cx = float(px.mean())
-    cy = float(py.mean())
-    xx = px - cx
-    yy = py - cy
-    cov = np.array(
-        [
-            [float(np.sum(xx * xx)), float(np.sum(xx * yy))],
-            [float(np.sum(xx * yy)), float(np.sum(yy * yy))],
-        ]
-    )
-    eigenvalues, eigenvectors = np.linalg.eigh(cov)
-    ux, uy = eigenvectors[:, int(np.argmax(eigenvalues))]
-    if ux * ux0 + uy * uy0 < 0:
-        ux, uy = -ux, -uy
-    t = xx * ux + yy * uy
-    t_min = float(t.min())
-    t_max = float(t.max())
-    fx1 = cx + t_min * ux
-    fy1 = cy + t_min * uy
-    fx2 = cx + t_max * ux
-    fy2 = cy + t_max * uy
-    perp_refit = -xx * uy + yy * ux
-    return {
-        "x1": fx1,
-        "y1": fy1,
-        "x2": fx2,
-        "y2": fy2,
-        "ux": float(ux),
-        "uy": float(uy),
-        "length": float(t_max - t_min),
-        "perp": perp_refit,
-        "count": count,
-    }
+    ux, uy = dx / length, dy / length
+    # Start centered on the seed midpoint with the full seed span, so the
+    # selection bbox covers BOTH ends of the trail (a one-sided anchor
+    # whose direction points away from half the trail truncates it).
+    cx0 = float(x1 + x2) / 2.0
+    cy0 = float(y1 + y2) / 2.0
+    span = length
+    for _ in range(max(1, int(iters))):
+        # Symmetric extent about the current center.
+        ex1, ey1 = cx0 - 0.5 * span * ux, cy0 - 0.5 * span * uy
+        ex2, ey2 = cx0 + 0.5 * span * ux, cy0 + 0.5 * span * uy
+        bx0 = max(0, int(np.floor(min(ex1, ex2) - tol)))
+        bx1 = min(width, int(np.ceil(max(ex1, ex2) + tol)) + 1)
+        by0 = max(0, int(np.floor(min(ey1, ey2) - tol)))
+        by1 = min(height, int(np.ceil(max(ey1, ey2) + tol)) + 1)
+        if bx1 <= bx0 or by1 <= by0:
+            return None
+        yy, xx = np.mgrid[by0:by1, bx0:bx1]
+        px = xx.ravel()
+        py = yy.ravel()
+        dist, _perp = _point_segment_metrics(
+            px.astype(np.float64), py.astype(np.float64), ex1, ey1, ex2, ey2
+        )
+        near = dist <= tol
+        if int(np.count_nonzero(near)) < 12:
+            return None
+        z_near = work[yy.ravel()[near], xx.ravel()[near]]
+        p_near = px[near].astype(np.float64)
+        q_near = py[near].astype(np.float64)
+        w = np.abs(z_near)
+        if float(w.sum()) <= 0.0:
+            return None
+        cx = float(np.sum(w * p_near)) / float(w.sum())
+        cy = float(np.sum(w * q_near)) / float(w.sum())
+        dxx = p_near - cx
+        dyy = q_near - cy
+        cov = np.array(
+            [
+                [float(np.sum(w * dxx * dxx)), float(np.sum(w * dxx * dyy))],
+                [float(np.sum(w * dxx * dyy)), float(np.sum(w * dyy * dyy))],
+            ]
+        )
+        eigenvalues, eigenvectors = np.linalg.eigh(cov)
+        nux, nuy = eigenvectors[:, int(np.argmax(eigenvalues))]
+        if nux * ux + nuy * uy < 0:
+            nux, nuy = -nux, -nuy
+        ux, uy = nux, nuy
+        along = dxx * ux + dyy * uy
+        perp2 = -dxx * uy + dyy * ux
+        polarity = 1.0 if float(np.sum(z_near)) >= 0.0 else -1.0
+        w_signed = z_near * polarity
+        denom = float(np.sum(w_signed))
+        center_shift = 0.0
+        if abs(denom) > 1e-12:
+            center_shift = float(np.sum(w_signed * perp2)) / denom
+        # Re-center on the trail (signed weights cancel noise) and adopt
+        # the symmetric extent about the NEW center.
+        cx0 = cx - center_shift * uy
+        cy0 = cy + center_shift * ux
+        span = float(along.max() - along.min()) + 2.0 * tol
+    ex1, ey1 = cx0 - 0.5 * span * ux, cy0 - 0.5 * span * uy
+    ex2, ey2 = cx0 + 0.5 * span * ux, cy0 + 0.5 * span * uy
+    return ex1, ey1, ex2, ey2
 
 
 def _guided_extend(
@@ -909,19 +985,17 @@ def analyze_sentinel(
     real artifacts and are protected from voting AND repair.  Without
     them, only the blob gate (compact solid trigger cores) applies.
     """
+    primary_floor = min(float(seed_significance), SEED_CAND_MIN)
     result = _analyze_pass(
         z_signed,
         protected,
         z_trig=z_trig,
-        width_z=z_trig,
         z_ext=z_ext,
         coherence_min=coherence_min,
-        seed_significance=seed_significance,
+        seed_floor=primary_floor,
         min_length=min_length,
         max_width_std=max_width_std,
-        width_contrast_min=width_contrast_min,
         width_metric=width_metric,
-        max_line_gap=max_line_gap,
         cap_pixels=cap_pixels,
         detrend_box=detrend_box,
         detrend_filter=detrend_filter,
@@ -929,23 +1003,18 @@ def analyze_sentinel(
         level_map=level_map,
         sigma_map=sigma_map,
     )
-    if result.stats.get("accepted", 0) == 0 and seed_fallback < seed_significance:
+    fallback_floor = min(float(seed_fallback), SEED_CAND_MIN)
+    if result.stats.get("accepted", 0) == 0 and fallback_floor < primary_floor:
         fallback = _analyze_pass(
             z_signed,
             protected,
             z_trig=z_trig,
-            width_z=z_trig,
             z_ext=z_ext,
             coherence_min=coherence_min,
-            seed_significance=seed_fallback,
+            seed_floor=fallback_floor,
             min_length=min_length,
             max_width_std=max_width_std,
-            width_contrast_min=width_contrast_min,
             width_metric=width_metric,
-            # The sparse trail needs a wider along-trail gap bridge than
-            # the primary pass; the width test stays on the z_trig pixel
-            # set so this cannot loosen the golden rule.
-            max_line_gap=max(max_line_gap, 12),
             cap_pixels=cap_pixels,
             detrend_box=detrend_box,
             detrend_filter=detrend_filter,
@@ -960,46 +1029,158 @@ def analyze_sentinel(
     return result
 
 
+def _coherence_runs(
+    work: np.ndarray,
+    x0: float,
+    y0: float,
+    ux: float,
+    uy: float,
+    *,
+    polarity: float,
+    window: int = RUN_WINDOW,
+    step: int = RUN_STEP,
+    half_width: float = 1.0,
+    run_min: float = RUN_MIN,
+    min_length: int = DEFAULT_MIN_LENGTH,
+    merge_gap: float = RUN_MERGE_GAP,
+    offsets: int = RUN_OFFSETS,
+) -> list[tuple[float, float]]:
+    """Sliding-coherence run extraction along a candidate line (card 49
+    step 3 — replaces the binary member-run + gap-bridge seeding, S-a).
+
+    The line is parameterized ``(x0, y0) + t * (ux, uy)`` and clipped to
+    the frame.  A window of ``window`` px (advanced by ``step`` px) is
+    COHERENT when the best of its signed band integrals — taken over
+    perpendicular offset bands ``|perp - delta| <= half_width`` for
+    ``delta`` in ``[-offsets, +offsets]`` px (the rho max-pooling applied
+    one stage down: the quantized cell line can sit up to ~2 px off the
+    trail) — keeps ``polarity`` with z-score >= ``run_min``.  Maximal
+    spans of consecutive coherent window starts are merged — also across
+    gaps of up to ``merge_gap`` px — and kept when the span reaches
+    ``min_length``.  Occupancy-free by construction: the window statistic
+    ``|sum z| / sqrt(n)`` integrates amplitude.  Returns maximal runs as
+    ``(t_start, t_end)`` line coordinates.
+    """
+    height, width = work.shape
+    t_lo, t_hi = -1e18, 1e18
+    for coord, lo_bound, hi_bound, ucomp in (
+        (float(x0), 0.0, float(width - 1), float(ux)),
+        (float(y0), 0.0, float(height - 1), float(uy)),
+    ):
+        if abs(ucomp) < 1e-12:
+            if not (lo_bound - 1e-9 <= coord <= hi_bound + 1e-9):
+                return []
+        else:
+            ta = (lo_bound - coord) / ucomp
+            tb = (hi_bound - coord) / ucomp
+            if ta > tb:
+                ta, tb = tb, ta
+            t_lo = max(t_lo, ta)
+            t_hi = min(t_hi, tb)
+    if t_hi - t_lo < float(window):
+        return []
+    max_offset = max(0, int(offsets))
+    pad = half_width + max_offset + 1.0
+    px_a = float(x0) + t_lo * ux
+    py_a = float(y0) + t_lo * uy
+    px_b = float(x0) + t_hi * ux
+    py_b = float(y0) + t_hi * uy
+    bx0 = max(0, int(np.floor(min(px_a, px_b) - pad)))
+    bx1 = min(width, int(np.ceil(max(px_a, px_b) + pad)) + 1)
+    by0 = max(0, int(np.floor(min(py_a, py_b) - pad)))
+    by1 = min(height, int(np.ceil(max(py_a, py_b) + pad)) + 1)
+    if bx1 <= bx0 or by1 <= by0:
+        return []
+    yy, xx = np.mgrid[by0:by1, bx0:bx1]
+    dxx = xx.ravel().astype(np.float64) - float(x0)
+    dyy = yy.ravel().astype(np.float64) - float(y0)
+    t_pix = dxx * ux + dyy * uy
+    perp = -dxx * uy + dyy * ux
+    z_strip = work[yy.ravel(), xx.ravel()]
+    union = (np.abs(perp) <= half_width + max_offset) & np.isfinite(z_strip)
+    if not np.any(union):
+        return []
+    t_u = t_pix[union]
+    z_u = z_strip[union]
+    p_u = perp[union]
+    order = np.argsort(t_u, kind="stable")
+    t_u = t_u[order]
+    z_u = z_u[order]
+    p_u = p_u[order]
+    starts = np.arange(t_lo, t_hi - float(window) + 1e-9, float(step))
+    if starts.size == 0:
+        return []
+    best_coh = np.full(starts.size, -np.inf)
+    for delta in range(-max_offset, max_offset + 1):
+        sel = np.abs(p_u - float(delta)) <= half_width
+        if int(np.count_nonzero(sel)) < 8:
+            continue
+        t_s = t_u[sel]
+        z_s = z_u[sel]
+        cs_z = np.concatenate(([0.0], np.cumsum(z_s)))
+        cs_n = np.arange(t_s.size + 1, dtype=np.float64)
+        lo_idx = np.searchsorted(t_s, starts, side="left")
+        hi_idx = np.searchsorted(t_s, starts + float(window), side="right")
+        n_win = cs_n[hi_idx] - cs_n[lo_idx]
+        s_win = cs_z[hi_idx] - cs_z[lo_idx]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            coh_signed = s_win / np.sqrt(np.maximum(n_win, 1.0))
+        coh_signed = np.where(n_win >= 4.0, coh_signed, -np.inf)
+        np.maximum(best_coh, coh_signed, out=best_coh)
+    good = float(polarity) * best_coh >= float(run_min)
+    runs: list[tuple[float, float]] = []
+    index = 0
+    total = int(good.size)
+    while index < total:
+        if not good[index]:
+            index += 1
+            continue
+        end = index
+        while end + 1 < total and good[end + 1]:
+            end += 1
+        runs.append((float(starts[index]), float(starts[end]) + float(window)))
+        index = end + 1
+    if merge_gap > 0.0 and len(runs) > 1:
+        merged_runs = [runs[0]]
+        for t_start, t_end in runs[1:]:
+            prev_start, prev_end = merged_runs[-1]
+            if t_start - prev_end <= float(merge_gap):
+                merged_runs[-1] = (prev_start, t_end)
+            else:
+                merged_runs.append((t_start, t_end))
+        runs = merged_runs
+    return [r for r in runs if r[1] - r[0] >= float(min_length)]
+
+
 def _hough_seed_segments(
     z_signed: np.ndarray,
     shape: tuple[int, int],
     *,
-    member_z: float = DEFAULT_Z_TRIG,
     theta_step_deg: float = 1.0,
-    seed_significance: float = DEFAULT_SEED_SIGNIFICANCE,
-    max_line_gap: int = DEFAULT_MAX_LINE_GAP,
+    seed_floor: float = SEED_CAND_MIN,
+    run_min: float = RUN_MIN,
+    run_window: int = RUN_WINDOW,
+    run_step: int = RUN_STEP,
     min_length: int = DEFAULT_MIN_LENGTH,
     half_width: float = 1.5,
     max_cells: int = 96,
     max_segments: int = 384,
 ) -> list[tuple[int, int, int, int]]:
-    """Generalized (signed-amplitude) Hough accumulator + run extraction.
+    """Generalized (signed-amplitude) Hough accumulator + sliding-coherence
+    run extraction (card 49 Option E, seeding steps 1+3).
 
-    cv2.HoughLinesP (Progressive Probabilistic Hough Transform) is
-    unsuitable twice over: PPHT removes a line's pixels as it extracts
-    segments (crossing diagonals eat a faint trail's pixels first), and a
-    BINARY vote accumulator cannot see a faint trail at all — at the
-    canary's A = 6-sigma single-frame trail the per-pixel sentinel SNR is
-    ~1.0, so only ~9-18 % of trail pixels clear any useful trigger
-    threshold and a 15-vote cell never fills (measured: 3/8 detection
-    misses at A = 6).  This accumulator instead bins the SIGNED detrended
-    z over (theta, rho) cells — the classic generalized Hough — so a
-    cell's statistic ``|sum(z)| / sqrt(count)`` is exactly the design's
-    band-coherence z-score (DESIGN 1d step 6's band-integrated evidence):
-    a ~300-px trail at per-pixel SNR ~1 concentrates ~75 px per 1-px rho
-    bin and reaches significance ~5-8 while noise cells sit at N(0, 1).
-    Fully deterministic; O(thetas x pixels) — once per stack.
-
-    For every significant cell (non-maximum-suppressed, top
-    ``max_cells``): same-polarity TRIGGER pixels (``member_z`` — the same
-    threshold the width test uses) within ``half_width`` of the line are
-    projected onto the line direction and split into runs whose gaps stay
-    <= ``max_line_gap``; each run's span must reach ``min_length`` and the
-    SIGNED band integral over the run's span (all supporting pixels, not
-    just members) must clear ``seed_significance`` — then the run's member
-    extremes become a seed segment (endpoints, in (x, y)).  The endpoint
-    extension stage (``_guided_extend``) grows the segment beyond its
-    triggered extent afterwards.
+    The accumulator bins the SIGNED detrended z over (theta, rho) cells —
+    the classic generalized Hough — so a cell's statistic
+    ``|sum(z)| / sqrt(count)`` is exactly the design's band-coherence
+    z-score.  Card 49 step 1 changes the cell stage two ways: the per-bin
+    significance is MAX-POOLED over +-``SEED_RHO_TOL`` rho bins (a golden-
+    rule 2-3 px trail spreads across <= 2 neighbouring bins), and the
+    candidate floor drops to ``SEED_CAND_MIN`` = 2.5 (candidates are cheap;
+    the FP control is the confirmation chain).  For every significant cell
+    (non-maximum-suppressed, top ``max_cells``) the cell line is re-centered
+    on its signed-amplitude centroid (step 2's mechanism at the seed stage),
+    then :func:`_coherence_runs` extracts occupancy-free same-polarity runs;
+    every run reaching ``min_length`` becomes a seed segment.
     """
     height, width = shape
     work = np.asarray(z_signed, dtype=np.float64)
@@ -1016,31 +1197,40 @@ def _hough_seed_segments(
     grid_x_f = grid_x.ravel().astype(np.float64)
     del grid_y, grid_x
     thetas = np.arange(0.0, 180.0, float(theta_step_deg)) * np.pi / 180.0
-    cells: list[tuple[float, int, int]] = []
+    cells: list[tuple[float, int, int, int]] = []
+    bin_index = np.arange(n_bins)
+    lo_bins = np.clip(bin_index - SEED_RHO_TOL, 0, n_bins)
+    hi_bins = np.clip(bin_index + SEED_RHO_TOL + 1, 0, n_bins)
     for t_index, theta in enumerate(thetas):
         rho = grid_x_f * math_cos(theta) + grid_y_f * math_sin(theta)
         binned = np.rint(rho).astype(np.int64) + rho_offset
         totals = np.bincount(binned, weights=flat, minlength=n_bins)
         counts = np.bincount(binned, minlength=n_bins).astype(np.float64)
+        cs_t = np.concatenate(([0.0], np.cumsum(totals)))
+        cs_c = np.concatenate(([0.0], np.cumsum(counts)))
+        win_tot = cs_t[hi_bins] - cs_t[lo_bins]
+        win_cnt = cs_c[hi_bins] - cs_c[lo_bins]
         with np.errstate(invalid="ignore", divide="ignore"):
-            significance = np.abs(totals) / np.sqrt(np.maximum(counts, 1.0))
-        hits = np.nonzero(significance >= float(seed_significance))[0]
+            significance = np.abs(win_tot) / np.sqrt(np.maximum(win_cnt, 1.0))
+        hits = np.nonzero(significance >= float(seed_floor))[0]
         for rho_bin in hits:
+            # Keep the pooled window's SIGN: it aggregates ~2L trail pixels
+            # and is far more reliable than the narrow support-band sum for
+            # polarity (the band is noise-dominated at low per-pixel SNR).
+            sign = 1.0 if win_tot[rho_bin] >= 0.0 else -1.0
             cells.append(
-                (float(significance[rho_bin]), t_index, int(rho_bin))
+                (float(significance[rho_bin]), t_index, int(rho_bin), sign)
             )
     if not cells:
         return []
     cells.sort(key=lambda item: -item[0])
-    # Non-maximum suppression: adjacent (theta, rho) cells see the same
-    # pixels; keep the strongest of each cluster.
-    kept: list[tuple[float, int, int]] = []
+    kept: list[tuple[float, int, int, int]] = []
     theta_step_rad = float(theta_step_deg) * np.pi / 180.0
-    for significance, t_index, rho_bin in cells:
+    for significance, t_index, rho_bin, sign in cells:
         theta = thetas[t_index]
         rho0 = rho_bin - rho_offset
         duplicate = False
-        for _sig2, t2, rho_bin2 in kept:
+        for _sig2, t2, rho_bin2, _sign2 in kept:
             theta2 = thetas[t2]
             dtheta = abs(theta - theta2)
             if dtheta > np.pi / 2:
@@ -1052,72 +1242,60 @@ def _hough_seed_segments(
                 duplicate = True
                 break
         if not duplicate:
-            kept.append((significance, t_index, rho_bin))
+            kept.append((significance, t_index, rho_bin, sign))
         if len(kept) >= int(max_cells):
             break
     segments: list[tuple[int, int, int, int]] = []
-    for _significance, t_index, rho_bin in kept:
+    for _significance, t_index, rho_bin, cell_sign in kept:
         theta = thetas[t_index]
         rho0 = rho_bin - rho_offset
-        rho = grid_x_f * math_cos(theta) + grid_y_f * math_sin(theta)
+        ct = math_cos(theta)
+        st = math_sin(theta)
+        rho = grid_x_f * ct + grid_y_f * st
+        # Re-center the cell line on the signed-amplitude centroid of the
+        # pooled band (the rho ridge spans ~+-3 bins around the trail and
+        # NMS keeps an arbitrary ridge point, measured up to 3 px off).
+        center_band = np.abs(rho - rho0) <= (SEED_RHO_TOL + half_width + 1.0)
+        z_center = flat[center_band]
+        polarity_center = cell_sign
+        if z_center.size >= 8:
+            w_signed = z_center * polarity_center
+            denom = float(w_signed.sum())
+            if denom > 0.0:
+                rho0 += float((w_signed * (rho[center_band] - rho0)).sum()) / denom
         support = np.abs(rho - rho0) <= half_width
         support_count = int(np.count_nonzero(support))
         if support_count < 2:
             continue
-        polarity = 1.0 if flat[support].sum() >= 0 else -1.0
-        # Line direction (unit, along-image): (cos(theta+90), sin(theta+90)).
-        ux = -math_sin(theta)
-        uy = math_cos(theta)
-        ys_s = grid_y_f[support]
-        xs_s = grid_x_f[support]
-        z_s = flat[support]
-        proj = xs_s * ux + ys_s * uy
-        order = np.argsort(proj)
-        proj_sorted = proj[order]
-        px_sorted = xs_s[order]
-        py_sorted = ys_s[order]
-        z_sorted = z_s[order]
-        # Run STRUCTURE from trigger-level pixels (same threshold the
-        # width test uses): at a faint trail's ~9-18 % occupancy the
-        # trigger set is sparse enough that noise-only spans break up,
-        # while the trail's own triggers hold a run together across
-        # max_line_gap bridges.
-        member = z_sorted * polarity >= float(member_z)
-        member_indices = np.nonzero(member)[0]
-        if member_indices.size < 2:
-            continue
-        breaks = np.nonzero(
-            np.diff(proj_sorted[member_indices]) > float(max_line_gap)
-        )[0]
-        start = 0
-        bounds = list(breaks) + [len(member_indices) - 1]
-        for end in bounds:
-            lo = member_indices[start]
-            hi = member_indices[end]
-            span = float(proj_sorted[hi] - proj_sorted[lo])
-            if end - start + 1 < 2 or span < float(min_length):
-                start = end + 1
-                continue
-            # Coherence over the run's FULL band (all supporting pixels in
-            # the span, not just the sparse members): the amplitude
-            # information the vote-based Hough discarded.
-            in_run = (proj_sorted >= proj_sorted[lo]) & (
-                proj_sorted <= proj_sorted[hi]
-            )
-            run_sum = float(z_sorted[in_run].sum())
-            run_count = int(np.count_nonzero(in_run))
-            run_coherence = abs(run_sum) / np.sqrt(max(run_count, 1))
-            if run_coherence < float(seed_significance):
-                start = end + 1
-                continue
-            x1 = float(px_sorted[lo])
-            y1 = float(py_sorted[lo])
-            x2 = float(px_sorted[hi])
-            y2 = float(py_sorted[hi])
+        # Polarity comes from the POOLED cell window's sign (aggregates
+        # ~2L trail pixels) — the narrow support band's z sum is noise-
+        # dominated at low per-pixel SNR and can flip sign (measured).
+        polarity = polarity_center
+        ux = -st
+        uy = ct
+        ax = rho0 * ct
+        ay = rho0 * st
+        runs = _coherence_runs(
+            work,
+            ax,
+            ay,
+            ux,
+            uy,
+            polarity=polarity,
+            window=int(run_window),
+            step=int(run_step),
+            half_width=1.0,
+            run_min=float(run_min),
+            min_length=int(min_length),
+        )
+        for t_start, t_end in runs:
+            x1 = ax + t_start * ux
+            y1 = ay + t_start * uy
+            x2 = ax + t_end * ux
+            y2 = ay + t_end * uy
             segments.append(
                 (int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2)))
             )
-            start = end + 1
             if len(segments) >= int(max_segments):
                 return segments
     return segments
@@ -1136,15 +1314,12 @@ def _analyze_pass(
     protected: np.ndarray | None,
     *,
     z_trig: float,
-    width_z: float,
     z_ext: float,
     coherence_min: float,
-    seed_significance: float,
+    seed_floor: float,
     min_length: int,
     max_width_std: float,
-    width_contrast_min: float,
     width_metric: str,
-    max_line_gap: int,
     cap_pixels: int | None,
     detrend_box: int,
     detrend_filter: int,
@@ -1152,7 +1327,17 @@ def _analyze_pass(
     level_map: np.ndarray | None = None,
     sigma_map: np.ndarray | None = None,
 ) -> SentinelAnalysis:
-    """One seeding pass of the trigger -> Hough -> confirm pipeline."""
+    """One seeding pass of the trigger -> Hough -> confirm pipeline.
+
+    Card 49 (Option E) confirmation order per candidate: amplitude-
+    weighted refit -> polarity -> guided extension -> coherence >=
+    ``coherence_min`` over the FULL EXTENDED band -> amplitude core/wing
+    width ratio >= ``WIDTH_AMP_RATIO_MIN`` -> (dense regime only) the MAD
+    perpendicular-residual width scale -> accept.  Re-verification runs
+    against the progressively zeroed map, so parasitic candidates that
+    crossed an accepted band lose their borrowed evidence (matching
+    pursuit on lines, unchanged from d8f4b51).
+    """
     z = np.asarray(z_signed, dtype=np.float32)
     if z.ndim != 2:
         raise ValueError("analyze_sentinel expects a 2-D (H, W) z map.")
@@ -1240,34 +1425,20 @@ def _analyze_pass(
             mask=band_mask.copy(), band_mask=band_mask, segments=segments, stats=stats
         )
 
-    # Width-test pixel set stays at the design's z_trig regardless of the
-    # seeding significance: the width statistic measures the geometry of
-    # the coherent structure and a denser (lower-threshold) pixel set
-    # would dilute it with noise.
-    width_yx = np.nonzero(z_abs >= width_z)
-    trig_y = width_yx[0].astype(np.float64)
-    trig_x = width_yx[1].astype(np.float64)
     seed_segments = _hough_seed_segments(
         work,
         z.shape,
-        member_z=float(z_trig),
-        seed_significance=float(seed_significance),
-        max_line_gap=int(max_line_gap),
+        seed_floor=float(seed_floor),
+        run_min=float(RUN_MIN),
         min_length=int(min_length),
     )
     candidates = len(seed_segments)
     stats["candidates"] = candidates
-    stats["seed_significance"] = float(seed_significance)
+    stats["seed_floor"] = float(seed_floor)
+    stats["width_amp_ratio_min"] = float(WIDTH_AMP_RATIO_MIN)
 
     accepted = 0
     if candidates:
-        # Greedy extraction in coherence order (matching pursuit on lines):
-        # a parasitic candidate that merely crosses a strong trail derives
-        # its band mean from the trail's pixels, so after the trail itself
-        # is accepted its band is zeroed and the parasite's re-verified
-        # coherence collapses.  Candidates are pre-scored once on the
-        # original map and re-verified (cheap band reductions) against the
-        # progressively zeroed map before acceptance.
         entries = seed_segments
         scored: list[tuple[float, tuple[int, int, int, int]]] = []
         for entry in entries:
@@ -1283,55 +1454,86 @@ def _analyze_pass(
             )
         scored.sort(key=lambda item: -item[0])
         for initial_coherence, (ix1, iy1, ix2, iy2) in scored:
-            if initial_coherence < coherence_min:
+            # Seed-span coherence only ORDERS candidates.  It is NOT a
+            # floor: a seed line a pixel off the trail can score below the
+            # sliding-window floor yet refit+extend straight onto the trail
+            # (measured: seed initial 1.4 vs extended coherence 5.29).  The
+            # FP control is the FULL EXTENDED band coherence (coherence_min)
+            # — never the seed span (card 49 step 4; the measured S-d
+            # failure: seed-span coh 5.07 marginal vs full-band 7.41).
+            if initial_coherence <= 0.0:
                 break
-            x1, y1, x2, y2 = (float(v) for v in (ix1, iy1, ix2, iy2))
-            refit = _refit_segment(trig_x, trig_y, x1, y1, x2, y2)
+            refit = _weighted_refit(
+                work, float(ix1), float(iy1), float(ix2), float(iy2)
+            )
             if refit is None:
                 continue
-            width_scale = _width_scale(refit["perp"], metric=width_metric)
-            contrast = _width_density_contrast(
-                trig_x,
-                trig_y,
-                refit["x1"],
-                refit["y1"],
-                refit["x2"],
-                refit["y2"],
-            )
-            if width_scale > max_width_std and contrast < width_contrast_min:
-                continue
-            # Coherence: a real trail is a polarity-coherent excursion of
-            # the signed z map; noise band-means cancel.  Re-verified on the
-            # map with previously accepted bands zeroed.
-            mean, core_count = _band_statistics(
-                work, refit["x1"], refit["y1"], refit["x2"], refit["y2"], 1.0
-            )
+            fx1, fy1, fx2, fy2 = refit
+            mean, core_count = _band_statistics(work, fx1, fy1, fx2, fy2, 1.0)
             if core_count < 12:
                 continue
-            coherence = abs(mean) * np.sqrt(core_count)
-            if coherence < coherence_min:
-                continue
             polarity = 1.0 if mean >= 0 else -1.0
+            refit_len = math_hypot(fx2 - fx1, fy2 - fy1)
+            if refit_len <= 0.0:
+                continue
+            rux = (fx2 - fx1) / refit_len
+            ruy = (fy2 - fy1) / refit_len
+            # Guided extension FIRST: confirmation then measures the FULL
+            # extended band, not the seed span.
             ex1, ey1 = _guided_extend(
-                work,
-                refit["x1"],
-                refit["y1"],
-                -refit["ux"],
-                -refit["uy"],
-                polarity,
-                z_ext=z_ext,
+                work, fx1, fy1, -rux, -ruy, polarity, z_ext=z_ext
             )
             ex2, ey2 = _guided_extend(
-                work,
-                refit["x2"],
-                refit["y2"],
-                refit["ux"],
-                refit["uy"],
-                polarity,
-                z_ext=z_ext,
+                work, fx2, fy2, rux, ruy, polarity, z_ext=z_ext
             )
             seg_len = math_hypot(ex2 - ex1, ey2 - ey1)
             if seg_len < min_length:
+                continue
+            mean, ext_count = _band_statistics(work, ex1, ey1, ex2, ey2, 1.0)
+            if ext_count < 12:
+                continue
+            coherence = abs(mean) * np.sqrt(ext_count)
+            if coherence < coherence_min:
+                continue
+            ratio, sig_core = _amplitude_width_ratio(work, ex1, ey1, ex2, ey2)
+            width_ok = ratio >= float(WIDTH_AMP_RATIO_MIN)
+            seg_band = _segment_band_mask(
+                z.shape, ex1, ey1, ex2, ey2, half_width=1.5
+            )
+            band_finite = seg_band & finite
+            band_area = int(np.count_nonzero(band_finite))
+            occupancy = 0.0
+            width_scale = None
+            if band_area:
+                band_trigger = (np.abs(work) >= z_trig) & band_finite
+                occupancy = float(np.count_nonzero(band_trigger)) / band_area
+            if not width_ok and occupancy >= DENSE_OCCUPANCY:
+                bx0 = max(0, int(np.floor(min(ex1, ex2) - 4.0)))
+                bx1 = min(width, int(np.ceil(max(ex1, ex2) + 4.0)) + 1)
+                by0 = max(0, int(np.floor(min(ey1, ey2) - 4.0)))
+                by1 = min(height, int(np.ceil(max(ey1, ey2) + 4.0)) + 1)
+                if bx1 > bx0 and by1 > by0:
+                    yy_g, xx_g = np.mgrid[by0:by1, bx0:bx1]
+                    dist_g, perp_g = _point_segment_metrics(
+                        xx_g.ravel().astype(np.float64),
+                        yy_g.ravel().astype(np.float64),
+                        ex1,
+                        ey1,
+                        ex2,
+                        ey2,
+                    )
+                    z_g = work[by0:by1, bx0:bx1].ravel()
+                    sel_g = (
+                        (dist_g <= 2.0)
+                        & (np.abs(z_g) >= z_trig)
+                        & np.isfinite(z_g)
+                    )
+                    if int(np.count_nonzero(sel_g)) >= 6:
+                        width_scale = _width_scale(
+                            perp_g[sel_g], metric=width_metric
+                        )
+                        width_ok = width_scale <= max_width_std
+            if not width_ok:
                 continue
             accepted += 1
             segments.append(
@@ -1341,13 +1543,11 @@ def _analyze_pass(
                     "x2": ex2,
                     "y2": ey2,
                     "width_std": width_scale,
-                    "width_contrast": float(contrast),
+                    "width_amp_ratio": float(ratio),
+                    "sig_core": float(sig_core),
                     "coherence": float(coherence),
                     "length": seg_len,
                 }
-            )
-            seg_band = _segment_band_mask(
-                z.shape, ex1, ey1, ex2, ey2, half_width=1.5
             )
             band_mask |= seg_band
             # Remove the accepted band's evidence so parasitic candidates

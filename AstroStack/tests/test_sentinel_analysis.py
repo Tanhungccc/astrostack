@@ -236,3 +236,83 @@ def test_build_protected_mask_is_coverage_plus_saturation():
     # Saturation is dilated by its radius.
     assert protected[5, 6]
     assert protected[6, 5]
+
+
+# --- Card 49 Option E falsification F1/F3 (2026-11-08) --------------------
+
+def _zmap_with_trail_l(seed, amplitude_sigma, trail_len, size=None, stars=0):
+    if size is None:
+        size = 128 if trail_len <= 60 else 192
+    return _zmap_with_trail(
+        seed, amplitude_sigma, size=size, trail_len=trail_len, stars=stars,
+    )
+
+
+def _f1_run(trail_len):
+    found = 0
+    total_coverage = 0.0
+    for seed in (11, 31, 51, 71, 91):
+        z, band = _zmap_with_trail_l(
+            seed, amplitude_sigma=3.5, trail_len=trail_len
+        )
+        analysis = analyze_sentinel(
+            z, None, z_trig=2.0, cap_pixels=int(0.05 * z.size)
+        )
+        if analysis.stats["accepted"] >= 1:
+            found += 1
+            cov = np.count_nonzero(band & analysis.mask) / int(band.sum())
+            total_coverage += cov
+    return found, (total_coverage / found if found else 0.0)
+
+
+def test_f1_detection_floor_3_5_sigma_L120():
+    # Card 49 F1 gate at A=3.5: L=120 reaches the frozen 5/5.
+    found, avg_cov = _f1_run(120)
+    assert found >= 5, f"L=120: detected {found}/5 (gate 5/5)"
+    assert avg_cov >= 0.8
+
+
+def test_f1_detection_floor_3_5_sigma_L60_documented_gap():
+    # L=60 remains a documented gap: window coherence (20 px) over a 65 px
+    # trail at A=3.5/N=30 measures ~2.8 max, so two seeds' segments never
+    # reach the extended-band coherence >= 5 gate (measured 3/5).
+    # Pin >= 3/5 to catch regressions; the full 5/5 goal is tracked in
+    # card 49 §8 (follow-up).
+    found, avg_cov = _f1_run(60)
+    assert found >= 3, f"L=60: detected {found}/5 (regression floor 3/5)"
+    if found:
+        assert avg_cov >= 0.8
+
+
+def test_f1_sweep_detection_scales_with_amplitude():
+    for trail_len in (60, 120):
+        for amp in (4.0, 5.0, 6.0, 8.0, 10.0):
+            z, band = _zmap_with_trail_l(11, amp, trail_len)
+            analysis = analyze_sentinel(
+                z, None, z_trig=2.0, cap_pixels=int(0.05 * z.size)
+            )
+            assert analysis.stats["accepted"] >= 1, (
+                f"L={trail_len} A={amp}: not accepted"
+            )
+            cov = np.count_nonzero(band & analysis.mask) / int(band.sum())
+            assert cov >= 0.9, f"L={trail_len} A={amp}: coverage {cov:.2f}"
+
+
+def test_f3_clean_control_at_seed_floor_2_5():
+    for seed in (11, 12, 13, 14, 15, 16, 17, 18, 19, 20):
+        z, _ = _zmap_with_trail(seed, amplitude_sigma=0.0)
+        analysis = analyze_sentinel(
+            z, None, z_trig=2.0, seed_significance=2.5
+        )
+        assert analysis.stats["accepted"] == 0, f"seed {seed}: FP accepted"
+        assert analysis.mask.sum() == 0
+
+
+def test_f3_star_field_control_no_false_accept_at_floor_2_5():
+    for seed in (101, 207):
+        z, _ = _zmap_with_trail(seed, amplitude_sigma=0.0, stars=25)
+        analysis = analyze_sentinel(
+            z, None, z_trig=2.0, seed_significance=2.5
+        )
+        assert analysis.stats["accepted"] == 0, f"seed {seed}: star FP"
+        assert analysis.mask.sum() == 0
