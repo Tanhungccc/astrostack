@@ -99,7 +99,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--amps", type=str, default="8,16,32",
                         help="comma-separated ring amplitudes in ADU")
     parser.add_argument("--combine", choices=("mean", "opt_wmean"), default="mean")
-    parser.add_argument("--denoise-mode", choices=("off", "wavelet"), default="off")
+    parser.add_argument("--denoise-mode", choices=("off", "wavelet", "bm3d", "n2v"),
+                        default="off")
+    parser.add_argument("--n2v-model", type=Path, default=None,
+                        help="ONNX N2V model for --denoise-mode n2v (required there)")
     parser.add_argument("--size", type=int, default=256)
     parser.add_argument("--bg", type=float, default=1000.0)
     parser.add_argument("--sigma", type=float, default=58.0)
@@ -180,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             workers=1,
             overwrite=True,
         )
-        if args.denoise_mode == "wavelet":
+        if args.denoise_mode in ("wavelet", "bm3d", "n2v"):
             plain_stack_path = out_dir / f"stack_plain-a{amp:g}.fits"
             stack_fits(
                 plain_paths, plain_stack_path, combine=args.combine,
@@ -192,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         m["frac"] = m["amp"] / (amp * truth_mean)
         combine_stats[amp] = m
 
-        # Stage 3: wavelet denoise (post-stack only).
+        # Stage 3: post-stack denoise (wavelet / BM3D / N2V).
         if args.denoise_mode == "wavelet":
             from astrostack.wavelets import atrous_decompose, wavelet_denoise
 
@@ -225,6 +228,39 @@ def main(argv: list[str] | None = None) -> int:
             frac = rm / tm if abs(tm) > 1e-9 else 1.0
             print(f"    {names[-1]:6s} frac={frac:6.3f}  "
                   f"(truth masked mean={tm:10.4f})")
+        elif args.denoise_mode in ("bm3d", "n2v"):
+            if args.denoise_mode == "bm3d":
+                from astrostack.denoise import bm3d_denoise
+
+                denoised = bm3d_denoise(stacked)
+            else:
+                if args.n2v_model is None or not args.n2v_model.exists():
+                    raise SystemExit(
+                        "--denoise-mode n2v requires --n2v-model <existing.onnx>"
+                    )
+                from astrostack.ai.onnx_denoise import try_create_denoiser
+
+                denoiser = try_create_denoiser(str(args.n2v_model), use_gpu=False)
+                if denoiser is None:
+                    raise SystemExit("n2v model could not be loaded")
+                denoised = denoiser.denoise(np.asarray(stacked, dtype=np.float32))
+            m = run_stage(denoised, profile, mask, f"after {args.denoise_mode}")
+            m["frac"] = m["amp"] / (amp * truth_mean)
+            denoise_stats[amp] = m
+            with fits.open(plain_stack_path, memmap=False) as hdus:
+                plain_stacked = np.asarray(hdus[0].data, dtype=np.float32)
+            if args.denoise_mode == "bm3d":
+                plain_denoised = bm3d_denoise(plain_stacked)
+            else:
+                plain_denoised = denoiser.denoise(
+                    np.asarray(plain_stacked, dtype=np.float32)
+                )
+            recovered = denoised - plain_denoised
+            rm = float(np.mean(recovered[mask]))
+            tm = float(np.mean((amp * profile)[mask]))
+            frac = rm / tm if abs(tm) > 1e-9 else 1.0
+            print(f"  {args.denoise_mode} signal-recovery frac "
+                  f"(recovered masked / truth masked) = {frac:6.3f}")
 
     print()
     print("summary (recovered amplitude fraction of injected contrast):")
