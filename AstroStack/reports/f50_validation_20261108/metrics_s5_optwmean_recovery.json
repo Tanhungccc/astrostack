@@ -1,0 +1,28 @@
+{
+  "master": "reports/f50_validation_20261108/s5_optwmean_recovery.fits",
+  "shape": [
+    3,
+    3840,
+    2160
+  ],
+  "nan_count": 0,
+  "med_R": 1191.384765625,
+  "med_G": 1201.9093017578125,
+  "med_B": 1209.9918212890625,
+  "R_over_G": 0.9912,
+  "B_over_G": 1.0067,
+  "bg_MAD_G_ADU": 6.58,
+  "ring_snr_pinned": 0.934,
+  "fwhm_star": 4,
+  "chroma_blobs": 225,
+  "stars_5sig": 14420,
+  "sat_pct_65000": 0.0,
+  "sat_pct_65535": 0.0,
+  "canary_top25": {
+    "n": 20,
+    "median_flux_ratio": 37.369,
+    "min_flux_ratio": 0.388,
+    "max_flux_ratio": 912.361,
+    "pct_within_0.8_1.2": 0.0
+  }
+}

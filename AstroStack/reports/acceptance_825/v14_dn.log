@@ -1,0 +1,5 @@
+D:\tapcode\AstroStack\src\astrostack\algorithms\statistics.py:31: UserWarning: Native astrostack_native module not available, using pure Python fallback
+  warnings.warn(
+WARNING: VerifyWarning: Card is too long, comment will be truncated. [astropy.io.fits.card]
+Processed FITS written to: D:\tapcode\AstroStack\reports\acceptance_825\ngc7293_v14_denoised.fits
+EXIT=0

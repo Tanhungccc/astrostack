@@ -1,0 +1,28 @@
+{
+  "master": "reports/f50_validation_20261108/master_v22.fits",
+  "shape": [
+    3,
+    3840,
+    2160
+  ],
+  "nan_count": 0,
+  "med_R": 1187.4554443359375,
+  "med_G": 1199.1346435546875,
+  "med_B": 1208.063720703125,
+  "R_over_G": 0.9903,
+  "B_over_G": 1.0074,
+  "bg_MAD_G_ADU": 7.328,
+  "ring_snr_pinned": 0.931,
+  "fwhm_star": 4,
+  "chroma_blobs": 258,
+  "stars_5sig": 14026,
+  "sat_pct_65000": 0.0,
+  "sat_pct_65535": 0.0,
+  "canary_top25": {
+    "n": 20,
+    "median_flux_ratio": 37.355,
+    "min_flux_ratio": 0.426,
+    "max_flux_ratio": 912.999,
+    "pct_within_0.8_1.2": 0.0
+  }
+}

@@ -1,0 +1,6 @@
+D:\tapcode\AstroStack\src\astrostack\algorithms\statistics.py:31: UserWarning: Native astrostack_native module not available, using pure Python fallback
+  warnings.warn(
+astrostack: auto-weight: median raw score 5.065; 8/150 frame(s) zero-weighted by the 5% clip.
+C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\cupy\_environment.py:286: UserWarning: CUDA path could not be detected. Set CUDA_PATH environment variable if CuPy fails to load.
+  warnings.warn(
+astrostack: error: The frame count and tile budget cannot hold one pixel of buffered-frame working data (winsorized-sigma, median, or linear-fit). Increase --tile-mb or use another combination method.

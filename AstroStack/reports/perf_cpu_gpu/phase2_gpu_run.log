@@ -1,0 +1,63 @@
+Found 30 FITS frames.
+C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\cupy\_environment.py:286: UserWarning: CUDA path could not be detected. Set CUDA_PATH environment variable if CuPy fails to load.
+  warnings.warn(
+astrostack: GPU phase registration failed (Out of memory allocating 33,177,600 bytes (allocated so far: 530,937,856 bytes, limit set to: 536,870,912 bytes).); falling back to CPU registration.
+Registration Light_NGC 7293_10.0s_LP_20260724-235053.fit (PHASE_HIER): dx=-0.006, dy=0.068, quality=259.778
+Registration Light_NGC 7293_10.0s_LP_20260724-235105.fit (PHASE_HIER): dx=0.067, dy=0.038, quality=255.546
+Registration Light_NGC 7293_10.0s_LP_20260724-235116.fit (PHASE_HIER): dx=0.309, dy=0.066, quality=187.368
+Registration Light_NGC 7293_10.0s_LP_20260724-235127.fit (PHASE_HIER): dx=0.408, dy=-0.050, quality=170.011
+Registration Light_NGC 7293_10.0s_LP_20260724-235150.fit (PHASE_HIER): dx=-7.844, dy=-29.689, quality=177.505
+Registration Light_NGC 7293_10.0s_LP_20260724-235201.fit (PHASE_HIER): dx=-7.732, dy=-29.766, quality=150.980
+Registration Light_NGC 7293_10.0s_LP_20260724-235212.fit (PHASE_HIER): dx=-7.867, dy=-30.058, quality=160.410
+Registration Light_NGC 7293_10.0s_LP_20260724-235223.fit (PHASE_HIER): dx=-8.246, dy=-29.745, quality=146.092
+Registration Light_NGC 7293_10.0s_LP_20260724-235234.fit (PHASE_HIER): dx=-8.495, dy=-29.719, quality=107.193
+Registration Light_NGC 7293_10.0s_LP_20260724-235256.fit (PHASE_HIER): dx=-11.290, dy=27.877, quality=160.627
+Registration Light_NGC 7293_10.0s_LP_20260724-235307.fit (PHASE_HIER): dx=-11.224, dy=27.583, quality=124.976
+Registration Light_NGC 7293_10.0s_LP_20260724-235318.fit (PHASE_HIER): dx=-11.455, dy=27.603, quality=123.144
+Registration Light_NGC 7293_10.0s_LP_20260724-235329.fit (PHASE_HIER): dx=-11.699, dy=27.329, quality=117.570
+Registration Light_NGC 7293_10.0s_LP_20260724-235341.fit (PHASE_HIER): dx=-11.358, dy=27.625, quality=132.658
+Registration Light_NGC 7293_10.0s_LP_20260724-235403.fit (PHASE_HIER): dx=-38.181, dy=3.899, quality=130.868
+Registration Light_NGC 7293_10.0s_LP_20260724-235414.fit (PHASE_HIER): dx=-38.785, dy=3.887, quality=133.999
+Registration Light_NGC 7293_10.0s_LP_20260724-235425.fit (PHASE_HIER): dx=-39.024, dy=4.048, quality=113.480
+Registration Light_NGC 7293_10.0s_LP_20260724-235436.fit (PHASE_HIER): dx=-38.746, dy=3.867, quality=148.976
+Registration Light_NGC 7293_10.0s_LP_20260724-235448.fit (PHASE_HIER): dx=-38.739, dy=4.052, quality=116.552
+Registration Light_NGC 7293_10.0s_LP_20260724-235510.fit (PHASE_HIER): dx=-0.616, dy=28.940, quality=149.520
+Registration Light_NGC 7293_10.0s_LP_20260724-235521.fit (PHASE_HIER): dx=-0.433, dy=28.410, quality=133.103
+Registration Light_NGC 7293_10.0s_LP_20260724-235532.fit (PHASE_HIER): dx=-0.250, dy=28.366, quality=162.454
+Registration Light_NGC 7293_10.0s_LP_20260724-235543.fit (PHASE_HIER): dx=0.356, dy=28.287, quality=142.331
+Registration Light_NGC 7293_10.0s_LP_20260724-235554.fit (PHASE_HIER): dx=0.369, dy=28.147, quality=148.311
+Registration Light_NGC 7293_10.0s_LP_20260724-235617.fit (PHASE_HIER): dx=-50.756, dy=-13.744, quality=155.902
+Registration Light_NGC 7293_10.0s_LP_20260724-235640.fit (PHASE_HIER): dx=0.002, dy=0.003, quality=108.576
+Registration Light_NGC 7293_10.0s_LP_20260724-235651.fit (PHASE_HIER): dx=27.553, dy=-30.270, quality=150.042
+Registration Light_NGC 7293_10.0s_LP_20260724-235702.fit (PHASE_HIER): dx=27.503, dy=-30.297, quality=145.430
+Registration Light_NGC 7293_10.0s_LP_20260724-235714.fit (PHASE_HIER): dx=-0.004, dy=0.003, quality=110.857
+astrostack: out of memory while stacking tile 1; retrying with 80-row chunks.
+astrostack: out of memory while stacking tile 1; retrying with 40-row chunks.
+astrostack: out of memory while stacking tile 1; retrying with 20-row chunks.
+astrostack: out of memory while stacking tile 1; retrying with 10-row chunks.
+astrostack: CUDA out of memory; falling back to the CPU backend for the remaining stack.
+Processed tile 1/24
+Processed tile 2/24
+Processed tile 3/24
+Processed tile 4/24
+Processed tile 5/24
+Processed tile 6/24
+Processed tile 7/24
+Processed tile 8/24
+Processed tile 9/24
+Processed tile 10/24
+Processed tile 11/24
+Processed tile 12/24
+Processed tile 13/24
+Processed tile 14/24
+Processed tile 15/24
+Processed tile 16/24
+Processed tile 17/24
+Processed tile 18/24
+Processed tile 19/24
+Processed tile 20/24
+Processed tile 21/24
+Processed tile 22/24
+Processed tile 23/24
+Processed tile 24/24
+Stack written to: D:\tapcode\AstroStack\reports\perf_cpu_gpu\canary30_out_phase2_gpu.fits

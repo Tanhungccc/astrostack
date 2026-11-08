@@ -1,0 +1,2 @@
+D:\tapcode\AstroStack\src\astrostack\algorithms\statistics.py:31: UserWarning: Native astrostack_native module not available, using pure Python fallback
+  warnings.warn(

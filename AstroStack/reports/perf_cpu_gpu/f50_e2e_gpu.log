@@ -1,0 +1,205 @@
+Found 50 FITS frames.
+Registration Light_NGC 7293_10.0s_LP_20260724-235053.fit (PHASE): dx=-0.006, dy=0.068, quality=260.344
+Registration Light_NGC 7293_10.0s_LP_20260724-235105.fit (PHASE): dx=0.068, dy=0.038, quality=256.070
+Registration Light_NGC 7293_10.0s_LP_20260724-235116.fit (PHASE): dx=0.309, dy=0.065, quality=187.660
+Registration Light_NGC 7293_10.0s_LP_20260724-235127.fit (PHASE): dx=0.410, dy=-0.050, quality=170.264
+Registration Light_NGC 7293_10.0s_LP_20260724-235150.fit (PHASE): dx=-7.844, dy=-29.690, quality=178.150
+Registration Light_NGC 7293_10.0s_LP_20260724-235201.fit (PHASE): dx=-7.733, dy=-29.766, quality=151.466
+Registration Light_NGC 7293_10.0s_LP_20260724-235212.fit (PHASE): dx=-7.868, dy=-30.058, quality=160.837
+Registration Light_NGC 7293_10.0s_LP_20260724-235223.fit (PHASE): dx=-8.245, dy=-29.746, quality=146.905
+Registration Light_NGC 7293_10.0s_LP_20260724-235234.fit (PHASE): dx=-8.496, dy=-29.719, quality=107.539
+Registration Light_NGC 7293_10.0s_LP_20260724-235256.fit (PHASE): dx=-11.290, dy=27.878, quality=161.298
+Registration Light_NGC 7293_10.0s_LP_20260724-235307.fit (PHASE): dx=-11.224, dy=27.580, quality=125.389
+Registration Light_NGC 7293_10.0s_LP_20260724-235318.fit (PHASE): dx=-11.455, dy=27.603, quality=123.418
+Registration Light_NGC 7293_10.0s_LP_20260724-235329.fit (PHASE): dx=-11.700, dy=27.330, quality=118.092
+Registration Light_NGC 7293_10.0s_LP_20260724-235341.fit (PHASE): dx=-11.357, dy=27.625, quality=133.437
+Registration Light_NGC 7293_10.0s_LP_20260724-235403.fit (PHASE): dx=-38.181, dy=3.899, quality=131.127
+Registration Light_NGC 7293_10.0s_LP_20260724-235414.fit (PHASE): dx=-38.785, dy=3.887, quality=134.397
+Registration Light_NGC 7293_10.0s_LP_20260724-235425.fit (PHASE): dx=-39.024, dy=4.048, quality=113.660
+Registration Light_NGC 7293_10.0s_LP_20260724-235436.fit (PHASE): dx=-38.749, dy=3.867, quality=149.933
+Registration Light_NGC 7293_10.0s_LP_20260724-235448.fit (PHASE): dx=-38.739, dy=4.052, quality=116.881
+Registration Light_NGC 7293_10.0s_LP_20260724-235510.fit (PHASE): dx=-0.616, dy=28.939, quality=149.889
+Registration Light_NGC 7293_10.0s_LP_20260724-235521.fit (PHASE): dx=-0.434, dy=28.410, quality=133.585
+Registration Light_NGC 7293_10.0s_LP_20260724-235532.fit (PHASE): dx=-0.250, dy=28.366, quality=162.958
+Registration Light_NGC 7293_10.0s_LP_20260724-235543.fit (PHASE): dx=0.355, dy=28.286, quality=142.953
+Registration Light_NGC 7293_10.0s_LP_20260724-235554.fit (PHASE): dx=0.369, dy=28.149, quality=148.757
+Registration Light_NGC 7293_10.0s_LP_20260724-235617.fit (PHASE): dx=-50.756, dy=-13.745, quality=156.190
+Registration Light_NGC 7293_10.0s_LP_20260724-235640.fit (PHASE): dx=0.002, dy=0.003, quality=108.565
+Registration Light_NGC 7293_10.0s_LP_20260724-235651.fit (PHASE): dx=27.553, dy=-30.271, quality=150.306
+Registration Light_NGC 7293_10.0s_LP_20260724-235702.fit (PHASE): dx=27.503, dy=-30.297, quality=145.759
+Registration Light_NGC 7293_10.0s_LP_20260724-235714.fit (PHASE): dx=-0.003, dy=0.002, quality=110.901
+Registration Light_NGC 7293_10.0s_LP_20260724-235724.fit (PHASE): dx=-0.002, dy=0.007, quality=113.025
+Registration Light_NGC 7293_10.0s_LP_20260724-235747.fit (PHASE): dx=9.167, dy=-38.160, quality=145.725
+Registration Light_NGC 7293_10.0s_LP_20260724-235758.fit (PHASE): dx=9.109, dy=-37.626, quality=127.764
+Registration Light_NGC 7293_10.0s_LP_20260724-235809.fit (PHASE): dx=9.120, dy=-37.775, quality=162.856
+Registration Light_NGC 7293_10.0s_LP_20260724-235820.fit (PHASE): dx=8.258, dy=-37.704, quality=161.620
+Registration Light_NGC 7293_10.0s_LP_20260724-235832.fit (PHASE): dx=0.002, dy=0.005, quality=115.460
+Registration Light_NGC 7293_10.0s_LP_20260724-235854.fit (PHASE): dx=16.469, dy=12.808, quality=159.881
+Registration Light_NGC 7293_10.0s_LP_20260724-235905.fit (PHASE): dx=16.202, dy=12.823, quality=127.846
+Registration Light_NGC 7293_10.0s_LP_20260724-235917.fit (PHASE): dx=16.206, dy=12.807, quality=156.858
+Registration Light_NGC 7293_10.0s_LP_20260724-235927.fit (PHASE): dx=16.178, dy=12.822, quality=133.038
+Registration Light_NGC 7293_10.0s_LP_20260724-235939.fit (PHASE): dx=16.200, dy=12.960, quality=134.114
+Registration Light_NGC 7293_10.0s_LP_20260725-000001.fit (PHASE): dx=0.421, dy=-8.604, quality=122.186
+Registration Light_NGC 7293_10.0s_LP_20260725-000012.fit (PHASE): dx=-0.005, dy=0.003, quality=116.377
+Registration Light_NGC 7293_10.0s_LP_20260725-000023.fit (PHASE): dx=-0.001, dy=-0.002, quality=117.636
+Registration Light_NGC 7293_10.0s_LP_20260725-000035.fit (PHASE): dx=0.007, dy=-0.004, quality=117.076
+Registration Light_NGC 7293_10.0s_LP_20260725-000045.fit (PHASE): dx=0.284, dy=-8.348, quality=124.959
+Registration Light_NGC 7293_10.0s_LP_20260725-000108.fit (PHASE): dx=30.150, dy=11.416, quality=125.103
+Registration Light_NGC 7293_10.0s_LP_20260725-000119.fit (PHASE): dx=0.002, dy=0.006, quality=118.597
+Registration Light_NGC 7293_10.0s_LP_20260725-000221.fit (PHASE): dx=-0.001, dy=0.000, quality=120.782
+Registration Light_NGC 7293_10.0s_LP_20260725-000232.fit (PHASE): dx=-0.001, dy=0.001, quality=119.381
+Processed tile 1/154 (winsorized rejection 0.258%)
+Processed tile 2/154 (winsorized rejection 0.247%)
+Processed tile 3/154 (winsorized rejection 0.230%)
+Processed tile 4/154 (winsorized rejection 0.195%)
+Processed tile 5/154 (winsorized rejection 0.201%)
+Processed tile 6/154 (winsorized rejection 0.197%)
+Processed tile 7/154 (winsorized rejection 0.196%)
+Processed tile 8/154 (winsorized rejection 0.197%)
+Processed tile 9/154 (winsorized rejection 0.194%)
+Processed tile 10/154 (winsorized rejection 0.199%)
+Processed tile 11/154 (winsorized rejection 0.191%)
+Processed tile 12/154 (winsorized rejection 0.200%)
+Processed tile 13/154 (winsorized rejection 0.203%)
+Processed tile 14/154 (winsorized rejection 0.187%)
+Processed tile 15/154 (winsorized rejection 0.200%)
+Processed tile 16/154 (winsorized rejection 0.205%)
+Processed tile 17/154 (winsorized rejection 0.197%)
+Processed tile 18/154 (winsorized rejection 0.200%)
+Processed tile 19/154 (winsorized rejection 0.200%)
+Processed tile 20/154 (winsorized rejection 0.200%)
+Processed tile 21/154 (winsorized rejection 0.191%)
+Processed tile 22/154 (winsorized rejection 0.192%)
+Processed tile 23/154 (winsorized rejection 0.192%)
+Processed tile 24/154 (winsorized rejection 0.188%)
+Processed tile 25/154 (winsorized rejection 0.187%)
+Processed tile 26/154 (winsorized rejection 0.190%)
+Processed tile 27/154 (winsorized rejection 0.190%)
+Processed tile 28/154 (winsorized rejection 0.188%)
+Processed tile 29/154 (winsorized rejection 0.192%)
+Processed tile 30/154 (winsorized rejection 0.188%)
+Processed tile 31/154 (winsorized rejection 0.190%)
+Processed tile 32/154 (winsorized rejection 0.186%)
+Processed tile 33/154 (winsorized rejection 0.188%)
+Processed tile 34/154 (winsorized rejection 0.187%)
+Processed tile 35/154 (winsorized rejection 0.186%)
+Processed tile 36/154 (winsorized rejection 0.188%)
+Processed tile 37/154 (winsorized rejection 0.189%)
+Processed tile 38/154 (winsorized rejection 0.196%)
+Processed tile 39/154 (winsorized rejection 0.192%)
+Processed tile 40/154 (winsorized rejection 0.196%)
+Processed tile 41/154 (winsorized rejection 0.191%)
+Processed tile 42/154 (winsorized rejection 0.194%)
+Processed tile 43/154 (winsorized rejection 0.190%)
+Processed tile 44/154 (winsorized rejection 0.190%)
+Processed tile 45/154 (winsorized rejection 0.193%)
+Processed tile 46/154 (winsorized rejection 0.193%)
+Processed tile 47/154 (winsorized rejection 0.196%)
+Processed tile 48/154 (winsorized rejection 0.189%)
+Processed tile 49/154 (winsorized rejection 0.188%)
+Processed tile 50/154 (winsorized rejection 0.191%)
+Processed tile 51/154 (winsorized rejection 0.200%)
+Processed tile 52/154 (winsorized rejection 0.189%)
+Processed tile 53/154 (winsorized rejection 0.198%)
+Processed tile 54/154 (winsorized rejection 0.198%)
+Processed tile 55/154 (winsorized rejection 0.187%)
+Processed tile 56/154 (winsorized rejection 0.189%)
+Processed tile 57/154 (winsorized rejection 0.193%)
+Processed tile 58/154 (winsorized rejection 0.192%)
+Processed tile 59/154 (winsorized rejection 0.191%)
+Processed tile 60/154 (winsorized rejection 0.193%)
+Processed tile 61/154 (winsorized rejection 0.189%)
+Processed tile 62/154 (winsorized rejection 0.184%)
+Processed tile 63/154 (winsorized rejection 0.183%)
+Processed tile 64/154 (winsorized rejection 0.183%)
+Processed tile 65/154 (winsorized rejection 0.188%)
+Processed tile 66/154 (winsorized rejection 0.183%)
+Processed tile 67/154 (winsorized rejection 0.187%)
+Processed tile 68/154 (winsorized rejection 0.187%)
+Processed tile 69/154 (winsorized rejection 0.184%)
+Processed tile 70/154 (winsorized rejection 0.191%)
+Processed tile 71/154 (winsorized rejection 0.186%)
+Processed tile 72/154 (winsorized rejection 0.194%)
+Processed tile 73/154 (winsorized rejection 0.188%)
+Processed tile 74/154 (winsorized rejection 0.192%)
+Processed tile 75/154 (winsorized rejection 0.189%)
+Processed tile 76/154 (winsorized rejection 0.182%)
+Processed tile 77/154 (winsorized rejection 0.184%)
+Processed tile 78/154 (winsorized rejection 0.184%)
+Processed tile 79/154 (winsorized rejection 0.184%)
+Processed tile 80/154 (winsorized rejection 0.181%)
+Processed tile 81/154 (winsorized rejection 0.185%)
+Processed tile 82/154 (winsorized rejection 0.185%)
+Processed tile 83/154 (winsorized rejection 0.185%)
+Processed tile 84/154 (winsorized rejection 0.186%)
+Processed tile 85/154 (winsorized rejection 0.183%)
+Processed tile 86/154 (winsorized rejection 0.187%)
+Processed tile 87/154 (winsorized rejection 0.184%)
+Processed tile 88/154 (winsorized rejection 0.183%)
+Processed tile 89/154 (winsorized rejection 0.183%)
+Processed tile 90/154 (winsorized rejection 0.183%)
+Processed tile 91/154 (winsorized rejection 0.185%)
+Processed tile 92/154 (winsorized rejection 0.186%)
+Processed tile 93/154 (winsorized rejection 0.184%)
+Processed tile 94/154 (winsorized rejection 0.185%)
+Processed tile 95/154 (winsorized rejection 0.183%)
+Processed tile 96/154 (winsorized rejection 0.184%)
+Processed tile 97/154 (winsorized rejection 0.182%)
+Processed tile 98/154 (winsorized rejection 0.183%)
+Processed tile 99/154 (winsorized rejection 0.184%)
+Processed tile 100/154 (winsorized rejection 0.186%)
+Processed tile 101/154 (winsorized rejection 0.184%)
+Processed tile 102/154 (winsorized rejection 0.184%)
+Processed tile 103/154 (winsorized rejection 0.183%)
+Processed tile 104/154 (winsorized rejection 0.191%)
+Processed tile 105/154 (winsorized rejection 0.185%)
+Processed tile 106/154 (winsorized rejection 0.189%)
+Processed tile 107/154 (winsorized rejection 0.190%)
+Processed tile 108/154 (winsorized rejection 0.187%)
+Processed tile 109/154 (winsorized rejection 0.184%)
+Processed tile 110/154 (winsorized rejection 0.179%)
+Processed tile 111/154 (winsorized rejection 0.181%)
+Processed tile 112/154 (winsorized rejection 0.187%)
+Processed tile 113/154 (winsorized rejection 0.184%)
+Processed tile 114/154 (winsorized rejection 0.188%)
+Processed tile 115/154 (winsorized rejection 0.187%)
+Processed tile 116/154 (winsorized rejection 0.185%)
+Processed tile 117/154 (winsorized rejection 0.188%)
+Processed tile 118/154 (winsorized rejection 0.183%)
+Processed tile 119/154 (winsorized rejection 0.187%)
+Processed tile 120/154 (winsorized rejection 0.184%)
+Processed tile 121/154 (winsorized rejection 0.185%)
+Processed tile 122/154 (winsorized rejection 0.189%)
+Processed tile 123/154 (winsorized rejection 0.189%)
+Processed tile 124/154 (winsorized rejection 0.190%)
+Processed tile 125/154 (winsorized rejection 0.192%)
+Processed tile 126/154 (winsorized rejection 0.196%)
+Processed tile 127/154 (winsorized rejection 0.183%)
+Processed tile 128/154 (winsorized rejection 0.185%)
+Processed tile 129/154 (winsorized rejection 0.183%)
+Processed tile 130/154 (winsorized rejection 0.191%)
+Processed tile 131/154 (winsorized rejection 0.188%)
+Processed tile 132/154 (winsorized rejection 0.185%)
+Processed tile 133/154 (winsorized rejection 0.185%)
+Processed tile 134/154 (winsorized rejection 0.186%)
+Processed tile 135/154 (winsorized rejection 0.186%)
+Processed tile 136/154 (winsorized rejection 0.184%)
+Processed tile 137/154 (winsorized rejection 0.184%)
+Processed tile 138/154 (winsorized rejection 0.184%)
+Processed tile 139/154 (winsorized rejection 0.188%)
+Processed tile 140/154 (winsorized rejection 0.183%)
+Processed tile 141/154 (winsorized rejection 0.190%)
+Processed tile 142/154 (winsorized rejection 0.187%)
+Processed tile 143/154 (winsorized rejection 0.196%)
+Processed tile 144/154 (winsorized rejection 0.202%)
+Processed tile 145/154 (winsorized rejection 0.190%)
+Processed tile 146/154 (winsorized rejection 0.197%)
+Processed tile 147/154 (winsorized rejection 0.202%)
+Processed tile 148/154 (winsorized rejection 0.187%)
+Processed tile 149/154 (winsorized rejection 0.200%)
+Processed tile 150/154 (winsorized rejection 0.186%)
+Processed tile 151/154 (winsorized rejection 0.191%)
+Processed tile 152/154 (winsorized rejection 0.212%)
+Processed tile 153/154 (winsorized rejection 0.247%)
+Processed tile 154/154 (winsorized rejection 0.301%)
+Stack written to: D:\tapcode\AstroStack\reports\perf_cpu_gpu\f50_e2e_out_gpu.fits

@@ -1,0 +1,8 @@
+D:\tapcode\AstroStack\src\astrostack\algorithms\statistics.py:31: UserWarning: Native astrostack_native module not available, using pure Python fallback
+  warnings.warn(
+astrostack: auto-weight: median raw score 5.065; 8/150 frame(s) zero-weighted by the 5% clip.
+C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\cupy\_environment.py:286: UserWarning: CUDA path could not be detected. Set CUDA_PATH environment variable if CuPy fails to load.
+  warnings.warn(
+astrostack: GPU phase registration failed (Out of memory allocating 33,177,600 bytes (allocated so far: 530,937,856 bytes, limit set to: 536,870,912 bytes).); falling back to CPU registration.
+WARNING: VerifyWarning: Keyword name 'fromSCLIP' is greater than 8 characters or contains characters not allowed by the FITS standard; a HIERARCH card will be created. [astropy.io.fits.card]
+WARNING: VerifyWarning: Card is too long, comment will be truncated. [astropy.io.fits.card]

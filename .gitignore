@@ -29,3 +29,26 @@
 # Bundled application artifacts and vendored runtime output
 astrostack_sotfware/
 **/_internal/
+
+# Stack-run working artifacts under reports/ (never commit; cleaned 2026-11-08)
+reports/**/frames*/
+reports/**/half*/
+reports/**/test150/
+reports/**/siril_forensics/
+reports/**/siril_ref/
+reports/**/canary_work/
+reports/**/canary30*/
+reports/**/*_bench/
+reports/**/pr1_combine_phase/
+reports/**/probe_canary_out/
+reports/**/f50_e2e/
+reports/**/*_rej
+reports/**/*_opt/
+reports/**/*_final/
+reports/**/validation_*/
+reports/**/nodeconv_out/
+reports/**/final_deconv/
+reports/**/final_nodeconv/
+reports/**/inject_recover_demo/
+reports/**/falsif_v2_work/
+reports/**/__pycache__/

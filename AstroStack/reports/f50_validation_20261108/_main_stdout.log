@@ -1,0 +1,60 @@
+Found 50 FITS frames.
+Auto-tuning tile size to 2048 MB (Using 90% of 2.22 GB Available VRAM)
+astrostack: WCS bootstrap not engaged: wcs bootstrap failed [wcs_no_catalog]: quadhash: no catalog patch for (337.7750,-20.7089) — run gaia_patch.build (expected cache file D:\tapcode\AstroStack\data\catalogs\gaia_dr3\v1\337.77_-20.71.parquet) (optional feature).
+Registration Light_NGC 7293_10.0s_LP_20260724-235053.fit (PHASE): dx=-0.006, dy=0.068, quality=260.168
+Registration Light_NGC 7293_10.0s_LP_20260724-235105.fit (PHASE): dx=0.067, dy=0.038, quality=255.932
+Registration Light_NGC 7293_10.0s_LP_20260724-235116.fit (PHASE): dx=0.309, dy=0.066, quality=187.607
+Registration Light_NGC 7293_10.0s_LP_20260724-235127.fit (PHASE): dx=0.408, dy=-0.050, quality=170.301
+Registration Light_NGC 7293_10.0s_LP_20260724-235150.fit (PHASE): dx=-7.844, dy=-29.689, quality=177.868
+Registration Light_NGC 7293_10.0s_LP_20260724-235201.fit (PHASE): dx=-7.732, dy=-29.766, quality=151.312
+Registration Light_NGC 7293_10.0s_LP_20260724-235212.fit (PHASE): dx=-7.867, dy=-30.058, quality=160.769
+Registration Light_NGC 7293_10.0s_LP_20260724-235223.fit (PHASE): dx=-8.246, dy=-29.745, quality=146.451
+Registration Light_NGC 7293_10.0s_LP_20260724-235234.fit (PHASE): dx=-8.495, dy=-29.719, quality=107.529
+Registration Light_NGC 7293_10.0s_LP_20260724-235256.fit (PHASE): dx=-11.290, dy=27.877, quality=160.996
+Registration Light_NGC 7293_10.0s_LP_20260724-235307.fit (PHASE): dx=-11.224, dy=27.583, quality=125.389
+Registration Light_NGC 7293_10.0s_LP_20260724-235318.fit (PHASE): dx=-11.455, dy=27.603, quality=123.405
+Registration Light_NGC 7293_10.0s_LP_20260724-235329.fit (PHASE): dx=-11.699, dy=27.329, quality=117.957
+Registration Light_NGC 7293_10.0s_LP_20260724-235341.fit (PHASE): dx=-11.358, dy=27.625, quality=133.103
+Registration Light_NGC 7293_10.0s_LP_20260724-235403.fit (PHASE): dx=-38.181, dy=3.899, quality=131.118
+Registration Light_NGC 7293_10.0s_LP_20260724-235414.fit (PHASE): dx=-38.785, dy=3.887, quality=134.383
+Registration Light_NGC 7293_10.0s_LP_20260724-235425.fit (PHASE): dx=-39.024, dy=4.048, quality=113.660
+Registration Light_NGC 7293_10.0s_LP_20260724-235436.fit (PHASE): dx=-38.746, dy=3.867, quality=149.244
+Registration Light_NGC 7293_10.0s_LP_20260724-235448.fit (PHASE): dx=-38.739, dy=4.052, quality=116.766
+Registration Light_NGC 7293_10.0s_LP_20260724-235510.fit (PHASE): dx=-0.616, dy=28.940, quality=149.835
+Registration Light_NGC 7293_10.0s_LP_20260724-235521.fit (PHASE): dx=-0.433, dy=28.410, quality=133.570
+Registration Light_NGC 7293_10.0s_LP_20260724-235532.fit (PHASE): dx=-0.250, dy=28.366, quality=162.689
+Registration Light_NGC 7293_10.0s_LP_20260724-235543.fit (PHASE): dx=0.356, dy=28.287, quality=142.687
+Registration Light_NGC 7293_10.0s_LP_20260724-235554.fit (PHASE): dx=0.369, dy=28.147, quality=148.586
+Registration Light_NGC 7293_10.0s_LP_20260724-235617.fit (PHASE): dx=-50.756, dy=-13.744, quality=156.205
+Registration Light_NGC 7293_10.0s_LP_20260724-235640.fit (PHASE): dx=0.002, dy=0.003, quality=108.621
+Registration Light_NGC 7293_10.0s_LP_20260724-235651.fit (PHASE): dx=27.553, dy=-30.270, quality=150.406
+Registration Light_NGC 7293_10.0s_LP_20260724-235702.fit (PHASE): dx=27.503, dy=-30.297, quality=145.759
+Registration Light_NGC 7293_10.0s_LP_20260724-235714.fit (PHASE): dx=-0.004, dy=0.003, quality=110.916
+Registration Light_NGC 7293_10.0s_LP_20260724-235724.fit (PHASE): dx=-0.002, dy=0.007, quality=113.036
+Registration Light_NGC 7293_10.0s_LP_20260724-235747.fit (PHASE): dx=9.168, dy=-38.159, quality=145.620
+Registration Light_NGC 7293_10.0s_LP_20260724-235758.fit (PHASE): dx=9.108, dy=-37.625, quality=127.709
+Registration Light_NGC 7293_10.0s_LP_20260724-235809.fit (PHASE): dx=9.122, dy=-37.773, quality=162.605
+Registration Light_NGC 7293_10.0s_LP_20260724-235820.fit (PHASE): dx=8.258, dy=-37.704, quality=161.541
+Registration Light_NGC 7293_10.0s_LP_20260724-235832.fit (PHASE): dx=0.002, dy=0.005, quality=115.436
+Registration Light_NGC 7293_10.0s_LP_20260724-235854.fit (PHASE): dx=16.469, dy=12.808, quality=159.639
+Registration Light_NGC 7293_10.0s_LP_20260724-235905.fit (PHASE): dx=16.202, dy=12.823, quality=127.926
+Registration Light_NGC 7293_10.0s_LP_20260724-235917.fit (PHASE): dx=16.206, dy=12.808, quality=156.871
+Registration Light_NGC 7293_10.0s_LP_20260724-235927.fit (PHASE): dx=16.178, dy=12.823, quality=133.010
+Registration Light_NGC 7293_10.0s_LP_20260724-235939.fit (PHASE): dx=16.199, dy=12.961, quality=134.083
+Registration Light_NGC 7293_10.0s_LP_20260725-000001.fit (PHASE): dx=0.421, dy=-8.604, quality=122.152
+Registration Light_NGC 7293_10.0s_LP_20260725-000012.fit (PHASE): dx=-0.005, dy=0.003, quality=116.404
+Registration Light_NGC 7293_10.0s_LP_20260725-000023.fit (PHASE): dx=-0.001, dy=-0.002, quality=117.592
+Registration Light_NGC 7293_10.0s_LP_20260725-000035.fit (PHASE): dx=0.006, dy=-0.004, quality=117.120
+Registration Light_NGC 7293_10.0s_LP_20260725-000045.fit (PHASE): dx=0.284, dy=-8.348, quality=124.953
+Registration Light_NGC 7293_10.0s_LP_20260725-000108.fit (PHASE): dx=30.153, dy=11.418, quality=124.761
+Registration Light_NGC 7293_10.0s_LP_20260725-000119.fit (PHASE): dx=0.002, dy=0.006, quality=118.593
+Registration Light_NGC 7293_10.0s_LP_20260725-000221.fit (PHASE): dx=-0.001, dy=0.000, quality=120.772
+Registration Light_NGC 7293_10.0s_LP_20260725-000232.fit (PHASE): dx=-0.001, dy=0.001, quality=119.381
+Processed tile 1/5 (winsorized rejection 0.198%)
+Processed tile 2/5 (winsorized rejection 0.190%)
+Processed tile 3/5 (winsorized rejection 0.185%)
+Processed tile 4/5 (winsorized rejection 0.186%)
+Processed tile 5/5 (winsorized rejection 0.195%)
+WARNING: VerifyWarning: Keyword name 'STARNGAIN' is greater than 8 characters or contains characters not allowed by the FITS standard; a HIERARCH card will be created. [astropy.io.fits.card]
+Stack written to: D:\tapcode\AstroStack\reports\f50_validation_20261108\master_v22.fits
+Star recovery applied (rgb layout): 25942 pixels blended (gain=1.0).

@@ -1,0 +1,28 @@
+{
+  "master": "reports/f50_validation_20261108/s3_mean_addscale_dither.fits",
+  "shape": [
+    3,
+    3840,
+    2160
+  ],
+  "nan_count": 0,
+  "med_R": 1191.41357421875,
+  "med_G": 1201.9364013671875,
+  "med_B": 1210.003173828125,
+  "R_over_G": 0.9912,
+  "B_over_G": 1.0067,
+  "bg_MAD_G_ADU": 6.583,
+  "ring_snr_pinned": 0.935,
+  "fwhm_star": 5,
+  "chroma_blobs": 206,
+  "stars_5sig": 9142,
+  "sat_pct_65000": 0.0,
+  "sat_pct_65535": 0.0,
+  "canary_top25": {
+    "n": 25,
+    "median_flux_ratio": 0.646,
+    "min_flux_ratio": 0.407,
+    "max_flux_ratio": 0.797,
+    "pct_within_0.8_1.2": 0.0
+  }
+}

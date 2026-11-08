@@ -1,0 +1,28 @@
+{
+  "master": "reports/f50_validation_20261108/s1_mean_nodither.fits",
+  "shape": [
+    3,
+    3840,
+    2160
+  ],
+  "nan_count": 0,
+  "med_R": 1187.2266845703125,
+  "med_G": 1198.80908203125,
+  "med_B": 1207.84716796875,
+  "R_over_G": 0.9903,
+  "B_over_G": 1.0075,
+  "bg_MAD_G_ADU": 8.016,
+  "ring_snr_pinned": 0.862,
+  "fwhm_star": 5,
+  "chroma_blobs": 244,
+  "stars_5sig": 19708,
+  "sat_pct_65000": 0.0,
+  "sat_pct_65535": 0.0,
+  "canary_top25": {
+    "n": 25,
+    "median_flux_ratio": 0.714,
+    "min_flux_ratio": 0.456,
+    "max_flux_ratio": 0.881,
+    "pct_within_0.8_1.2": 16.0
+  }
+}

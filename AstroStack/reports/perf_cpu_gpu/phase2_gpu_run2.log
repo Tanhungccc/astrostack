@@ -1,0 +1,34 @@
+Found 30 FITS frames.
+C:\Users\LENOVO\AppData\Local\Programs\Python\Python313\Lib\site-packages\cupy\_environment.py:286: UserWarning: CUDA path could not be detected. Set CUDA_PATH environment variable if CuPy fails to load.
+  warnings.warn(
+astrostack: reusing persisted registration estimates (.astrostack-f5fa3210aab152674c2c.registration.json).
+astrostack: out of memory while stacking tile 1; retrying with 80-row chunks.
+astrostack: out of memory while stacking tile 1; retrying with 40-row chunks.
+astrostack: out of memory while stacking tile 1; retrying with 20-row chunks.
+astrostack: out of memory while stacking tile 1; retrying with 10-row chunks.
+astrostack: CUDA out of memory; falling back to the CPU backend for the remaining stack.
+Processed tile 1/24
+Processed tile 2/24
+Processed tile 3/24
+Processed tile 4/24
+Processed tile 5/24
+Processed tile 6/24
+Processed tile 7/24
+Processed tile 8/24
+Processed tile 9/24
+Processed tile 10/24
+Processed tile 11/24
+Processed tile 12/24
+Processed tile 13/24
+Processed tile 14/24
+Processed tile 15/24
+Processed tile 16/24
+Processed tile 17/24
+Processed tile 18/24
+Processed tile 19/24
+Processed tile 20/24
+Processed tile 21/24
+Processed tile 22/24
+Processed tile 23/24
+Processed tile 24/24
+Stack written to: D:\tapcode\AstroStack\reports\perf_cpu_gpu\canary30_out_phase2_gpu.fits

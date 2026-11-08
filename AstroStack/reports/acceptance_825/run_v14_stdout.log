@@ -1,0 +1,265 @@
+Found 150 FITS frames.
+Registration light0002.fit (PHASE): dx=0.003, dy=0.006, quality=122.533
+Registration light0003.fit (PHASE): dx=0.007, dy=0.001, quality=123.620
+Registration light0004.fit (PHASE): dx=0.006, dy=-0.009, quality=121.199
+Registration light0005.fit (PHASE): dx=0.012, dy=-0.005, quality=120.596
+Registration light0006.fit (PHASE): dx=0.004, dy=-0.006, quality=109.423
+Registration light0007.fit (PHASE): dx=-0.001, dy=0.003, quality=110.106
+Registration light0008.fit (PHASE): dx=-0.005, dy=0.007, quality=112.698
+Registration light0009.fit (PHASE): dx=0.001, dy=0.004, quality=112.281
+Registration light0010.fit (PHASE): dx=-0.002, dy=-0.000, quality=112.946
+Registration light0011.fit (PHASE): dx=0.007, dy=0.002, quality=113.389
+Registration light0012.fit (PHASE): dx=0.008, dy=0.006, quality=116.523
+Registration light0013.fit (PHASE): dx=-0.002, dy=0.003, quality=115.635
+Registration light0014.fit (PHASE): dx=0.003, dy=0.011, quality=116.440
+Registration light0015.fit (PHASE): dx=0.010, dy=-0.001, quality=117.205
+Registration light0016.fit (PHASE): dx=-0.003, dy=-0.004, quality=115.852
+Registration light0017.fit (PHASE): dx=0.003, dy=0.001, quality=117.285
+Registration light0018.fit (PHASE): dx=0.005, dy=0.002, quality=119.017
+Registration light0019.fit (PHASE): dx=-0.001, dy=0.001, quality=117.733
+Registration light0020.fit (PHASE): dx=0.001, dy=0.005, quality=117.989
+Registration light0021.fit (PHASE): dx=0.003, dy=-0.001, quality=121.244
+Registration light0022.fit (PHASE): dx=-0.002, dy=-0.000, quality=121.839
+Registration light0023.fit (PHASE): dx=0.006, dy=0.004, quality=122.883
+Registration light0024.fit (PHASE): dx=0.006, dy=-0.008, quality=123.916
+Registration light0025.fit (PHASE): dx=-0.002, dy=0.005, quality=124.886
+Registration light0026.fit (PHASE): dx=-0.007, dy=0.004, quality=122.781
+Registration light0027.fit (PHASE): dx=0.001, dy=0.003, quality=125.832
+Registration light0028.fit (PHASE): dx=-0.002, dy=-0.004, quality=127.377
+Registration light0029.fit (PHASE): dx=0.003, dy=-0.004, quality=128.122
+Registration light0030.fit (PHASE): dx=-0.000, dy=-0.002, quality=128.746
+Registration light0031.fit (PHASE): dx=-0.001, dy=0.005, quality=128.792
+Registration light0032.fit (PHASE): dx=0.005, dy=-0.003, quality=129.281
+Registration light0033.fit (PHASE): dx=-0.001, dy=0.004, quality=129.542
+Registration light0034.fit (PHASE): dx=0.004, dy=0.002, quality=129.221
+Registration light0035.fit (PHASE): dx=0.008, dy=-0.004, quality=130.148
+Registration light0036.fit (PHASE): dx=0.001, dy=0.004, quality=130.181
+Registration light0037.fit (PHASE): dx=0.001, dy=0.001, quality=130.349
+Registration light0038.fit (PHASE): dx=0.004, dy=0.000, quality=130.954
+Registration light0039.fit (PHASE): dx=0.000, dy=0.005, quality=134.121
+Registration light0040.fit (PHASE): dx=0.005, dy=-0.000, quality=132.156
+Registration light0041.fit (PHASE): dx=0.005, dy=0.008, quality=133.016
+Registration light0042.fit (PHASE): dx=-0.004, dy=0.002, quality=133.523
+Registration light0043.fit (PHASE): dx=0.000, dy=0.005, quality=136.290
+Registration light0044.fit (PHASE): dx=0.000, dy=0.003, quality=136.798
+Registration light0045.fit (PHASE): dx=0.003, dy=-0.002, quality=138.053
+Registration light0046.fit (PHASE): dx=0.012, dy=0.003, quality=139.674
+Registration light0047.fit (PHASE): dx=0.005, dy=0.000, quality=135.220
+Registration light0048.fit (PHASE): dx=0.002, dy=0.007, quality=137.081
+Registration light0049.fit (PHASE): dx=-0.001, dy=0.004, quality=137.349
+Registration light0050.fit (PHASE): dx=0.001, dy=0.000, quality=137.674
+Registration light0051.fit (PHASE): dx=0.009, dy=-0.001, quality=139.915
+Registration light0052.fit (PHASE): dx=0.004, dy=0.003, quality=138.587
+Registration light0053.fit (PHASE): dx=0.000, dy=0.001, quality=138.355
+Registration light0054.fit (PHASE): dx=-0.002, dy=0.001, quality=138.214
+Registration light0055.fit (PHASE): dx=-0.002, dy=0.008, quality=139.448
+Registration light0056.fit (PHASE): dx=-0.003, dy=0.002, quality=140.485
+Registration light0057.fit (PHASE): dx=-0.002, dy=0.004, quality=143.129
+Registration light0058.fit (PHASE): dx=0.002, dy=0.006, quality=141.710
+Registration light0059.fit (PHASE): dx=-0.001, dy=0.004, quality=144.146
+Registration light0060.fit (PHASE): dx=0.005, dy=0.006, quality=142.902
+Registration light0061.fit (PHASE): dx=0.001, dy=0.002, quality=140.441
+Registration light0062.fit (PHASE): dx=0.001, dy=0.004, quality=144.387
+Registration light0063.fit (PHASE): dx=-0.001, dy=0.003, quality=144.560
+Registration light0064.fit (PHASE): dx=0.002, dy=0.008, quality=145.408
+Registration light0065.fit (PHASE): dx=0.001, dy=0.003, quality=144.915
+Registration light0066.fit (PHASE): dx=0.007, dy=0.005, quality=145.736
+Registration light0067.fit (PHASE): dx=-0.001, dy=0.000, quality=149.787
+Registration light0068.fit (PHASE): dx=0.004, dy=0.006, quality=149.367
+Registration light0069.fit (PHASE): dx=-0.003, dy=0.005, quality=149.909
+Registration light0070.fit (PHASE): dx=-0.000, dy=0.002, quality=150.921
+Registration light0071.fit (PHASE): dx=0.005, dy=-0.002, quality=146.959
+Registration light0072.fit (PHASE): dx=-0.001, dy=0.005, quality=146.650
+Registration light0073.fit (PHASE): dx=0.001, dy=0.004, quality=147.585
+Registration light0074.fit (PHASE): dx=-0.000, dy=0.002, quality=149.498
+Registration light0075.fit (PHASE): dx=0.004, dy=0.011, quality=148.466
+Registration light0076.fit (PHASE): dx=0.002, dy=0.002, quality=148.694
+Registration light0077.fit (PHASE): dx=0.003, dy=0.002, quality=147.518
+Registration light0078.fit (PHASE): dx=0.002, dy=0.004, quality=149.673
+Registration light0079.fit (PHASE): dx=0.001, dy=-0.002, quality=149.901
+Registration light0080.fit (PHASE): dx=0.001, dy=0.003, quality=148.288
+Registration light0081.fit (PHASE): dx=0.007, dy=0.006, quality=149.538
+Registration light0082.fit (PHASE): dx=0.003, dy=-0.001, quality=148.630
+Registration light0083.fit (PHASE): dx=-0.002, dy=-0.000, quality=151.376
+Registration light0084.fit (PHASE): dx=-0.003, dy=-0.000, quality=150.079
+Registration light0085.fit (PHASE): dx=0.000, dy=-0.001, quality=149.463
+Registration light0086.fit (PHASE): dx=0.006, dy=0.011, quality=151.611
+Registration light0087.fit (PHASE): dx=0.005, dy=-0.001, quality=151.543
+Registration light0088.fit (PHASE): dx=0.006, dy=0.002, quality=151.151
+Registration light0089.fit (PHASE): dx=-0.001, dy=-0.001, quality=150.965
+Registration light0090.fit (PHASE): dx=0.003, dy=0.007, quality=150.833
+Registration light0091.fit (PHASE): dx=0.003, dy=0.006, quality=155.583
+Registration light0092.fit (PHASE): dx=0.001, dy=0.002, quality=156.118
+Registration light0093.fit (PHASE): dx=-0.003, dy=0.002, quality=155.665
+Registration light0094.fit (PHASE): dx=0.002, dy=0.007, quality=157.284
+Registration light0095.fit (PHASE): dx=-0.004, dy=-0.004, quality=157.015
+Registration light0096.fit (PHASE): dx=0.004, dy=0.004, quality=155.085
+Registration light0097.fit (PHASE): dx=-0.007, dy=0.001, quality=155.926
+Registration light0098.fit (PHASE): dx=0.008, dy=0.009, quality=157.350
+Registration light0099.fit (PHASE): dx=0.011, dy=-0.002, quality=156.030
+Registration light0100.fit (PHASE): dx=0.005, dy=0.009, quality=155.807
+Registration light0101.fit (PHASE): dx=0.001, dy=0.004, quality=154.871
+Registration light0102.fit (PHASE): dx=0.005, dy=0.000, quality=155.171
+Registration light0103.fit (PHASE): dx=0.001, dy=0.004, quality=156.265
+Registration light0104.fit (PHASE): dx=0.001, dy=0.000, quality=155.399
+Registration light0105.fit (PHASE): dx=0.005, dy=0.005, quality=155.372
+Registration light0106.fit (PHASE): dx=0.003, dy=0.005, quality=154.617
+Registration light0107.fit (PHASE): dx=0.008, dy=0.004, quality=153.762
+Registration light0108.fit (PHASE): dx=-0.001, dy=0.009, quality=154.843
+Registration light0109.fit (PHASE): dx=0.002, dy=0.007, quality=154.621
+Registration light0110.fit (PHASE): dx=0.004, dy=0.005, quality=155.125
+Registration light0111.fit (PHASE): dx=0.006, dy=0.002, quality=156.789
+Registration light0112.fit (PHASE): dx=0.001, dy=-0.003, quality=153.675
+Registration light0113.fit (PHASE): dx=0.004, dy=0.003, quality=154.615
+Registration light0114.fit (PHASE): dx=0.001, dy=0.002, quality=154.828
+Registration light0115.fit (PHASE): dx=-0.001, dy=0.008, quality=152.990
+Registration light0116.fit (PHASE): dx=-0.000, dy=0.005, quality=155.103
+Registration light0117.fit (PHASE): dx=-0.000, dy=0.005, quality=154.859
+Registration light0118.fit (PHASE): dx=0.005, dy=0.007, quality=155.327
+Registration light0119.fit (PHASE): dx=0.003, dy=0.002, quality=154.137
+Registration light0120.fit (PHASE): dx=-0.001, dy=0.003, quality=156.665
+Registration light0121.fit (PHASE): dx=-0.001, dy=0.003, quality=157.368
+Registration light0122.fit (PHASE): dx=0.006, dy=-0.000, quality=155.294
+Registration light0123.fit (PHASE): dx=0.001, dy=0.008, quality=155.569
+Registration light0124.fit (PHASE): dx=-0.005, dy=0.003, quality=156.346
+Registration light0125.fit (PHASE): dx=0.001, dy=0.003, quality=156.055
+Registration light0126.fit (PHASE): dx=-0.001, dy=0.003, quality=156.850
+Registration light0127.fit (PHASE): dx=0.003, dy=0.005, quality=155.198
+Registration light0128.fit (PHASE): dx=0.003, dy=0.002, quality=156.143
+Registration light0129.fit (PHASE): dx=0.001, dy=-0.004, quality=156.773
+Registration light0130.fit (PHASE): dx=0.001, dy=0.000, quality=155.452
+Registration light0131.fit (PHASE): dx=-0.003, dy=-0.001, quality=157.441
+Registration light0132.fit (PHASE): dx=0.003, dy=0.003, quality=156.851
+Registration light0133.fit (PHASE): dx=0.000, dy=0.000, quality=159.006
+Registration light0134.fit (PHASE): dx=0.006, dy=0.006, quality=158.895
+Registration light0135.fit (PHASE): dx=0.000, dy=0.001, quality=159.943
+Registration light0136.fit (PHASE): dx=-0.000, dy=0.006, quality=157.996
+Registration light0137.fit (PHASE): dx=0.007, dy=0.000, quality=154.273
+Registration light0138.fit (PHASE): dx=0.003, dy=0.000, quality=157.560
+Registration light0139.fit (PHASE): dx=0.002, dy=0.003, quality=156.568
+Registration light0140.fit (PHASE): dx=0.003, dy=0.007, quality=156.760
+Registration light0141.fit (PHASE): dx=0.000, dy=0.004, quality=155.997
+Registration light0142.fit (PHASE): dx=0.006, dy=0.002, quality=157.224
+Registration light0143.fit (PHASE): dx=0.003, dy=0.008, quality=154.788
+Registration light0144.fit (PHASE): dx=0.005, dy=0.003, quality=159.808
+Registration light0145.fit (PHASE): dx=0.005, dy=0.006, quality=157.222
+Registration light0146.fit (PHASE): dx=0.003, dy=-0.002, quality=159.028
+Registration light0147.fit (PHASE): dx=0.001, dy=0.011, quality=157.577
+Registration light0148.fit (PHASE): dx=-0.004, dy=0.006, quality=157.659
+Registration light0149.fit (PHASE): dx=0.002, dy=-0.000, quality=159.558
+Registration light0150.fit (PHASE): dx=0.004, dy=0.002, quality=158.156
+Processed tile 1/113
+Processed tile 2/113
+Processed tile 3/113
+Processed tile 4/113
+Processed tile 5/113
+Processed tile 6/113
+Processed tile 7/113
+Processed tile 8/113
+Processed tile 9/113
+Processed tile 10/113
+Processed tile 11/113
+Processed tile 12/113
+Processed tile 13/113
+Processed tile 14/113
+Processed tile 15/113
+Processed tile 16/113
+Processed tile 17/113
+Processed tile 18/113
+Processed tile 19/113
+Processed tile 20/113
+Processed tile 21/113
+Processed tile 22/113
+Processed tile 23/113
+Processed tile 24/113
+Processed tile 25/113
+Processed tile 26/113
+Processed tile 27/113
+Processed tile 28/113
+Processed tile 29/113
+Processed tile 30/113
+Processed tile 31/113
+Processed tile 32/113
+Processed tile 33/113
+Processed tile 34/113
+Processed tile 35/113
+Processed tile 36/113
+Processed tile 37/113
+Processed tile 38/113
+Processed tile 39/113
+Processed tile 40/113
+Processed tile 41/113
+Processed tile 42/113
+Processed tile 43/113
+Processed tile 44/113
+Processed tile 45/113
+Processed tile 46/113
+Processed tile 47/113
+Processed tile 48/113
+Processed tile 49/113
+Processed tile 50/113
+Processed tile 51/113
+Processed tile 52/113
+Processed tile 53/113
+Processed tile 54/113
+Processed tile 55/113
+Processed tile 56/113
+Processed tile 57/113
+Processed tile 58/113
+Processed tile 59/113
+Processed tile 60/113
+Processed tile 61/113
+Processed tile 62/113
+Processed tile 63/113
+Processed tile 64/113
+Processed tile 65/113
+Processed tile 66/113
+Processed tile 67/113
+Processed tile 68/113
+Processed tile 69/113
+Processed tile 70/113
+Processed tile 71/113
+Processed tile 72/113
+Processed tile 73/113
+Processed tile 74/113
+Processed tile 75/113
+Processed tile 76/113
+Processed tile 77/113
+Processed tile 78/113
+Processed tile 79/113
+Processed tile 80/113
+Processed tile 81/113
+Processed tile 82/113
+Processed tile 83/113
+Processed tile 84/113
+Processed tile 85/113
+Processed tile 86/113
+Processed tile 87/113
+Processed tile 88/113
+Processed tile 89/113
+Processed tile 90/113
+Processed tile 91/113
+Processed tile 92/113
+Processed tile 93/113
+Processed tile 94/113
+Processed tile 95/113
+Processed tile 96/113
+Processed tile 97/113
+Processed tile 98/113
+Processed tile 99/113
+Processed tile 100/113
+Processed tile 101/113
+Processed tile 102/113
+Processed tile 103/113
+Processed tile 104/113
+Processed tile 105/113
+Processed tile 106/113
+Processed tile 107/113
+Processed tile 108/113
+Processed tile 109/113
+Processed tile 110/113
+Processed tile 111/113
+Processed tile 112/113
+Processed tile 113/113
+Stack written to: D:\tapcode\AstroStack\reports\acceptance_825\ngc7293_v14.fits
+EXIT=0

@@ -1,0 +1,8 @@
+D:\tapcode\AstroStack\src\astrostack\algorithms\statistics.py:31: UserWarning: Native astrostack_native module not available, using pure Python fallback
+  warnings.warn(
+astrostack: out of memory while stacking tile 1; retrying with 161-row chunks.
+astrostack: out of memory while stacking tile 1; retrying with 80-row chunks.
+astrostack: out of memory while stacking tile 2; retrying with 161-row chunks.
+astrostack: out of memory while stacking tile 2; retrying with 80-row chunks.
+astrostack: out of memory while stacking tile 3; retrying with 161-row chunks.
+astrostack: out of memory while stacking tile 3; retrying with 80-row chunks.

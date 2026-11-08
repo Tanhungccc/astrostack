@@ -1,0 +1,11 @@
+D:\tapcode\AstroStack\src\astrostack\algorithms\statistics.py:31: UserWarning: Native astrostack_native module not available, using pure Python fallback
+  warnings.warn(
+WARNING: VerifyWarning: Keyword name 'AIOPTPIPE' is greater than 8 characters or contains characters not allowed by the FITS standard; a HIERARCH card will be created. [astropy.io.fits.card]
+Auto-optimize: D:\tapcode\AstroStack\reports\acceptance_825\ngc7293_v14.fits -> D:\tapcode\AstroStack\reports\acceptance_825\v14c_opt\ngc7293_v14_AI_optimized.fits
+  AIOPE1: skip
+  AIOPE2: ok
+  AIOPE3: ok
+  AIOPE4: ok
+  AIOPE5: ok
+  crop bbox (y0,y1,x0,x1): 0,3840,0,2160
+EXIT=0

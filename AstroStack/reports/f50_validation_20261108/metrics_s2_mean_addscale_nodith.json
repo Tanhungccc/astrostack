@@ -1,0 +1,28 @@
+{
+  "master": "reports/f50_validation_20261108/s2_mean_addscale_nodith.fits",
+  "shape": [
+    3,
+    3840,
+    2160
+  ],
+  "nan_count": 0,
+  "med_R": 1191.187744140625,
+  "med_G": 1201.6326904296875,
+  "med_B": 1209.8018798828125,
+  "R_over_G": 0.9913,
+  "B_over_G": 1.0068,
+  "bg_MAD_G_ADU": 7.178,
+  "ring_snr_pinned": 0.865,
+  "fwhm_star": 5,
+  "chroma_blobs": 211,
+  "stars_5sig": 18801,
+  "sat_pct_65000": 0.0,
+  "sat_pct_65535": 0.0,
+  "canary_top25": {
+    "n": 25,
+    "median_flux_ratio": 0.65,
+    "min_flux_ratio": 0.414,
+    "max_flux_ratio": 0.8,
+    "pct_within_0.8_1.2": 0.0
+  }
+}
