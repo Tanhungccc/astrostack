@@ -505,10 +505,20 @@ class CudaBackend:
         try:
             import cupy as cp
         except ImportError as exc:
+            # Loud diagnostics: with ASTROSTACK_DEBUG_BACKEND the full
+            # import traceback (e.g. missing bundled CUDA DLL) goes to
+            # stderr instead of being folded into the friendly message.
+            import os as _os
+
+            if _os.environ.get("ASTROSTACK_DEBUG_BACKEND"):
+                import traceback as _traceback
+
+                _traceback.print_exc()
             raise BackendError(
-                "CUDA was requested, but CuPy is not installed. Install the "
-                "GPU extra with 'python -m pip install -e \".[gpu]\"' and "
-                "ensure a compatible NVIDIA CUDA runtime is available."
+                f"CUDA was requested, but CuPy is not installed "
+                f"(import failed: {exc}). Install the GPU extra with "
+                f"'python -m pip install -e \".[gpu]\"' and ensure a "
+                f"compatible NVIDIA CUDA runtime is available."
             ) from exc
 
         # CUDA 13.x headers need C++17 under NVRTC; ensure the compile

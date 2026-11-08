@@ -12,6 +12,7 @@ Environment variable ``ASTROSTACK_GPU``:
 from __future__ import annotations
 
 import contextlib
+import glob
 
 import logging
 import os
