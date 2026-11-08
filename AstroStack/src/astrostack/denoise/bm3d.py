@@ -45,6 +45,7 @@ def bm3d_denoise(
     sigma: float | None = None,
     *,
     profile: str = "np",
+    protect_stars: bool = True,
 ) -> np.ndarray:
     """Denoise a mono/RGB master with BM3D.
 
@@ -53,6 +54,8 @@ def bm3d_denoise(
     and restored.  ``sigma`` is in ORIGINAL data units (ADU); when None it
     is estimated from the sky via :func:`estimate_sky_sigma`.  ``profile``
     is a BM3DProfile name ('np' default, 'refilter', 'vn', 'lc', 'hi').
+    ``protect_stars=True`` keeps star cores/halos from the original via the
+    feathered detection mask (research B3 P1).
 
     Complexity ~ O(N·group·search²); 4K mono ~ seconds on CPU.
     """
@@ -67,6 +70,11 @@ def bm3d_denoise(
             "pip install bm3d"
         ) from exc
 
+    mask = None
+    if protect_stars:
+        from astrostack.denoise.star_mask import make_star_mask
+
+        mask = make_star_mask(img)
     mono = img.ndim == 2
     channels = [img] if mono else [img[..., c] for c in range(img.shape[2])]
     out_channels = []
@@ -83,7 +91,10 @@ def bm3d_denoise(
             cleaned = _bm3d.bm3d(z, sigma_psd, profile=profile)
         except Exception as exc:
             raise StackError(f"BM3D failed on a channel: {exc}") from exc
-        out_channels.append(np.asarray(cleaned, dtype=np.float32) * scale)
+        restored = np.asarray(cleaned, dtype=np.float32) * scale
+        if mask is not None:
+            restored = restored * (1.0 - mask) + ch * mask
+        out_channels.append(restored)
 
     if mono:
         return out_channels[0]

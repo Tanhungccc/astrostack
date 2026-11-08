@@ -591,6 +591,7 @@ def nlmeans_denoise(
     h: float | None = None,
     template_size: int = 7,
     search_size: int = 21,
+    protect_stars: bool = True,
 ) -> np.ndarray:
     """Edge-preserving Non-Local Means denoise (display + post-stack use).
 
@@ -598,6 +599,10 @@ def nlmeans_denoise(
     pixels, so grain dies while filament edges stay sharp — the classic
     pre-AI astro choice (replaces blur-based soft-thresholding that melts
     faint structure).  Requires scikit-image; raises StackError otherwise.
+
+    ``protect_stars=True`` (research B3 P1): star cores/halos are kept
+    from the original image via a feathered detection mask, so integrated
+    star flux is not dimmed by the filter.
     """
     try:
         from skimage.restoration import denoise_nl_means, estimate_sigma
@@ -625,6 +630,11 @@ def nlmeans_denoise(
 
     img = np.asarray(image, dtype=np.float32)
     mono = img.ndim == 2
+    mask = None
+    if protect_stars:
+        from astrostack.denoise.star_mask import make_star_mask
+
+        mask = make_star_mask(img)
     stack = img[None, ...] if mono else np.moveaxis(img, -1, 0)
     out = []
     for plane in stack:
@@ -651,6 +661,8 @@ def nlmeans_denoise(
             channel_axis=None,
         ).astype(np.float32)
         restored = (cleaned * span + lo).astype(np.float32)
+        if mask is not None:
+            restored = restored * (1.0 - mask) + plane * mask
         out.append(np.where(valid, restored, np.nan).astype(np.float32))
     arr = np.stack(out, axis=0)
     return arr[0] if mono else np.moveaxis(arr, 0, -1).astype(np.float32)
@@ -661,21 +673,35 @@ def epf_denoise(
     *,
     sigma_color: float = 0.1,
     sigma_spatial: float = 15.0,
+    protect_stars: bool = True,
 ) -> np.ndarray:
-    """Edge-preserving filter (bilateral) denoise, Siril EPF-style."""
+    """Edge-preserving filter (bilateral) denoise, Siril EPF-style.
+
+    ``protect_stars=True`` keeps star cores from the original via the same
+    feathered detection mask (research B3 P1).
+    """
     img = np.asarray(image, dtype=np.float32)
     try:
         from skimage.restoration import denoise_bilateral
     except Exception as exc:
         raise StackError("scikit-image required for EPF denoise") from exc
+    mask = None
+    if protect_stars:
+        from astrostack.denoise.star_mask import make_star_mask
+
+        mask = make_star_mask(img)
     if img.ndim == 2:
-        return denoise_bilateral(img, sigma_color=sigma_color,
-                                 sigma_spatial=sigma_spatial).astype(np.float32)
-    out = np.stack([
-        denoise_bilateral(img[..., c], sigma_color=sigma_color,
-                          sigma_spatial=sigma_spatial)
-        for c in range(img.shape[2])
-    ], axis=-1)
+        out = denoise_bilateral(img, sigma_color=sigma_color,
+                                sigma_spatial=sigma_spatial).astype(np.float32)
+    else:
+        out = np.stack([
+            denoise_bilateral(img[..., c], sigma_color=sigma_color,
+                              sigma_spatial=sigma_spatial)
+            for c in range(img.shape[2])
+        ], axis=-1)
+        out = out.astype(np.float32)
+    if mask is not None:
+        out = out * (1.0 - mask) + img * mask
     return out.astype(np.float32)
 
 
