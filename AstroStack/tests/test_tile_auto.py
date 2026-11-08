@@ -160,7 +160,7 @@ def test_cli_tile_mb_auto_prints_exact_log_line(
     output = tmp_path / "stack.fits"
     monkeypatch.setattr(
         "astrostack.device.calculate_optimal_tile_size",
-        lambda image_shape, pipeline_stages, info=None: 512,
+        lambda image_shape, pipeline_stages, info=None, **kwargs: 512,
     )
     monkeypatch.setattr(
         cli_module, "stack_fits", lambda *args, **kwargs: None
@@ -221,3 +221,20 @@ def test_cli_tile_mb_default_stays_adaptive(
 
     assert main(["stack", str(input_dir), str(output)]) == 0
     assert recorded["tile_mb"] is None
+
+
+def test_buffered_combiner_divides_by_n_frames(fake_probes) -> None:
+    """Card 54 / item 25: a buffered combiner (median stage) holds the
+    full N×tile cube — the target must be divided by N so the cube fits
+    the memory pool (measured: F50 opt_wmean tile 2048 MiB → ~36 GB cube
+    → swapping → 6.3× wall)."""
+    fake_probes(vram_mb=1024.0)
+    plain = calculate_optimal_tile_size((2000, 1500), [])
+    legacy_median = calculate_optimal_tile_size((2000, 1500), ["median"])
+    buffered_50 = calculate_optimal_tile_size(
+        (2000, 1500), ["median"], n_frames=50
+    )
+    # legacy median only applied the small stage weight / 3
+    assert legacy_median < plain
+    # now: 921/50 ≈ 18 -> clamped to the 64 MiB floor
+    assert buffered_50 == 64 or buffered_50 < legacy_median / 20

@@ -218,6 +218,8 @@ def calculate_optimal_tile_size(
     image_shape: tuple[int, int] | None,
     pipeline_stages,
     info: Dict[str, Any] = None,
+    *,
+    n_frames: int | None = None,
 ) -> int:
     """Size the tile in MiB to use ~90% of the currently free memory.
 
@@ -233,6 +235,15 @@ def calculate_optimal_tile_size(
     ``image_shape`` (H, W) is accepted for per-frame footprint accounting
     and validated when given; the tile clamp already bounds the useful
     size, so it does not further shrink the result.
+
+    ``n_frames`` (card 54 / item 25): buffered combiners (median,
+    opt_wmean, linear-fit, winsorized/mad/sigma-clip families) hold the
+    ENTIRE aligned frame cube per tile — ``n_frames × tile`` float32
+    samples — so the working-set weight alone underestimates the live
+    footprint by N (measured: F50 opt_wmean at tile 2048 MiB → ~36 GB
+    cube → swapping → 6.3× wall vs tile 256).  When a buffered stage is
+    present and ``n_frames`` is given, the target is divided by
+    ``n_frames`` so the cube fits the memory pool.
     """
     if image_shape is not None:
         try:
@@ -262,6 +273,11 @@ def calculate_optimal_tile_size(
         available_mb = 1024.0
 
     target_mb = 0.90 * available_mb / weight
+    # Buffered-combiner cube (card 54 / item 25): the tile accumulator is
+    # not the live footprint for combiners that buffer every aligned frame
+    # of the tile — divide by N so the full cube fits the pool.
+    if n_frames is not None and int(n_frames) > 1 and "median" in stages:
+        target_mb /= float(n_frames)
     return max(_TILE_MB_MIN, min(_TILE_MB_MAX, int(target_mb)))
 
 

@@ -2196,7 +2196,8 @@ def _perf_resolve_plan_grid(
         try:
             legacy_tile_mb = int(
                 _device.calculate_optimal_tile_size(
-                    tuple(shape), list(stages), device_info
+                    tuple(shape), list(stages), device_info,
+                    n_frames=int(n_frames),
                 )
             )
         except Exception:

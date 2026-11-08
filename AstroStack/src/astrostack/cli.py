@@ -926,11 +926,13 @@ def _infer_pipeline_stages(args: argparse.Namespace) -> list[str]:
     return stages
 
 
-def _resolve_auto_tile_mb(args: argparse.Namespace) -> int:
+def _resolve_auto_tile_mb(args: argparse.Namespace, n_frames: int | None = None) -> int:
     """Resolve ``--tile-mb auto`` to a concrete tile size in MiB."""
     from astrostack import device as _device
 
-    return _device.calculate_optimal_tile_size(None, _infer_pipeline_stages(args))
+    return _device.calculate_optimal_tile_size(
+        None, _infer_pipeline_stages(args), n_frames=n_frames
+    )
 
 
 def _run_stats_only(input_paths: list[Path], args: argparse.Namespace) -> int:
@@ -1253,7 +1255,7 @@ def main(argv: list[str] | None = None) -> int:
                 return _run_stats_only(input_paths, args)
             tile_mb = args.tile_mb
             if tile_mb == "auto":
-                tile_mb = _resolve_auto_tile_mb(args)
+                tile_mb = _resolve_auto_tile_mb(args, n_frames=len(input_paths))
                 available_gb = tile_mb / 0.9 / 1024
                 print(
                     f"Auto-tuning tile size to {tile_mb} MB (Using 90% of "
