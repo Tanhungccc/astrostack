@@ -403,3 +403,29 @@ biết process chết. Guard = executable tripwires, ngưỡng lấy từ run th
 Exit code 0/1/2 (ok/warn/critical) để dùng được trong script giám sát.
 **File map:** `src/astrostack/ai/train_guard.py` (pure) + `scripts/watch_training.py --check` ·
 `tests/test_train_guard.py`.
+
+## 18. Data provenance — ĐO TỪ HEADER (2026-11-09, sửa nhãn S50 sai)
+
+**Sự thật đo được:** toàn bộ corpus **local + Zenodo 23080220** là **Seestar S30 Pro**,
+KHÔNG có frame S50 nào trên máy. Header thật:
+
+| Nguồn | TELESCOP | INSTRUME | FOCALLEN | XPIXSZ | Scale | Filter | EXPTIME |
+|---|---|---|---|---|---|---|---|
+| M45 (221) | `S30 Pro_98338f53` | imx585 | 160.0 mm | 2.90 µm | **3.74″/px** | IRCUT | 10 s |
+| NGC7293 (825) | `S30 Pro_98338f53` | imx585 | 160.0 | 2.90 | 3.74″ | LP | 10 s |
+| M42 (378) | `S30 Pro_98338f53` | imx585 | 160.0 | 2.90 | 3.74″ | LP | 10 s |
+| M87 (427) | `S30 Pro_98338f53` | imx585 | 160.0 | 2.90 | 3.74″ | IRCUT | 10 s |
+| Eagle (475) | `S30 Pro_98338f53` | imx585 | 160.0 | 2.90 | 3.74″ | LP | 10 s |
+| MilkyWay (314) | `S30 Pro_98338f53` | imx585 | 160.0 | 2.90 | 3.74″ | (n/a) | 10 s |
+| Comet 10P (277) | `S30 Pro_98338f53` | imx585 | 160.0 | 2.90 | 3.74″ | IRCUT | 10 s |
+| bench50 / bench20 | `S30 Pro_98338f53` | imx585 | 160.0 | 2.90 | 3.74″ | LP | 10 s |
+| **Zenodo 23080220 (1.395)** | `S30 Pro_29c6fb9c` | imx585 | 160.0 | 2.90 | 3.74″ | IRCUT | **2 s** |
+
+Công thức scale: `206265 · Δpx / f` = `206265 · 2.9e-6 / 0.160` = **3.74″/px** → FOV
+ngang 2160 px ≈ 2.24°, dọc 3840 px ≈ 3.99° (khớp plan S30 Pro 3.7–4.3″/px).
+
+**Hệ quả:**
+1. Noise model (gain 19.42 e⁻/ADU, bias 1018.3, σ_master 2.8 ADU) hiệu lực **cho S30 Pro/imx585** — không suy rộng cho S50.
+2. Zenodo 23080220 = **cùng domain S30 Pro** (serial khác) → dùng được cho cross-field diversity mà không lo domain gap quang học.
+3. Mọi câu trong docs cũ gọi corpus này là "S50" là **sai nhãn**; S50 là thiết bị khác (imx462, 1920×1080) — nếu tải campaign S50 phải **verify header trước khi trộn vào train**.
+4. Filter diversity thật: IRCUT (M45/M87/comet/Zenodo) vs LP (NGC7293/M42/Eagle) → ảnh hưởng màu/nền, là nguồn domain shift hợp lệ (giữ nguyên, không "chuẩn hoá" về một filter).
