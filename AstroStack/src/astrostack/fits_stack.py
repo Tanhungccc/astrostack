@@ -319,10 +319,10 @@ _REGISTRATION_CPU_MAX_WORKERS = 4
 # this file's helpers.
 from astrostack.fits_io import OPEN_FITS_LIMIT as _OPEN_FITS_LIMIT, open_fits
 
-# Out-of-core combination methods. "mean", "sigma-clip" and
-# "winsorized-sigma" keep their historical TileStacker streaming behaviour
-# (unless a rejection-map sidecar is requested — then buffered host-side
-# combiners with identical math record the per-sample rejection decisions);
+# Out-of-core combination methods. "mean" and "sigma-clip" keep their
+# historical TileStacker streaming behaviour (sigma-clip switches to a
+# buffered host-side combiner when a rejection-map sidecar is requested);
+# "winsorized-sigma" always uses the buffered star-safe host-side combiner;
 # "median", "weighted", "weighted_sigma_clip", "linear-fit" and the Siril
 # rejection methods ("mad", "median-sigma", "percentile") are wired through
 # the tile combiners below. weighted_sigma_clip is the tile version of the
@@ -1486,17 +1486,58 @@ class _SigmaClipRejectionTileCombiner:
         return center
 
 
-class _WinsorizedRejectionTileCombiner:
-    """Buffered host-side winsorized-sigma combiner that records the mask.
+def _point_source_high_guard(
+    values: np.ndarray,
+    *,
+    ratio: float = 5.0,
+) -> np.ndarray:
+    """Per-pixel mask of bipolar (point-source) distributions.
 
-    Only used when a rejection-map sidecar is requested for
-    ``winsorized-sigma``. The arithmetic mirrors ``_winsorized_sigma_stack``
-    in backends.py exactly (median-centered sigma refinement with the
-    1.5-sigma winsorization clip and 1.134 correction). Winsorization
-    replaces outlier samples instead of removing them, so the recorded mask
-    marks every sample whose value the winsorization clipped (the outlier
-    flag), which is what a downstream drizzle should skip.
+    At a star core the frame samples are bimodal: background in the frames
+    whose sub-pixel phase puts the core on a neighbouring pixel and the star
+    in the rest.  A median-centred sigma clip then treats the bright mode as
+    an outlier and deletes the star, which is exactly what happened to the
+    undersampled, dithered Seestar masters.  A distribution whose upper tail
+    is at least ``ratio`` times farther from the median than its lower tail
+    is a point source, not a one-sided defect, so the high side must not be
+    rejected there.  Vectorised over the whole tile (no Python pixel loop).
     """
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        p10, p90 = np.nanpercentile(values, (10.0, 90.0), axis=0)
+        center = np.nanmedian(values, axis=0)
+    low_span = center - p10
+    high_span = p90 - center
+    return (
+        np.isfinite(low_span)
+        & np.isfinite(high_span)
+        & (low_span >= 0)
+        & (high_span > ratio * low_span)
+    )
+
+
+class _WinsorizedSigmaCombiner:
+    """Buffered host-side star-safe winsorized-sigma combiner.
+
+    The arithmetic mirrors ``_winsorized_sigma_stack`` in backends.py
+    (median-centered sigma refinement with the 1.5-sigma winsorization clip
+    and 1.134 correction) plus two star-preservation rules for undersampled,
+    dithered data:
+
+    * high-side rejection is skipped at bipolar pixels (``p90 - median >
+      5 * (median - p10)``), where the bright samples are a point source and
+      not an outlier;
+    * winsorization likewise leaves the high side untouched at those pixels,
+      so the sigma estimate is not dragged back down to the background.
+
+    Winsorization replaces outlier samples instead of removing them, so the
+    recorded mask marks every sample whose value the winsorization clipped
+    (the outlier flag), which is what a downstream drizzle should skip.
+    """
+
+    #: p90/median/p10 asymmetry above which the high side is a point source.
+    POINT_SOURCE_RATIO = 5.0
 
     def __init__(self, *, sigma_low: float, sigma_high: float) -> None:
         self.sigma_low = float(sigma_low)
@@ -1539,6 +1580,9 @@ class _WinsorizedRejectionTileCombiner:
         samples[~np.isfinite(samples)] = np.nan
         sample_count = np.sum(np.isfinite(samples), axis=0)
         enough_samples = sample_count >= 3
+        point_source = _point_source_high_guard(
+            samples, ratio=self.POINT_SOURCE_RATIO
+        )
         mask = (
             np.zeros((frame_count, *shape), dtype=bool)
             if rejection_mask is not None
@@ -1552,7 +1596,9 @@ class _WinsorizedRejectionTileCombiner:
             active = enough_samples & np.isfinite(sigma)
             for _ in range(1000):
                 lower = center - 1.5 * sigma
-                upper = center + 1.5 * sigma
+                upper = np.where(
+                    point_source, np.inf, center + 1.5 * sigma
+                )
                 if mask is not None:
                     mask[
                         np.isfinite(winsorized)
@@ -1576,9 +1622,10 @@ class _WinsorizedRejectionTileCombiner:
         for _ in range(frames.shape[0] + 1):
             center, spread = estimate_sigma(samples)
             valid = np.isfinite(samples)
+            high_reject = samples > center + self.sigma_high * spread
+            high_reject &= ~point_source[None, ...]
             reject = valid & (
-                (samples < center - self.sigma_low * spread)
-                | (samples > center + self.sigma_high * spread)
+                (samples < center - self.sigma_low * spread) | high_reject
             )
             reject_count = np.sum(reject, axis=0)
             remaining = np.sum(valid, axis=0) - reject_count
@@ -1600,6 +1647,10 @@ class _WinsorizedRejectionTileCombiner:
         if rejection_mask is not None:
             rejection_mask[...] = mask
         return result
+
+
+# Historical name kept for callers that import the rejection-mask class.
+_WinsorizedRejectionTileCombiner = _WinsorizedSigmaCombiner
 
 
 class _MinMaxSumTileCombiner:
@@ -1672,26 +1723,27 @@ def _make_tile_combiner(
     | _LinearFitTileCombiner
     | _SirilRejectionTileCombiner
     | _SigmaClipRejectionTileCombiner
-    | _WinsorizedRejectionTileCombiner
+    | _WinsorizedSigmaCombiner
 ):
     """Build the tile accumulator for *method*.
 
-    The three historical methods keep the unchanged TileStacker streaming
-    behaviour; the newly wired methods use the combiners above. When
-    ``record_rejection`` is set, the streaming ``sigma-clip`` /
-    ``winsorized-sigma`` paths switch to buffered host-side combiners that
-    mirror the backend math and also produce the per-sample rejection mask.
+    "mean"/"sigma-clip" keep the unchanged TileStacker streaming behaviour;
+    the other methods use the combiners above.  ``winsorized-sigma`` always
+    uses the buffered host-side :class:`_WinsorizedSigmaCombiner` so the
+    star-preservation guard applies to production stacks (without and with
+    a rejection-map sidecar).  With ``record_rejection`` the combiner also
+    records the per-sample rejection mask.
     """
-    if method in {"mean", "sigma-clip", "winsorized-sigma"}:
+    if method == "winsorized-sigma":
+        return _WinsorizedSigmaCombiner(
+            sigma_low=sigma_low, sigma_high=sigma_high
+        )
+    if method in {"mean", "sigma-clip"}:
         if record_rejection and method == "sigma-clip":
             return _SigmaClipRejectionTileCombiner(
                 sigma_low=sigma_low,
                 sigma_high=sigma_high,
                 iterations=sigma_iterations,
-            )
-        if record_rejection and method == "winsorized-sigma":
-            return _WinsorizedRejectionTileCombiner(
-                sigma_low=sigma_low, sigma_high=sigma_high
             )
         return TileStacker(
             backend=backend,
@@ -4086,7 +4138,7 @@ def stack_fits(
     registration_model: str = "translation",
     combine: str = "mean",
     sigma_low: float = 3.0,
-    sigma_high: float = 3.0,
+    sigma_high: float | None = None,
     sigma_iterations: int = 3,
     reject_saturated: bool = False,
     warm_fraction: float = 0.0,
@@ -4132,9 +4184,11 @@ def stack_fits(
     resolution) instead of debayering, so a defect on one colour site never
     contaminates the other two planes — the narrowband-safe path.
 
-    ``combine`` selects the out-of-core combination method: "mean",
-    "sigma-clip" and "winsorized-sigma" keep the historical streaming
-    TileStacker behaviour; "median" and "linear-fit" buffer every frame of
+    ``combine`` selects the out-of-core combination method: "mean" and
+    "sigma-clip" keep the historical streaming TileStacker behaviour;
+    "winsorized-sigma" uses a buffered, star-safe host-side combiner (its
+    default ``sigma_high`` is 6.0 when the caller leaves it unset);
+    "median" and "linear-fit" buffer every frame of
     each tile in memory before combining (memory scales with frame count ×
     tile size, and tile sizing reserves headroom for it); "weighted" keeps
     streaming per-frame-weighted sums and needs ``quality_from`` for real
@@ -4410,6 +4464,12 @@ def stack_fits(
                 flush=True,
             )
             combine = effective
+    if sigma_high is None:
+        # Star-safe default: winsorization only needs a tight low side (CR,
+        # trails, satellites) while a loose high side keeps point sources
+        # that sub-pixel dither splays across neighbouring pixels.  Every
+        # other method keeps the historical symmetric 3.0 default.
+        sigma_high = 6.0 if combine == "winsorized-sigma" else 3.0
     if combine in {"sigma-clip", "winsorized-sigma", "weighted_sigma_clip"}:
         if len(paths) < 3:
             raise StackError(
