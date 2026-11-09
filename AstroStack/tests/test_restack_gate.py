@@ -76,3 +76,15 @@ def test_star_count_is_measured_on_the_high_pass():
         img += 2500.0 * np.exp(-((yy - y) ** 2 + (xx - x) ** 2) / (2 * 1.2 ** 2))
     stats = restack._stats(img)
     assert stats["star_count"] >= 3
+
+
+def test_stale_registration_cache_is_cleared(tmp_path):
+    """A registration fix must not be defeated by the persisted shift cache."""
+    (tmp_path / ".astrostack-abc.registration.json").write_text("{}")
+    (tmp_path / ".astrostack-def.work.dat").write_text("x")
+    (tmp_path / "keep_me.fits").write_text("fits")
+    removed = restack.clear_stale_registration_cache(tmp_path)
+    assert len(removed) == 2
+    assert (tmp_path / "keep_me.fits").exists()
+    assert not list(tmp_path.glob("*.registration.json"))
+    assert not list(tmp_path.glob("*.work.dat"))

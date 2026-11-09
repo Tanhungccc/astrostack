@@ -267,6 +267,27 @@ def _gate(ref: dict, master: dict, n_frames: int,
     return (not problems), problems
 
 
+def clear_stale_registration_cache(out_dir: Path) -> list[str]:
+    """Delete persisted registration estimates before a re-stack.
+
+    The stacker caches per-frame shifts in ``.astrostack-*.registration.json``
+    next to the output and REUSES them on the next run.  After a registration
+    fix the cached (0,0) shifts survive and the re-stack silently reproduces
+    the old smeared master — measured 2026-11-10: two full re-stack runs
+    produced identical "no star" masters because of this cache.  Returns the
+    removed file names so the caller can log them.
+    """
+    removed = []
+    for pattern in ("*.registration.json", "*.work.dat"):
+        for path in out_dir.glob(pattern):
+            try:
+                path.unlink()
+                removed.append(path.name)
+            except OSError:
+                continue
+    return removed
+
+
 def _stack(field: str, stage: Path, out: Path, backend: str,
            combine: str = "winsorized-sigma", tile_mb: int = 128) -> None:
     cmd = [
@@ -304,13 +325,18 @@ def main(argv: list[str] | None = None) -> int:
                     help="stacker tile budget in MB (default 128: 512 OOMed an "
                          "8 GB card at 475 frames)")
     ap.add_argument("--keep-stage", action="store_true")
+    ap.add_argument("--keep-reg-cache", action="store_true",
+                    help="reuse .astrostack-*.registration.json (SMOKE ONLY: "
+                         "stale (0,0) shifts silently reproduce a broken "
+                         "master after a registration fix)")
     ap.add_argument("--no-parity-v2", action="store_true",
                     help="stack ALL raw lights instead of the v2 frame set "
                          "(then v3-v2 is not a combiner-only comparison)")
-    ap.add_argument("--no-mean-ref", action="store_true",
-                    help="skip the mean-stack reference (2x slower when on); "
-                         "without it the gate falls back to a single frame, "
-                         "which is unattainable under dither")
+    ap.add_argument("--mean-ref", action="store_true",
+                    help="also stack a mean reference (2x slower, OOMs an 8 GB "
+                         "card on 475+ frames).  Off by default: the gate now "
+                         "uses single frames pushed through the same pipeline, "
+                         "which is both fair and cheap")
     args = ap.parse_args(argv)
 
     for spec in (args.src or []):
@@ -343,6 +369,12 @@ def main(argv: list[str] | None = None) -> int:
             continue
         stage = _stage(field, frames)
         out = out_dir / f"{field}_master_v3.fits"
+        if not args.keep_reg_cache:
+            removed = clear_stale_registration_cache(out_dir)
+            if removed:
+                print(f"[{field}] cleared {len(removed)} stale registration "
+                      f"cache file(s): {', '.join(removed[:3])}"
+                      f"{' ...' if len(removed) > 3 else ''}", flush=True)
         print(f"[{field}] {len(frames)} frames ({args.combine}) -> {out.name}",
               flush=True)
         try:
@@ -355,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
         ref = _processed_reference(field, frames, out_dir, args)
         master = _stats(_mono(out))
         mean_ref = None
-        if not args.no_mean_ref:
+        if args.mean_ref:
             mean_path = out_dir / f"_meanref_{field}.fits"
             try:
                 _stack(field, stage, mean_path, args.backend, combine="mean",
