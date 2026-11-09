@@ -125,14 +125,28 @@ def _mono(path: Path) -> np.ndarray:
 
 
 def _stats(img: np.ndarray) -> dict:
+    from scipy.ndimage import label, maximum_filter
+
     high_pass = img - median_filter(img, size=3)
+    sigma = _robust_sigma(high_pass)
+    # Star count on the high-pass: a saturated galaxy core or a sky-glow
+    # frame makes max/area gates meaningless (M87: 3.5M px > 2000; MilkyWay:
+    # 100% of the frame > 2000), while the number of 6-sigma point sources
+    # still tracks whether the stack kept its stars.
+    if np.isfinite(sigma) and sigma > 0:
+        peaks = (high_pass == maximum_filter(high_pass, size=5)) &                 (high_pass > 6.0 * sigma)
+        star_count = int(label(peaks)[1])
+    else:
+        star_count = 0
     return {
         "sky_level": float(np.median(img)),
         "sigma_image_mad": _robust_sigma(img),
-        "sigma_highpass_mad": _robust_sigma(high_pass),
+        "sigma_highpass_mad": sigma,
         "max_adu": float(np.nanmax(img)),
         "count_gt_2000": int(np.count_nonzero(img > 2000)),
         "count_saturated": int(np.count_nonzero(img >= 65000)),
+        "star_count": star_count,
+        "frame_pixels": int(img.size),
     }
 
 
@@ -201,6 +215,23 @@ def _gate(ref: dict, master: dict, n_frames: int,
     ``mean_ref`` is kept as a secondary combiner check only.
     """
     problems = []
+    pixels = max(int(ref.get("frame_pixels") or 1), 1)
+    blown_out = (ref.get("count_gt_2000", 0) > 0.2 * pixels
+                 or ref.get("count_saturated", 0) > 1000)
+    star_ratio = master.get("star_count", 0) / max(ref.get("star_count", 0), 1)
+    if blown_out:
+        print(f"  (saturated reference: {ref.get('count_gt_2000', 0)} px > 2000, "
+              f"{ref.get('count_saturated', 0)} px >= 65000 -> peak/area gates "
+              f"replaced by the star-count gate)", flush=True)
+        if ref.get("star_count", 0) >= 10:
+            if star_ratio < 0.5:
+                problems.append(
+                    f"star loss: star-count ratio {star_ratio:.3f} < 0.5 "
+                    f"({master.get('star_count', 0)} vs {ref['star_count']})")
+        else:
+            problems.append(
+                "reference has <10 detectable stars — cannot gate this field")
+        return (not problems), problems
     max_ratio = master["max_adu"] / max(ref["max_adu"], 1e-9)
     count_ratio = master["count_gt_2000"] / max(ref["count_gt_2000"], 1)
     # A saturated reference (bright galaxy core, wide-field skyglow) makes the
