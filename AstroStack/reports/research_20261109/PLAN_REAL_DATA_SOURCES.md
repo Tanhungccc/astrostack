@@ -6,15 +6,17 @@
 | Nguồn | Loại | License | Phù hợp | Khối lượng |
 |---|---|---|---|---|
 | **Zenodo Seestar campaigns** (10.5281/zenodo.23080220, .22970298, .17843622) | raw FITS S50/S30 | **CC BY 4.0** | a/b/c/d (đúng domain) | ~80–110GB |
-
-> **Verified 2026-11-09 (header thật):** record **23080220 = Seestar S30 Pro**
-> (, imx585, f=160mm, 2.9µm → 3.74″/px, 2160×3840, 2s) —
-> cùng domain với corpus local.  /  **chưa tải → chưa verify**;
-> phải đọc TELESCOP/INSTRUME/FOCALLEN trước khi trộn vào train (S50 = imx462, 1920×1080).
 | Pan-STARRS DR2 cutouts (ps1images.stsci.edu) | survey stack | public domain (không license text; cite) | b/c | 0.5–1.5GB/1000 cutout |
 | Legacy Surveys DECaLS DR10 (portal.nersc.gov) | coadd tiles g/r/z | freely downloadable; cite | b/c/d | 1–2GB/10 tile |
 | ZTF/IRSA refs | science/stack | public; án phép; cite | b/c/d | 6–15GB/100 frame |
 | MAST (HST/JWST/TESS) | calibrated | public domain sau window | d (domain gap) | 0.3–1GB/visit |
+
+> **Verified 2026-11-09 (đọc header thật, không suy đoán):** record **23080220 = Seestar
+> S30 Pro** (`TELESCOP='S30 Pro_29c6fb9c'`, `INSTRUME=imx585`, 160 mm, 2.9 µm → **3.74″/px**,
+> 2160×3840, EXPTIME 2 s) — cùng domain quang học với corpus local
+> (`S30 Pro_98338f53`, 2.640 frame, 10 s). `.22970298` và `.17843622` **chưa tải → chưa
+> verify**; phải đọc `TELESCOP/INSTRUME/FOCALLEN` trước khi trộn vào train
+> (S50 = imx462, 1920×1080 — khác domain, phải verify từng record).
 
 ## Bẫy pháp lý (đã verify)
 - CC BY-NC (vd Zenodo focus-offset record) → cấm train/distillation.
