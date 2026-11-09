@@ -124,6 +124,65 @@ def _mono(path: Path) -> np.ndarray:
     return data
 
 
+def _star_positions(img: np.ndarray, *, nsigma: float = 6.0,
+                    max_stars: int = 60) -> list[tuple[float, float]]:
+    """Brightest isolated peaks (y, x) — the apertures flux is measured in."""
+    from scipy.ndimage import center_of_mass, label, maximum_filter
+
+    slight = img - median_filter(img, size=3)
+    sigma = _robust_sigma(slight)
+    if not np.isfinite(sigma) or sigma <= 0:
+        return []
+    peaks = (slight == maximum_filter(slight, size=7)) & (slight > nsigma * sigma)
+    labels, count = label(peaks)
+    if count == 0:
+        return []
+    centres = center_of_mass(peaks, labels, range(1, count + 1))
+    values = [slight[int(round(y)), int(round(x))] for y, x in centres]
+    order = np.argsort(values)[::-1][:max_stars]
+    return [(float(centres[i][0]), float(centres[i][1])) for i in order]
+
+
+def _aperture_flux(img: np.ndarray, y: float, x: float,
+                   radius: float = 7.0) -> float:
+    """Background-subtracted aperture flux (annulus 10-14 px)."""
+    h, w = img.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+    d2 = (yy - y) ** 2 + (xx - x) ** 2
+    ap = d2 <= radius ** 2
+    ann = (d2 > 100.0) & (d2 <= 196.0)
+    if not ap.any() or not ann.any():
+        return float("nan")
+    return float((img[ap] - float(np.median(img[ann]))).sum())
+
+
+def compare_star_flux(ref_img: np.ndarray, master_img: np.ndarray) -> dict:
+    """Same apertures (from the reference) measured in both images.
+
+    The gate question is "did the stack keep the star light", and only the
+    SAME apertures in both images answer it: re-detecting stars in the master
+    finds different (smeared) peaks and biases the ratio.
+    """
+    positions = _star_positions(ref_img)
+    if not positions:
+        return {"flux_ratio": None, "flux_n": 0, "ref_flux": None,
+                "master_flux": None}
+    ref_flux = master_flux = 0.0
+    used = 0
+    for y, x in positions:
+        f_ref = _aperture_flux(ref_img, y, x)
+        f_mas = _aperture_flux(master_img, y, x)
+        if not (np.isfinite(f_ref) and np.isfinite(f_mas)) or f_ref <= 0:
+            continue
+        ref_flux += f_ref
+        master_flux += f_mas
+        used += 1
+    ratio = (master_flux / ref_flux) if ref_flux > 0 and used else None
+    return {"flux_ratio": ratio, "flux_n": used,
+            "ref_flux": ref_flux if used else None,
+            "master_flux": master_flux if used else None}
+
+
 def _stats(img: np.ndarray) -> dict:
     from scipy.ndimage import label, maximum_filter
 
@@ -203,7 +262,8 @@ def _processed_reference(field: str, frames: list[Path], out_dir: Path,
 
 
 def _gate(ref: dict, master: dict, n_frames: int,
-          mean_ref: dict | None = None) -> tuple[bool, list[str]]:
+          mean_ref: dict | None = None,
+          flux: dict | None = None) -> tuple[bool, list[str]]:
     """Star-preservation + real-stacking gates (loud reasons on failure).
 
     The SINGLE FRAME is the reference: it is the only artefact that is known
@@ -255,6 +315,15 @@ def _gate(ref: dict, master: dict, n_frames: int,
             f"stacking gain missing: high-pass sigma "
             f"{master['sigma_highpass_mad']:.3f} > 1.5 x expected "
             f"{expected:.3f} (N={n_frames})")
+    if flux is not None and flux.get("flux_ratio") is not None:
+        ratio = float(flux["flux_ratio"])
+        print(f"  (star flux ratio {ratio:.2f} over {flux['flux_n']} apertures)",
+              flush=True)
+        if ratio < 0.5:
+            problems.append(
+                f"star flux ratio {ratio:.2f} < 0.5 "
+                f"({flux['master_flux']:.0f} vs {flux['ref_flux']:.0f} ADU over "
+                f"{flux['flux_n']} apertures)")
     if mean_ref is not None:
         if master["max_adu"] < 0.9 * mean_ref["max_adu"]:
             problems.append(
@@ -398,7 +467,9 @@ def main(argv: list[str] | None = None) -> int:
                       f"gate falls back to the single frame", file=sys.stderr)
             finally:
                 mean_path.unlink(missing_ok=True)
-        ok, problems = _gate(ref, master, len(frames), mean_ref=mean_ref)
+        flux = compare_star_flux(_mono(frames[0]), _mono(out))
+        ok, problems = _gate(ref, master, len(frames), mean_ref=mean_ref,
+                             flux=flux)
         sigma_map[f"{field}_master_v3.fits"] = {
             "file": out.name, "nframes": len(frames),
             "sky_level": master["sky_level"],
@@ -406,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
             "sigma_highpass_mad": master["sigma_highpass_mad"],
             "reference_single_frame": ref,
             "combine": args.combine,
+            "flux": flux,
             "gate": "PASS" if ok else "FAIL",
         }
         report[field] = {"master": master, "reference": ref,
