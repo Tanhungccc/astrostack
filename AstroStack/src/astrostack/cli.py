@@ -486,8 +486,11 @@ def _build_parser() -> argparse.ArgumentParser:
     stack_parser.add_argument(
         "--sigma-high",
         type=float,
-        default=3.0,
-        help="upper clipping threshold in standard deviations (default: 3)",
+        default=None,
+        help="upper clipping threshold in standard deviations; leave unset "
+             "for the star-safe default (6.0 for winsorized-sigma, 3.0 "
+             "otherwise) — symmetric 3.0 deletes point sources that "
+             "sub-pixel dither splays across neighbouring pixels",
     )
     stack_parser.add_argument(
         "--sigma-iterations",
