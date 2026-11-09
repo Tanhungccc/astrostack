@@ -112,6 +112,27 @@ def _null_fluxes(sess, sigma: float, crop: int, seeds, scenes_per_seed: int,
     return fluxes
 
 
+def _holdout_gates(g7_flux_ratio, real_verdict) -> dict:
+    """G7 naming: the REAL holdout is the gate; the generator is secondary.
+
+    ``G7_holdout_ok`` used to mean the synthetic disjoint-generator ratio,
+    which read as PASS while the real M87 field failed (flux_ratio 1.164,
+    phantom 0.882 — measured 2026-11-10).  Now:
+      * ``G7_holdout_generator_ok`` — synthetic generator check (always)
+      * ``G7_holdout_ok`` — the REAL field flux gate when it ran, otherwise
+        the generator value (legacy viewers keep working, pending = None)
+    """
+    generator = (None if g7_flux_ratio is None
+                 else 0.912 <= float(g7_flux_ratio) <= 1.096)
+    gates = {"G7_holdout_generator_ok": generator}
+    if real_verdict:
+        gates.update(real_verdict)
+        gates["G7_holdout_ok"] = real_verdict.get("holdout_flux_ok")
+    else:
+        gates["G7_holdout_ok"] = generator
+    return gates
+
+
 def _run_battery(model, sigma: float, crop: int, seeds, self_check: bool,
                  n_inj: int = 120, n_null: int = 2400):
     """FPR-calibrated battery: calibrate → held-out FPR → injections.
@@ -232,11 +253,16 @@ def _run_battery(model, sigma: float, crop: int, seeds, self_check: bool,
 
 
 def _run_real_holdout(sess, master_path: Path, crop: int, n_crops: int,
-                      seed: int) -> dict:
+                      seed: int, sigma: float | None = None,
+                      sigma_mode: str = "sidecar") -> dict:
     """M87-style real-field holdout (conference D3).
 
-    Crops the unseen master, denoises with a per-crop robust σ (the only
-    honest normalisation for a real field whose sky level varies), then
+    Crops the unseen master and denoises with the model's OWN contract σ
+    (sidecar ``sigma_ref``, what production uses).  ``sigma_mode="per-crop"``
+    reproduces the old behaviour, which measured a configuration that never
+    ships: per-crop σ on these masters is ~11 ADU while the model was trained
+    at 2.8, so the old numbers (flux 1.19) were 4x out of distribution
+    (2026-11-10).  Then
     measures flux/PSF/noise/phantom contracts (``ai/real_holdout.py``).
     Provenance: file sha256 is recorded so a leaked field is detectable.
     """
@@ -268,7 +294,10 @@ def _run_real_holdout(sess, master_path: Path, crop: int, n_crops: int,
         y = int(rng.integers(0, h - crop))
         x = int(rng.integers(0, w - crop))
         patch = mono[y:y + crop, x:x + crop].astype(np.float32)
-        sigma_c = robust_sigma(patch)
+        if sigma_mode == "per-crop" or not sigma:
+            sigma_c = robust_sigma(patch)
+        else:
+            sigma_c = float(sigma)
         pred = _denoise_master(sess, patch, sigma_c)
         per_crop.append(real_holdout_metrics(patch, pred, seed=seed + i))
 
@@ -286,6 +315,8 @@ def _run_real_holdout(sess, master_path: Path, crop: int, n_crops: int,
         "noise_ratio": _median("noise_ratio"),
         "phantom_rate": _median("phantom_rate"),
         "stars_median": _median("n_stars"),
+        "sigma_mode": sigma_mode,
+        "sigma_used": None if (sigma_mode == "per-crop" or not sigma) else float(sigma),
     }
     summary["verdict"] = holdout_verdict(summary)
     return summary
@@ -348,6 +379,10 @@ def main() -> int:
                          "with --holdout M87); must NOT be in --real-stacks")
     ap.add_argument("--holdout-crops", type=int, default=24,
                     help="number of real-field holdout crops")
+    ap.add_argument("--holdout-sigma", choices=("sidecar", "per-crop"),
+                    default="sidecar",
+                    help="normalisation for the real holdout: the model's own "
+                         "contract sigma (sidecar) or the legacy per-crop sigma")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -379,7 +414,8 @@ def main() -> int:
         holdout_sess = InferenceSession(str(args.model), providers=prov)
         report["holdout_real"] = _run_real_holdout(
             holdout_sess, args.holdout_master, args.crop,
-            args.holdout_crops, args.seeds[0] * 1000 + 7)
+            args.holdout_crops, args.seeds[0] * 1000 + 7,
+            sigma=sigma, sigma_mode=args.holdout_sigma)
     
     verdict = {}
     fpr = report["fpr_calibration"]
@@ -401,20 +437,15 @@ def main() -> int:
     fwhm_med = report.get("fwhm_ratio_median_all")
     verdict["G6_psf_ok"] = (fwhm_med is not None and 0.9 <= fwhm_med <= 1.1)
 
-    # G7: verdict only meaningful if the holdout actually ran; otherwise
-    # leave it None → viewers show PENDING (not FAIL).
-    g7_rr = report.get("holdout_g7", {}).get("flux_ratio_median")
-    if g7_rr is None:
-        verdict["G7_holdout_ok"] = None
-    else:
-        verdict["G7_holdout_ok"] = 0.912 <= g7_rr <= 1.096
-
-    # D3 real-field holdout (unseen master): four contracts, each pending
-    # when the crop set produced no evidence (never silently promoted).
-    real = report.get("holdout_real")
-    if real:
-        verdict.update(real.get("verdict", {}))
-    
+    verdict.update(_holdout_gates(
+        report.get("holdout_g7", {}).get("flux_ratio_median"),
+        (report.get("holdout_real") or {}).get("verdict"),
+    ))
+    # Provenance: a verdict is only comparable across runs that used the same
+    # seed set — measured 2026-11-10, the same model scored G1/G6 PASS on
+    # seeds 0,1,2 and FAIL on seed 0 alone.
+    report["seeds"] = sorted(int(s) for s in args.seeds)
+    report["n_seeds"] = len(args.seeds)
     report["verdict"] = verdict
     args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
