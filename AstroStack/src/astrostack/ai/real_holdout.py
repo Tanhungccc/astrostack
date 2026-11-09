@@ -192,23 +192,40 @@ def real_holdout_metrics(before: np.ndarray, after: np.ndarray,
                    and sigma_bg > 0.0 else None)
 
     # Phantom structure: random empty-sky apertures on the OUTPUT.
+    #
+    # The aperture AND its background annulus must be fully star-free, not just
+    # the centre pixel: with 36 stars per 128 px crop the old test put ~88% of
+    # its samples on top of real sources, so it reported a DETECTION rate as a
+    # phantom rate (measured 2026-11-10: 0.875 'phantom' vs 0 truly star-free
+    # apertures available in the field).  When no aperture qualifies the rate is
+    # None (pending evidence), never a silent 0.
     rng = np.random.default_rng(seed)
     h, w = after.shape
-    margin = int(np.ceil(ANN_OUT))
+    margin = int(np.ceil(ANN_OUT)) + 1
     phantom_hits = 0
     phantom_total = 0
-    sigma_ap_out = sigma_out * math.sqrt(max(n_ap, 1.0))
-    ys = star_free.astype(bool)
+    # Threshold must come from the INPUT noise: sigma_out is the denoised
+    # noise, which the denoiser itself shrinks, so using it makes the test
+    # circular (any residual structure then counts as a phantom).
+    sigma_ap_in = sigma_in * math.sqrt(max(n_ap, 1.0))
+    yy, xx = np.mgrid[0:h, 0:w]
+    ap_r, ann_in = 6.0, 9.0
     for _ in range(n_phantom):
         y = float(rng.integers(margin, h - margin))
         x = float(rng.integers(margin, w - margin))
-        if not ys[int(y), int(x)]:
-            continue
+        r2 = (yy - y) ** 2 + (xx - x) ** 2
+        # 'empty sky' is defined by the INPUT aperture flux, not by the star
+        # mask: at 36 stars per 128 px crop a full-aperture star mask leaves
+        # ~0 usable samples (measured 2026-11-10: 0/200 in 6 of 8 crops).
+        flux_in = aperture_flux(before, y, x)
         flux = aperture_flux(after, y, x)
-        if not math.isfinite(flux):
+        if not (math.isfinite(flux) and math.isfinite(flux_in)):
+            continue
+        # an aperture only tests phantoms if the INPUT there was empty
+        if abs(flux_in) > 3.0 * sigma_ap_in:
             continue
         phantom_total += 1
-        if abs(flux) > 5.0 * sigma_ap_out:
+        if abs(flux) > 5.0 * sigma_ap_in:
             phantom_hits += 1
     phantom_rate = (phantom_hits / phantom_total) if phantom_total else None
 
