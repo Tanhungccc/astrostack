@@ -265,13 +265,19 @@ def run_amp(sess, io: tuple[str, str], amp: int, m: Measurement, n: int,
     sigma_ap = m.sigma_ap
     bias, se = _mean_se(a_out - np.asarray(f_in, dtype=np.float64))  # spec
     bias_truth, se_truth = _mean_se(a_out - amp * m.f_ap)  # noise-free ref
-    phantom = float(np.mean(np.abs(a_out) > PHANTOM_K * sigma_ap))
+    # Apertures above the phantom threshold are only 'phantoms' when NO star
+    # was injected.  With a star present the same statistic is just the
+    # detection rate (it was 1.0 by construction and got misread as an 88%
+    # phantom rate, 2026-11-10), so it is reported as NaN for amp > 0.
+    detect = float(np.mean(np.abs(a_out) > PHANTOM_K * sigma_ap))
+    phantom = detect if amp == 0 else math.nan
     snr_in = amp * m.f_ap / sigma_ap  # expected aperture SNR (2.79 at amp=8)
     ratio = float(np.median(a_out / np.asarray(f_in))) if amp > 0 else math.nan
-    for name, value in (("bias_adu", bias), ("se_adu", se),
-                        ("phantom_rate", phantom), ("snr_in", snr_in),
-                        ("bias_truth_adu", bias_truth),
-                        ("se_truth_adu", se_truth)):
+    checked = [("bias_adu", bias), ("se_adu", se), ("snr_in", snr_in),
+               ("bias_truth_adu", bias_truth), ("se_truth_adu", se_truth)]
+    if amp == 0:
+        checked.append(("phantom_rate", phantom))
+    for name, value in checked:
         _require_finite(name, value)
     if amp > 0:  # the null row has no star, so the ratio is undefined
         _require_finite("flux_ratio_median", ratio)
@@ -283,7 +289,8 @@ def run_amp(sess, io: tuple[str, str], amp: int, m: Measurement, n: int,
                  f"{PHANTOM_K * sigma_ap:.1f}), sigma_out/sigma_ap="
                  f"{a_out.std(ddof=1) / sigma_ap:.2f}, {tail}")
     else:
-        notes = f"SNR_in={snr_in:.2f}, {tail}"
+        notes = (f"SNR_in={snr_in:.2f}, detect_rate={detect:.3f} "
+                 f"(not a phantom rate: a star is present), {tail}")
     return Row(amp=amp, n=n, bias_adu=bias, se_adu=se, flux_ratio_median=ratio,
                phantom_rate=phantom, snr_in=snr_in, bias_truth_adu=bias_truth,
                se_truth_adu=se_truth, notes=notes)

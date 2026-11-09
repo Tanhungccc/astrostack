@@ -8,9 +8,13 @@ floor on the +2…+3σ noise tail).  The training loss is
 L2 + matched-filter (PSF-projected sufficient statistic) + aperture-flux;
 optional teacher distillation.  See ``AlcyoneLoss``.
 
-Normalisation contract: divide by the sidecar ``scale`` (robust 99.9th
-percentile, computed once per stack — mirror of N2V).  The same function is
-used at training and inference time (§2.6 harness contract).
+Normalisation contract (single source of truth for train AND inference):
+    z = (x - median(x)) / sigma          # sigma = --sigma, master domain
+Consumers read ``normalisation: "sigma"`` from the sidecar and call
+``denoise_tiled(..., sigma=...)``.  The legacy N2V divisor (sidecar
+``scale`` = robust 99.9th percentile) is a DIFFERENT convention: mixing
+them measured -154 ADU of bias and a x5 noise amplification on a real
+master (2026-11-09).
 """
 
 from __future__ import annotations
