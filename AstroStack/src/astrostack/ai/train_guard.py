@@ -126,7 +126,13 @@ def diagnose(history: Sequence[Mapping], now: datetime | None = None,
                        "message": f"không cập nhật {age:.0f}s — process có thể đã chết"})
 
     plateau_delta = None
-    if len(loss_values) >= 2 * th.window and step >= th.min_step_for_plateau:
+    total = last.get("steps_total")
+    # A flat loss near the end of the cosine schedule is CONVERGENCE, not a
+    # stuck run (measured: run_s1 1.08@5k -> 0.65@26k, last 1k steps flat).
+    # Only flag a plateau while there is still >20% of the schedule left.
+    late = isinstance(total, (int, float)) and total > 0 and step >= 0.8 * total
+    if (len(loss_values) >= 2 * th.window
+            and step >= th.min_step_for_plateau and not late):
         recent = _mean(loss_values[-th.window:])
         previous = _mean(loss_values[-2 * th.window:-th.window])
         if previous > 0:

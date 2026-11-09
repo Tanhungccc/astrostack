@@ -9,9 +9,11 @@ from astrostack.ai.train_guard import CRITICAL, OK, WARN, diagnose
 NOW = datetime(2026, 11, 9, 22, 0, 0)
 
 
-def _row(step, loss, grad=20.0, rate=4.0, canary=None, age_s=5.0):
+def _row(step, loss, grad=20.0, rate=4.0, canary=None, age_s=5.0,
+         steps_total=30000):
     return {
         "step": step,
+        "steps_total": steps_total,
         "loss": loss,
         "grad_norm": grad,
         "steps_per_sec": rate,
@@ -133,3 +135,9 @@ def test_b_run_full_trajectory_never_trips():
         history = _healthy()
         history[-1]["canary"] = canary
         assert diagnose(history, now=NOW)["state"] == OK, canary
+
+
+def test_flat_loss_at_end_of_schedule_is_convergence_not_plateau():
+    history = [_row(50 * i, 1.0) for i in range(1, 61)]
+    history[-1]["step"] = 29000          # > 80% of 30000
+    assert "loss_plateau" not in _codes(diagnose(history, now=NOW))
