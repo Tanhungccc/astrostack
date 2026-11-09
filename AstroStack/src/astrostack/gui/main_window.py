@@ -530,15 +530,24 @@ class OnnxDenoiseWorker(QThread):
             import json as _json
 
             sidecar = Path(denoiser.model_path).with_suffix(".json")
-            scale = 1.0
+            meta = {}
             if sidecar.exists():
                 try:
-                    scale = float(_json.loads(sidecar.read_text())["scale"])
+                    meta = _json.loads(sidecar.read_text())
                 except Exception:
-                    scale = 1.0
-            out = denoiser.denoise_tiled(
-                work, tile=512, overlap=32, scale=scale, mode="luma"
-            )
+                    meta = {}
+            norm = str(meta.get("normalisation",
+                                "sigma" if meta.get("sigma_ref") else "scale"))
+            sig = meta.get("sigma") or meta.get("sigma_ref")
+            if norm == "sigma" and sig:
+                out = denoiser.denoise_tiled(
+                    work, tile=512, overlap=32, sigma=float(sig), mode="luma",
+                )
+            else:
+                out = denoiser.denoise_tiled(
+                    work, tile=512, overlap=32,
+                    scale=float(meta.get("scale", 1.0)), mode="luma",
+                )
             out = np.asarray(out, dtype=np.float32)
             if channels_first:
                 out = np.moveaxis(out, -1, 0)

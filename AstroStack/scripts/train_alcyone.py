@@ -96,7 +96,8 @@ def _batch_from_crops(crops, crop: int, scale: float, device: str,
         k = np.random.randint(0, 4)
         xi = np.rot90(xi, k)
         yi = np.rot90(yi, k)
-        if np.random.rand() < 0.5:
+        flip = np.random.rand() < 0.5
+        if flip:
             xi = xi[:, ::-1]
             yi = yi[:, ::-1]
         jit = np.random.uniform(0.9, 1.1)
@@ -104,7 +105,15 @@ def _batch_from_crops(crops, crop: int, scale: float, device: str,
         yi *= jit
         x[i] = np.moveaxis(xi, -1, 0)
         y[i] = np.moveaxis(yi, -1, 0)
-        w[i, 0] = np.rot90(c.weight[..., 0], k)
+        # The weight map follows the image through EVERY augmentation, not
+        # just rot90: a flipped image with an unflipped mask masks the wrong
+        # pixels (anomalies leak into the loss, clean pixels are dropped).
+        # Measured 2026-11-09: 4/4 cosmic-ray pixels of a test crop leaked
+        # for every rot90 k with the old code.
+        wi = np.rot90(c.weight[..., 0], k)
+        if flip:
+            wi = wi[:, ::-1]
+        w[i, 0] = wi
     return (torch.from_numpy(x).to(device),
             torch.from_numpy(y).to(device),
             torch.from_numpy(w).to(device))
@@ -567,6 +576,14 @@ def main() -> int:
         opset_version=17, do_constant_folding=True, dynamo=False,
     )
     sidecar = {
+        # Normalisation actually used in training (see _batch_from_crops):
+        #   z = (x - median(crop)) / sigma
+        # Consumers MUST follow this, not ``scale`` (the legacy N2V 99.9th
+        # percentile divisor): mixing them measured -154 ADU of bias and a
+        # x5 noise amplification on a real master (2026-11-09).
+        "normalisation": "sigma",
+        "sigma": args.sigma,
+        "sky": "per-image median",
         "scale": scale,
         "source": str(masters[0]["path"]),
         "masters": [{p: m["scale"], "sha256": m["sha256"]}

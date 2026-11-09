@@ -1926,16 +1926,31 @@ class IntegratedPipeline:
             import json
 
             sidecar = Path(denoiser.model_path).with_suffix(".json")
-            scale = 1.0
+            meta = {}
             if sidecar.exists():
                 try:
-                    scale = float(json.loads(sidecar.read_text())["scale"])
+                    meta = json.loads(sidecar.read_text())
                 except Exception:
-                    scale = 1.0
+                    meta = {}
             _mode = "luma" if self.config.finish_denoise_luma else "rgb"
-            work = denoiser.denoise_tiled(
-                work, tile=512, overlap=32, scale=scale, mode=_mode
-            )
+            # Alcyone declares {"normalisation": "sigma", "sigma": s}; legacy
+            # N2V models only carry {"scale": p99.9}.  Picking the wrong one is
+            # silently destructive, so the choice is explicit.
+            # Every Alcyone sidecar carries "sigma_ref"; legacy N2V ones
+            # carry only "scale".  So a model trained before this patch still
+            # resolves to the sigma contract.
+            norm = str(meta.get("normalisation",
+                                "sigma" if meta.get("sigma_ref") else "scale"))
+            sig = meta.get("sigma") or meta.get("sigma_ref")
+            if norm == "sigma" and sig:
+                work = denoiser.denoise_tiled(
+                    work, tile=512, overlap=32, sigma=float(sig), mode=_mode,
+                )
+            else:
+                work = denoiser.denoise_tiled(
+                    work, tile=512, overlap=32,
+                    scale=float(meta.get("scale", 1.0)), mode=_mode,
+                )
             chain_tag += "+N2V-ONNX" + ("-L" if _mode == "luma" else "")
             self.logger.info("Finish denoiser: N2V ONNX (%s, mode=%s)",
                              denoiser.model_path, _mode)

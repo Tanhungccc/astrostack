@@ -11,6 +11,8 @@ from typing import Optional
 
 import numpy as np
 
+from astrostack.errors import StackError
+
 try:
     import onnxruntime as ort  # type: ignore
     _ORT_AVAILABLE = True
@@ -108,6 +110,13 @@ class OnnxDenoiser:
         if use_gpu:
             providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
         self.session = ort.InferenceSession(model_path, providers=providers)
+        # No silent GPU->CPU fallback: if the CUDA EP is not actually
+        # serving, fail loud (card 55 §10, research wave 2 must-have).
+        if use_gpu and "CUDAExecutionProvider" not in self.session.get_providers():
+            raise StackError(
+                "onnxruntime session fell back to CPU (CUDAExecutionProvider "
+                "unavailable — reinstall onnxruntime-gpu matching CUDA 12.x)"
+            )
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
@@ -127,19 +136,33 @@ class OnnxDenoiser:
         self, image: np.ndarray, tile: int = 512, overlap: int = 32,
         scale: float | None = None, mode: str = "rgb",
         chroma_sigma: float = 0.6, chroma_subsample: int = 4,
+        sigma: float | None = None, sky: float | None = None,
     ) -> np.ndarray:
         """Denoise a large image tile-by-tile with feathered blending.
 
         A U-Net cannot take an 8 MP frame in one shot; tiles of ``tile`` px
         with ``overlap`` feather are blended linearly so no seams show.
-        ``scale`` is the training-time normalisation (sidecar JSON).
+        ``sigma``/``sky`` implement the Alcyone training contract
+        ``z = (x - sky) / sigma`` (sky defaults to the image median, exactly
+        like the trainer's per-crop median).  ``scale`` is the LEGACY N2V
+        divisor (99.9th percentile) and is only used when ``sigma`` is None.
+        Mixing the two measured -154 ADU of bias and a x5 noise increase on a
+        real master (2026-11-09).
         ``mode="luma"`` denoises luminance only and leaves the chroma
         difference untouched (colour-preserving; ``chroma_sigma`` is a
         gentle full-res Gaussian on the chroma planes, 0 disables).  The
         net runs on 512-px tiles in both modes.
         """
         arr = np.asarray(image, dtype=np.float32)
-        if scale:
+        sky_level = None
+        # ``is not None and > 0`` (not truthiness): sigma=0 is a bug at the
+        # caller, and silently falling through to the legacy ``scale`` divisor
+        # would reproduce the -154 ADU contract break this patch fixes.
+        if sigma is not None and float(sigma) > 0.0:
+            sky_level = (float(np.median(arr[..., 0]))
+                         if sky is None else float(sky))
+            arr = (arr - sky_level) / float(sigma)
+        elif scale:
             arr = arr / scale
         h, w = arr.shape[:2]
         luma = chroma = None
@@ -225,7 +248,9 @@ class OnnxDenoiser:
                 out[y:y + tile, x:x + tile] += d * f[..., None]
                 weight[y:y + tile, x:x + tile, 0] += f
         out /= np.maximum(weight, 1e-6)
-        if scale:
+        if sigma is not None and float(sigma) > 0.0:
+            out = out * float(sigma) + float(sky_level)
+        elif scale:
             out = out * scale
         return out.astype(np.float32)
 
@@ -247,16 +272,26 @@ class OnnxDenoiser:
 
 
 def try_create_denoiser(model_path: Optional[str] = None, use_gpu: bool = True) -> Optional[OnnxDenoiser]:
-    if not _ORT_AVAILABLE:
-        return None
     if model_path is None:
         model_path = os.environ.get("ASTROSTACK_DENOISE_MODEL")
     if not model_path or not os.path.exists(model_path):
         default = OnnxDenoiser.default_model_path()
         model_path = str(default) if default else None
-    if not model_path or not os.path.exists(model_path):
-        return None
+    if not model_path:
+        return None  # no model installed — callers surface their own prompts
+    # A model exists: any failure to serve it is LOUD, never a silent
+    # no-op (the old `except Exception: return None` hid GPU failures and
+    # made the pipeline silently fall back to NL-means).
+    if not _ORT_AVAILABLE:
+        raise StackError(
+            f"Model exists ({model_path}) but onnxruntime is not installed — "
+            "pip install onnxruntime-gpu"
+        )
     try:
         return OnnxDenoiser(model_path, use_gpu=use_gpu)
-    except Exception:
-        return None
+    except StackError:
+        raise
+    except Exception as exc:
+        raise StackError(
+            f"Failed to load ONNX denoiser {model_path}: {exc}"
+        ) from exc
