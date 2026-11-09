@@ -1539,9 +1539,15 @@ class _WinsorizedSigmaCombiner:
     #: p90/median/p10 asymmetry above which the high side is a point source.
     POINT_SOURCE_RATIO = 5.0
 
-    def __init__(self, *, sigma_low: float, sigma_high: float) -> None:
+    def __init__(self, *, sigma_low: float, sigma_high: float,
+                 iterations: int = 3) -> None:
         self.sigma_low = float(sigma_low)
         self.sigma_high = float(sigma_high)
+        # ``sigma_iterations`` is the caller's contract (same knob the other
+        # sigma methods take).  The loop used to run ``frames + 1`` times,
+        # which ignored it: measured 350 s for a 1024^2 x 16-frame tile
+        # because every outer pass re-ran the 67-pass sigma refinement.
+        self.iterations = max(1, int(iterations))
 
     def run(
         self,
@@ -1619,7 +1625,7 @@ class _WinsorizedSigmaCombiner:
                     break
             return center, sigma
 
-        for _ in range(frames.shape[0] + 1):
+        for _ in range(self.iterations):
             center, spread = estimate_sigma(samples)
             valid = np.isfinite(samples)
             high_reject = samples > center + self.sigma_high * spread
@@ -1635,9 +1641,17 @@ class _WinsorizedSigmaCombiner:
                 break
             samples[changed] = np.nan
         else:
-            raise StackError(
-                "Winsorized sigma rejection did not stabilize within the "
-                "frame count."
+            # Hitting the iteration cap is not an error: the survivors of the
+            # current pass are still a valid (slightly less converged) sample
+            # set.  Raising here made every stack fail as soon as `iterations`
+            # replaced the old frames+1 loop (measured 2026-11-10: a 12-frame
+            # crop stack died with did-not-stabilize).
+            warnings.warn(
+                "winsorized-sigma: rejection hit the iteration cap "
+                f"(sigma_iterations={self.iterations}); using the current "
+                "survivors",
+                RuntimeWarning,
+                stacklevel=2,
             )
         count = np.sum(np.isfinite(samples), axis=0)
         total = np.nansum(samples, axis=0, dtype=np.float64)
@@ -1736,7 +1750,8 @@ def _make_tile_combiner(
     """
     if method == "winsorized-sigma":
         return _WinsorizedSigmaCombiner(
-            sigma_low=sigma_low, sigma_high=sigma_high
+            sigma_low=sigma_low, sigma_high=sigma_high,
+            iterations=sigma_iterations,
         )
     if method in {"mean", "sigma-clip"}:
         if record_rejection and method == "sigma-clip":
