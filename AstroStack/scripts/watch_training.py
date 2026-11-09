@@ -17,8 +17,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import sys
 import time
 from pathlib import Path
+
+from astrostack.ai.train_guard import diagnose
 
 RUN_NAMES = {
     "runA": "A-run 30k (σ 2.8, weights 0.5/1.0, tanh ±1 — PRE-fix)",
@@ -81,7 +85,7 @@ def render_report(out_dir: Path) -> str:
         lines.append(f"Loss       : {loss:.4f}")
     if gn is not None:
         # ⚠️ Telemetry guard: finite check before training loop continuation
-        if np.isfinite(gn):
+        if math.isfinite(gn):
             lines.append(f"Grad norm  : {gn:.4f} [FINITE ✓]")
         else:
             lines.append(f"🛑 Grad norm  : {gn:.4f} [NaN/Inf → TELEMTRY LOSS!] ⚠️")
@@ -265,13 +269,66 @@ def render_html(out_dir: Path) -> str:
     )
 
 
+def _read_history(out_dir: Path) -> list[dict]:
+    history = out_dir / "status.jsonl"
+    if not history.exists():
+        return []
+    rows = []
+    for line in history.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return rows
+
+
+def render_check(out_dir: Path, as_json: bool = False) -> tuple[str, int]:
+    """Early-warning tripwires — returns (text, exit code 0/1/2)."""
+    result = diagnose(_read_history(out_dir))
+    code = {"ok": 0, "warn": 1, "critical": 2}[result["state"]]
+    if as_json:
+        return json.dumps(result, indent=2), code
+    summary = result["summary"]
+    lines = [f"GUARD {result['state'].upper()} — {out_dir.name}"]
+    if summary.get("step") is not None:
+        lines.append(
+            f"  step={summary['step']}"
+            f" loss={summary.get('loss')}"
+            f" rate={summary.get('rate_last')} step/s"
+            f" eta={(summary.get('eta_s') or 0) // 60}min"
+            f" heartbeat_age={summary.get('heartbeat_age_s')!s:.6}"
+        )
+    for alert in result["alerts"]:
+        lines.append(f"  [{alert['level'].upper()}] {alert['code']}: {alert['message']}")
+    if not result["alerts"]:
+        lines.append("  no tripwire fired")
+    return "\n".join(lines), code
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Xem tiến trình train Alcyone")
     ap.add_argument("out_dir", type=Path)
     ap.add_argument("--watch", action="store_true", help="refresh mỗi 5s")
     ap.add_argument("--html", action="store_true",
                     help="ghi <out-dir>/status.html (tự refresh, mở bằng trình duyệt)")
+    ap.add_argument("--check", action="store_true",
+                    help="chạy tripwire giám sát sớm (exit 0 ok / 1 warn / 2 critical)")
+    ap.add_argument("--json", action="store_true", help="với --check: in JSON")
     args = ap.parse_args()
+    # Console may be cp1252 (Windows pipes): emoji/Vietnamese must not crash
+    # a monitoring tool — the run itself is fine, only the report text matters.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):  # pragma: no cover - exotic stream
+        pass
+
+    if args.check:
+        text, code = render_check(args.out_dir, as_json=args.json)
+        print(text)
+        return code
 
     if args.html:
         out = args.out_dir / "status.html"
@@ -283,6 +340,8 @@ def main() -> int:
         try:
             while True:
                 print(render_report(args.out_dir))
+                text, code = render_check(args.out_dir)
+                print(text)
                 print()
                 time.sleep(5)
         except KeyboardInterrupt:

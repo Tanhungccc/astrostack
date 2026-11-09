@@ -231,6 +231,66 @@ def _run_battery(model, sigma: float, crop: int, seeds, self_check: bool,
     return res
 
 
+def _run_real_holdout(sess, master_path: Path, crop: int, n_crops: int,
+                      seed: int) -> dict:
+    """M87-style real-field holdout (conference D3).
+
+    Crops the unseen master, denoises with a per-crop robust σ (the only
+    honest normalisation for a real field whose sky level varies), then
+    measures flux/PSF/noise/phantom contracts (``ai/real_holdout.py``).
+    Provenance: file sha256 is recorded so a leaked field is detectable.
+    """
+    import hashlib
+
+    from astropy.io import fits
+
+    from astrostack.ai.real_holdout import (holdout_verdict,
+                                            real_holdout_metrics, robust_sigma)
+
+    path = Path(master_path)
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    data = fits.getdata(path).astype(np.float32)
+    if data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3:
+        mono = data.mean(axis=0)
+    elif data.ndim == 3 and data.shape[-1] == 3:
+        mono = data.mean(axis=-1)
+    elif data.ndim == 2:
+        mono = data
+    else:
+        raise ValueError(f"holdout master is not 2-D/RGB: {data.shape}")
+
+    h, w = mono.shape
+    if h < crop + 4 or w < crop + 4:
+        raise ValueError(f"holdout master too small for crop={crop}: {mono.shape}")
+    rng = np.random.default_rng(seed)
+    per_crop = []
+    for i in range(n_crops):
+        y = int(rng.integers(0, h - crop))
+        x = int(rng.integers(0, w - crop))
+        patch = mono[y:y + crop, x:x + crop].astype(np.float32)
+        sigma_c = robust_sigma(patch)
+        pred = _denoise_master(sess, patch, sigma_c)
+        per_crop.append(real_holdout_metrics(patch, pred, seed=seed + i))
+
+    def _median(key):
+        vals = [c[key] for c in per_crop if c.get(key) is not None]
+        return float(np.median(vals)) if vals else None
+
+    summary = {
+        "master": str(path),
+        "sha256": sha,
+        "n_crops": n_crops,
+        "crop": crop,
+        "flux_ratio_median": _median("flux_ratio_median"),
+        "hfr_ratio_median": _median("hfr_ratio_median"),
+        "noise_ratio": _median("noise_ratio"),
+        "phantom_rate": _median("phantom_rate"),
+        "stars_median": _median("n_stars"),
+    }
+    summary["verdict"] = holdout_verdict(summary)
+    return summary
+
+
 def _run_battery_holdout(model, sigma: float, crop: int, seeds,
                          seed_offset: int):
     """G7 holdout test (M87 / disjoint generator) — separate invocation.
@@ -283,6 +343,11 @@ def main() -> int:
     ap.add_argument("--self-check", action="store_true")
     ap.add_argument("--holdout", type=str, default=None,
                     choices=["M87"], help="G7 holdout test with same crop generator")
+    ap.add_argument("--holdout-master", type=Path, default=None,
+                    help="real unseen master for the D3 holdout (required "
+                         "with --holdout M87); must NOT be in --real-stacks")
+    ap.add_argument("--holdout-crops", type=int, default=24,
+                    help="number of real-field holdout crops")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -302,6 +367,19 @@ def main() -> int:
         report_g7 = _run_battery_holdout(str(args.model), sigma, args.crop,
                                          args.seeds, seed_offset)
         report["holdout_g7"] = report_g7
+        if args.holdout_master is None:
+            raise SystemExit(
+                "--holdout M87 also needs --holdout-master <unseen master> "
+                "(e.g. D:/tapcode/astro_masters/M87_master_v2.fits)"
+            )
+        from onnxruntime import InferenceSession
+
+        prov = (["CPUExecutionProvider"] if args.self_check else
+                ["CUDAExecutionProvider", "CPUExecutionProvider"])
+        holdout_sess = InferenceSession(str(args.model), providers=prov)
+        report["holdout_real"] = _run_real_holdout(
+            holdout_sess, args.holdout_master, args.crop,
+            args.holdout_crops, args.seeds[0] * 1000 + 7)
     
     verdict = {}
     fpr = report["fpr_calibration"]
@@ -330,6 +408,12 @@ def main() -> int:
         verdict["G7_holdout_ok"] = None
     else:
         verdict["G7_holdout_ok"] = 0.912 <= g7_rr <= 1.096
+
+    # D3 real-field holdout (unseen master): four contracts, each pending
+    # when the crop set produced no evidence (never silently promoted).
+    real = report.get("holdout_real")
+    if real:
+        verdict.update(real.get("verdict", {}))
     
     report["verdict"] = verdict
     args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
