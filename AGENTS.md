@@ -54,6 +54,8 @@ Full rules: `reports/research_20261106/26_clean_code_doctrine.md` (+ Red correct
 - Build output dir must be empty before rebuild.
 - `torch.onnx.export` prints "✅" — needs `PYTHONUTF8=1`; with `python -I` the env var is dropped → cp1252 UnicodeEncodeError.
 - Gaia TAP 500s on wide+faint queries: `query_gaia_field` retries then chunks hexagonally (7 cells R/2); offline cache lookup picks the DENSEST covering field (angular coverage + RA wrap).
+- Job GPU/train dài (Alcyone, stack 800+ frame) phải launch **console-detached** (`DETACHED_PROCESS`, dùng `astro_models/_launch_detached.py` + `_supervise.sh`). Intel Fortran RTL (MKL) abort `forrtl: error (200) ... window-CLOSE event` khi console window bị đóng — đã mất 3 run vì lỗi này (2026-11-09). Không launch từ shell bạn sẽ đóng.
+- Sau `--resume`, `status.jsonl` có step đi ngược → guard/analyzer phải cắt tại resume boundary cuối, không trộn segment.
 - CUDA C++ policy (ADR 2026-11-07): default route = CuPy RawKernel/RawModule + NVRTC in-source (no SDK; C++17 patch in gpu/__init__.py); T2 gate = ≥2× canary + parity ≤1e-6 + loud fallback; nvcc 13.4 + MSVC 2022 installed (T3 deferred); "naive C slower than NumPy" (2026-11-05) was algorithmic (qsort vs introselect), not language.
 
 ## Testing with real data

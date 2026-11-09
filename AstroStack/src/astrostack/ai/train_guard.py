@@ -90,13 +90,27 @@ def diagnose(history: Sequence[Mapping], now: datetime | None = None,
                             "message": "status.jsonl rỗng — trainer chưa ghi gì"}],
                 "summary": {}}
 
-    last = history[-1]
+    # Resume boundary: --resume appends a segment that starts at the
+    # checkpoint step, so step numbers go BACKWARDS.  Windowed tripwires
+    # (plateau / rate / grad) are only meaningful within the current
+    # segment; mixing segments compares a different model state.
+    start = 0
+    restarts = 0
+    for index in range(1, len(history)):
+        previous = int(history[index - 1].get("step") or 0)
+        current = int(history[index].get("step") or 0)
+        if current < previous:
+            start = index
+            restarts += 1
+    segment = history[start:]
+
+    last = segment[-1]
     step = int(last.get("step") or 0)
-    loss_values = [float(r["loss"]) for r in history
+    loss_values = [float(r["loss"]) for r in segment
                    if r.get("loss") is not None]
-    grad_values = [float(r["grad_norm"]) for r in history
+    grad_values = [float(r["grad_norm"]) for r in segment
                    if r.get("grad_norm") is not None]
-    rate_values = [float(r["steps_per_sec"]) for r in history
+    rate_values = [float(r["steps_per_sec"]) for r in segment
                    if r.get("steps_per_sec")]
 
     if not math.isfinite(loss_values[-1] if loss_values else math.nan):
@@ -180,5 +194,7 @@ def diagnose(history: Sequence[Mapping], now: datetime | None = None,
             "heartbeat_age_s": age,
             "canary": canary,
             "eta_s": last.get("eta_s"),
+            "resume_restarts": restarts,
+            "segment_rows": len(segment),
         },
     }

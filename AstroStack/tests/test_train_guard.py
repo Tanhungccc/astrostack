@@ -110,6 +110,17 @@ def test_canary_star_suppression_is_warn():
     assert {"canary_suppress_32", "canary_suppress_64"} <= _codes(result)
 
 
+def test_resume_segment_does_not_fake_plateau_or_rate_drop():
+    """--resume appends rows starting at the ckpt step; windows must not
+    straddle the boundary (step 10750 -> 10000)."""
+    before = [_row(50 * i, 0.9 + 0.001 * (i % 3)) for i in range(190, 216)]
+    after = [_row(10000 + 50 * i, 2.0 * (0.98 ** i)) for i in range(1, 25)]
+    result = diagnose(before + after, now=NOW)
+    assert result["summary"]["resume_restarts"] == 1
+    assert result["state"] == OK, result["alerts"]
+    assert result["summary"]["segment_rows"] == len(after)
+
+
 def test_b_run_full_trajectory_never_trips():
     """Measured B-run#2 canary (runB/telemetry.json) must stay silent."""
     trajectory = [

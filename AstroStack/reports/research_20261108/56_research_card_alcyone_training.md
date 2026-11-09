@@ -429,3 +429,38 @@ ngang 2160 px ≈ 2.24°, dọc 3840 px ≈ 3.99° (khớp plan S30 Pro 3.7–4.
 2. Zenodo 23080220 = **cùng domain S30 Pro** (serial khác) → dùng được cho cross-field diversity mà không lo domain gap quang học.
 3. Mọi câu trong docs cũ gọi corpus này là "S50" là **sai nhãn**; S50 là thiết bị khác (imx462, 1920×1080) — nếu tải campaign S50 phải **verify header trước khi trộn vào train**.
 4. Filter diversity thật: IRCUT (M45/M87/comet/Zenodo) vs LP (NGC7293/M42/Eagle) → ảnh hưởng màu/nền, là nguồn domain shift hợp lệ (giữ nguyên, không "chuẩn hoá" về một filter).
+
+## 19. Sự cố hạ tầng run_s1 + cách chống (2026-11-09 22:16)
+
+**Hiện tượng:** run_s1 dừng ở step **10750/30000** lúc 22:16:42; GPU về 0%; `queue.log`:
+
+```
+forrtl: error (200): program aborting due to window-CLOSE event
+Image PC Routine Line Source
+KERNELBASE.dll ... KERNEL32.DLL ... ntdll.dll ...
+```
+
+**Nguyên nhân (có bằng chứng, không đoán):** trainer link **Intel Fortran RTL** (MKL);
+RTL abort khi **console window của tiến trình bị đóng**. Tiến trình được launch qua
+`Win32_Process.Create` → có console thật (session 1) → khi console đó đóng (host terminal
+teardown) RTL nhận CTRL_CLOSE và abort. Không phải NaN/OOM/CUDA: checkpoint sạch
+(`ckpt.pt` 13 MB, step 10000, 22:13), status.jsonl đủ 215 dòng.
+
+**Đã xảy ra 3 lần cùng lớp lỗi:** 21:04 (process-tree chết theo shell), 22:16 (window-CLOSE),
+→ kết luận: mọi job dài phải chạy **không có console** + có supervisor.
+
+**Fix (đã chạy, verify):**
+1. `_launch_detached.py` — `subprocess.Popen(..., creationflags=DETACHED_PROCESS |
+   CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)`; nếu job cấm breakaway thì retry
+   không breakaway (loud trong `queue_launch.log`). DETACHED = **không console** → không thể
+   có CTRL_CLOSE.
+2. `_supervise.sh` — vòng lặp chạy lại `queue_seeds.sh` (idempotent: seed có `alcyone.onnx`
+   thì skip, còn lại `--resume` từ `ckpt.pt`), thoát khi đủ 4 seed model. Mất tối đa
+   `--ckpt-every` (2500 step ≈ 10 phút) thay vì cả run.
+3. Verify resume: log `resumed from ... ckpt.pt at step 10000 (pretrain)`; status nhảy
+   10100 → 10300; guard OK; GPU 100%.
+
+**Bug guard đi kèm (đã fix):** sau resume, `status.jsonl` có step **đi ngược** (10750 → 10000)
+→ cửa sổ 20 dòng trộn 2 segment → báo `loss_plateau` giả. `diagnose()` giờ cắt tại
+**resume boundary cuối** (step giảm) và báo `resume_restarts`; test
+`test_resume_segment_does_not_fake_plateau_or_rate_drop` ghim.
