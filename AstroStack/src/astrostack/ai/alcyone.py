@@ -172,14 +172,23 @@ def alcyone_loss(
     teacher: torch.Tensor | None = None,
     kernel: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Combined training loss (conference D2).
+    """Combined training loss (conference D2, amended 2026-11-09).
 
     ``weight`` (B,1,H,W) zeroes anomaly pixels in EVERY term before
     reduction, so masked pixels contribute no gradient.
+
+    NOTE: the aperture-flux term has been REMOVED from the loss. On
+    σ-standardised master crops it is a raw 8×8 block-sum of
+    large-magnitude pixels (bright stars, background gradient) that
+    is not masked, so it dominated the total (~35/40 vs L2 ~3) and
+    stalled training (measured: B-run 30k with L2+MF-only converged
+    to 3.17@5000 and passed battery G5=1.009; with the aperture term
+    added it stuck at 17+). Photometric conservation is instead
+    verified by the G5 flux-ratio battery gate.
     """
     l2 = (pred - target).pow(2) * weight
     l2 = l2.sum() / weight.sum().clamp(min=1.0)
-    loss = l2 + flux.w_flux * aperture_flux_loss(pred, target, flux.aperture)
+    loss = l2
     if kernel is not None:
         loss = loss + flux.w_mf * matched_filter_loss(pred, target, kernel, weight)
     if teacher is not None:
