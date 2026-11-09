@@ -16,9 +16,15 @@ Threshold sources (measured, not guessed):
   ≥ 5% per window until ~step 20000.
 - rate drop 0.8×: OOM halving and co-tenant GPU load both show up as a
   sustained throughput drop before loss moves.
-- canary: B-run final 8/32/64 = 1.36 / 0.963 / 1.02 → over-amplification
-  (>2.0 at 8 ADU = B-run final + 50% margin) and star suppression
-  (<0.85 at 32, <0.95 at 64) warn.
+- canary: measured B-run#2 trajectory (runB/telemetry.json, 30 rows):
+  8 ADU rises 1.58 → 2.58 and PLATEAUS (final 2.53); 32 ADU drifts
+  0.986 → 0.889; 64 stays 1.02.  A rising 8-band is therefore baseline
+  behaviour of this loss, not a regression (independent cross-check
+  2026-11-09).  Thresholds = plateau + margin: >3.0 at 8 ADU,
+  <0.80 at 32 ADU, <0.95 at 64 ADU.
+- loss values are NOT comparable across runs whose loss definition
+  changed (aperture term removed in a590e7a); every tripwire here is
+  within-run only.  Never compare run_s1 loss to runB loss.
 
 Pure functions only: the caller reads ``status.jsonl`` (no I/O here).
 """
@@ -42,8 +48,8 @@ class GuardThresholds:
     plateau_improve: float = 0.01
     grad_spike: float = 1000.0
     rate_drop: float = 0.8
-    canary_overamp_8: float = 2.0
-    canary_floor_32: float = 0.85
+    canary_overamp_8: float = 3.0
+    canary_floor_32: float = 0.80
     canary_floor_64: float = 0.95
     heartbeat_slack: float = 120.0
     heartbeat_factor: float = 10.0

@@ -298,7 +298,8 @@ Tóm tắt: (1) gate cũ 0.90@8/frame loại (phi vật lý — 0.21=noise floor
 
 **Bước tiếp:** B-run #2 (peak semantics + residual_scale 3 + flat-mix) xong (~3h) → battery mới → C(64)≥0.90 + C(32)≥0.30 + G2/G3 pass → queue seeds 1–4 tuần tự (protocol, không best-of-k) → teacher adapter SwinIR-M (pre-gated) → real fine-tune distillation-only trên 4 masters → M87 holdout. Lưu ý: với peak semantics, C(32)/C(64) dễ đạt hơn nhiều (32 ADU peak = 11σ/px) — **G5 flux-ratio @±0.1 mag là gate cứng thật**; nếu C(64) vẫn <0.90 → điều tra star-prior shrinkage.
 
-*Card 56 rev 10. Sources: rev 9 + audit/fix 6 lỗi từ session song song (14:30) — battery G6/G7, train rewrite, alcyone restore, watcher keys.*
+| 11-09 21:05 | **ROOT CAUSE TRAINING KẸT (phát hiện khi tiếp tục train)**: loss run mới kẹt 17-78 vs B-run 3.17@5000. Chẩn đoán bằng probe thực nghiệm: (a) pinpoint+MF-only random-init = 10.37 ≈ B-run 9.58@50; (b) cùng batch + aperture term = ~40 (thống trị 90%). Kết luận: **`aperture_flux_loss` là poison cho training** — block-sum 8×8 của pixels lớn (sao sáng, gradient) không bị mask → thống trị loss, chặn học denoise. **Fix: gỡ term khỏi `alcyone_loss`** (commit a590e7a; giữ w_flux trong dataclass để provenance; photometric do G5 battery gate kiểm). Verify: probe seed0 78→6.12@50; fresh seed1 @2800=3.21 ≈ B-run 3.65@3000 ✓. Queue relaunch (exec_6512dc47) |
+*Card 56 rev 11. Sources: rev 9 + audit/fix 6 lỗi từ session song song (14:30) — battery G6/G7, train rewrite, alcyone restore, watcher keys.*
 
 ---
 
@@ -328,3 +329,77 @@ PYTHONPATH=src py -3.13 scripts/bench_denoise_battery.py \
 **Trước khi queue: tắt LM Studio (llama-server) để lấy full GPU.**
 **Gate cứng = G5 flux-ratio ±0.1 mag @≥5σ; G4 C(64)≥0.90 / C(32)≥0.30 (giờ đo trên peak-amplitude thật).**
 **Report đủ 5 seeds — cấm best-of-k (D7).**
+
+---
+
+## 15. Multi-seed aggregation (D7 — executable, 2026-11-09)
+
+**Vấn đề:** D7 yêu cầu "báo cáo đủ seeds, median±std, KHÔNG best-of-k", nhưng repo chỉ có
+`battery.json` từng seed — không có bộ tổng hợp, nên một seed may mắn có thể được trích dẫn
+như kết quả chung (đúng failure mode BIG-Bench "metric dễ bị game", `PLAN_LEARNINGS_BIG_LAB.md` #4/#5).
+
+**Công thức (parity contract):** với metric `m` có `x_1..x_N` (bỏ `None`):
+
+```
+median(m) = numpy.median(x)                        # linear interpolation
+std(m)    = numpy.std(x, ddof=1)  nếu N > 1        # Bessel-corrected sample std
+          = 0.0                  nếu N == 1
+```
+
+`ddof=1`: seeds là mẫu của phân bố run-to-run → ước lượng spread bằng sample std.
+`None` = thiếu bằng chứng (không phải 0). Gate: `pass`/`fail`/`pending` (None).
+`aggregate_pass = True` chỉ khi **mọi gate quyết định ở mọi seed và đều True**;
+`pending` liệt kê riêng và chặn aggregate (không âm thầm promote).
+
+**File map:** `src/astrostack/ai/battery_report.py` (pure) · `scripts/aggregate_battery.py` (I/O + bảng)
+· `tests/test_battery_report.py` (golden: median/std ddof=1, None, no-best-of-k, pending).
+
+**Interface:** `summarize(reports, labels=None) -> dict` — không I/O, không print.
+**Edge:** report rỗng → `ValueError`; labels lệch độ dài → `ValueError`; metric non-finite bị loại (`n` ghi lại).
+**Perf:** 5 report JSON ≈ 1ms.
+**Fallback:** không có — thiếu dữ liệu là lỗi loud, không "tự chọn seed tốt".
+
+## 16. Real-field holdout (D3 — M87, 2026-11-09)
+
+**Vấn đề:** `--holdout M87` trước đây chỉ chạy generator tổng hợp với `seed_offset` — tên M87
+nhưng **không hề chạm ảnh M87**. D3 yêu cầu holdout thật + sha256 audit.
+
+**Đo (không có ground truth trên ảnh thật):** 4 contract trên cùng crop trước/sau:
+
+```
+σ̂            = 1.4826 · MAD                       (Rousseeuw & Croux 1993)
+F(y,x)        = Σ_{r<R} (I − b̂),  b̂ = median(annulus 10–14 px)
+HFR           = r : C(r) = C(R_max)/2              (nội suy tuyến tính; ASTAP/Siril aperture-cut)
+σ_ap          = σ̂ · sqrt(N_ap);  detection cần F > 5σ_ap
+```
+
+Gates: `holdout_flux_ok` median ∈ [0.912, 1.096] (band G5) · `holdout_psf_ok` HFR ratio ∈ [0.9, 1.1]
+(G6) · `holdout_noise_ok` σ ratio ≤ 1.0 · `holdout_phantom_ok` phantom aperture rate ≤ 1%.
+Thiếu sao/nhiễu → gate `None` (pending), không tự True.
+
+**File map:** `src/astrostack/ai/real_holdout.py` (pure) · `scripts/bench_denoise_battery.py`
+(`--holdout-master`, `--holdout-crops`, key `holdout_real`) · `tests/test_real_holdout.py`
+(HFR Gaussian = 1.1774σ; identity → ratio 1; blur/scale/phantom fail đúng gate).
+
+**Đã đo (runB, M87, CPU, 8 crops, 2026-11-09):** flux 1.103 ❌ · HFR 1.017 ✅ · noise 0.218 ✅ ·
+phantom **0.837 ❌** — phantom rate vô lý ⇒ nghi σ̂ trên master thật (nhiễu tương quan sau denoise)
+bị đánh giá thấp ⇒ ngưỡng 5σ_ap quá thấp. **Q14 (mở):** hiệu chuẩn σ_ap cho nhiễu tương quan
+(pair-diff như astrometry.net digest 41) trước khi dùng phantom làm gate.
+
+## 17. Train guard (giám sát sớm, 2026-11-09)
+
+**Vấn đề:** phát hiện kẹt/hỏng phải dựa vào người đọc status.jsonl; lần trước mất ~5 phút mới
+biết process chết. Guard = executable tripwires, ngưỡng lấy từ run thật:
+
+| Tripwire | Ngưỡng | Nguồn |
+|---|---|---|
+| heartbeat stale | > max(120s, 10×status-every/rate) | cadence đo 12s/50 step |
+| non-finite loss/grad | bất kỳ | trainer đã abort; guard = phát hiện sớm |
+| grad spike | max window > 1000 | B-run pre-fix 1035 = chữ ký poison |
+| loss plateau | cải thiện < 1% giữa 2 cửa sổ 20 dòng (step ≥ 1000) | B-run decay đo được |
+| rate drop | < 0.8 × median rate của run | GPU contention/OOM-halving |
+| canary over-amp | 8 ADU > 3.0; 32 ADU < 0.80; 64 ADU < 0.95 | B-run#2 đo được: 8 leo 1.58→2.58 rồi plateau (final 2.53); 32 trôi 0.986→0.889 → leo 8-ADU là **baseline của loss hiện tại**, không phải regression |
+
+Exit code 0/1/2 (ok/warn/critical) để dùng được trong script giám sát.
+**File map:** `src/astrostack/ai/train_guard.py` (pure) + `scripts/watch_training.py --check` ·
+`tests/test_train_guard.py`.

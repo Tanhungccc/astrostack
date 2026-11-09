@@ -89,22 +89,36 @@ def test_throughput_collapse_is_warn():
 
 def test_canary_over_amplification_is_warn():
     history = _healthy()
-    history[-1]["canary"] = {"8": 2.16, "16": 1.07, "32": 0.93, "64": 1.03}
+    history[-1]["canary"] = {"8": 3.4, "16": 1.07, "32": 0.93, "64": 1.03}
     result = diagnose(history, now=NOW)
     assert result["state"] == WARN
     assert "canary_overamp" in _codes(result)
 
 
+def test_run_s1_early_canary_is_not_a_warning():
+    """2.4 at step 6k is baseline: runB#2 measured 1.58@1k → 2.58 plateau."""
+    history = _healthy()
+    history[-1]["canary"] = {"8": 2.39, "16": 1.07, "32": 0.94, "64": 1.03}
+    assert diagnose(history, now=NOW)["state"] == OK
+
+
 def test_canary_star_suppression_is_warn():
     history = _healthy()
-    history[-1]["canary"] = {"8": 1.2, "16": 1.0, "32": 0.80, "64": 0.90}
+    history[-1]["canary"] = {"8": 1.2, "16": 1.0, "32": 0.78, "64": 0.90}
     result = diagnose(history, now=NOW)
     assert result["state"] == WARN
     assert {"canary_suppress_32", "canary_suppress_64"} <= _codes(result)
 
 
-def test_b_run_reference_canary_is_ok():
-    """B-run final canary (1.36/0.963/1.02) must not fire a tripwire."""
-    history = _healthy()
-    history[-1]["canary"] = {"8": 1.36, "16": 1.02, "32": 0.963, "64": 1.02}
-    assert diagnose(history, now=NOW)["state"] == OK
+def test_b_run_full_trajectory_never_trips():
+    """Measured B-run#2 canary (runB/telemetry.json) must stay silent."""
+    trajectory = [
+        {"8": 1.582, "16": 1.063, "32": 0.986, "64": 1.062},
+        {"8": 2.079, "16": 1.097, "32": 0.943, "64": 1.032},
+        {"8": 2.573, "16": 1.044, "32": 0.902, "64": 1.022},
+        {"8": 2.532, "16": 1.020, "32": 0.889, "64": 1.020},
+    ]
+    for canary in trajectory:
+        history = _healthy()
+        history[-1]["canary"] = canary
+        assert diagnose(history, now=NOW)["state"] == OK, canary
