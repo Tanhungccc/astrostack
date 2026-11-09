@@ -252,6 +252,28 @@ def _run_battery(model, sigma: float, crop: int, seeds, self_check: bool,
     return res
 
 
+def _holdout_verdict_star_gated(summary: dict, min_stars: float = 10.0):
+    """Holdout verdicts require a star-bearing master.
+
+    A stack whose stars were destroyed by bad registration still yields
+    flux/PSF numbers (measured 2026-11-10: the M87 v2 master kept 4-9% of
+    the single-frame star flux and the holdout reported flux_ratio 1.164
+    plus phantom 0.88 — a metric artefact, not model behaviour).  Fewer than
+    ``min_stars`` detectable sources per crop means the field cannot measure
+    flux or PSF, so every gate is left PENDING (None) with a loud note
+    instead of publishing a number that will be misread as a model failure.
+    """
+    from astrostack.ai.real_holdout import holdout_verdict
+
+    stars = summary.get("stars_median")
+    if stars is not None and float(stars) < float(min_stars):
+        pending = {key: None for key in holdout_verdict(summary)}
+        return pending, (
+            f"holdout master has {float(stars):.0f} detectable stars per crop "
+            f"(< {min_stars:.0f}) — star-depleted stack, verdicts PENDING")
+    return holdout_verdict(summary), None
+
+
 def _run_real_holdout(sess, master_path: Path, crop: int, n_crops: int,
                       seed: int, sigma: float | None = None,
                       sigma_mode: str = "sidecar") -> dict:
@@ -318,7 +340,9 @@ def _run_real_holdout(sess, master_path: Path, crop: int, n_crops: int,
         "sigma_mode": sigma_mode,
         "sigma_used": None if (sigma_mode == "per-crop" or not sigma) else float(sigma),
     }
-    summary["verdict"] = holdout_verdict(summary)
+    summary["verdict"], note = _holdout_verdict_star_gated(summary)
+    if note:
+        summary["verdict_note"] = note
     return summary
 
 
