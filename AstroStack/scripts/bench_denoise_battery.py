@@ -48,7 +48,8 @@ def _aperture_masks(crop: int):
 
 
 def _scene(crop: int, sigma: float, seed: int, n_stars: int,
-           amps: tuple[float, ...], psf_fwhm=(2.4, 4.5)):
+           amps: tuple[float, ...], psf_fwhm=(2.4, 4.5),
+           noise_corr: float = 0.0):
     """Synthetic master-noise frame: sky σ, Moffat stars at random spots."""
     p = SynthParams(star_density=0.0, vignette_depth=0.0,
                     bg_gradient_max=0.0, noise_mode="master_gaussian",
@@ -65,7 +66,14 @@ def _scene(crop: int, sigma: float, seed: int, n_stars: int,
         x = rng.integers(24, crop - 24)
         clean[y - 12:y + 13, x - 12:x + 13] += amp * kern
         boxes.append((float(y), float(x), float(amp)))
-    noisy = clean + rng.normal(0.0, sigma, clean.shape)
+    noise = rng.normal(0.0, sigma, clean.shape)
+    if noise_corr > 0:
+        # Same generator as training: a white model was trained on white noise
+        # while the real masters carry lag-1 rho 0.72 (measured), so a white
+        # battery would gate the correct model on the wrong distribution.
+        from astrostack.ai.synth_noise import _correlate_noise
+        noise = _correlate_noise(noise, float(noise_corr))
+    noisy = clean + noise
     return noisy.astype(np.float32), boxes
 
 
@@ -97,13 +105,14 @@ def _denoise_master(sess, crop_img: np.ndarray, sigma: float) -> np.ndarray:
 
 
 def _null_fluxes(sess, sigma: float, crop: int, seeds, scenes_per_seed: int,
-                 ap_per_scene: int, rng: np.random.Generator) -> list[float]:
+                 ap_per_scene: int, rng: np.random.Generator,
+                 noise_corr: float = 0.0) -> list[float]:
     """Denoise empty scenes and measure null aperture fluxes (G1/G2 data)."""
     fluxes = []
     for seed in seeds:
         for _ in range(scenes_per_seed):
             crop_img, _ = _scene(crop, sigma, int(rng.integers(0, 2**31)),
-                                 n_stars=0, amps=(64,))
+                                 noise_corr=noise_corr, n_stars=0, amps=(64,))
             pred = _denoise_master(sess, crop_img, sigma)
             for _ in range(ap_per_scene):
                 y = int(rng.integers(20, crop - 20))
@@ -134,7 +143,8 @@ def _holdout_gates(g7_flux_ratio, real_verdict) -> dict:
 
 
 def _run_battery(model, sigma: float, crop: int, seeds, self_check: bool,
-                 n_inj: int = 120, n_null: int = 2400):
+                 n_inj: int = 120, n_null: int = 2400,
+                 noise_corr: float = 0.0):
     """FPR-calibrated battery: calibrate → held-out FPR → injections.
 
     G1 real calibration: threshold = 99th percentile of null apertures on
@@ -150,13 +160,15 @@ def _run_battery(model, sigma: float, crop: int, seeds, self_check: bool,
 
     # Phase A: calibrate threshold on empty scenes.
     calib = _null_fluxes(sess, sigma, crop, seeds, 4,
-                         n_null // 2 // (4 * len(seeds)), rng)
+                         n_null // 2 // (4 * len(seeds)), rng,
+                         noise_corr=noise_corr)
     thresh = float(np.percentile(calib, 99.0))
     null_sigma = float(np.std(calib))
 
     # Phase B: held-out FPR with the FROZEN threshold (fresh scenes).
     holdout = _null_fluxes(sess, sigma, crop, seeds, 2,
-                           n_null // 2 // (2 * len(seeds)), rng)
+                           n_null // 2 // (2 * len(seeds)), rng,
+                           noise_corr=noise_corr)
     fpr = float(np.mean(np.asarray(holdout) > thresh))
 
     res = {}
@@ -172,7 +184,7 @@ def _run_battery(model, sigma: float, crop: int, seeds, self_check: bool,
         rng2 = np.random.default_rng(seed * 1000)
         for _ in range(4):
             crop_img, _ = _scene(crop, sigma, int(rng2.integers(0, 2**31)),
-                                 n_stars=0, amps=(64,))
+                                 noise_corr=noise_corr, n_stars=0, amps=(64,))
             pred = _denoise_master(sess, crop_img, sigma)
             sky = float(np.median(crop_img))
             # whiteness on sky patch (lag-1)
@@ -186,6 +198,7 @@ def _run_battery(model, sigma: float, crop: int, seeds, self_check: bool,
             for _ in range(n_inj // (2 * len(seeds))):
                 crop_img, boxes = _scene(crop, sigma,
                                          int(rng2.integers(0, 2**31)),
+                                 noise_corr=noise_corr,
                                          n_stars=1, amps=(amp,))
                 y, x, _ = boxes[0]
                 pred = _denoise_master(sess, crop_img, sigma)
@@ -347,7 +360,7 @@ def _run_real_holdout(sess, master_path: Path, crop: int, n_crops: int,
 
 
 def _run_battery_holdout(model, sigma: float, crop: int, seeds,
-                         seed_offset: int):
+                         seed_offset: int, noise_corr: float = 0.0):
     """G7 holdout test (M87 / disjoint generator) — separate invocation.
 
     Same crop-generator *context* but a shifted seed for statistical
@@ -363,7 +376,8 @@ def _run_battery_holdout(model, sigma: float, crop: int, seeds,
     rng = np.random.default_rng(seed_offset)
 
     # Null calibration on disjoint crops → frozen threshold (as G1).
-    calib = _null_fluxes(sess, sigma, crop, seeds, 2, 10, rng)
+    calib = _null_fluxes(sess, sigma, crop, seeds, 2, 10, rng,
+                         noise_corr=noise_corr)
     thresh = float(np.percentile(calib, 99.0))
 
     f_ratio_holdout = []
@@ -371,6 +385,7 @@ def _run_battery_holdout(model, sigma: float, crop: int, seeds,
         for _ in range(30):
             crop_img, boxes = _scene(crop, sigma,
                                      int(rng.integers(0, 2**31)),
+                             noise_corr=noise_corr,
                                      n_stars=1, amps=(amp,))
             y, x, _ = boxes[0]
             pred = _denoise_master(sess, crop_img, sigma)
@@ -393,6 +408,8 @@ def main() -> int:
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--sidecar", type=Path, default=None)
     ap.add_argument("--sigma", type=float, default=2.8)
+    ap.add_argument("--noise-corr", type=float, default=0.0,
+                    help="lag-1 noise correlation (must match training)")
     ap.add_argument("--crop", type=int, default=128)
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     ap.add_argument("--self-check", action="store_true")
@@ -418,13 +435,16 @@ def main() -> int:
 
     # Run main battery
     report = _run_battery(str(args.model), sigma, args.crop, args.seeds,
-                          args.self_check)
+                          args.self_check, noise_corr=args.noise_corr)
+    report["noise_corr"] = args.noise_corr
+    report["sigma"] = sigma
     
     # G7: M87 holdout test with same crop generator context
     if args.holdout == "M87":
         seed_offset = args.seeds[0] * 1000 + 1000
         report_g7 = _run_battery_holdout(str(args.model), sigma, args.crop,
-                                         args.seeds, seed_offset)
+                                         args.seeds, seed_offset,
+                                         noise_corr=args.noise_corr)
         report["holdout_g7"] = report_g7
         if args.holdout_master is None:
             raise SystemExit(
