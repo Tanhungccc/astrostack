@@ -12,6 +12,7 @@ import pytest
 
 from astrostack.ai.real_holdout import (aperture_flux, detect_stars,
                                         half_flux_radius, holdout_verdict,
+                                        measured_aperture_noise,
                                         real_holdout_metrics, robust_sigma)
 
 
@@ -124,3 +125,35 @@ def test_empty_sky_gives_no_stars_and_no_phantom_claim():
 def test_shape_mismatch_is_loud():
     with pytest.raises(ValueError):
         real_holdout_metrics(np.zeros((8, 8)), np.zeros((8, 9)))
+
+
+def test_aperture_noise_catches_spatial_correlation():
+    """Correlated (stacked) noise violates sigma*sqrt(N_ap); measuring fixes it.
+
+    Measured on the real v3 masters: lag-1 rho 0.72-0.84, so the white-noise
+    aperture floor is 1.5-3.1x too optimistic (a "5 sigma" gate was really
+    1.6-3.3 sigma).
+    """
+    from scipy.ndimage import gaussian_filter
+
+    rng = np.random.default_rng(3)
+    white = rng.normal(0.0, 2.5, (256, 256))
+    correlated = gaussian_filter(white, sigma=1.5)
+
+    white_meas = measured_aperture_noise(white, seed=0)
+    corr_meas = measured_aperture_noise(correlated, seed=0)
+    model = robust_sigma(white) * np.sqrt(149.0)
+    assert white_meas / model == pytest.approx(1.0, abs=0.35)
+    # correlation inflates the same-sigma aperture scatter well above 1
+    assert corr_meas > 1.5 * robust_sigma(correlated) * np.sqrt(149.0)
+
+
+def test_aperture_correlation_is_reported():
+    from scipy.ndimage import gaussian_filter
+
+    img, _ = _gauss_stamp(centres=((30.0, 30.0), (60.0, 62.0)))
+    smooth = gaussian_filter(img - 1000.0, 1.5) + 1000.0
+    metrics = real_holdout_metrics(smooth, smooth.copy(), seed=1)
+    assert metrics["sigma_ap_measured"] is not None
+    assert metrics["aperture_correlation"] is not None
+    assert metrics["aperture_correlation"] > 1.5

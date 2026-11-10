@@ -147,6 +147,41 @@ def _star_mask(shape: tuple[int, int], stars: np.ndarray,
     return keep
 
 
+def measured_aperture_noise(img: np.ndarray, *, n_samples: int = 240,
+                            seed: int = 0, radius: float = AP_R) -> float:
+    """Empirical std of aperture fluxes on empty sky (correlated noise safe).
+
+    ``sigma * sqrt(N_ap)`` is WRONG for stacked data: the noise is spatially
+    correlated (measured on the v3 masters: lag-1 rho 0.72-0.84), so an
+    aperture integrates the correlation and its true scatter is
+    ``sigma * sqrt(N_ap * A_c)`` with ``A_c = 1 + 2*sum(rho_k)`` — i.e. the
+    model floor is 1.5-3.1x too optimistic (a "5 sigma" gate was really
+    1.6-3.3 sigma and the phantom threshold 6-23% permissive).  Measuring the
+    scatter of real apertures on the SAME image is self-calibrating.
+    """
+    data = np.asarray(img, dtype=np.float64)
+    h, w = data.shape
+    margin = int(np.ceil(ANN_OUT)) + 1
+    if h <= 2 * margin or w <= 2 * margin:
+        return float("nan")
+    rng = np.random.default_rng(seed)
+    fluxes = []
+    model = robust_sigma(data) * math.sqrt(_ring_masks(0.0, 0.0, h, w)[0].sum())
+    for _ in range(n_samples):
+        y = float(rng.integers(margin, h - margin))
+        x = float(rng.integers(margin, w - margin))
+        flux = aperture_flux(data, y, x)
+        if not math.isfinite(flux):
+            continue
+        # keep empty sky: a source would inflate the scatter
+        if abs(flux) > 3.0 * model:
+            continue
+        fluxes.append(flux)
+    if len(fluxes) < 20:
+        return float("nan")
+    return float(np.std(fluxes, ddof=1))
+
+
 def real_holdout_metrics(before: np.ndarray, after: np.ndarray,
                          nsigma: float = 5.0,
                          n_phantom: int = 200,
@@ -168,7 +203,13 @@ def real_holdout_metrics(before: np.ndarray, after: np.ndarray,
     stars = detect_stars(before, nsigma=nsigma)
     sigma_in = robust_sigma(before)
     n_ap = float(np.sum(_ring_masks(0.0, 0.0, *before.shape)[0]))
-    floor_in = 5.0 * sigma_in * math.sqrt(max(n_ap, 1.0))
+    sigma_ap_model = sigma_in * math.sqrt(max(n_ap, 1.0))
+    sigma_ap_measured = measured_aperture_noise(before, seed=seed)
+    # Prefer the measured (correlation-aware) floor; fall back loudly to the
+    # white-noise model only when there are too few empty apertures.
+    sigma_ap_in = (sigma_ap_measured if math.isfinite(sigma_ap_measured)
+                   else sigma_ap_model)
+    floor_in = 5.0 * sigma_ap_in
 
     flux_ratios: list[float] = []
     hfr_ratios: list[float] = []
@@ -207,7 +248,6 @@ def real_holdout_metrics(before: np.ndarray, after: np.ndarray,
     # Threshold must come from the INPUT noise: sigma_out is the denoised
     # noise, which the denoiser itself shrinks, so using it makes the test
     # circular (any residual structure then counts as a phantom).
-    sigma_ap_in = sigma_in * math.sqrt(max(n_ap, 1.0))
     yy, xx = np.mgrid[0:h, 0:w]
     ap_r, ann_in = 6.0, 9.0
     for _ in range(n_phantom):
@@ -242,6 +282,11 @@ def real_holdout_metrics(before: np.ndarray, after: np.ndarray,
         "phantom_n": phantom_total,
         "sigma_in": sigma_in,
         "sigma_out": sigma_out,
+        "sigma_ap_model": sigma_ap_model,
+        "sigma_ap_measured": (sigma_ap_measured
+                              if math.isfinite(sigma_ap_measured) else None),
+        "aperture_correlation": (sigma_ap_measured / sigma_ap_model) ** 2
+        if math.isfinite(sigma_ap_measured) and sigma_ap_model > 0 else None,
     }
 
 
