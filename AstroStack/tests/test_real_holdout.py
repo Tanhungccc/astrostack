@@ -139,6 +139,9 @@ def test_aperture_noise_catches_spatial_correlation():
     rng = np.random.default_rng(3)
     white = rng.normal(0.0, 2.5, (256, 256))
     correlated = gaussian_filter(white, sigma=1.5)
+    # Keep the SAME per-pixel sigma: smoothing alone would shrink it by the
+    # same factor the aperture correlation inflates, hiding the effect.
+    correlated *= 2.5 / robust_sigma(correlated)
 
     white_meas = measured_aperture_noise(white, seed=0)
     corr_meas = measured_aperture_noise(correlated, seed=0)
