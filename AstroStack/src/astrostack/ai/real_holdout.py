@@ -151,13 +151,20 @@ def measured_aperture_noise(img: np.ndarray, *, n_samples: int = 240,
                             seed: int = 0, radius: float = AP_R) -> float:
     """Empirical std of aperture fluxes on empty sky (correlated noise safe).
 
-    ``sigma * sqrt(N_ap)`` is WRONG for stacked data: the noise is spatially
-    correlated (measured on the v3 masters: lag-1 rho 0.72-0.84), so an
-    aperture integrates the correlation and its true scatter is
-    ``sigma * sqrt(N_ap * A_c)`` with ``A_c = 1 + 2*sum(rho_k)`` — i.e. the
-    model floor is 1.5-3.1x too optimistic (a "5 sigma" gate was really
-    1.6-3.3 sigma and the phantom threshold 6-23% permissive).  Measuring the
-    scatter of real apertures on the SAME image is self-calibrating.
+    Measured, not assumed (2026-11-10): for stacked data the noise is
+    spatially correlated (lag-1 rho 0.72-0.84), which suggests the aperture
+    scatter should be ``sigma*sqrt(N_ap*A_c)``, i.e. 1.5-3.1x above the
+    white-noise model.  It is NOT, because ``aperture_flux`` subtracts the
+    local annulus MEDIAN: a correlated (large-scale) fluctuation is estimated
+    by that same annulus and cancels inside the aperture.  Controlled test:
+    white noise and Gaussian-correlated noise rescaled to the same per-pixel
+    sigma both give scatter/model = 0.86.
+
+    So this function does not correct a bias — it *verifies* the white-noise
+    model on the actual image and reports ``aperture_correlation`` =
+    (measured/model)^2, which stays ~1 for annulus-subtracted apertures and
+    would deviate if the sky subtraction ever stopped tracking the local
+    background.
     """
     data = np.asarray(img, dtype=np.float64)
     h, w = data.shape
