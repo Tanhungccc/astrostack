@@ -143,8 +143,8 @@ def entries_for_view(wcs, image, *, solve_if_missing: bool = False) -> list[dict
         # Project per object (vectorised through the WCS).
         try:
             px, py = wcs.world_to_pixel_values(
-                sub[ra_c].to_numpy(dtype=float),
-                sub[dec_c].to_numpy(dtype=float),
+                sub[ra_col].to_numpy(dtype=float),
+                sub[dec_col].to_numpy(dtype=float),
             )
         except Exception:
             continue

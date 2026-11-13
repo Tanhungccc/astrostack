@@ -981,6 +981,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="output directory (default: positional output_dir)",
     )
 
+    annotate_parser = commands.add_parser(
+        "annotate",
+        help="report catalog object annotations for a plate-solved FITS (JSON)",
+    )
+    annotate_parser.add_argument("input", type=Path, help="FITS image (WCS required)")
+    annotate_parser.add_argument(
+        "--output",
+        "-o",
+        type=Path,
+        default=None,
+        help="write JSON report to file (default: stdout)",
+    )
+
     commands.add_parser(
         "quality",
         help="report sampled noise, stellar PSF, contrast, and existing WCS metrics",
@@ -1355,6 +1368,58 @@ def _optimize_threads():
                 "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ.setdefault(var, str(workers))
 
+
+
+def _run_annotate(args) -> int:
+    """CLI report path for annotation (no GUI). Requires WCS in the FITS."""
+    import json
+
+    import numpy as np
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    from astrostack.annotation import entries_for_view
+
+    source = Path(args.input).resolve()
+    if not source.is_file():
+        raise StackError(f"Input FITS file does not exist: {source}")
+    with fits.open(source, memmap=False) as hdus:
+        hdu = hdus[0]
+        header = hdu.header
+        data = hdu.data
+    if data is None:
+        raise StackError(f"{source} has no primary image data")
+    # Build WCS; refuse to guess — empty result if no celestial WCS.
+    wcs = None
+    try:
+        w = WCS(header)
+        if w.has_celestial:
+            wcs = w
+    except Exception:
+        wcs = None
+    if wcs is None:
+        print(
+            "astrostack: annotate: no celestial WCS in FITS header "
+            "(plate-solve required); 0 annotations.",
+            file=sys.stderr,
+            flush=True,
+        )
+    entries = entries_for_view(wcs, np.asarray(data))
+    payload = {
+        "source": str(source),
+        "has_wcs": wcs is not None,
+        "count": len(entries),
+        "entries": entries,
+    }
+    text = json.dumps(payload, indent=2, ensure_ascii=False)
+    if args.output is not None:
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text + "\n", encoding="utf-8")
+        print(f"Annotation report written to: {out}")
+    else:
+        print(text)
+    return 0
 
 def main(argv: list[str] | None = None) -> int:
     _optimize_threads()
@@ -1890,6 +1955,8 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 raise StackError(str(exc)) from exc
             return 0
+        if args.command == "annotate":
+            return _run_annotate(args)
         if args.command == "optimize":
             from astrostack.auto_optimize import auto_optimize
 

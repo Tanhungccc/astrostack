@@ -24,8 +24,8 @@ nguon: [docs/00_OVERVIEW/REPO_MAP.md, docs/08_PROGRESS.md, AGENTS.md]
 
 ## Chức năng "đỏ" (tồn tại nhưng chưa nối)
 
-- `chroma_clean.py` — 0 tham chiếu trong `src/`, `tests/`, `scripts/` (chỉ còn trong `scripts/method_search.py`).
-- `annotation.py` — chỉ GUI dùng; không có đường CLI/report.
+- `chroma_clean.py` — không còn trong `src/` (chỉ sót nhắc metadata/egg-info); coi như đã loại khỏi đường mã chính.
+- `annotation.py` — ~~chỉ GUI~~ **đã có đường CLI/report 2026-11-13 (P1):** `astrostack annotate <fits> [-o report.json]` (cần celestial WCS, không đoán; 0 entries loud nếu thiếu). Fix kèm: projection dùng đúng cột RA/Dec (trước đó dùng nhầm mảng góc footprint → luôn rỗng).
 - Native C/C++ — **đã gỡ** 2026-11-05 (commit `3795e7c`), không còn là "nợ".
 
 ## WIP / chưa đạt gate
