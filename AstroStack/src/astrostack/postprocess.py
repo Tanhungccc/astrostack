@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 from astropy.io import fits
 
+from astrostack.atomic_memmap import AtomicMemmap
 from astrostack.errors import StackError
 from astrostack.pipeline import TileRegion
 
@@ -1116,433 +1117,429 @@ def process_background_and_noise(
             )
             staged_path = Path(staged_handle.name)
             staged_handle.close()
-            output_map: np.memmap | None = None
             try:
-                output_map = np.memmap(
+                with AtomicMemmap(
                     work_path,
-                    mode="w+",
                     dtype=np.float32,
                     shape=shape,
+                    mode="w+",
                     order="C",
-                )
-                for channel in range(3):
-                    coefficient = coefficients[channel]
-                    noise_sigma = noise_sigmas[channel]
-                    for y_start, x_start, y_end, x_end in tiles:
-                        read_start = max(0, y_start - _TILE_MARGIN)
-                        read_end = min(height, y_end + _TILE_MARGIN)
-                        read_x_start = max(0, x_start - _TILE_MARGIN)
-                        read_x_end = min(width, x_end + _TILE_MARGIN)
-                        region = TileRegion(
-                            (height, width),
-                            y_start,
-                            y_end,
-                            x_start,
-                            x_end,
-                        )
-                        image = _channel_section(
-                            hdu,
-                            channel,
-                            read_start,
-                            read_end,
-                            read_x_start,
-                            read_x_end,
-                        )
-                        artifact_tile: np.ndarray | None = None
-                        if ghost_small is not None:
-                            gstep = max(1, int(ghost_meta["step"]))
-                            gy0 = read_start // gstep
-                            gy1 = min(
-                                ghost_small.shape[0],
-                                (read_end - 1) // gstep + 1,
-                            )
-                            gx0 = read_x_start // gstep
-                            gx1 = min(
-                                ghost_small.shape[1],
-                                (read_x_end - 1) // gstep + 1,
-                            )
-                            ghost_patch = ghost_small[gy0:gy1, gx0:gx1]
-                            ghost_big = cv2.resize(
-                                ghost_patch.astype(np.float32),
-                                (read_x_end - read_x_start,
-                                 read_end - read_start),
-                                interpolation=cv2.INTER_NEAREST,
-                            )
-                            artifact_tile = ghost_big > 0.5
-                        if transient_full is not None:
-                            transient_patch = transient_full[
-                                read_start:read_end, read_x_start:read_x_end
-                            ]
-                            artifact_tile = (
-                                transient_patch
-                                if artifact_tile is None
-                                else artifact_tile | transient_patch
-                            )
-                        if artifact_tile is not None and artifact_tile.any():
-                            image = _fill_masked_with_local_background(
-                                image, artifact_tile
-                            )
-                        y_coordinates = (
-                            np.arange(read_start, read_end, dtype=np.float32)
-                            / max(height - 1, 1)
-                            * 2
-                            - 1
-                        )
-                        x_coordinates = (
-                            np.arange(read_x_start, read_x_end, dtype=np.float32)
-                            / max(width - 1, 1)
-                            * 2
-                            - 1
-                        )
-                        # `coefficient[0]` is the fitted sky level and is kept
-                        # by construction (it is never subtracted), so only the
-                        # gradient and curvature terms are removed here
-                        # (audit finding A4).  With background_model="rbf" the
-                        # coefficients entry is a pickled RBF sample set; the
-                        # surface is interpolated, not polynomial-evaluated.
-                        rbf_payload = (
-                            coefficients[channel]
-                            if isinstance(coefficients[channel], dict)
-                            else None
-                        )
-                        if background_model == "tiled":
-                            surface = np.zeros_like(image, dtype=np.float32)
-                        elif rbf_payload is not None:
-                            from scipy.interpolate import Rbf
-
-                            rbf = Rbf(
-                                rbf_payload["x"],
-                                rbf_payload["y"],
-                                rbf_payload["v"],
-                                function="thin_plate",
-                                smooth=float(rbf_smooth),
-                            )
-                            surface = rbf(
-                                x_coordinates[None, :].astype(np.float64),
-                                y_coordinates[:, None].astype(np.float64),
-                            ).astype(np.float32)
-                        else:
-                            surface = (
-                                coefficient[1] * x_coordinates[None, :]
-                                + coefficient[2] * y_coordinates[:, None]
-                            )
-                            if coefficient.size == 6:
-                                surface += (
-                                    coefficient[3] * x_coordinates[None, :] ** 2
-                                    + coefficient[4]
-                                    * x_coordinates[None, :]
-                                    * y_coordinates[:, None]
-                                    + coefficient[5] * y_coordinates[:, None] ** 2
-                                )
-                        if background_model == "tiled":
-                            from astrostack.background import tiled_background
-                            region_bg = tiled_background(image, tile_size=64, sigma_clip=3.0)
-                            corrected = image - region_bg
-                        else:
-                            corrected = image - surface
-                        finite = np.isfinite(corrected)
-                        if denoise:
-                            if denoise_mode is None:
-                                # Legacy star-masked soft-threshold (unchanged
-                                # default behavior; A13).
-                                valid_weights = cv2.GaussianBlur(
-                                    finite.astype(np.float32),
-                                    (0, 0),
-                                    sigmaX=1.0,
-                                )
-                                smoothed_values = cv2.GaussianBlur(
-                                    np.where(finite, corrected, 0.0).astype(np.float32),
-                                    (0, 0),
-                                    sigmaX=1.0,
-                                )
-                                smooth = np.zeros_like(corrected)
-                                np.divide(
-                                    smoothed_values,
-                                    valid_weights,
-                                    out=smooth,
-                                    where=valid_weights > 0,
-                                )
-                                detail = corrected - smooth
-                                star_seed = (
-                                    finite
-                                    & (np.abs(detail) >= max(4.0 * noise_sigma, 1e-12))
-                                ).astype(np.uint8)
-                                star_mask = cv2.dilate(
-                                    star_seed,
-                                    np.ones((7, 7), dtype=np.uint8),
-                                ).astype(bool)
-                                shrunk_detail = np.sign(detail) * np.maximum(
-                                    np.abs(detail) - 0.5 * noise_sigma,
-                                    0.0,
-                                )
-                                processed = smooth + shrunk_detail
-                                processed[star_mask] = corrected[star_mask]
-                            elif denoise_mode == "nlm":
-                                processed = nlmeans_denoise(corrected)
-                            elif denoise_mode == "epf":
-                                processed = _epf_denoise_plane(corrected)
-                            else:  # wavelet
-                                processed = _wavelet_denoise_plane(corrected)
-                            processed[~finite] = np.nan
-                            if not np.all(np.isfinite(processed[finite])):
-                                raise StackError(
-                                    f"Denoise mode {denoise_mode!r} produced "
-                                    "non-finite output pixels."
-                                )
-                        else:
-                            # Default: only the background surface is removed.
-                            # Soft-thresholding faint detail changes the noise
-                            # statistics downstream stacking assumes (A13).
-                            processed = corrected
-                        core_start = y_start - read_start
-                        core_end = core_start + (y_end - y_start)
-                        core_left = x_start - read_x_start
-                        output_map[
-                            channel, y_start:y_end, x_start:x_end
-                        ] = np.where(
-                            finite[
-                                core_start:core_end,
-                                core_left : core_left + (x_end - x_start),
-                            ],
-                            processed[
-                                core_start:core_end,
-                                core_left : core_left + (x_end - x_start),
-                            ],
-                            np.nan,
-                        )
-                    output_map.flush()
-
-                if deconv_mode is not None:
-                    # Card 36: deconvolution runs on the bg-subtracted,
-                    # still-linear frame, AFTER the tiled background pass and
-                    # BEFORE the FITS is staged — a deconv failure aborts the
-                    # whole command (all-or-nothing, no partial output).
-                    # One PSF for all channels: measured on the luminance.
-                    from astrostack.deconvolution.rl_deconv import (
-                        deconvolve_image,
-                        measure_psf_fwhm,
-                    )
-
-                    if deconv_psf_fwhm is None:
-                        lum = np.mean(
-                            np.stack(
-                                [
-                                    np.nan_to_num(
-                                        np.array(output_map[c], dtype=np.float32),
-                                        nan=0.0,
-                                    )
-                                    for c in range(3)
-                                ],
-                                axis=0,
-                            ),
-                            axis=0,
-                        )
-                        deconv_psf_fwhm = measure_psf_fwhm(lum)
-                        if deconv_psf_fwhm is None:
-                            raise StackError(
-                                "deconv_no_psf: no usable star found to "
-                                "measure the PSF and no --deconv-psf-fwhm "
-                                "was given (card 36 §10.1 forbids "
-                                "self-synthesizing one silently)."
-                            )
-                    deconv_used = 0
+                ) as am:
+                    output_map = am
                     for channel in range(3):
-                        plane = np.array(output_map[channel], dtype=np.float32)
-                        deconvolved, telemetry = deconvolve_image(
-                            plane,
-                            mode=deconv_mode,
-                            iterations=deconv_iters,
-                            psf_fwhm=deconv_psf_fwhm,
-                            saturation_threshold=deconv_saturation,
-                        )
-                        output_map[channel] = deconvolved
-                        deconv_used = max(
-                            deconv_used,
-                            int(telemetry.get("iterations_used", 1)),
-                        )
-                    output_map.flush()
-                    deconv_meta = {
-                        "mode": deconv_mode,
-                        "iterations_used": deconv_used,
-                        "psf_fwhm": float(deconv_psf_fwhm),
-                        "psf_source": telemetry.get("psf_source", "measured"),
-                    }
+                        coefficient = coefficients[channel]
+                        noise_sigma = noise_sigmas[channel]
+                        for y_start, x_start, y_end, x_end in tiles:
+                            read_start = max(0, y_start - _TILE_MARGIN)
+                            read_end = min(height, y_end + _TILE_MARGIN)
+                            read_x_start = max(0, x_start - _TILE_MARGIN)
+                            read_x_end = min(width, x_end + _TILE_MARGIN)
+                            region = TileRegion(
+                                (height, width),
+                                y_start,
+                                y_end,
+                                x_start,
+                                x_end,
+                            )
+                            image = _channel_section(
+                                hdu,
+                                channel,
+                                read_start,
+                                read_end,
+                                read_x_start,
+                                read_x_end,
+                            )
+                            artifact_tile: np.ndarray | None = None
+                            if ghost_small is not None:
+                                gstep = max(1, int(ghost_meta["step"]))
+                                gy0 = read_start // gstep
+                                gy1 = min(
+                                    ghost_small.shape[0],
+                                    (read_end - 1) // gstep + 1,
+                                )
+                                gx0 = read_x_start // gstep
+                                gx1 = min(
+                                    ghost_small.shape[1],
+                                    (read_x_end - 1) // gstep + 1,
+                                )
+                                ghost_patch = ghost_small[gy0:gy1, gx0:gx1]
+                                ghost_big = cv2.resize(
+                                    ghost_patch.astype(np.float32),
+                                    (read_x_end - read_x_start,
+                                     read_end - read_start),
+                                    interpolation=cv2.INTER_NEAREST,
+                                )
+                                artifact_tile = ghost_big > 0.5
+                            if transient_full is not None:
+                                transient_patch = transient_full[
+                                    read_start:read_end, read_x_start:read_x_end
+                                ]
+                                artifact_tile = (
+                                    transient_patch
+                                    if artifact_tile is None
+                                    else artifact_tile | transient_patch
+                                )
+                            if artifact_tile is not None and artifact_tile.any():
+                                image = _fill_masked_with_local_background(
+                                    image, artifact_tile
+                                )
+                            y_coordinates = (
+                                np.arange(read_start, read_end, dtype=np.float32)
+                                / max(height - 1, 1)
+                                * 2
+                                - 1
+                            )
+                            x_coordinates = (
+                                np.arange(read_x_start, read_x_end, dtype=np.float32)
+                                / max(width - 1, 1)
+                                * 2
+                                - 1
+                            )
+                            # `coefficient[0]` is the fitted sky level and is kept
+                            # by construction (it is never subtracted), so only the
+                            # gradient and curvature terms are removed here
+                            # (audit finding A4).  With background_model="rbf" the
+                            # coefficients entry is a pickled RBF sample set; the
+                            # surface is interpolated, not polynomial-evaluated.
+                            rbf_payload = (
+                                coefficients[channel]
+                                if isinstance(coefficients[channel], dict)
+                                else None
+                            )
+                            if background_model == "tiled":
+                                surface = np.zeros_like(image, dtype=np.float32)
+                            elif rbf_payload is not None:
+                                from scipy.interpolate import Rbf
 
-                header = hdu.header.copy()
-                for key in ("BSCALE", "BZERO", "BLANK", "CHECKSUM", "DATASUM"):
-                    header.remove(key, ignore_missing=True, remove_all=True)
-                if background_model == "rbf":
-                    header["BGPROC"] = ("RBF", "Thin-plate RBF background removed")
-                elif background_model == "tiled":
-                    header["BGPROC"] = ("TILED", "Tiled background removed")
-                else:
-                    model_names = {
-                        "QUAD" if (not isinstance(coefficient, dict) and getattr(coefficient, "size", 0) == 6) else "PLANE"
-                        for coefficient in coefficients
-                    }
-                    model_name = model_names.pop() if len(model_names) == 1 else "ADAPT"
-                    header["BGPROC"] = (
-                        model_name,
-                        "Robust low-order background removed",
-                    )
-                if denoise and denoise_mode is None:
-                    header["NOISEMTH"] = ("SOFTSHRK", "Background detail shrinkage")
-                elif denoise_mode == "nlm":
-                    header["NOISEMTH"] = ("NLM", "Non-local means denoise")
-                elif denoise_mode == "epf":
-                    header["NOISEMTH"] = ("EPF", "Edge-preserving bilateral denoise")
-                elif denoise_mode == "wavelet":
-                    header["NOISEMTH"] = ("WAVELET", "Starlet wavelet denoise")
-                else:
-                    header["NOISEMTH"] = (
-                        "NONE",
-                        "Noise left untouched (denoise=False)",
-                    )
-                header["GHSTMASK"] = (
-                    ghost_meta["method"] if ghost_meta is not None else "NONE",
-                    "Ghost/scattered-light mask applied before background step",
-                )
-                if deconv_meta is not None:
-                    header["DECONV"] = (
-                        deconv_meta["mode"].upper(),
-                        "Card-36 deconvolution (FFT RL/Wiener)",
-                    )
-                    header["DECITER"] = (
-                        int(deconv_meta["iterations_used"]),
-                        "Deconvolution iterations used",
-                    )
-                    header["DECFWHM"] = (
-                        float(deconv_meta["psf_fwhm"]),
-                        "Deconvolution PSF FWHM (px)",
-                    )
-                    header.add_history(
-                        f"AstroStack deconvolved the linear stack "
-                        f"({deconv_meta['mode']}, "
-                        f"{deconv_meta['iterations_used']} iterations, "
-                        f"PSF FWHM {deconv_meta['psf_fwhm']:.2f} px "
-                        f"{deconv_meta['psf_source']})"
-                    )
-                header["TRNSMASK"] = (
-                    "YES" if transient_meta is not None else "NONE",
-                    "Transient (cosmic-ray/trail) mask applied before background step",
-                )
-                for channel, (coefficient, noise_sigma) in enumerate(
-                    zip(coefficients, noise_sigmas),
-                    start=1,
-                ):
-                    if background_model == "tiled":
-                        header[f"BGX{channel}"] = (0.0, f"Channel {channel} tiled background")
-                        header[f"BGY{channel}"] = (0.0, f"Channel {channel} tiled background")
-                        header[f"NOISE{channel}"] = (float(noise_sigma), f"Channel {channel} noise sigma")
-                        continue
-                    if isinstance(coefficient, dict):
-                        header[f"BGX{channel}"] = (0.0, f"Channel {channel} RBF (non-parametric)")
-                        header[f"BGY{channel}"] = (0.0, f"Channel {channel} RBF (non-parametric)")
-                        for key, label in (("BGXX", "x curvature"), ("BGXY", "xy curvature"), ("BGYY", "y curvature")):
-                            header[f"{key}{channel}"] = (0.0, f"Channel {channel} {label} (RBF)")
-                        header[f"BGNPTS{channel}"] = (
-                            int(len(coefficient.get("v", []))),
-                            f"Channel {channel} RBF inlier samples",
+                                rbf = Rbf(
+                                    rbf_payload["x"],
+                                    rbf_payload["y"],
+                                    rbf_payload["v"],
+                                    function="thin_plate",
+                                    smooth=float(rbf_smooth),
+                                )
+                                surface = rbf(
+                                    x_coordinates[None, :].astype(np.float64),
+                                    y_coordinates[:, None].astype(np.float64),
+                                ).astype(np.float32)
+                            else:
+                                surface = (
+                                    coefficient[1] * x_coordinates[None, :]
+                                    + coefficient[2] * y_coordinates[:, None]
+                                )
+                                if coefficient.size == 6:
+                                    surface += (
+                                        coefficient[3] * x_coordinates[None, :] ** 2
+                                        + coefficient[4]
+                                        * x_coordinates[None, :]
+                                        * y_coordinates[:, None]
+                                        + coefficient[5] * y_coordinates[:, None] ** 2
+                                    )
+                            if background_model == "tiled":
+                                from astrostack.background import tiled_background
+                                region_bg = tiled_background(image, tile_size=64, sigma_clip=3.0)
+                                corrected = image - region_bg
+                            else:
+                                corrected = image - surface
+                            finite = np.isfinite(corrected)
+                            if denoise:
+                                if denoise_mode is None:
+                                    # Legacy star-masked soft-threshold (unchanged
+                                    # default behavior; A13).
+                                    valid_weights = cv2.GaussianBlur(
+                                        finite.astype(np.float32),
+                                        (0, 0),
+                                        sigmaX=1.0,
+                                    )
+                                    smoothed_values = cv2.GaussianBlur(
+                                        np.where(finite, corrected, 0.0).astype(np.float32),
+                                        (0, 0),
+                                        sigmaX=1.0,
+                                    )
+                                    smooth = np.zeros_like(corrected)
+                                    np.divide(
+                                        smoothed_values,
+                                        valid_weights,
+                                        out=smooth,
+                                        where=valid_weights > 0,
+                                    )
+                                    detail = corrected - smooth
+                                    star_seed = (
+                                        finite
+                                        & (np.abs(detail) >= max(4.0 * noise_sigma, 1e-12))
+                                    ).astype(np.uint8)
+                                    star_mask = cv2.dilate(
+                                        star_seed,
+                                        np.ones((7, 7), dtype=np.uint8),
+                                    ).astype(bool)
+                                    shrunk_detail = np.sign(detail) * np.maximum(
+                                        np.abs(detail) - 0.5 * noise_sigma,
+                                        0.0,
+                                    )
+                                    processed = smooth + shrunk_detail
+                                    processed[star_mask] = corrected[star_mask]
+                                elif denoise_mode == "nlm":
+                                    processed = nlmeans_denoise(corrected)
+                                elif denoise_mode == "epf":
+                                    processed = _epf_denoise_plane(corrected)
+                                else:  # wavelet
+                                    processed = _wavelet_denoise_plane(corrected)
+                                processed[~finite] = np.nan
+                                if not np.all(np.isfinite(processed[finite])):
+                                    raise StackError(
+                                        f"Denoise mode {denoise_mode!r} produced "
+                                        "non-finite output pixels."
+                                    )
+                            else:
+                                # Default: only the background surface is removed.
+                                # Soft-thresholding faint detail changes the noise
+                                # statistics downstream stacking assumes (A13).
+                                processed = corrected
+                            core_start = y_start - read_start
+                            core_end = core_start + (y_end - y_start)
+                            core_left = x_start - read_x_start
+                            output_map[
+                                channel, y_start:y_end, x_start:x_end
+                            ] = np.where(
+                                finite[
+                                    core_start:core_end,
+                                    core_left : core_left + (x_end - x_start),
+                                ],
+                                processed[
+                                    core_start:core_end,
+                                    core_left : core_left + (x_end - x_start),
+                                ],
+                                np.nan,
+                            )
+                        output_map.flush()
+
+                    if deconv_mode is not None:
+                        # Card 36: deconvolution runs on the bg-subtracted,
+                        # still-linear frame, AFTER the tiled background pass and
+                        # BEFORE the FITS is staged — a deconv failure aborts the
+                        # whole command (all-or-nothing, no partial output).
+                        # One PSF for all channels: measured on the luminance.
+                        from astrostack.deconvolution.rl_deconv import (
+                            deconvolve_image,
+                            measure_psf_fwhm,
                         )
-                        continue
-                    header[f"BGX{channel}"] = (
-                        float(coefficient[1]),
-                        f"Channel {channel} x-gradient",
+
+                        if deconv_psf_fwhm is None:
+                            lum = np.mean(
+                                np.stack(
+                                    [
+                                        np.nan_to_num(
+                                            np.array(output_map[c], dtype=np.float32),
+                                            nan=0.0,
+                                        )
+                                        for c in range(3)
+                                    ],
+                                    axis=0,
+                                ),
+                                axis=0,
+                            )
+                            deconv_psf_fwhm = measure_psf_fwhm(lum)
+                            if deconv_psf_fwhm is None:
+                                raise StackError(
+                                    "deconv_no_psf: no usable star found to "
+                                    "measure the PSF and no --deconv-psf-fwhm "
+                                    "was given (card 36 §10.1 forbids "
+                                    "self-synthesizing one silently)."
+                                )
+                        deconv_used = 0
+                        for channel in range(3):
+                            plane = np.array(output_map[channel], dtype=np.float32)
+                            deconvolved, telemetry = deconvolve_image(
+                                plane,
+                                mode=deconv_mode,
+                                iterations=deconv_iters,
+                                psf_fwhm=deconv_psf_fwhm,
+                                saturation_threshold=deconv_saturation,
+                            )
+                            output_map[channel] = deconvolved
+                            deconv_used = max(
+                                deconv_used,
+                                int(telemetry.get("iterations_used", 1)),
+                            )
+                        output_map.flush()
+                        deconv_meta = {
+                            "mode": deconv_mode,
+                            "iterations_used": deconv_used,
+                            "psf_fwhm": float(deconv_psf_fwhm),
+                            "psf_source": telemetry.get("psf_source", "measured"),
+                        }
+
+                    header = hdu.header.copy()
+                    for key in ("BSCALE", "BZERO", "BLANK", "CHECKSUM", "DATASUM"):
+                        header.remove(key, ignore_missing=True, remove_all=True)
+                    if background_model == "rbf":
+                        header["BGPROC"] = ("RBF", "Thin-plate RBF background removed")
+                    elif background_model == "tiled":
+                        header["BGPROC"] = ("TILED", "Tiled background removed")
+                    else:
+                        model_names = {
+                            "QUAD" if (not isinstance(coefficient, dict) and getattr(coefficient, "size", 0) == 6) else "PLANE"
+                            for coefficient in coefficients
+                        }
+                        model_name = model_names.pop() if len(model_names) == 1 else "ADAPT"
+                        header["BGPROC"] = (
+                            model_name,
+                            "Robust low-order background removed",
+                        )
+                    if denoise and denoise_mode is None:
+                        header["NOISEMTH"] = ("SOFTSHRK", "Background detail shrinkage")
+                    elif denoise_mode == "nlm":
+                        header["NOISEMTH"] = ("NLM", "Non-local means denoise")
+                    elif denoise_mode == "epf":
+                        header["NOISEMTH"] = ("EPF", "Edge-preserving bilateral denoise")
+                    elif denoise_mode == "wavelet":
+                        header["NOISEMTH"] = ("WAVELET", "Starlet wavelet denoise")
+                    else:
+                        header["NOISEMTH"] = (
+                            "NONE",
+                            "Noise left untouched (denoise=False)",
+                        )
+                    header["GHSTMASK"] = (
+                        ghost_meta["method"] if ghost_meta is not None else "NONE",
+                        "Ghost/scattered-light mask applied before background step",
                     )
-                    header[f"BGY{channel}"] = (
-                        float(coefficient[2]),
-                        f"Channel {channel} y-gradient",
+                    if deconv_meta is not None:
+                        header["DECONV"] = (
+                            deconv_meta["mode"].upper(),
+                            "Card-36 deconvolution (FFT RL/Wiener)",
+                        )
+                        header["DECITER"] = (
+                            int(deconv_meta["iterations_used"]),
+                            "Deconvolution iterations used",
+                        )
+                        header["DECFWHM"] = (
+                            float(deconv_meta["psf_fwhm"]),
+                            "Deconvolution PSF FWHM (px)",
+                        )
+                        header.add_history(
+                            f"AstroStack deconvolved the linear stack "
+                            f"({deconv_meta['mode']}, "
+                            f"{deconv_meta['iterations_used']} iterations, "
+                            f"PSF FWHM {deconv_meta['psf_fwhm']:.2f} px "
+                            f"{deconv_meta['psf_source']})"
+                        )
+                    header["TRNSMASK"] = (
+                        "YES" if transient_meta is not None else "NONE",
+                        "Transient (cosmic-ray/trail) mask applied before background step",
                     )
-                    for key, index, label in (
-                        ("BGXX", 3, "x curvature"),
-                        ("BGXY", 4, "xy curvature"),
-                        ("BGYY", 5, "y curvature"),
+                    for channel, (coefficient, noise_sigma) in enumerate(
+                        zip(coefficients, noise_sigmas),
+                        start=1,
                     ):
-                        header[f"{key}{channel}"] = (
-                            float(coefficient[index])
-                            if coefficient.size == 6
-                            else 0.0,
-                            f"Channel {channel} {label}",
+                        if background_model == "tiled":
+                            header[f"BGX{channel}"] = (0.0, f"Channel {channel} tiled background")
+                            header[f"BGY{channel}"] = (0.0, f"Channel {channel} tiled background")
+                            header[f"NOISE{channel}"] = (float(noise_sigma), f"Channel {channel} noise sigma")
+                            continue
+                        if isinstance(coefficient, dict):
+                            header[f"BGX{channel}"] = (0.0, f"Channel {channel} RBF (non-parametric)")
+                            header[f"BGY{channel}"] = (0.0, f"Channel {channel} RBF (non-parametric)")
+                            for key, label in (("BGXX", "x curvature"), ("BGXY", "xy curvature"), ("BGYY", "y curvature")):
+                                header[f"{key}{channel}"] = (0.0, f"Channel {channel} {label} (RBF)")
+                            header[f"BGNPTS{channel}"] = (
+                                int(len(coefficient.get("v", []))),
+                                f"Channel {channel} RBF inlier samples",
+                            )
+                            continue
+                        header[f"BGX{channel}"] = (
+                            float(coefficient[1]),
+                            f"Channel {channel} x-gradient",
                         )
-                    header[f"NOISE{channel}"] = (
-                        noise_sigma,
-                        f"Channel {channel} robust noise sigma",
-                    )
-                header.add_history(
-                    "AstroStack subtracted a robust fitted linear or quadratic "
-                    "background surface while preserving the channel center level."
-                )
-                if denoise:
-                    history_noise = {
-                        None: (
-                            "AstroStack softly shrank low-amplitude "
-                            "high-frequency detail outside detected star "
-                            "masks; no generative model was used."
-                        ),
-                        "nlm": (
-                            "AstroStack denoised with non-local means; "
-                            "edge content was preserved."
-                        ),
-                        "epf": (
-                            "AstroStack denoised with an edge-preserving "
-                            "bilateral filter."
-                        ),
-                        "wavelet": (
-                            "AstroStack denoised in starlet-wavelet space "
-                            "(negative small-scale layers attenuated)."
-                        ),
-                    }[denoise_mode]
-                else:
-                    history_noise = (
-                        "AstroStack left per-pixel noise untouched "
-                        "(denoise=False); only the background surface was removed."
-                    )
-                header.add_history(history_noise)
-                if ghost_meta is not None:
+                        header[f"BGY{channel}"] = (
+                            float(coefficient[2]),
+                            f"Channel {channel} y-gradient",
+                        )
+                        for key, index, label in (
+                            ("BGXX", 3, "x curvature"),
+                            ("BGXY", 4, "xy curvature"),
+                            ("BGYY", 5, "y curvature"),
+                        ):
+                            header[f"{key}{channel}"] = (
+                                float(coefficient[index])
+                                if coefficient.size == 6
+                                else 0.0,
+                                f"Channel {channel} {label}",
+                            )
+                        header[f"NOISE{channel}"] = (
+                            noise_sigma,
+                            f"Channel {channel} robust noise sigma",
+                        )
                     header.add_history(
-                        "AstroStack masked ghost/scattered-light regions "
-                        f"({ghost_meta['method']}) and filled them with a "
-                        "robust local background before background removal."
+                        "AstroStack subtracted a robust fitted linear or quadratic "
+                        "background surface while preserving the channel center level."
                     )
-                if transient_meta is not None:
-                    header.add_history(
-                        "AstroStack masked transient artifacts (cosmic rays, "
-                        "trails) and filled them with a robust local "
-                        "background before background removal."
+                    if denoise:
+                        history_noise = {
+                            None: (
+                                "AstroStack softly shrank low-amplitude "
+                                "high-frequency detail outside detected star "
+                                "masks; no generative model was used."
+                            ),
+                            "nlm": (
+                                "AstroStack denoised with non-local means; "
+                                "edge content was preserved."
+                            ),
+                            "epf": (
+                                "AstroStack denoised with an edge-preserving "
+                                "bilateral filter."
+                            ),
+                            "wavelet": (
+                                "AstroStack denoised in starlet-wavelet space "
+                                "(negative small-scale layers attenuated)."
+                            ),
+                        }[denoise_mode]
+                    else:
+                        history_noise = (
+                            "AstroStack left per-pixel noise untouched "
+                            "(denoise=False); only the background surface was removed."
+                        )
+                    header.add_history(history_noise)
+                    if ghost_meta is not None:
+                        header.add_history(
+                            "AstroStack masked ghost/scattered-light regions "
+                            f"({ghost_meta['method']}) and filled them with a "
+                            "robust local background before background removal."
+                        )
+                    if transient_meta is not None:
+                        header.add_history(
+                            "AstroStack masked transient artifacts (cosmic rays, "
+                            "trails) and filled them with a robust local "
+                            "background before background removal."
+                        )
+                    output_hdu = fits.PrimaryHDU(data=output_map, header=header)
+                    output_hdu.writeto(staged_path, overwrite=True, checksum=True)
+                    del output_hdu
+                    if output.exists() and overwrite:
+                        os.replace(staged_path, output)
+                    else:
+                        os.link(staged_path, output)
+                        staged_path.unlink()
+                    _telemetry(
+                        {
+                            "event": "postprocess_complete",
+                            "denoise": bool(denoise),
+                            "denoise_mode": denoise_mode,
+                            "deconv": None if deconv_meta is None else deconv_meta,
+                            "ghost_mask": None if ghost_meta is None else {
+                                "method": ghost_meta["method"],
+                                "coverage": ghost_meta["coverage"],
+                            },
+                            "transient_mask": None if transient_meta is None else {
+                                "coverage": transient_meta["coverage"],
+                                "cosmic_ray_candidates": transient_meta[
+                                    "cosmic_ray_candidates"
+                                ],
+                                "trail_candidates": transient_meta["trail_candidates"],
+                            },
+                        },
+                        output,
                     )
-                output_hdu = fits.PrimaryHDU(data=output_map, header=header)
-                output_hdu.writeto(staged_path, overwrite=True, checksum=True)
-                del output_hdu
-                output_map._mmap.close()
-                output_map = None
-                if output.exists() and overwrite:
-                    os.replace(staged_path, output)
-                else:
-                    os.link(staged_path, output)
-                    staged_path.unlink()
-                _telemetry(
-                    {
-                        "event": "postprocess_complete",
-                        "denoise": bool(denoise),
-                        "denoise_mode": denoise_mode,
-                        "deconv": None if deconv_meta is None else deconv_meta,
-                        "ghost_mask": None if ghost_meta is None else {
-                            "method": ghost_meta["method"],
-                            "coverage": ghost_meta["coverage"],
-                        },
-                        "transient_mask": None if transient_meta is None else {
-                            "coverage": transient_meta["coverage"],
-                            "cosmic_ray_candidates": transient_meta[
-                                "cosmic_ray_candidates"
-                            ],
-                            "trail_candidates": transient_meta["trail_candidates"],
-                        },
-                    },
-                    output,
-                )
             finally:
-                if output_map is not None:
-                    output_map._mmap.close()
                 for temporary_path in (work_path, staged_path):
                     try:
                         temporary_path.unlink()
