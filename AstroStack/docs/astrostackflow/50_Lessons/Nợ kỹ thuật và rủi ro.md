@@ -60,7 +60,7 @@ S1–S13, S15–S17, S19/S20 đã fix + test (13 test mới, full suite 1344 pas
 
 | # | Còn mở | Vì sao chưa sửa |
 |---|---|---|
-| S14 | `stretch.stretch_to_8bit` default `symmetry_point=0.05` vs `export` default `None` (tự ước lượng sky) | đổi default sẽ đổi ảnh xuất của API phụ — cần chốt trước |
+| S14 | ~~`stretch.stretch_to_8bit` default SP `0.05` vs `export` `None`~~ **đã chốt+sửa 2026-11-13 (P1):** `stretch.stretch_to_8bit` mặc định `symmetry_point=None` và tự ước lượng từ sky (GHS) như `export.stretch_to_8bit`; truyền float để giữ điểm cố định legacy. API phụ, in-tree không hồi quy (`test_export_*` xanh) |
 | S18 | `cosmetic.py` chọn kernel theo `shape[0] <= 16` | heuristic chưa có số đo, đổi có thể tăng false repair |
 
 ## Nợ tài liệu

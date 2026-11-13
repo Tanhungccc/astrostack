@@ -30,7 +30,11 @@ final uint8 quantisation step.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
+
+from astrostack.errors import StackError
 
 
 def luminance(rgb: np.ndarray) -> np.ndarray:
@@ -494,12 +498,38 @@ def color_preserving_stretch(
     return out
 
 
+def _quantize_uint8(stretched: np.ndarray, *, source: str = "stretch") -> np.ndarray:
+    """Quantise a stretched array to uint8 without hiding non-finite pixels.
+
+    NaN/Inf used to become 0 through the uint8 cast, so an all-NaN stack
+    exported as a black image with exit code 0.  Now an all-non-finite
+    image raises, and a partial one is counted + warned before zeroing.
+    """
+    arr = np.asarray(stretched, dtype=np.float32)
+    finite = np.isfinite(arr)
+    if not finite.any():
+        raise StackError(
+            f"{source}: every pixel is non-finite (NaN/Inf); refusing to " 
+            "write a black image."
+        )
+    if not finite.all():
+        missing = int(arr.size - int(finite.sum()))
+        warnings.warn(
+            f"{source}: {missing} non-finite pixel(s) set to 0; " 
+            "check coverage/rejection before publishing.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        arr = np.where(finite, arr, 0.0)
+    return np.rint(np.clip(arr * 255.0, 0.0, 255.0)).astype(np.uint8)
+
+
 def stretch_to_8bit(
     image: np.ndarray,
     method: str = "ghs",
     shadows_percentile: float = 3.0,
     stretch_factor: float = 5.0,
-    symmetry_point: float = 0.05,
+    symmetry_point: float | None = None,
     midtones: float = 0.18,
     neutralize: bool = True,
     ghs_b: float | None = None,
@@ -507,13 +537,38 @@ def stretch_to_8bit(
     ghs_hp: float = 1.0,
     rgb_blend: bool = False,
 ) -> np.ndarray:
-    """Colour-preserving stretch quantised to uint8 (H, W[, 3])."""
+    """Colour-preserving stretch quantised to uint8 (H, W[, 3]).
+
+    ``symmetry_point`` defaults to ``None``: for GHS it is estimated from
+    the sky level (median of luminance), matching ``export.stretch_to_8bit``.
+    Pass an explicit float (e.g. ``0.05``) for the legacy fixed point.
+    """
+    img = np.asarray(image, dtype=np.float32)
+    if not np.isfinite(img).any():
+        raise StackError(
+            "stretch.stretch_to_8bit: every pixel is non-finite (NaN/Inf); " 
+            "refusing to write a black image."
+        )
+    sp = symmetry_point
+    if method == "ghs" and sp is None:
+        lum = img if img.ndim == 2 else luminance(
+            np.where(np.isfinite(img), img, np.nan)
+        )
+        finite = lum[np.isfinite(lum)]
+        lo = float(np.percentile(finite, shadows_percentile))
+        hi = float(np.percentile(finite, 99.9))
+        med = float(np.median(finite))
+        sp = (
+            float(np.clip((med - lo) / (hi - lo), 0.01, 0.5))
+            if hi > lo
+            else 0.05
+        )
     stretched = color_preserving_stretch(
         image,
         method=method,
         shadows_percentile=shadows_percentile,
         stretch_factor=stretch_factor,
-        symmetry_point=symmetry_point,
+        symmetry_point=0.05 if sp is None else sp,
         midtones=midtones,
         neutralize=neutralize,
         ghs_b=ghs_b,
@@ -521,7 +576,7 @@ def stretch_to_8bit(
         ghs_hp=ghs_hp,
         rgb_blend=rgb_blend,
     )
-    return np.rint(np.clip(stretched * 255.0, 0.0, 255.0)).astype(np.uint8)
+    return _quantize_uint8(stretched, source="stretch.stretch_to_8bit")
 
 
 __all__ = [
