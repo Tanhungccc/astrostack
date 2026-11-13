@@ -7071,9 +7071,10 @@ def stack_fits(
                 work_size=work_size,
                 total_tiles=total_tiles,
             )
-            result_map = np.memmap(
-                work_path, mode="r+", dtype=np.float32, shape=output_shape, order="C"
-            )
+            result_map = AtomicMemmap(
+                work_path, dtype=np.float32, shape=output_shape,
+                mode="r+", order="C", cleanup_on_error=False,
+            ).__enter__()
             print(
                 f"Resuming from tile {completed_tiles + 1}/{total_tiles}.",
                 flush=True,
@@ -7095,9 +7096,10 @@ def stack_fits(
                         pass
             completed_tiles = 0
             saturation_pixels = []
-            result_map = np.memmap(
-                work_path, mode="w+", dtype=np.float32, shape=output_shape, order="C"
-            )
+            result_map = AtomicMemmap(
+                work_path, dtype=np.float32, shape=output_shape,
+                mode="w+", order="C", cleanup_on_error=False,
+            ).__enter__()
             _write_checkpoint(
                 state_path,
                 config_hash=config_hash,
@@ -7116,37 +7118,41 @@ def stack_fits(
                         "file of the interrupted run. Start fresh with "
                         "--overwrite."
                     )
-                sentinel_z_work = np.memmap(
+                sentinel_z_work = AtomicMemmap(
                     sentinel_work_path,
                     dtype=np.float32,
                     mode="r+",
                     shape=(3, *stack_shape),
-                )
-                sentinel_n_work = np.memmap(
+                    cleanup_on_error=False,
+                ).__enter__()
+                sentinel_n_work = AtomicMemmap(
                     sentinel_work_path,
                     dtype=np.uint16,
                     mode="r+",
                     offset=sentinel_plane_bytes,
                     shape=(2, *stack_shape),
-                )
+                    cleanup_on_error=False,
+                ).__enter__()
             else:
                 # Preallocate the plane file, then map both views r+ — two
                 # w+ memmaps on one file truncate each other on Windows.
                 with open(sentinel_work_path, "wb") as plane_file:
                     plane_file.truncate(sentinel_work_size)
-                sentinel_z_work = np.memmap(
+                sentinel_z_work = AtomicMemmap(
                     sentinel_work_path,
                     dtype=np.float32,
                     mode="r+",
                     shape=(3, *stack_shape),
-                )
-                sentinel_n_work = np.memmap(
+                    cleanup_on_error=False,
+                ).__enter__()
+                sentinel_n_work = AtomicMemmap(
                     sentinel_work_path,
                     dtype=np.uint16,
                     mode="r+",
                     offset=sentinel_plane_bytes,
                     shape=(2, *stack_shape),
-                )
+                    cleanup_on_error=False,
+                ).__enter__()
 
         tile_stacker = _make_tile_combiner(
             backend=backend,
