@@ -32,13 +32,13 @@ nguon: [docs/00_OVERVIEW/REPO_MAP.md, docs/08_PROGRESS.md, AGENTS.md]
 
 | Hạng mục | Trạng thái |
 |---|---|
-| Sentinel repair | có test fail ổn định (`test_repair_with_registered_frames_removes_shifted_trail`) → chưa commit |
+| Sentinel repair | ~~test fail ổn định~~ **đã kiểm chứng pass 2026-11-13 (P0):** `test_repair_with_registered_frames_removes_shifted_trail` xanh trong trạng thái hiện tại; không còn blocker WIP này |
 | GPU registration default | mới 2.1×, gate là ≥3× → chưa flip |
 | `psf_fdr` | chậm ~40 phút/150 frame; không cải thiện đo được |
 | Star recovery flux | ~0.909, 8/16 sao mờ không blend |
 | **PSF giãn, không mất photon** | 50 frame A/B giữ 0,681 flux aperture/model; injection 5 frame recovery **0,9992/kênh**, peak offset 0 → chỉ giãn PSF. Xem [[Chương trình ảnh đẹp 2026-11]] |
-| `quality/tilt.py` FWHM | công thức `2.355·std` sai cho Moffat |
-| GUI `QThread.terminate()` | có thể hỏng CUDA context |
+| `quality/tilt.py` FWHM | ~~`2.355·std` trên cả patch (đo nền, sai Moffat)~~ **đã sửa 2026-11-13 (P0):** `_estimate_fwhm` dùng FWHM moment bậc hai trên residual trừ nền (Gaussian-equivalent, profile-agnostic cho tilt-gradient); test NaN-guard + Gaussian pin `test_tilt.py` xanh, `test_optics_qa.py` không hồi quy |
+| GUI `QThread.terminate()` | ~~có thể hỏng CUDA context~~ **đã kiểm chứng 2026-11-13 (P0):** không có `QThread.terminate()` trong `src/` (GUI dùng QThread workers không terminate cưỡng bức); rủi ro nêu không hiện hữu ở mã hiện tại |
 | Stack CPU registration | chậm ~30× so gọi trực tiếp (GIL/thread/BLAS) |
 | Alcyone seed 11 | battery **FAIL G1/G2/G3/G6** (flux 1.045, completeness 1.0; FPR 0.0042, null σ 14.1, whiteness ρ1 0.597, FWHM 1.33) → chưa đạt gate |
 | ~~Fused thiếu normalize frame~~ | **ĐÃ ĐÓNG (F31, 2026-11-12):** fused có IKSS normalize cùng hệ số tiled; đo 50 frame — fused-mean ≡ tiled-mean median/p99 **0,000** (trước: 2,882); sigma p99 2,95 = khác biệt estimator (F32) |

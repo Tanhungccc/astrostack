@@ -40,21 +40,42 @@ def detect_tilt(image: np.ndarray, min_stars: int = 20) -> dict:
 def _estimate_fwhm(img, x, y, size=11):
     h, w = img.shape
     half = size // 2
-    x0, x1 = max(0, int(x) - half), min(w, int(x) + half + 1)
-    y0, y1 = max(0, int(y) - half), min(h, int(y) + half + 1)
-    patch = img[y0:y1, x0:x1]
-    if patch.size == 0:
+    x0, x1 = max(0, int(round(x)) - half), min(w, int(round(x)) + half + 1)
+    y0, y1 = max(0, int(round(y)) - half), min(h, int(round(y)) + half + 1)
+    patch = np.asarray(img[y0:y1, x0:x1], dtype=np.float64)
+    if patch.size < 16:
         return 0.0
-    # NaN-guard: one NaN in the patch would otherwise propagate through std
-    # into the plane fit and report a silent NaN tilt (digest 48 A9).  Card
-    # 45 replaces this whole estimator (edge-clip + HFR) — keep the guard
-    # there too.  Border-truncated patches naturally read a smaller std;
-    # that bias is the card-45 replacement's job, not a silent NaN.
-    finite = patch[np.isfinite(patch)]
-    if finite.size < 4:
+    finite_mask = np.isfinite(patch)
+    if finite_mask.sum() < 16:
+        # All/mostly NaN: no width estimate, not a silent NaN (digest 48 A9).
         return 0.0
-    # FWHM approx: 2.355 * sigma of gaussian fit via std (finite-masked)
-    return float(np.std(finite) * 2.355)
+    # Background-subtracted intensity-weighted second-moment FWHM
+    # (Gaussian-equivalent: 2*sqrt(2*ln(2))*sigma).  Replaces the old
+    # 2.355*std(entire patch incl. background), which measured background
+    # spread, not star profile width, and was wrong for Moffat PSFs
+    # (vault: công thức 2.355·std sai cho Moffat).  A full Moffat fit is
+    # heavier; this moment estimator is robust and profile-agnostic as a
+    # width measure for tilt-gradient fitting.
+    finite_vals = patch[finite_mask]
+    bg = float(np.median(finite_vals))
+    resid = np.where(finite_mask, patch - bg, 0.0)
+    weights = np.where(resid > 0.0, resid, 0.0)
+    total = float(weights.sum())
+    if not np.isfinite(total) or total <= 0.0:
+        return 0.0
+    yy, xx = np.indices(patch.shape, dtype=np.float64)
+    cx = float((weights * xx).sum() / total)
+    cy = float((weights * yy).sum() / total)
+    var_x = float((weights * (xx - cx) ** 2).sum() / total)
+    var_y = float((weights * (yy - cy) ** 2).sum() / total)
+    sigma = float(np.sqrt(max(0.0, (var_x + var_y) / 2.0)))
+    if not np.isfinite(sigma) or sigma <= 0.0:
+        return 0.0
+    fwhm = 2.354820045 * sigma
+    # Sanity bounds: reject degenerate/background-only blobs.
+    if not (0.5 <= fwhm <= float(size * 2)):
+        return 0.0
+    return float(fwhm)
 
 
 __all__ = ["detect_tilt"]

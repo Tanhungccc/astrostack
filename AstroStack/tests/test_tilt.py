@@ -50,3 +50,19 @@ def test_detect_tilt_few_stars_reports_zero() -> None:
     assert result["tilt_angle_deg"] == 0.0
     assert result["tilted"] is False
     assert result["n_stars"] < 20
+
+
+def test_estimate_fwhm_gaussian_moment() -> None:
+    """Background-subtracted second-moment FWHM tracks a Gaussian profile.
+
+    Replaces the old 2.355*std(patch) which measured background spread
+    (vault: formula wrong for Moffat / meaningless for stars).
+    """
+    sigma = 2.0
+    yy, xx = np.mgrid[0:64, 0:64]
+    img = 100.0 + 2000.0 * np.exp(
+        -((xx - 32.0) ** 2 + (yy - 32.0) ** 2) / (2.0 * sigma ** 2)
+    )
+    img = img.astype(np.float32)
+    fwhm = _estimate_fwhm(img, 32.0, 32.0, size=21)
+    assert fwhm == pytest.approx(2.354820045 * sigma, rel=0.05)
