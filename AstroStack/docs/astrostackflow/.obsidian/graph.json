@@ -1,0 +1,79 @@
+{
+  "collapse-filter": false,
+  "search": "",
+  "showTags": true,
+  "showAttachments": false,
+  "hideUnresolved": false,
+  "showOrphans": true,
+  "collapse-color-groups": false,
+  "colorGroups": [
+    {
+      "query": "tag:#canon",
+      "color": {
+        "a": 1,
+        "rgb": 16097024
+      }
+    },
+    {
+      "query": "tag:#hub",
+      "color": {
+        "a": 1,
+        "rgb": 14692657
+      }
+    },
+    {
+      "query": "tag:#kien-truc",
+      "color": {
+        "a": 1,
+        "rgb": 5009141
+      }
+    },
+    {
+      "query": "tag:#module",
+      "color": {
+        "a": 1,
+        "rgb": 2148759
+      }
+    },
+    {
+      "query": "tag:#thuat-toan",
+      "color": {
+        "a": 1,
+        "rgb": 10237621
+      }
+    },
+    {
+      "query": "tag:#van-hanh",
+      "color": {
+        "a": 1,
+        "rgb": 15764480
+      }
+    },
+    {
+      "query": "tag:#bai-hoc",
+      "color": {
+        "a": 1,
+        "rgb": 14692657
+      }
+    },
+    {
+      "query": "tag:#nghien-cuu",
+      "color": {
+        "a": 1,
+        "rgb": 8818326
+      }
+    }
+  ],
+  "collapse-display": false,
+  "showArrow": true,
+  "textFadeMultiplier": -0.3,
+  "nodeSizeMultiplier": 1.1,
+  "lineSizeMultiplier": 1,
+  "collapse-forces": false,
+  "centerStrength": 0.5,
+  "repelStrength": 12,
+  "linkStrength": 1,
+  "linkDistance": 180,
+  "scale": 0.7880454025417741,
+  "close": true
+}

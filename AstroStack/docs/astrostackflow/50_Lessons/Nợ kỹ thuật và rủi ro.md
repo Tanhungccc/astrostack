@@ -1,0 +1,80 @@
+---
+tags: [bai-hoc, rui-ro]
+aliases: [Tech debt, Rủi ro, Open items]
+cap-nhat: 2026-11-12
+nguon: [docs/00_OVERVIEW/REPO_MAP.md, docs/08_PROGRESS.md, AGENTS.md]
+---
+
+# Nợ kỹ thuật và rủi ro
+
+> [!summary] Đọc note này trước khi hứa "xong"
+> Danh sách dưới đây là những chỗ **đã biết là chưa xong**. Không cái nào chặn build, nhưng tất cả đều có thể làm sai kết quả hoặc mất thời gian.
+
+## Rủi ro cao (R1–R3)
+
+| # | Vấn đề | Bằng chứng | Hệ quả |
+|---|---|---|---|
+| R1 | `cp.asarray` mỗi frame/tile, chưa reuse buffer | `backends.py` nhiều nhánh | tốn H2D, fragment VRAM |
+| R2 | Vòng đời output memmap còn `flush()` + `os.replace` thủ công | `fits_stack`, `postprocess`, `calibration` | rò handle nếu exception |
+| R3 | Nhiều `ThreadPoolExecutor` chia sẻ budget FD + ghi memmap theo index | 7 chỗ | đúng nhờ tile ownership, nhưng chỉ có assert mới giữ |
+| R4 | Mixed-exposure refuse gap: tiled loud-refuse trộn exposure (10s vs 20s, NGC7023 field 2, 2026-11-13) nhưng fused chấp nhận im lặng | parity-contract: 2 engine phải refuse cùng một input | fix: mirror guard exposure vào fused trước ramp gate; test ghim cả 2 engine refuse |
+
+
+## Chức năng "đỏ" (tồn tại nhưng chưa nối)
+
+- `chroma_clean.py` — 0 tham chiếu trong `src/`, `tests/`, `scripts/` (chỉ còn trong `scripts/method_search.py`).
+- `annotation.py` — chỉ GUI dùng; không có đường CLI/report.
+- Native C/C++ — **đã gỡ** 2026-11-05 (commit `3795e7c`), không còn là "nợ".
+
+## WIP / chưa đạt gate
+
+| Hạng mục | Trạng thái |
+|---|---|
+| Sentinel repair | có test fail ổn định (`test_repair_with_registered_frames_removes_shifted_trail`) → chưa commit |
+| GPU registration default | mới 2.1×, gate là ≥3× → chưa flip |
+| `psf_fdr` | chậm ~40 phút/150 frame; không cải thiện đo được |
+| Star recovery flux | ~0.909, 8/16 sao mờ không blend |
+| **PSF giãn, không mất photon** | 50 frame A/B giữ 0,681 flux aperture/model; injection 5 frame recovery **0,9992/kênh**, peak offset 0 → chỉ giãn PSF. Xem [[Chương trình ảnh đẹp 2026-11]] |
+| `quality/tilt.py` FWHM | công thức `2.355·std` sai cho Moffat |
+| GUI `QThread.terminate()` | có thể hỏng CUDA context |
+| Stack CPU registration | chậm ~30× so gọi trực tiếp (GIL/thread/BLAS) |
+| Alcyone seed 11 | battery **FAIL G1/G2/G3/G6** (flux 1.045, completeness 1.0; FPR 0.0042, null σ 14.1, whiteness ρ1 0.597, FWHM 1.33) → chưa đạt gate |
+| ~~Fused thiếu normalize frame~~ | **ĐÃ ĐÓNG (F31, 2026-11-12):** fused có IKSS normalize cùng hệ số tiled; đo 50 frame — fused-mean ≡ tiled-mean median/p99 **0,000** (trước: 2,882); sigma p99 2,95 = khác biệt estimator (F32) |
+| Gate flux Eagle | aperture r=7 báo 0.756 nhưng model flux 0.807 và PSF giãn 1.7×; sharp25 không cải thiện → xem [[Đo flux sao]] |
+| Speed S2 | **Chốt 2026-11-11: KHÔNG ĐẠT.** CPU 50 frame **344 s** (baseline 346 → gate 173 fail); GPU auto **52 s** nhưng **parity fail** (lệch 0,13 px, 11% pixel >1%, mean 5,9 ADU) → không tính; Siril cùng script **9,7 s** ⇒ còn **5,4×**. A8 GPU WSC chậm hơn host 2,17×; A4 cosmetic còn mở. Đã sửa virtual dither: CPU áp offset vào map toàn cục + mở bbox; 1 frame mean 0,009 ADU, 50 frame dither ON mean 0,107 ADU; CPU reg + GPU stack **40,8 s**; còn GPU registration sai peak (đã sửa: guard override; GPU shift khớp CPU max 0,0, GPU auto **28,8 s** (tiled, sau S3 P4 cosmetic kernel; trước 37,8 s) — S3 fused frame-major **16,3–16,8 s**, parity 5,7e-5 ADU, batch>4 OOM — Siril 9,7 s → **1,7×**; cần P5 stream overlap trước khi wire CLI. **Bước 2+3 (2026-11-12):** P5–P8 xong (steady 1,80–1,90 s); fused có masters + kappa-sigma + normalize IKSS + `--fused-engine` wired CLI (loud-flag). Đo lại 50 frame: gap 2,882 → **0,000 ADU** (fused-mean ≡ tiled-mean, p99 0,000); fused-sigma vs tiled-sclip p99 2,95 (estimator, F32); wall 8,5/10,2 s vs tiled 21,0/42,3 s. |
+| ~~Speed W1~~ | **ĐÃ SỬA (F33, 2026-11-12):** root cause = nanpercentile/nanmedian Python-call/pixel (357 s/call ở 4K) + vòng sigma full-tile ~100 vòng; sort-select bit-exact + active-set carry + scratch pixel-major; 50×4K **7m26s xong** (trước: không bao giờ xong); mask bit-equal, master ≤4 ULP float32; test ghim `test_winsorized_guard_parity.py`; còn mở: share sort, partition fast-path |
+
+## Nợ kiến trúc
+
+- **Nợ thuật toán:** 6 nhóm SOTA (P0.0/0.0b double-warp `--drizzle + similarity` đã sửa 2026-11-12) — xem [[Kiểm kê thuật toán và kế hoạch vượt Siril]].
+- **3 engine stacking** không parity ([[Ba engine xếp chồng]]).
+- `fits_stack.py` 7.766 dòng — CAP-EXCEED có lý do, nhưng là điểm nghẽn hiểu biết.
+- 3 đường stacking + 2 PCC + 4 quality path trùng chức năng (audit).
+- `integration/pipeline.py` và `fits_stack.py` chia sẻ khái niệm nhưng không code.
+
+## Silent bug backlog (2026-11-11)
+
+S1–S13, S15–S17, S19/S20 đã fix + test (13 test mới, full suite 1344 pass). Chi tiết + luật fallback: [[Silent bugs và fallback]].
+
+| # | Còn mở | Vì sao chưa sửa |
+|---|---|---|
+| S14 | `stretch.stretch_to_8bit` default `symmetry_point=0.05` vs `export` default `None` (tự ước lượng sky) | đổi default sẽ đổi ảnh xuất của API phụ — cần chốt trước |
+| S18 | `cosmetic.py` chọn kernel theo `shape[0] <= 16` | heuristic chưa có số đo, đổi có thể tăng false repair |
+
+## Nợ tài liệu
+
+- Số đo hiệu năng trong docs/11 từ 2026-11-04; code đã đổi.
+- `docs/08_PROGRESS.md` có dòng bị trộn format (bảng vỡ) — đừng tin tuyệt đối.
+- Nhiều report một-lần trong `reports/` chưa được archive.
+
+## Liên kết
+
+- [[Kiến trúc tổng thể]] · [[gpu]] · [[sentinel]] · [[Bài học điều tra]] · [[Silent bugs và fallback]]
+- Handoff phương pháp sửa: `reports/HANDOFF_FIX_METHOD_20261111.md`
+- Playbook theo vùng: `reports/HANDOFF_PER_AREA_PLAYBOOK_20261111.md`
+- S3 fused pass (design): `reports/research_20261111/02_research_card_s3_fused_gpu.md`
+
+> [!question]- Tự kiểm tra
+> 1. R1 là gì và vì sao nó quan trọng với VRAM?
+> 2. Hạng mục nào đang WIP và không được coi là xong?
+> 3. Vì sao 3 engine là nợ kiến trúc chứ không phải "linh hoạt"?

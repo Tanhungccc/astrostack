@@ -234,11 +234,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     stack_parser.add_argument(
         "--registration-model",
-        choices=("translation", "similarity"),
+        choices=("translation", "similarity", "star", "homography"),
         default="translation",
         help=(
             "translation uses phase correlation; similarity uses ECC "
-            "for bounded rotation and scale (requires --register-grbg)"
+            "for bounded rotation and scale (requires --register-grbg); "
+            "homography uses star triangles + DLT/RANSAC and is available "
+            "only with --drizzle --drizzle-engine v2"
         ),
     )
     stack_parser.add_argument(
@@ -466,16 +468,77 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     stack_parser.add_argument(
+        "--drizzle-output",
+        choices=("cfa", "rgb"),
+        default="cfa",
+        help="v2 output: raw CFA planes or debayered RGB",
+    )
+    stack_parser.add_argument(
+        "--drizzle-bitpix",
+        type=int,
+        choices=(16, 32),
+        default=32,
+        help="v2 output bit depth (16 halves the file)",
+    )
+    stack_parser.add_argument(
+        "--drizzle-engine",
+        choices=("legacy", "v2", "auto"),
+        default="legacy",
+        help=("drizzle implementation: legacy tile path, v2 raw-CFA "
+              "counts path, or auto (v2 for eligible CFA, legacy otherwise)"),
+    )
+    stack_parser.add_argument(
         "--drizzle-scale",
         type=float,
-        default=2.0,
-        help="drizzle output pixel scale relative to input (default: 2.0)",
+        default=1.0,
+        help=(
+            "drizzle output pixel scale relative to input (default: 1.0). "
+            "RGB output requires 1.0; use 2.0+ only with --drizzle-output cfa."
+        ),
     )
     stack_parser.add_argument(
         "--drizzle-pixfrac",
         type=float,
         default=0.9,
         help="drizzle drop pixfrac in (0, 1] (default: 0.9)",
+    )
+    stack_parser.add_argument(
+        "--drizzle-kernel",
+        choices=("square", "point", "turbo", "gaussian", "lanczos2", "lanczos3"),
+        default="square",
+        help=(
+            "legacy drizzle redistribution kernel (default: square, "
+            "flux-conserving). v2 is square-only"
+        ),
+    )
+    stack_parser.add_argument(
+        "--engine",
+        choices=("auto", "fused", "tiled"),
+        default="auto",
+        help=(
+            "stacking engine route (ADR 33): auto sends every fused-eligible "
+            "invocation to the frame-major fused GPU engine when CUDA is "
+            "usable (measured 11x vs tiled on 50x4K, parity 0.000 ADU, M45 "
+            "verdict unchanged), else tiles; 'fused' forces the fused engine "
+            "and loudly refuses ineligible flags; 'tiled' always tiles"
+        ),
+    )
+    stack_parser.add_argument(
+        "--fused-engine", action="store_true",
+        help=(
+            "legacy alias of --engine fused (force the frame-major fused "
+            "GPU engine; loud-refuse contract unchanged)"
+        ),
+    )
+    stack_parser.add_argument(
+        "--fused-affine-cache",
+        type=Path,
+        default=None,
+        help=(
+            "tiled registration-cache JSON (per-frame source_map) for the "
+            "fused engine; enables similarity/rotation (P0.2b). Requires "
+            "--no-auto-exclude and no filters/weights"
+        ),
     )
     stack_parser.add_argument(
         "--sigma-low",
@@ -1096,6 +1159,62 @@ def _wcs_seed_from_header(header) -> tuple[tuple[float, float] | None, float | N
         return None, None
 
 
+def _fused_unsupported(args, *, include_device: bool = True) -> list[str]:
+    """Flags the fused engine cannot honor (card S3 loud-refuse contract).
+
+    ``include_device=False`` drops the ``--device cpu`` entry: the ``auto``
+    route (ADR 33) treats a CPU-only machine as "tiled", never a refusal —
+    the refusal contract belongs to the forced ``--engine fused`` route.
+    """
+    unsupported = []
+    if include_device and args.device == "cpu":
+        unsupported.append("--device cpu (fused runs CUDA-only)")
+    if args.drizzle:
+        unsupported.append("--drizzle")
+    if args.cfa_split:
+        unsupported.append("--cfa-split")
+    if args.equalize_cfa:
+        unsupported.append("--equalize-cfa")
+    if args.dark_optim:
+        unsupported.append("--dark-optim")
+    if args.rejection_map is not None:
+        unsupported.append("--rejection-map")
+    if args.sentinel_map is not None or args.sentinel_repair:
+        unsupported.append("--sentinel-*")
+    # N7: --filter-* and --weight auto/--quality-from are fused-supported
+    # now; weighted combines stay eligible only WITH a weight source (a
+    # weighted combine without weights falls back to tiled, which owns
+    # the uniform-weighted path natively).
+    if args.combine in ("weighted", "weighted_sigma_clip") and (
+        args.weight != "auto" and args.quality_from is None
+    ):
+        unsupported.append(
+            f"--combine {args.combine} without --weight auto/--quality-from"
+        )
+    if args.registration_model not in {"translation", "similarity", "star"}:
+        unsupported.append(
+            "--registration-model (fused supports translation|similarity|star)"
+        )
+    if args.combine not in ("mean", "sigma-clip"):
+        unsupported.append(
+            f"--combine {args.combine} (fused: mean | sigma-clip)"
+        )
+    if args.combine == "sigma-clip" and args.sigma_iterations != 3:
+        unsupported.append(
+            "--sigma-iterations (fused kappa-sigma is a fixed "
+            "two-pass estimate)"
+        )
+    if args.reject_saturated:
+        unsupported.append("--reject-saturated")
+    if args.star_recovery:
+        unsupported.append("--star-recovery")
+    if args.palette != "none":
+        unsupported.append("--palette")
+    if args.star_removal != "off":
+        unsupported.append("--star-removal")
+    return unsupported
+
+
 def _wcs_bootstrap_seed(input_paths: list[Path], output_path: Path) -> dict | None:
     """Bootstrap the stack-header WCS from the FIRST frame (plan item 10).
 
@@ -1282,6 +1401,196 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Found {len(input_paths)} FITS frames.", flush=True)
             if args.stats_only:
                 return _run_stats_only(input_paths, args)
+            engine_route = "fused" if args.fused_engine else args.engine
+            fused_blockers: list[str] = []
+            if engine_route == "fused":
+                fused_blockers = _fused_unsupported(args)
+                if fused_blockers:
+                    raise StackError(
+                        "fused engine does not support: "
+                        + ", ".join(fused_blockers)
+                    )
+            elif engine_route == "auto":
+                from astropy.io import fits as _fits
+                from astrostack import device as _device
+                from astrostack.fits_io import detect_cfa_pattern as _detect_cfa_pattern
+
+                fused_blockers = _fused_unsupported(args, include_device=False)
+                if (
+                    args.registration_model in {"similarity", "star"}
+                    and args.auto_exclude
+                    and args.fused_affine_cache is None
+                ):
+                    # Auto may fall back to the tiled engine; a forced fused
+                    # run still raises the splice-contract error later.
+                    fused_blockers.append(
+                        "similarity + auto-exclude needs "
+                        "--fused-affine-cache or --no-auto-exclude"
+                    )
+                if args.device == "cpu":
+                    fused_blockers.append("--device cpu")
+                elif not fused_blockers:
+                    # Data-dependent eligibility (ADR 33): the fused engine
+                    # is Bayer-CFA only — mono frames tile.  Peek frame 0's
+                    # header (cheap; the same frame the WCS seed solves).
+                    first_header = _fits.getheader(input_paths[0])
+                    first_shape = (
+                        int(first_header.get("NAXIS2", 0)),
+                        int(first_header.get("NAXIS1", 0)),
+                    )
+                    if (
+                        _detect_cfa_pattern(
+                            first_header, args.cfa_pattern, first_shape
+                        )
+                        is None
+                    ):
+                        fused_blockers.append(
+                            "no Bayer CFA pattern (mono frames tile)"
+                        )
+                    elif not _device.gpu_available():
+                        fused_blockers.append("CUDA unavailable")
+                        print(
+                            "astrostack: notice: engine auto -> the fused "
+                            "engine needs CUDA; falling back to the tiled "
+                            "engine.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+            else:
+                fused_blockers = ["--engine tiled"]
+            if not fused_blockers:
+                # Frame-major fused engine (card S3, ADR 33 auto-route):
+                # GPU-only, translation registration, no tile loop.
+                from astrostack.stacking.fused_gpu import (
+                    QualityFilters,
+                    stack_fused_gpu,
+                )
+
+                filters = QualityFilters(
+                    fwhm_min=args.filter_fwhm_min,
+                    fwhm_max=args.filter_fwhm_max,
+                    round_min=args.filter_round_min,
+                    round_max=args.filter_round_max,
+                    bkg_min=args.filter_bkg_min,
+                    bkg_max=args.filter_bkg_max,
+                )
+                weight_source = (
+                    "auto"
+                    if args.weight == "auto"
+                    else ("file" if args.quality_from is not None else "none")
+                )
+                affine_maps = None
+                if args.fused_affine_cache is not None:
+                    from astrostack.stacking.fused_gpu import load_affine_cache
+
+                    if args.auto_exclude:
+                        raise StackError(
+                            "--fused-affine-cache requires --no-auto-exclude "
+                            "(P0.2b splice contract)."
+                        )
+                    if weight_source != "none" or any(
+                        value is not None
+                        for value in (
+                            args.filter_fwhm_min,
+                            args.filter_fwhm_max,
+                            args.filter_round_min,
+                            args.filter_round_max,
+                            args.filter_bkg_min,
+                            args.filter_bkg_max,
+                        )
+                    ):
+                        raise StackError(
+                            "--fused-affine-cache cannot be combined with "
+                            "--filter-* or --weight/--quality-from (P0.2b)."
+                        )
+                    affine_maps = load_affine_cache(
+                        Path(args.fused_affine_cache), len(input_paths)
+                    )
+                if affine_maps is None and args.registration_model in {
+                    "similarity",
+                    "star",
+                }:
+                    if args.auto_exclude:
+                        raise StackError(
+                            "--registration-model similarity/star on fused "
+                            "requires --no-auto-exclude (P0.2b splice contract)."
+                        )
+                    from astrostack.fits_io import detect_cfa_pattern
+                    from astrostack.fits_stack import _estimate_registrations
+                    from astropy.io import fits as _fits
+
+                    first_header = _fits.getheader(input_paths[0])
+                    shape = (
+                        int(first_header["NAXIS2"]),
+                        int(first_header["NAXIS1"]),
+                    )
+                    cfa_patterns = {}
+                    for path in input_paths:
+                        pattern = detect_cfa_pattern(
+                            _fits.getheader(path), args.cfa_pattern, shape
+                        )
+                        if pattern is None:
+                            raise StackError(
+                                "fused similarity needs Bayer CFA metadata "
+                                f"(or --cfa-pattern) on every frame; {path} "
+                                "has none."
+                            )
+                        cfa_patterns[path] = pattern
+                    print(
+                        "astrostack: notice: fused similarity pre-pass "
+                        f"({len(input_paths)} frames, CPU ECC on green).",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    estimates = _estimate_registrations(
+                        input_paths,
+                        shape,
+                        model=args.registration_model,
+                        saturation_limits={},
+                        cfa_patterns=cfa_patterns,
+                        warm_fraction=args.warm_fraction,
+                        workers=min(max(1, args.workers), 8),
+                        use_gpu=False,
+                        min_quality=args.registration_min_quality,
+                    )
+                    affine_maps = [estimate.source_map for estimate in estimates]
+
+                # Plan item 10 (card 34): the WCS seed is bootstrapped from
+                # the FIRST frame — the same frame the fused phase reference
+                # is built from — so the stamped WCS describes the stack's
+                # registration reference.  Un-engaged (no header seed / no
+                # catalog patch) or failed solve leaves the stack WCS-less,
+                # exactly like the tiled route.
+                wcs_header = _wcs_bootstrap_seed(input_paths, Path(args.output))
+                stack_fused_gpu(
+                    input_paths,
+                    Path(args.output),
+                    pattern=args.cfa_pattern,
+                    warm_fraction=args.warm_fraction,
+                    virtual_dither=not args.no_virtual_dither,
+                    affine_maps=affine_maps,
+                    bias_path=args.bias,
+                    dark_path=args.dark,
+                    flat_path=args.flat,
+                    dark_bias_subtracted=args.dark_bias_subtracted,
+                    combine=("sigma" if args.combine == "sigma-clip" else "mean"),
+                    sigma_low=args.sigma_low,
+                    sigma_high=(
+                        3.0 if args.sigma_high is None else args.sigma_high
+                    ),
+                    normalize=args.normalize,
+                    auto_exclude=args.auto_exclude,
+                    keep_ramp_frames=args.keep_ramp_frames,
+                    resume=args.resume,
+                    overwrite=args.overwrite,
+                    wcs_header=wcs_header,
+                    filters=filters,
+                    weight_source=weight_source,
+                    quality_scores_path=args.quality_from,
+                    weight_auto_clip=args.weight_auto_clip,
+                )
+                print(f"Stack written to: {args.output}")
+                return 0
             tile_mb = args.tile_mb
             if tile_mb == "auto":
                 tile_mb = _resolve_auto_tile_mb(args, n_frames=len(input_paths))
@@ -1296,6 +1605,99 @@ def main(argv: list[str] | None = None) -> int:
             # real catalog patch leaves the feature un-engaged (info line +
             # marker event); an engaged-but-failed solve is typed and loud
             # but non-fatal.  None means NO WCS keys on the stack header.
+            drizzle_engine = args.drizzle_engine
+            if args.drizzle and drizzle_engine == "auto":
+                v2_eligible = (
+                    args.register_grbg
+                    and not args.cfa_split
+                    and not args.equalize_cfa
+                    and not args.dark_optim
+                    and not args.reject_saturated
+                    and args.rejection_map is None
+                    and args.sentinel_map is None
+                    and not args.sentinel_repair
+                    and args.quality_from is None
+                    and args.weight != "auto"
+                    and args.combine == "mean"
+                    and args.drizzle_kernel == "square"
+                    and args.registration_model != "star"
+                    and not any(
+                        getattr(args, field) is not None
+                        for field in (
+                            "filter_fwhm_min",
+                            "filter_fwhm_max",
+                            "filter_round_min",
+                            "filter_round_max",
+                            "filter_bkg_min",
+                            "filter_bkg_max",
+                        )
+                    )
+                )
+                drizzle_engine = "v2" if v2_eligible else "legacy"
+                print(
+                    f"astrostack: drizzle engine auto -> {drizzle_engine}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if args.drizzle and drizzle_engine == "v2":
+                from astrostack.stacking.drizzle_v2_stack import stack_drizzle_v2
+
+                if args.drizzle_kernel != "square":
+                    raise StackError(
+                        "--drizzle-kernel is legacy-only; the v2 core is "
+                        "square-only."
+                    )
+                unsupported = []
+                if args.registration_model == "star":
+                    unsupported.append("--registration-model star")
+                if args.cfa_split:
+                    unsupported.append("--cfa-split")
+                if args.equalize_cfa:
+                    unsupported.append("--equalize-cfa")
+                if args.dark_optim:
+                    unsupported.append("--dark-optim")
+                if args.rejection_map is not None:
+                    unsupported.append("--rejection-map")
+                if args.sentinel_map is not None or args.sentinel_repair:
+                    unsupported.append("--sentinel-*")
+                if args.quality_from is not None or args.weight == "auto":
+                    unsupported.append("--quality-from/--weight auto")
+                if any(getattr(args, f) is not None for f in (
+                    "filter_fwhm_min", "filter_fwhm_max",
+                    "filter_round_min", "filter_round_max",
+                    "filter_bkg_min", "filter_bkg_max",
+                )):
+                    unsupported.append("--filter-*")
+                if unsupported:
+                    raise StackError(
+                        "drizzle v2 does not support: " + ", ".join(unsupported)
+                    )
+                if not args.register_grbg:
+                    raise StackError("drizzle v2 requires --register-grbg")
+                stack_drizzle_v2(
+                    input_paths, Path(args.output),
+                    scale=args.drizzle_scale,
+                    pixfrac=args.drizzle_pixfrac,
+                    cfa_pattern=args.cfa_pattern,
+                    normalize=args.normalize,
+                    bias_path=args.bias,
+                    dark_path=args.dark,
+                    flat_path=args.flat,
+                    dark_bias_subtracted=args.dark_bias_subtracted,
+                    output_mode=args.drizzle_output,
+                    bitpix=args.drizzle_bitpix,
+                    registration_model=args.registration_model,
+                    registration_min_quality=args.registration_min_quality,
+                    device=args.device,
+                    overwrite=args.overwrite,
+                )
+                print(f"Stack written to: {args.output}")
+                return 0
+            if args.registration_model == "homography":
+                raise StackError(
+                    "homography registration is only available with "
+                    "--drizzle --drizzle-engine v2"
+                )
             wcs_header = _wcs_bootstrap_seed(input_paths, Path(args.output))
             result = stack_fits(
                 input_paths,
@@ -1335,6 +1737,7 @@ def main(argv: list[str] | None = None) -> int:
                 drizzle=args.drizzle,
                 drizzle_scale=args.drizzle_scale,
                 drizzle_pixfrac=args.drizzle_pixfrac,
+                drizzle_kernel=args.drizzle_kernel,
                 sentinel_map=args.sentinel_map,
                 sentinel_repair=args.sentinel_repair,
                 sentinel_k=args.sentinel_k,
