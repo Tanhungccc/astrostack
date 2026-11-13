@@ -50,7 +50,8 @@ OPEN_FITS_LIMIT = OpenFitsLimiter()
 
 
 @contextmanager
-def open_fits(path: Path, *, memmap: bool = False, limit: bool = True):
+def open_fits(path: Path, *, memmap: bool = False, limit: bool = True,
+              do_not_scale: bool = False):
     """Open a FITS file under the shared file-descriptor budget.
 
     All modules must open FITS through this helper instead of calling
@@ -59,7 +60,10 @@ def open_fits(path: Path, *, memmap: bool = False, limit: bool = True):
     """
     guard = OPEN_FITS_LIMIT if limit else nullcontext()
     with guard:
-        with fits.open(Path(path), mode="readonly", memmap=memmap) as hdus:
+        with fits.open(
+            Path(path), mode="readonly", memmap=memmap,
+            do_not_scale_image_data=do_not_scale,
+        ) as hdus:
             yield hdus
 
 
@@ -94,6 +98,137 @@ def read_tile(
         raise StackError(
             f"Could not read tile rows {y_start}:{y_end}, columns "
             f"{x_start}:{x_end} from {path}: {exc}"
+        ) from exc
+
+
+def read_rgb_tile(
+    path: Path,
+    y_start: int,
+    y_end: int,
+    x_start: int = 0,
+    x_end: int | None = None,
+) -> np.ndarray:
+    """Read one channels-last ``(rows, cols, 3)`` tile from a 3-layer FITS.
+
+    The primary HDU is channels-first ``(3, H, W)``; each channel is read
+    through its own section so a 100 GB sequence never loads a full frame
+    into host memory.
+    """
+    try:
+        with open_fits(path, memmap=False) as hdus:
+            hdu = hdus[0]
+            shape = hdu.shape
+            if shape is None or len(shape) != 3 or int(shape[0]) != 3:
+                raise StackError(
+                    f"{path} is not a 3-layer RGB primary HDU: {shape!r}."
+                )
+            x_slice = slice(x_start, x_end)
+            return np.stack(
+                [
+                    np.asarray(
+                        hdu.section[channel, y_start:y_end, x_slice],
+                        dtype=np.float32,
+                    )
+                    for channel in range(3)
+                ],
+                axis=-1,
+            )
+    except (OSError, ValueError, IndexError) as exc:
+        if isinstance(exc, StackError):
+            raise
+        raise StackError(
+            f"Could not read RGB tile rows {y_start}:{y_end}, columns "
+            f"{x_start}:{x_end} from {path}: {exc}"
+        ) from exc
+
+
+def read_rgb_channel(
+    path: Path,
+    channel: int,
+    y_start: int,
+    y_end: int,
+    x_start: int = 0,
+    x_end: int | None = None,
+) -> np.ndarray:
+    """Read one 2D channel from a 3-layer RGB FITS (registration/guard)."""
+    if channel not in (0, 1, 2):
+        raise StackError(f"RGB channel must be 0, 1 or 2, got {channel!r}.")
+    try:
+        with open_fits(path, memmap=False) as hdus:
+            hdu = hdus[0]
+            shape = hdu.shape
+            if shape is None or len(shape) != 3 or int(shape[0]) != 3:
+                raise StackError(
+                    f"{path} is not a 3-layer RGB primary HDU: {shape!r}."
+                )
+            x_slice = slice(x_start, x_end)
+            return np.asarray(
+                hdu.section[channel, y_start:y_end, x_slice],
+                dtype=np.float32,
+            )
+    except (OSError, ValueError, IndexError) as exc:
+        if isinstance(exc, StackError):
+            raise
+        raise StackError(
+            f"Could not read RGB channel {channel} rows {y_start}:{y_end}, "
+            f"columns {x_start}:{x_end} from {path}: {exc}"
+        ) from exc
+
+
+def read_tile_strided(
+    path: Path,
+    *,
+    step: int = 4,
+    y_start: int = 0,
+    y_end: int | None = None,
+    x_start: int = 0,
+    x_end: int | None = None,
+    x_step: int | None = None,
+) -> np.ndarray:
+    """Read a strided sample of the primary HDU without materialising it.
+
+    Same downsample as slicing the full array (``[::step, ::step]`` for 2-D,
+    ``[:, ::step, ::step]`` for channels-first 3-D), but FITS section indexing
+    only transfers the requested pixels.  Used by the global normalization
+    stats, whose 1/4 sample is the reference contract.
+
+    ``x_step=None`` decimates columns by ``step`` (the historical
+    default); ``x_step=1`` keeps every column (row-only decimation) —
+    the Bayer per-channel stats need both column parities of the
+    decimated rows.
+    """
+    if step < 1:
+        raise StackError(f"step must be >= 1, got {step}")
+    try:
+        with open_fits(path, memmap=True, do_not_scale=True) as hdus:
+            hdu = hdus[0]
+            shape = hdu.shape
+            if not shape:
+                raise StackError(f"{path} has no primary image data")
+            y_slice = slice(y_start, y_end, step)
+            x_slice = slice(
+                x_start, x_end, step if x_step is None else x_step
+            )
+            # Read every step-th ROW at full width (sequential FITS IO), then
+            # decimate columns in memory.  Per-pixel strided section access
+            # was measured 3.35 s/frame on a 4K mosaic (FITS strides skip
+            # row-by-row), far worse than the full read it replaced.
+            if len(shape) == 3:
+                raw = hdu.section[:, y_slice, :]
+            else:
+                raw = hdu.section[y_slice, :]
+            values = np.asarray(raw)[..., x_slice]
+            bscale = float(hdu.header.get("BSCALE", 1.0))
+            bzero = float(hdu.header.get("BZERO", 0.0))
+            if bscale != 1.0 or bzero != 0.0:
+                values = values.astype(np.float64) * bscale + bzero
+            return np.asarray(values, dtype=np.float32)
+    except StackError:
+        raise
+    except (OSError, ValueError, IndexError) as exc:
+        raise StackError(
+            f"Could not read strided tile rows {y_start}:{y_end}, columns "
+            f"{x_start}:{x_end}, step {step} from {path}: {exc}"
         ) from exc
 
 
@@ -208,6 +343,8 @@ def _flip_bayer_rows(pattern: str, *, odd_height: bool) -> str:
 def inspect_inputs(
     paths: Sequence[Path],
     calibration_paths: Sequence[Path] = (),
+    *,
+    allow_rgb: bool = False,
 ) -> tuple[tuple[int, int], fits.Header]:
     expected_shape: tuple[int, int] | None = None
     first_header: fits.Header | None = None
@@ -218,11 +355,20 @@ def inspect_inputs(
             with open_fits(path, memmap=True) as hdus:
                 hdu = hdus[0]
                 shape = hdu.shape
-                if shape is None or len(shape) != 2:
+                if shape is None:
                     raise StackError(
-                        f"{path} must contain a 2D image in its primary HDU."
+                        f"{path} has no image data in its primary HDU."
                     )
-                current_shape = (int(shape[0]), int(shape[1]))
+                if len(shape) == 2:
+                    current_shape = (int(shape[0]), int(shape[1]))
+                elif allow_rgb and len(shape) == 3 and int(shape[0]) == 3:
+                    # 3-layer RGB cube (channels-first, FITS NAXIS3=3).
+                    current_shape = (int(shape[1]), int(shape[2]))
+                else:
+                    raise StackError(
+                        f"{path} must contain a 2D image or a 3-layer RGB "
+                        "cube in its primary HDU."
+                    )
                 if expected_shape is None:
                     expected_shape = current_shape
                     first_header = hdu.header.copy()

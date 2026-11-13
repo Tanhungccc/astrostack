@@ -701,9 +701,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     stack_parser.add_argument(
         "--normalize",
-        choices=("none", "add", "mul", "addscale", "mulscale"),
+        choices=(
+            "none", "add", "mul", "addscale", "mulscale",
+            "addscale-rgb", "mulscale-rgb",
+        ),
         default="none",
-        help="per-frame normalization mode (Siril -norm): none (default), add, mul, addscale, mulscale",
+        help=(
+            "per-frame normalization mode (Siril -norm): none (default), "
+            "add, mul, addscale, mulscale; the -rgb variants normalize each "
+            "channel separately (fixes per-frame color drift across the "
+            "night — vault Nợ R5)"
+        ),
     )
     stack_parser.add_argument("--filter-fwhm-min", type=float, default=None)
     stack_parser.add_argument("--filter-fwhm-max", type=float, default=None)

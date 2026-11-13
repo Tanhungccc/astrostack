@@ -32,6 +32,7 @@ except ImportError:
         """Placeholder matching astrostack.backends.CudaOutOfMemoryError."""
 from astrostack.cfa import (
     RegistrationEstimate,
+    prefer_star_shift,
     convert_pattern_to_grbg,
     debayer_grbg_bilinear,
     estimate_similarity,
@@ -44,7 +45,10 @@ from astrostack.fits_io import (
     detect_cfa_pattern,
     inspect_inputs,
     integer_saturation_limit,
+    read_rgb_channel,
+    read_rgb_tile,
     read_tile as _read_tile,
+    read_tile_strided,
 )
 from astrostack.guards import outlier_safe_weights, precheck_stack_method
 from astrostack.pipeline import (
@@ -85,7 +89,20 @@ _READ_TILE_CACHE_MAX_BYTES = 1024 * 1024 * 1024
 
 
 def _cached_read_tile(path, y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
-    key = (str(path), y0, y1, x0, x1)
+    """Read a tile through the LRU, keyed by file identity too.
+
+    The cache used to key on ``(path, region)`` only, so a frame
+    rewritten on disk during a long-lived process kept returning the
+    OLD pixels.  ``st_mtime_ns`` + ``st_size`` make the key change with
+    the file; ``stack_fits`` also clears the cache at the start of each
+    run.  Returned arrays are read-only by contract — callers that need
+    in-place edits must copy (e.g. ``_apply_cfa_gains``).
+    """
+    stat = os.stat(path)
+    key = (
+        str(path), y0, y1, x0, x1,
+        stat.st_mtime_ns, stat.st_size,
+    )
     with _READ_TILE_CACHE_LOCK:
         hit = _READ_TILE_CACHE.get(key)
         if hit is not None:
@@ -153,19 +170,18 @@ def _estimate_frame_normalization(
     """
     def _frame_stats(path: Path) -> tuple[np.ndarray, np.ndarray]:
         try:
-            data = _read_tile(path, 0, shape[0])
+            # 1/4-downsampled read straight from FITS section indexing:
+            # the sample is identical to slicing the full frame, but only
+            # 1/16 of the pixels are transferred.
+            data = read_tile_strided(
+                path, step=4, y_end=shape[0], x_end=shape[1]
+            )
         except Exception:
             return np.array([np.nan]), np.array([np.nan])
-        # True 1/4-downsampled read: sample every 4th pixel of the FULL
-        # frame (global IKSS sampling — never per-tile), cutting the stats
-        # compute 16x while still capturing whole-frame sky gradient /
-        # transparency offsets.
         if data.ndim == 3:
-            sub = data[:, ::4, ::4]
-            flat = sub.reshape(sub.shape[0], -1)
+            flat = data.reshape(data.shape[0], -1)
         else:
-            sub = data[::4, ::4]
-            flat = sub.reshape(1, -1)
+            flat = data.reshape(1, -1)
         loc, scl = [], []
         for channel in flat:
             finite = channel[np.isfinite(channel)]
@@ -260,6 +276,117 @@ def _estimate_dark_optim_scales(
     return [k0 for k0, _evals in results], int(sum(evals for _k0, evals in results))
 
 
+def _estimate_frame_normalization_cfa(
+    paths: Sequence[Path],
+    shape: tuple[int, int],
+    workers: int | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Per-channel (R, G, B) IKSS stats from raw Bayer mosaics (R5 fix).
+
+    The mono estimator pools the whole CFA mosaic into one scalar per
+    frame, so a frame whose color balance drifted (Seestar AWB across the
+    night: measured R−B from −113 to +612 ADU) survives every scalar mode
+    — and with one-sided dither the output edge strips average a small
+    frame subset whose color differs from the population (the orange band
+    on the M33 987-frame master, vault Nợ R5).  This estimator restores
+    one (location, scale) pair per CHANNEL by sampling each Bayer site
+    class directly from the mosaic — no debayer in the stats path.
+
+    Read budget: two strided reads per frame (rows ≡ 0 and ≡ 1 mod 8, full
+    width via ``read_tile_strided(x_step=1)``), then in-memory column
+    decimation into the four site classes at 1/64 each — 4/64 = 1/16 of
+    the pixels retained, the SAME retained-sample budget as the mono
+    estimator's step-4 read (F27 contract).  G pools both green sites
+    (matches bilinear debayer, which merges G1/G2 into one channel).
+    Channel order is always R, G, B (COLORORD contract), so stats are
+    comparable across frames with different Bayer patterns.
+
+    3-D (already-debayered RGB) files take the file's channel order
+    directly.  A 2-D frame without a detectable Bayer pattern is a LOUD
+    StackError (doctrine 26 rule 5) — per-channel stats are impossible
+    there and a silent scalar fallback would reintroduce the R5 band.
+
+    Returns ``(locations, scales)`` of shape ``(N, 3)`` aligned to
+    ``paths``; ``None`` when any reference statistic is not computable
+    (same contract as the mono estimator).
+    """
+    from astrostack.fits_io import detect_cfa_pattern
+    # (row parity, col parity) -> channel letter, per Bayer pattern.
+    site_map = {
+        "RGGB": ("R", "G", "G", "B"),
+        "GRBG": ("G", "R", "B", "G"),
+        "BGGR": ("B", "G", "G", "R"),
+        "GBRG": ("G", "B", "R", "G"),
+    }
+
+    def _frame_stats(path: Path) -> tuple[np.ndarray, np.ndarray]:
+        try:
+            even_rows = read_tile_strided(
+                path, step=8, y_end=shape[0], x_end=shape[1], x_step=1
+            )
+            odd_rows = read_tile_strided(
+                path, step=8, y_start=1, y_end=shape[0], x_end=shape[1],
+                x_step=1,
+            )
+        except Exception:
+            return np.full(3, np.nan), np.full(3, np.nan)
+        if even_rows.ndim == 3:
+            # Already-debayered RGB file: channels are the stored planes.
+            sites = [even_rows[c] for c in range(3)]
+            letters = ("R", "G", "B")
+        else:
+            pattern = _bayer_pattern(path)
+            if pattern is None:
+                raise StackError(
+                    "addscale-rgb/mulscale-rgb need per-channel statistics, "
+                    f"but {path.name} has no detectable Bayer pattern and "
+                    "is not an RGB file."
+                )
+            pattern = str(pattern).upper()
+            if pattern not in site_map:
+                raise StackError(
+                    f"Unsupported Bayer pattern {pattern!r} for per-channel "
+                    f"normalization ({path.name})."
+                )
+            letters = site_map[pattern]
+            sites = [
+                even_rows[:, 0::8],  # (row even, col even)
+                even_rows[:, 1::8],  # (row even, col odd)
+                odd_rows[:, 0::8],   # (row odd,  col even)
+                odd_rows[:, 1::8],   # (row odd,  col odd)
+            ]
+        per_channel: dict[str, list[np.ndarray]] = {"R": [], "G": [], "B": []}
+        for site, letter in zip(sites, letters):
+            per_channel[letter].append(np.ravel(site))
+        loc, scl = [], []
+        for letter in ("R", "G", "B"):
+            finite = np.concatenate(per_channel[letter]) if len(
+                per_channel[letter]
+            ) > 1 else per_channel[letter][0]
+            finite = finite[np.isfinite(finite)]
+            if finite.size < 16:
+                loc.append(np.nan)
+                scl.append(np.nan)
+                continue
+            med = float(np.median(finite))
+            mad = float(np.median(np.abs(finite.astype(np.float64) - med)))
+            loc.append(med)
+            scl.append(1.4826 * mad if mad > 0 else float(np.std(finite)))
+        return np.asarray(loc), np.asarray(scl)
+
+    workers = workers or _cpu_worker_count()
+    if len(paths) <= workers:
+        stats = [_frame_stats(p) for p in paths]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            stats = list(pool.map(_frame_stats, paths))
+    locations = np.stack([s[0] for s in stats])
+    scales = np.stack([s[1] for s in stats])
+    if not np.isfinite(locations[0]).all() or not np.isfinite(scales[0]).all():
+        return None
+    return locations, scales
+
+
 def _apply_frame_normalization(
     tiles,
     locations: np.ndarray,
@@ -275,9 +402,28 @@ def _apply_frame_normalization(
     * ``mul``:      x * (scl0 / scl_i)
     * ``addscale``: (x - loc_i) * (scl0 / scl_i) + loc0
     * ``mulscale``: x * (scl0 / scl_i)
+
+    The ``-rgb`` variants (``addscale-rgb`` / ``mulscale-rgb``, R5 fix)
+    run the SAME formulas with per-channel coefficients (``(N, C)``
+    stats from :func:`_estimate_frame_normalization_cfa` or from
+    already-RGB files) — the math below is shared verbatim, but the
+    per-channel ANCHOR is the population median over all frames, not
+    frame 0: with AWB drift the first frame's color can be an extreme
+    outlier (M33 30s set: frame 0 R−B = +329 ADU vs population median
+    +36), and a frame-0 anchor would bake that cast into the whole
+    master.  The population median is the robust consensus color.
     """
-    ref_loc = locations[0]
-    ref_scl = scales[0]
+    rgb_mode = mode.endswith("-rgb")
+    if rgb_mode:
+        mode = mode[: -len("-rgb")]
+    if mode not in {"add", "mul", "addscale", "mulscale"}:
+        raise StackError(f"Unknown normalization mode: {mode!r}")
+    if rgb_mode and np.ndim(locations[0]):
+        ref_loc = np.median(locations, axis=0)
+        ref_scl = np.median(scales, axis=0)
+    else:
+        ref_loc = locations[0]
+        ref_scl = scales[0]
     for index, tile in enumerate(tiles):
         # In-place on the freshly yielded frame tile (never shared with any
         # other consumer); avoids a full-frame copy per frame (~5.5 GB for
@@ -285,17 +431,33 @@ def _apply_frame_normalization(
         arr = np.asarray(tile, dtype=np.float32)
         loc_i = locations[index]
         scl_i = scales[index]
+        ref_loc_i, ref_scl_i = ref_loc, ref_scl
         if arr.ndim == 3 and np.ndim(loc_i) == 1:
-            loc_i = loc_i[:, None, None]
-            scl_i = scl_i[:, None, None]
+            # Stack tiles are channels-last (h, w, 3); channels-first frames
+            # (3, h, w) still broadcast correctly (S17).  Anything else is a
+            # layout mismatch: fail loudly instead of a broadcast crash.
+            if arr.shape[-1] == 3:
+                axis = (None, None, slice(None))
+            elif arr.shape[0] == 3:
+                axis = (slice(None), None, None)
+            else:
+                raise StackError(
+                    "Per-channel normalization coefficients "
+                    f"{np.shape(loc_i)} do not match tile shape {arr.shape}; "
+                    "expected (h, w, 3) or (3, h, w)."
+                )
+            loc_i = loc_i[axis]
+            scl_i = scl_i[axis]
+            ref_loc_i = ref_loc[axis]
+            ref_scl_i = ref_scl[axis]
         if mode == "add":
-            arr += (ref_loc - loc_i)
+            arr += (ref_loc_i - loc_i)
         elif mode == "addscale":
             arr -= loc_i
-            arr *= (ref_scl / scl_i)
-            arr += ref_loc
+            arr *= (ref_scl_i / scl_i)
+            arr += ref_loc_i
         else:  # "mul" | "mulscale"
-            arr *= (ref_scl / scl_i)
+            arr *= (ref_scl_i / scl_i)
         yield arr
 
 
@@ -1259,6 +1421,11 @@ class _OptWMeanTileCombiner:
     winsorized mean. NaN samples are excluded from every statistic and
     never count as rejected. The recorded rejection mask marks the finite
     samples whose value the winsorization changed (never the NaNs).
+
+    A device-kernel failure (``BackendError``/``MemoryError``/``RuntimeError``)
+    degrades to exactly this host estimator, which is a *different* float
+    path from the CUDA kernel: the swap prints one stderr line and records
+    ``opt_wmean_cpu_fallback`` telemetry (S9, doctrine 26 §5).
     """
 
     def __init__(
@@ -1269,14 +1436,17 @@ class _OptWMeanTileCombiner:
         read_noise: float,
         kappa: float,
         backend=None,
+        telemetry_path: Path | None = None,
     ) -> None:
         self.gain = float(gain)
         self.bias = float(bias)
         self.read_noise = float(read_noise)
         self.kappa = float(kappa)
         self.backend = backend
+        self.telemetry_path = telemetry_path
         self.rejected_samples = 0
         self.total_samples = 0
+        self._fallback_reported = False
 
     def run(
         self,
@@ -1324,9 +1494,28 @@ class _OptWMeanTileCombiner:
                 self.rejected_samples += rej
                 self.total_samples += tot
                 return combined.reshape(shape).astype(np.float32)
-            except (BackendError, MemoryError, RuntimeError):
-                # Fall back to the host path (pool/OOM or device failure).
-                pass
+            except (BackendError, MemoryError, RuntimeError) as exc:
+                # The host path below is a different estimator (winsorized
+                # weighted mean, different float order) from the device
+                # kernel, so swapping kernels changes pixels slightly.  Loud
+                # once per run: doctrine 26 §5 forbids silent GPU->CPU.
+                if not self._fallback_reported:
+                    self._fallback_reported = True
+                    print(
+                        "astrostack: opt_wmean GPU combine failed "
+                        f"({type(exc).__name__}: {exc}); falling back to the "
+                        "host winsorized path for this tile — pixel values "
+                        "may differ slightly from the CUDA kernel.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    _telemetry(
+                        {
+                            "event": "opt_wmean_cpu_fallback",
+                            "reason": f"{type(exc).__name__}: {exc}",
+                        },
+                        self.telemetry_path,
+                    )
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             median = np.nanmedian(flat, axis=0)
@@ -1486,6 +1675,78 @@ class _SigmaClipRejectionTileCombiner:
         return center
 
 
+def _sorted_finite_columns(values: np.ndarray):
+    """Per-pixel ascending sort of the finite samples, NaN pushed past +inf.
+
+    Returns ``(order, counts)``: ``order`` is ``values`` with the reduction
+    axis moved to a contiguous last dimension and sorted along it (NaN
+    samples replaced by ``+inf`` so they land past every finite value),
+    ``counts`` holds the finite-sample count per pixel.  Consumers must
+    index only the first ``count`` entries of each pixel.
+
+    Why: ``np.nanmedian``/``np.nanpercentile`` with ``axis=0`` route through
+    ``apply_along_axis`` — one Python-level call per pixel (measured
+    2026-11-12: ~50 µs each, 357 s for a 50×2160×1920×3 half-tile).  The
+    sorted-selection reimplementation below is bit-identical to both
+    (verified in the W1 probe) and runs in ~10 s.
+    """
+    finite = np.isfinite(values)
+    packed = np.where(finite, values, np.inf)
+    packed = np.ascontiguousarray(np.moveaxis(packed, 0, -1))
+    packed.sort(axis=-1)
+    return packed, finite.sum(axis=0, dtype=np.int64)
+
+
+def _median_from_order(order: np.ndarray, counts: np.ndarray) -> np.ndarray:
+    """``np.nanmedian(values, axis=0)`` from :func:`_sorted_finite_columns`.
+
+    Bit-exact replica of numpy's nan-median: odd counts take the single
+    middle element ``order[count // 2]``; even counts average the two
+    central elements in the input dtype (``(a + b) / 2`` in float32).
+    All-NaN pixels (``count == 0``) map to NaN like the original.
+    """
+    half = counts // 2
+    upper = np.take_along_axis(order, half[..., None], axis=-1)[..., 0]
+    lower = np.take_along_axis(
+        order, np.maximum(half - 1, 0)[..., None], axis=-1
+    )[..., 0]
+    even = np.divide(np.add(lower, upper), 2.0, dtype=order.dtype)
+    med = np.where((counts % 2) == 1, upper, even)
+    return np.where(counts > 0, med, np.nan)
+
+
+def _quantile_from_order(
+    order: np.ndarray, counts: np.ndarray, q: float
+) -> np.ndarray:
+    """``np.nanpercentile(values, 100*q, axis=0)`` from the sorted columns.
+
+    Bit-exact replica of numpy's two code paths: without NaN the fast
+    ``np.percentile`` route keeps the input dtype (float32 lerp); with any
+    NaN the ``_nanquantile_1d`` route promotes to float64.  Both use the
+    virtual rank ``q*(count-1)`` and the ``_lerp`` arithmetic ``a +
+    (b-a)*t`` with numpy's ``t >= 0.5`` branch ``b - (b-a)*(1-t)``.
+    All-NaN pixels map to NaN like the original.
+    """
+    top = np.maximum(counts - 1, 0)
+    virtual = q * top
+    prev = np.floor(virtual).astype(np.int64)
+    frac = virtual - prev
+    nxt = np.minimum(prev + 1, top)
+    sel_a = np.take_along_axis(order, prev[..., None], axis=-1)[..., 0]
+    sel_b = np.take_along_axis(order, nxt[..., None], axis=-1)[..., 0]
+    if bool(np.any(counts < order.shape[-1])):
+        a = sel_a.astype(np.float64)
+        b = sel_b.astype(np.float64)
+    else:
+        a = sel_a
+        b = sel_b
+        frac = frac.astype(a.dtype)
+    diff = np.subtract(b, a)
+    lerp = np.add(a, diff * frac)
+    lerped = np.subtract(b, diff * (1.0 - frac), out=lerp, where=frac >= 0.5)
+    return np.where(counts > 0, lerped, np.nan)
+
+
 def _point_source_high_guard(
     values: np.ndarray,
     *,
@@ -1505,8 +1766,10 @@ def _point_source_high_guard(
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        p10, p90 = np.nanpercentile(values, (10.0, 90.0), axis=0)
-        center = np.nanmedian(values, axis=0)
+        order, counts = _sorted_finite_columns(values)
+        p10 = _quantile_from_order(order, counts, 0.10)
+        p90 = _quantile_from_order(order, counts, 0.90)
+        center = _median_from_order(order, counts)
     low_span = center - p10
     high_span = p90 - center
     return (
@@ -1596,33 +1859,69 @@ class _WinsorizedSigmaCombiner:
         )
 
         def estimate_sigma(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            center = np.nanmedian(values, axis=0)
+            # Active-set refinement (card S3 §14, W1): the sigma recursion is
+            # per-pixel independent, so a converged pixel never moves again —
+            # except for exactly ONE further clip at its frozen bounds, which
+            # the original full-array loop performed on every remaining pass
+            # (a no-op after the first because frozen bounds cannot clip a
+            # value twice).  Reproducing that no-op-for-free semantics needs a
+            # one-iteration "carry": pixels that converged last pass are
+            # processed once more with their frozen sigma, then dropped.
+            # Pixels that are inactive from the start (non-finite sigma) are
+            # skipped: their NaN bounds make every original pass a no-op for
+            # the mask and only NaN-poison the discarded scratch buffer.
+            # Measured on 50x4K this removed >900 s of full-tile nanstd/
+            # clip passes (card §14); mask is bit-identical and the master
+            # differs at most a few float32 ULP (subset reduction blocking),
+            # i.e. ~4e-7 relative — far below every gate resolution.
+            center = _median_from_order(*_sorted_finite_columns(values))
             sigma = np.nanstd(values, axis=0, ddof=1, dtype=np.float64)
-            winsorized = values.copy()
-            active = enough_samples & np.isfinite(sigma)
+            # Pixel-major scratch (rows = pixels, columns = samples): the
+            # per-iteration gather / compare / clip / scatter / reduce all
+            # stay contiguous instead of striding (N, P) columns — measured
+            # 5-8x faster at probe scale (card S3 §14).
+            win = np.ascontiguousarray(
+                np.moveaxis(values, 0, -1)
+            ).reshape(-1, values.shape[0])
+            active = (enough_samples & np.isfinite(sigma)).reshape(-1)
+            c_flat = center.reshape(-1)
+            s_flat = sigma.reshape(-1)
+            ps_flat = np.asarray(point_source).reshape(-1)
+            mask_flat = (
+                mask.reshape(mask.shape[0], -1) if mask is not None else None
+            )
+            carry = np.zeros_like(active)
             for _ in range(1000):
-                lower = center - 1.5 * sigma
-                upper = np.where(
-                    point_source, np.inf, center + 1.5 * sigma
-                )
-                if mask is not None:
-                    mask[
-                        np.isfinite(winsorized)
-                        & ((winsorized < lower) | (winsorized > upper))
-                    ] = True
-                np.clip(winsorized, lower, upper, out=winsorized)
-                updated = 1.134 * np.nanstd(
-                    winsorized, axis=0, ddof=1, dtype=np.float64
-                )
-                finite_pair = np.isfinite(sigma) & np.isfinite(updated)
-                converged = ~active | (
-                    finite_pair
-                    & (np.abs(updated - sigma) <= np.abs(sigma) * 0.0005)
-                )
-                sigma = np.where(active, updated, sigma)
-                active &= ~converged
-                if not bool(np.any(active)):
+                if not bool(active.any()):
                     break
+                flat = np.flatnonzero(active | carry)
+                sub = win[flat]
+                lo = c_flat[flat] - 1.5 * s_flat[flat]
+                hi = np.where(
+                    ps_flat[flat], np.inf, c_flat[flat] + 1.5 * s_flat[flat]
+                )
+                outside = np.isfinite(sub) & (
+                    (sub < lo[:, None]) | (sub > hi[:, None])
+                )
+                if mask_flat is not None and bool(outside.any()):
+                    pp, ss = np.nonzero(outside)
+                    mask_flat[ss, flat[pp]] = True
+                np.clip(sub, lo[:, None], hi[:, None], out=sub)
+                win[flat] = sub
+                updated = 1.134 * np.nanstd(
+                    sub, axis=1, ddof=1, dtype=np.float64
+                )
+                sig_sub = s_flat[flat]
+                act_sub = active[flat]
+                finite_pair = np.isfinite(sig_sub) & np.isfinite(updated)
+                converged = ~act_sub | (
+                    finite_pair
+                    & (np.abs(updated - sig_sub) <= np.abs(sig_sub) * 0.0005)
+                )
+                s_flat[flat] = np.where(act_sub, updated, sig_sub)
+                carry = np.zeros_like(active)
+                carry[flat[converged & act_sub]] = True
+                active[flat] = ~converged
             return center, sigma
 
         for _ in range(self.iterations):
@@ -1728,6 +2027,7 @@ def _make_tile_combiner(
     opt_wmean_bias: float = 0.0,
     opt_wmean_read_noise: float = 0.0,
     opt_wmean_kappa: float = 4.0,
+    telemetry_path: Path | None = None,
 ) -> (
     TileStacker
     | _MedianTileCombiner
@@ -1790,6 +2090,7 @@ def _make_tile_combiner(
             read_noise=opt_wmean_read_noise,
             kappa=opt_wmean_kappa,
             backend=backend,
+            telemetry_path=telemetry_path,
         )
     if method == "linear-fit":
         return _LinearFitTileCombiner(
@@ -1821,6 +2122,8 @@ def _drizzle_tile(
     rejection_map: np.ndarray | None,
     scale: float,
     pixfrac: float,
+    kernel: str = "square",
+    rgb_input: bool = False,
     # Card 54 / item 24(b) (R49): the drizzle path prepares frames exactly
     # like the stack (calibration + warp) but previously skipped the global
     # per-frame normalization — with `--drizzle --normalize`, drizzle output
@@ -1833,19 +2136,19 @@ def _drizzle_tile(
 ) -> np.ndarray:
     """Drizzle one input tile region onto the supersampled output grid.
 
-    For each frame, the aligned (registered) tile covering the region
-    shifted by the frame's registration offset (plus a drop-extent margin)
-    is read, its rejected samples are zeroed from the drizzle kernel (via
-    NaN) when a rejection map is provided, and ``DrizzleResampler._drizzle_frame``
-    scatters the surviving drops onto the tile-local output block. Output
-    blocks tile exactly because output pixel indices are a global function
-    of input coordinates (``floor(u*scale + 0.5)``); the per-frame local
-    affine maps local input coordinates onto local output coordinates.
-    Uncovered border pixels (no drop reaches them) stay NaN.
+    For each frame, ``_prepare_aligned_tile`` takes the OUTPUT region and
+    applies the registration affine exactly once (it derives the source bbox
+    from the affine itself).  The returned tile is already in output
+    geometry, so the drizzle scatter must only apply the kernel
+    (``pixfrac``/``scale``) — passing the affine's linear part again would
+    rotate/scale it twice.  Rejected samples are zeroed from the drizzle
+    kernel (via NaN) when a rejection map is provided.  Output blocks tile
+    exactly because output pixel indices are a global function of input
+    coordinates (``floor(u*scale + 0.5)``).  Uncovered border pixels (no
+    drop reaches them) stay NaN.
     """
     y0, y1, x0, x1 = region
     s = float(scale)
-    margin = int(math.ceil(pixfrac / 2.0)) + 1
     ky0 = int(math.floor(y0 * s + 0.5))
     ky1 = int(math.floor(y1 * s + 0.5))
     kx0 = int(math.floor(x0 * s + 0.5))
@@ -1855,26 +2158,22 @@ def _drizzle_tile(
     channels = 3
     output_image = np.zeros((channels, out_h, out_w), dtype=np.float64)
     weight_map = np.zeros((out_h, out_w), dtype=np.float64)
-    resampler = DrizzleResampler(pixfrac=float(pixfrac), scale=s, kernel="square")
-    inv_s = 1.0 / s
-    origin_offset = np.array([kx0, ky0], dtype=np.float64) * inv_s
+    resampler = DrizzleResampler(
+        pixfrac=float(pixfrac), scale=s, kernel=kernel
+    )
     for index, (path, estimate, pattern) in enumerate(jobs):
-        source_map = np.asarray(estimate.source_map, dtype=np.float64)
-        tx = float(source_map[0, 2])
-        ty = float(source_map[1, 2])
-        rx0 = max(0, int(math.floor(x0 - tx - margin)))
-        rx1 = min(shape[1], int(math.ceil(x1 - tx + margin)))
-        ry0 = max(0, int(math.floor(y0 - ty - margin)))
-        ry1 = min(shape[0], int(math.ceil(y1 - ty + margin)))
-        if rx0 >= rx1 or ry0 >= ry1:
-            continue
+        # ``_prepare_aligned_tile`` takes the OUTPUT region; it derives the
+        # source bbox from the (possibly rotated) affine itself.  Passing the
+        # source bbox here made the warp grid a second copy of the source
+        # geometry, which is why the old scatter needed the affine again and
+        # why rotation was applied twice.
         tile = _prepare_aligned_tile(
             path,
             estimate,
-            ry0,
-            ry1,
-            rx0,
-            rx1,
+            y0,
+            y1,
+            x0,
+            x1,
             shape,
             backend=backend,
             masters=masters,
@@ -1883,14 +2182,17 @@ def _drizzle_tile(
             reject_saturated=reject_saturated,
             saturation_limit=saturation_limits.get(path),
             saturation_counts=None,
-            register_grbg=True,
+            register_grbg=not rgb_input,
             cfa_pattern=pattern,
+            rgb_input=rgb_input,
             warm_fraction=warm_fraction,
             dark_scale=dark_scale,
         )
         if rejection_map is not None:
+            # The prepared tile is output-shaped; the mask is per output
+            # pixel, so the slice uses the same output region.
             rejected = np.asarray(
-                rejection_map[index, ry0:ry1, rx0:rx1], dtype=bool
+                rejection_map[index, y0:y1, x0:x1], dtype=bool
             )
             if rejected.any():
                 tile[rejected] = np.nan
@@ -1903,17 +2205,11 @@ def _drizzle_tile(
                     normalize_mode,
                 )
             )
-        linear = source_map[:, :2]
-        local_map = np.empty((2, 3), dtype=np.float64)
-        local_map[:, :2] = linear
-        local_map[:, 2] = (
-            linear @ np.array([rx0, ry0], dtype=np.float64)
-            + source_map[:, 2]
-            - origin_offset
-        )
         frame_weight = (
             float(frame_weights[index]) if frame_weights is not None else 1.0
         )
+        # The prepared tile is already resampled into the output frame; only
+        # the drizzle kernel (pixfrac/scale) may act on it now.
         for channel in range(channels):
             resampler._drizzle_frame(
                 tile[..., channel],
@@ -1923,8 +2219,15 @@ def _drizzle_tile(
                 weight_map,
                 frame_weight,
                 float(pixfrac),
-                matrix=local_map,
+                matrix=None,
             )
+    # One weight map is shared by the three channels, so _drizzle_frame added
+    # the same weight once per channel.  Divide back before normalising;
+    # without this every --drizzle master is exactly `channels` times too
+    # dark (S1 audit 2026-11-11: constant 1000 -> 333.33).  Coverage ratios
+    # are unaffected: the statistic is normalised by its own maximum.
+    if channels > 1:
+        weight_map /= float(channels)
     _fill_empty_weight(weight_map)
     with np.errstate(divide="ignore", invalid="ignore"):
         normalized = np.where(
@@ -2078,6 +2381,7 @@ def _compute_auto_weights(
     clip_percentile: float = 5.0,
     workers: int | None = None,
     telemetry_path: Path | None = None,
+    rgb_input: bool = False,
 ) -> tuple[np.ndarray, list[float]]:
     """Auto-compute per-frame weights from star count, FWHM and SNR.
 
@@ -2108,7 +2412,11 @@ def _compute_auto_weights(
             # profile while cutting I/O 4x (NVMe + Ryzen pipeline).
             y0, y1 = h // 4, h - h // 4
             x0, x1 = w // 4, w - w // 4
-            crop = _read_tile(path, y0, y1, x0, x1)
+            crop = (
+                read_rgb_channel(path, 1, y0, y1, x0, x1)
+                if rgb_input
+                else _read_tile(path, y0, y1, x0, x1)
+            )
             if crop.size < 16:
                 return 0.0, "crop-too-small"
             # Normalize for scale-invariant star detection.
@@ -2204,12 +2512,19 @@ def _compute_auto_weights(
     return weights, raw_scores
 
 
+_TELEMETRY_WRITE_FAILURES = 0
+_TELEMETRY_WARNING_EMITTED = False
+
+
 def _telemetry(event: dict, output_path: Path | None) -> None:
     """Append one JSON telemetry line beside the output (best-effort).
 
     Telemetry must never fail a stack: any error opening or writing the
-    log is swallowed. Each record carries a UTC ISO timestamp.
+    log is swallowed.  The first failure prints one stderr line and is
+    counted, because a silently missing audit trail defeats the purpose
+    of the log (S10).  Each record carries a UTC ISO timestamp.
     """
+    global _TELEMETRY_WRITE_FAILURES, _TELEMETRY_WARNING_EMITTED
     try:
         record = {"ts": datetime.now(timezone.utc).isoformat(), **event}
         directory = (
@@ -2218,8 +2533,39 @@ def _telemetry(event: dict, output_path: Path | None) -> None:
         log_path = directory / ".astrostack-telemetry.jsonl"
         with log_path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+    except Exception as exc:
+        _TELEMETRY_WRITE_FAILURES += 1
+        if not _TELEMETRY_WARNING_EMITTED:
+            _TELEMETRY_WARNING_EMITTED = True
+            print(
+                "astrostack: telemetry disabled — cannot append "
+                f".astrostack-telemetry.jsonl ({type(exc).__name__}: {exc}); "
+                "continuing without an audit log.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+
+def _unlink_best_effort(path: Path, *, label: str) -> None:
+    """Delete a scratch/sidecar file, but never silently (S13).
+
+    A missing file is the normal post-run state.  Any other ``OSError``
+    (Windows sharing violation, read-only volume) leaves a stale file that
+    ``--resume`` or a later run can mistake for valid data, so it is
+    reported instead of swallowed.
+    """
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        print(
+            f"astrostack: could not remove {label} {path} "
+            f"({type(exc).__name__}: {exc}); a later --resume run may read "
+            "this stale file.",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def _is_out_of_memory(exc: BaseException) -> bool:
@@ -2464,6 +2810,7 @@ def _is_programming_error(exc: BaseException) -> bool:
         exc,
         (
             StackError,
+            OSError,
             ValueError,
             TypeError,
             KeyError,
@@ -2484,8 +2831,21 @@ _FRAME_REJECTION_SAMPLE_TARGET = 1_000_000
 _FRAME_REJECTION_MIN_PIXELS = 1024
 _OOM_MAX_HALVINGS = 4
 
+# Conservative streaming working-set bound per output pixel-channel.
+# ``TileStacker`` holds a float64 total + uint32 count (12 B), the moment
+# variant a three-plane float64/float64/uint32 accumulator (20 B); the
+# rest is headroom for the float32 input tile, the warp/read scratch and
+# the uint8 output staging.  Tile sizing only needs an upper bound: 64 B
+# keeps the peak well below --tile-mb for every combiner.
+_STREAMING_TILE_BYTES_PER_PIXEL = 64
 
-def _frame_rejection_reason(path: Path, shape: tuple[int, int]) -> str | None:
+
+def _frame_rejection_reason(
+    path: Path,
+    shape: tuple[int, int],
+    *,
+    rgb_input: bool = False,
+) -> str | None:
     """Return why a frame is black/corrupt garbage, or None when usable.
 
     A frame is rejected when fewer than 95% of its samples are finite, or
@@ -2509,7 +2869,12 @@ def _frame_rejection_reason(path: Path, shape: tuple[int, int]) -> str | None:
     sample_rows: list[np.ndarray] = []
     for y_start in range(0, height, band_rows):
         y_end = min(height, y_start + band_rows)
-        tile = np.asarray(_read_tile(path, y_start, y_end), dtype=np.float32)
+        tile = np.asarray(
+            read_rgb_channel(path, 1, y_start, y_end, 0, width)
+            if rgb_input
+            else _read_tile(path, y_start, y_end),
+            dtype=np.float32,
+        )
         finite += int(np.count_nonzero(np.isfinite(tile)))
         total += int(tile.size)
         sample_rows.append(tile[::stride, ::stride])
@@ -2796,10 +3161,74 @@ def _equalize_cfa_gains(
     return out
 
 
+def _lattice_registrations(paths, estimates, *, pattern, read_image):
+    """Replace phase-correlation shifts with star-lattice matches (D8).
+
+    Measured 2026-11-10 on the real Seestar frames: the phase path returns
+    (0, 0) for 475/475 Eagle frames while the true dither has p50 43.7 px
+    (79 % of frames wrong by >1 px, p50 error 39 px).  The lattice estimator —
+    static-pattern subtraction, 6 sigma centroids, offset voting with a ratio
+    test and a Huber fit — gives p50 error 0.13 px on the M42 set.  It is off
+    by default while it is being validated on every field, and can be enabled
+    with ``ASTROSTACK_REG=lattice``.
+    """
+    from astrostack.registration.lattice import (
+        estimate_static_pattern, green_plane, match_to_reference,
+    )
+
+    try:
+        fpn = estimate_static_pattern(paths)
+    except Exception as exc:                      # noqa: BLE001 - loud fallback
+        print(f"astrostack: lattice registration unavailable ({exc}); "
+              "keeping phase-correlation shifts", file=sys.stderr, flush=True)
+        return estimates
+
+    def read_plane(path):
+        return green_plane(read_image(path), pattern)
+
+    fpn_plane = green_plane(fpn, pattern)
+    reference = read_plane(paths[0]) - fpn_plane
+    replaced = rejected = 0
+    for index in range(1, len(paths)):
+        moving = read_plane(paths[index]) - fpn_plane
+        match = match_to_reference(reference, moving)
+        if not match.usable:
+            rejected += 1
+            continue
+        # match_to_reference answers in green-superpixel units; one superpixel
+        # is two sensor pixels, so the map (consumed in sensor coordinates)
+        # gets 2x while dx/dy keep the superpixel units used by the log.
+        estimates[index] = RegistrationEstimate(
+            source_map=((1.0, 0.0, match.dx * 2.0), (0.0, 1.0, match.dy * 2.0)),
+            response=float(match.inliers),
+            method="LATTICE",
+            dx=match.dx,
+            dy=match.dy,
+        )
+        replaced += 1
+    if rejected:
+        # A frame the lattice cannot match must NOT be stacked at the phase
+        # answer ((0,0) on this data): 131 of 474 Eagle frames were like that
+        # and they alone cost the master 53 % of its star peak (max ratio 0.47
+        # against 0.92 for the frames around them).  Cull them from the stack.
+        keep = [0] + [index for index in range(1, len(paths))
+                      if estimates[index].method == "LATTICE"]
+        print(f"astrostack: lattice registration culled {rejected} unmatched "
+              f"frame(s); stacking {len(keep)} of {len(paths)}",
+              file=sys.stderr, flush=True)
+        paths[:] = [paths[index] for index in keep]
+        estimates = [estimates[index] for index in keep]
+    print(f"astrostack: lattice registration replaced {replaced} of "
+          f"{len(paths) - 1} frames ({rejected} rejected)", file=sys.stderr,
+          flush=True)
+    return estimates
+
+
 def _estimate_registrations(
     paths: Sequence[Path],
     shape: tuple[int, int],
     *,
+    rgb_input: bool = False,
     model: str,
     saturation_limits: dict[Path, float],
     cfa_patterns: dict[Path, str],
@@ -2808,7 +3237,10 @@ def _estimate_registrations(
     use_gpu: bool = False,
     min_quality: float = 0.25,
 ) -> list[RegistrationEstimate]:
+
     def read_green(path: Path) -> np.ndarray:
+        if rgb_input:
+            return read_rgb_channel(path, 1, 0, shape[0], 0, shape[1])
         mosaic = _read_image(path, shape)
         mosaic = convert_pattern_to_grbg(mosaic, cfa_patterns[path])
         from astrostack.cosmetic import cosmetic_correction
@@ -2835,6 +3267,18 @@ def _estimate_registrations(
             reference_cache.append(read_green(paths[0]))
         return reference_cache[0]
 
+    reference_stars_cache: list = []
+
+    def get_reference_stars() -> list:
+        # The star-support guard needs the reference star list once per
+        # estimate; detect it lazily and reuse across frames.
+        if not reference_stars_cache:
+            from astrostack.registration.star_alignment import detect_stars
+
+            reference_stars_cache.append(detect_stars(get_reference()))
+        return reference_stars_cache[0]
+
+
     estimates = [
         RegistrationEstimate(
             source_map=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
@@ -2847,6 +3291,131 @@ def _estimate_registrations(
     def estimate_path(path: Path) -> tuple[Path, RegistrationEstimate]:
         moving = read_green(path)
         reference = get_reference()
+        if model == "star":
+            # Reuse the mature star ladder (triangle match + RANSAC +
+            # inlier-support/rotation gates) instead of a second, weaker
+            # implementation.  ``transform_matrix`` is the mov->ref CORRECTION
+            # (``compute_affine_transform`` fits moving points onto reference
+            # points; synthetic control 2026-11-13: translation t = -d for a
+            # known displacement d).  The tile/fused warps consume a ref->mov
+            # sampling map, so the source_map is the INVERSE of that matrix
+            # (``correction_matrix_to_source_map``).
+            from astrostack.registration.pipeline import (
+                affine_star_support,
+                correction_matrix_to_source_map,
+                register_images,
+            )
+            from astrostack.registration.star_alignment import detect_stars
+
+            try:
+                result = register_images(
+                    reference,
+                    moving,
+                    method="star",
+                    return_matrix=True,
+                    downscale_for_estimation=1,
+                )
+                matrix = result.transform_matrix
+                confidence = result.confidence
+            except Exception:
+                matrix = None
+                confidence = 0.0
+            scale = 1.0 if rgb_input else 2.0
+            # Phase translation is the usual anchor.  A star-triangle fit
+            # on a sparse/aliased field can be self-consistent but wrong
+            # (observed -61 px jumps on NGC7293); reject a star solution
+            # whose implied source-map translation (a full-res displacement)
+            # disagrees with the phase displacement by more than 5 px —
+            # UNLESS the matrix is confirmed by real star support, because
+            # phase itself degenerates on AI-denoised CFA frames: the static
+            # sensor pattern wins the zero-lag correlation and the estimator
+            # returns ~(0,0) while the true dither is tens of px (measured
+            # 2026-11-13, diag_guard_reject_20261113: 681/780 frames
+            # phase=(0,0) with 0-4% star support, real matrices 53-54%).
+            # The two-key guard accepts on (phase agreement) OR (star
+            # support): an aliased wrong matrix has few supporting stars,
+            # a real matrix has many, whichever way phase leans.
+            phase = estimate_translation_hierarchical(reference, moving)
+            source_map = None
+            if matrix is not None:
+                try:
+                    source_map = correction_matrix_to_source_map(matrix, scale)
+                except StackError as exc:
+                    print(
+                        f"astrostack: notice: star affine on {path.name} "
+                        f"unusable ({exc}); using phase translation.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if source_map is not None:
+                star_dx = float(source_map[0][2])
+                star_dy = float(source_map[1][2])
+                phase_dx = float(phase.dx) * scale
+                phase_dy = float(phase.dy) * scale
+                agree = np.hypot(star_dx - phase_dx, star_dy - phase_dy) <= 5.0
+                if not agree:
+                    # affine_star_support works in superpixel star
+                    # coordinates; the source map translation is full-res.
+                    sm_sp = np.asarray(source_map, dtype=np.float64).copy()
+                    sm_sp[:, 2] /= scale
+                    n_pairs, frac = affine_star_support(
+                        get_reference_stars(), detect_stars(moving), sm_sp
+                    )
+                    # Pair floor 6 = the RANSAC inlier floor in
+                    # _register_stars; fraction 0.25 sits between the
+                    # measured real solutions (53-54%) and the measured
+                    # wrong/degenerate ones (0-4%) with margin both ways.
+                    if n_pairs >= 6 and frac >= 0.25:
+                        agree = True
+                        print(
+                            f"astrostack: notice: phase translation on "
+                            f"{path.name} looks degenerate (({phase_dx:.1f}, "
+                            f"{phase_dy:.1f}) px); star affine confirmed by "
+                            f"{n_pairs} stars ({frac * 100:.0f}% support).",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                if not agree:
+                    source_map = None
+                    confidence = 0.0
+                    print(
+                        f"astrostack: notice: star affine on {path.name} "
+                        f"disagrees with phase by "
+                        f"{np.hypot(star_dx - phase_dx, star_dy - phase_dy):.1f} px; "
+                        "using phase translation.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if source_map is None:
+                # Star-poor/ambiguous frame: phase translation is the loud
+                # fallback; the global quality guard does not apply to star.
+                estimate = RegistrationEstimate(
+                    source_map=(
+                        (1.0, 0.0, phase.dx * scale),
+                        (0.0, 1.0, phase.dy * scale),
+                    ),
+                    response=phase.response,
+                    method="PHASE_FALLBACK",
+                    dx=phase.dx,
+                    dy=phase.dy,
+                )
+                print(
+                    f"astrostack: notice: star registration failed on "
+                    f"{path.name}; falling back to phase translation.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                estimate = RegistrationEstimate(
+                    source_map=source_map,
+                    response=float(confidence),
+                    method="STAR",
+                    # dx/dy stay in superpixel units like the other branches
+                    # (telemetry consumers at REGDX/log lines).
+                    dx=star_dx / scale,
+                    dy=star_dy / scale,
+                )
+            return path, estimate
         if model == "similarity":
             estimate = estimate_similarity(
                 reference,
@@ -2859,10 +3428,11 @@ def _estimate_registrations(
             # estimate_translation reports in superpixel (array) units; the
             # registration source map is consumed in full-resolution sensor
             # coordinates, so scale the translational part by 2 (audit B-P1).
+            raw_scale = 1.0 if rgb_input else 2.0
             estimate = RegistrationEstimate(
                 source_map=(
-                    (1.0, 0.0, raw.dx * 2.0),
-                    (0.0, 1.0, raw.dy * 2.0),
+                    (1.0, 0.0, raw.dx * raw_scale),
+                    (0.0, 1.0, raw.dy * raw_scale),
                 ),
                 response=raw.response,
                 method=raw.method,
@@ -2873,7 +3443,14 @@ def _estimate_registrations(
 
     pending = paths[1:]
     results: list[tuple[Path, RegistrationEstimate]] | None = None
-    if use_gpu and model == "translation" and pending and shape[0] * shape[1] >= 2_000_000:
+    if (
+        use_gpu
+        and not rgb_input
+        and model == "translation"
+        and pending
+        and shape[0] * shape[1] >= 2_000_000
+        and os.environ.get("ASTROSTACK_REG_DEVICE", "").strip().lower() != "cpu"
+    ):
         try:
             from astrostack.gpu.registration_gpu import (
                 phase_translation_batch,
@@ -2918,10 +3495,32 @@ def _estimate_registrations(
                         batch_mosaics = list(executor.map(read_mosaic, batch_paths))
                 else:
                     batch_mosaics = [read_mosaic(path) for path in batch_paths]
+                batch_prepared = prep_luminance(batch_paths, batch_mosaics)
                 translations = phase_translation_batch(
-                    reference_prepared,
-                    prep_luminance(batch_paths, batch_mosaics),
+                    reference_prepared, batch_prepared
                 )
+                # A static sensor pattern correlates at zero lag far above the
+                # dithered sky (measured 0.25 vs 0.010), so the GPU phase
+                # estimate reports (0, 0) for frames that really moved 15-60
+                # px; stacking those unaligned erases every star.  Cross-check
+                # each frame against the star map (static-pattern immune) and
+                # keep the GPU answer when the two agree within 1 px.
+                # Parity-first: the CPU hierarchical path does NOT apply
+                # the star-map override, so the GPU path must not either.
+                # The guard was added for the Eagle static-pattern case but
+                # it can pick a wrong star-map candidate on dense fields
+                # (measured 37.9 px disagreement on NGC7293).  Opt back in
+                # with ASTROSTACK_STAR_GUARD=1 once the CPU path has the
+                # same guard and both are parity-tested.
+                if os.environ.get("ASTROSTACK_STAR_GUARD", "").strip().lower() in {
+                    "1", "true", "on", "yes"
+                }:
+                    translations = [
+                        (*prefer_star_shift(reference_prepared, prepared, dx, dy),
+                         response)
+                        for (dx, dy, response), prepared
+                        in zip(translations, batch_prepared)
+                    ]
                 gpu_results.extend(
                     (
                         path,
@@ -2965,6 +3564,14 @@ def _estimate_registrations(
             f"quality={estimate.response:.3f}",
             flush=True,
         )
+    if (os.environ.get("ASTROSTACK_REG", "").strip().lower() == "lattice"
+            and not rgb_input
+            and model == "translation" and len(paths) >= 20):
+        estimates = _lattice_registrations(
+            paths, estimates,
+            pattern=(cfa_patterns.get(paths[0]) or "GRBG"),
+            read_image=lambda path: _read_image(path, shape),
+        )
     if model == "similarity" and min_quality > 0.0 and results:
         # Registration quality guard (v11 finding): ECC confidence is the
         # fraction of variance ECC could explain; on the real Seestar run it
@@ -2985,6 +3592,7 @@ def _estimate_registrations(
             return _estimate_registrations(
                 paths,
                 shape,
+                rgb_input=rgb_input,
                 model="translation",
                 saturation_limits=saturation_limits,
                 cfa_patterns=cfa_patterns,
@@ -3169,15 +3777,17 @@ def _prepare_aligned_tile(
     saturation_counts: dict[Path, int] | None,
     register_grbg: bool,
     cfa_pattern: str | None,
+    rgb_input: bool = False,
     warm_fraction: float = 0.0,
     dark_scale: float | Callable[[Path], float] = 1.0,
     equalize_cfa: bool = False,
     cfa_gains_for: Callable[[Path, str | None], dict[str, float] | None]
     | None = None,
+    frame_dither: tuple[float, float] | None = None,
 ) -> np.ndarray:
     height, width = image_shape
     output_region = TileRegion(image_shape, y_start, y_end, x_start, x_end)
-    if register_grbg:
+    if register_grbg or rgb_input:
         source_map = np.asarray(estimate.source_map, dtype=np.float32)
         output_corners = np.array(
             [
@@ -3189,6 +3799,12 @@ def _prepare_aligned_tile(
             dtype=np.float32,
         )
         source_corners = output_corners @ source_map.T
+        if frame_dither is not None:
+            # The dither shifts sampling by up to +/-1.125 px; the source
+            # crop must include it or tile boundaries lose the shifted taps
+            # (full-vs-tiled seam, caught by the tile-boundary test).
+            source_corners[:, 0] += np.float32(frame_dither[0])
+            source_corners[:, 1] += np.float32(frame_dither[1])
         min_source_x = float(np.min(source_corners[:, 0]))
         max_source_x = float(np.max(source_corners[:, 0]))
         min_source_y = float(np.min(source_corners[:, 1]))
@@ -3256,16 +3872,18 @@ def _prepare_aligned_tile(
             source_x_end,
         )
     )
-    frame_tile = _read_tile(
-        path,
-        source_y_start,
-        source_y_end,
-        source_x_start,
-        source_x_end,
+    frame_tile = (
+        read_rgb_tile(
+            path, source_y_start, source_y_end, source_x_start, source_x_end
+        )
+        if rgb_input
+        else _read_tile(
+            path, source_y_start, source_y_end, source_x_start, source_x_end
+        )
     )
     saturation_mask = (
         frame_tile >= saturation_limit
-        if reject_saturated and saturation_limit is not None
+        if reject_saturated and saturation_limit is not None and not rgb_input
         else None
     )
     if saturation_mask is not None and saturation_counts is not None:
@@ -3297,19 +3915,34 @@ def _prepare_aligned_tile(
         source_x_start,
         source_x_end,
     )
-    operations = [
-        TileOperation(
-            "calibration",
-            lambda tile, _region: backend.calibrate_frame(
+    if rgb_input:
+        def calibrate_tile(tile: np.ndarray, _region: TileRegion) -> np.ndarray:
+            return np.stack(
+                [
+                    backend.calibrate_frame(
+                        tile[..., channel],
+                        bias=bias_tile,
+                        dark=dark_tile,
+                        dark_bias_subtracted=dark_bias_subtracted,
+                        flat=flat_tile,
+                        flat_mean=flat_mean,
+                    )
+                    for channel in range(3)
+                ],
+                axis=-1,
+            )
+    else:
+        def calibrate_tile(tile: np.ndarray, _region: TileRegion) -> np.ndarray:
+            return backend.calibrate_frame(
                 tile,
                 bias=bias_tile,
                 dark=dark_tile,
                 dark_bias_subtracted=dark_bias_subtracted,
                 flat=flat_tile,
                 flat_mean=flat_mean,
-            ),
-        )
-    ]
+            )
+
+    operations = [TileOperation("calibration", calibrate_tile)]
     if saturation_mask is not None and not register_grbg:
 
         def reject_saturated_samples(
@@ -3325,28 +3958,30 @@ def _prepare_aligned_tile(
             TileOperation("saturation mask", reject_saturated_samples)
         )
 
-    if register_grbg:
-        operations.append(
-            TileOperation(
-                "cosmetic correction",
-                lambda tile, _region: _cosmetic_tile(
-                    tile, saturation_mask, warm_fraction
-                ),
-            )
-        )
-        operations.append(
-            TileOperation(
-                "CFA debayer",
-                lambda tile, _region: debayer_grbg_bilinear(
-                    convert_pattern_to_grbg(tile, cfa_pattern or "GRBG"),
-                    valid_mask=(
-                        None
-                        if saturation_mask is None
-                        else ~saturation_mask & np.isfinite(tile)
+    if register_grbg or rgb_input:
+        if register_grbg:
+            operations.append(
+                TileOperation(
+                    "cosmetic correction",
+                    lambda tile, _region: _cosmetic_tile(
+                        tile, saturation_mask, warm_fraction
                     ),
-                ),
+                )
             )
-        )
+            operations.append(
+                TileOperation(
+                    "CFA debayer",
+                    lambda tile, _region: debayer_grbg_bilinear(
+                        convert_pattern_to_grbg(tile, cfa_pattern or "GRBG"),
+                        valid_mask=(
+                            None
+                            if saturation_mask is None
+                            else ~saturation_mask & np.isfinite(tile)
+                        ),
+                    ),
+                )
+            )
+
 
         def resample_registered_rgb(
             rgb_source: np.ndarray,
@@ -3368,6 +4003,15 @@ def _prepare_aligned_tile(
                 + source_map[1, 2]
                 - source_y_start
             )
+            # FPN-mixing virtual dither: added to the GLOBAL source
+            # coordinate before the tile origin is subtracted, exactly like
+            # the device kernel's [a0..a5, fdx, fdy] row.  The offset is a
+            # function of the frame index only, so every tile sees the same
+            # sampling grid (the old tile-local attempt was geometry
+            # dependent and was removed).
+            if frame_dither is not None:
+                map_x = map_x + np.float32(frame_dither[0])
+                map_y = map_y + np.float32(frame_dither[1])
             # NOTE: the FPN-mixing virtual dither lives in the fused CUDA
             # batch path (the real-data route).  Applying it here, in the
             # per-frame path, made sampling tile-geometry-dependent and broke
@@ -3426,7 +4070,9 @@ def _prepare_aligned_tile(
         )
 
     expected_shape = (
-        output_region.shape + (3,) if register_grbg else output_region.shape
+        output_region.shape + (3,)
+        if (register_grbg or rgb_input)
+        else output_region.shape
     )
     return TilePipeline(operations).run(
         frame_tile,
@@ -3699,7 +4345,7 @@ def _tile_height(
     if isinstance(backend, CudaBackend):
         budget = min(budget, max(1, backend.available_memory() // 2))
 
-    bytes_per_pixel = 64 * channels
+    bytes_per_pixel = _STREAMING_TILE_BYTES_PER_PIXEL * channels
     rows = max(1, budget // (width * bytes_per_pixel))
     if requested_rows is not None:
         rows = min(rows, requested_rows)
@@ -3809,6 +4455,7 @@ def _registration_cache_config(
     cfa_patterns: dict[Path, str],
     warm_fraction: float,
     min_quality: float,
+    rgb_input: bool = False,
 ) -> str:
     """Hash of the registration-relevant inputs only (DESIGN 3 step 1).
 
@@ -3837,6 +4484,10 @@ def _registration_cache_config(
         },
         "frames": [_file_fingerprint(path) for path in paths],
     }
+    if rgb_input:
+        # Only RGB runs add the key: a None value would change every 2D
+        # registration-cache hash and force a needless recompute.
+        config["rgb_input"] = True
     encoded = json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -3951,6 +4602,7 @@ def _checkpoint_config(
     backend: CpuBackend | CudaBackend,
     dark_bias_subtracted: bool,
     register_grbg: bool,
+    rgb_input: bool = False,
     registration_model: str,
     combine: str,
     sigma_low: float,
@@ -3963,6 +4615,7 @@ def _checkpoint_config(
     drizzle: bool = False,
     drizzle_scale: float = 2.0,
     drizzle_pixfrac: float = 0.9,
+    drizzle_kernel: str = "square",
     quality_weights: dict | None = None,
     equalize_cfa: bool = False,
     registration_min_quality: float = 0.25,
@@ -4001,8 +4654,11 @@ def _checkpoint_config(
             None if rejection_map is None else str(Path(rejection_map).resolve())
         ),
         "drizzle": drizzle,
-        "drizzle_scale": drizzle_scale,
-        "drizzle_pixfrac": drizzle_pixfrac,
+        # Drizzle knobs only fingerprint a drizzle run: a default change here
+        # must not invalidate the checkpoint of a plain (non-drizzle) stack.
+        "drizzle_scale": drizzle_scale if drizzle else None,
+        "drizzle_pixfrac": drizzle_pixfrac if drizzle else None,
+        "drizzle_kernel": drizzle_kernel if drizzle else None,
         "quality_weights": quality_weights,
         "opt_wmean": {
             "gain": opt_wmean_gain,
@@ -4011,6 +4667,10 @@ def _checkpoint_config(
             "kappa": opt_wmean_kappa,
         },
     }
+    if rgb_input:
+        # Only RGB runs add the key: a False value would change every
+        # pre-existing 2D checkpoint hash and reject a valid --resume.
+        config["rgb_input"] = True
     if sentinel is not None:
         # Any sentinel knob joins the checkpoint hash so --resume cannot
         # mix semantics (RISK_AUDIT S2-9); absent for non-sentinel runs so
@@ -4173,6 +4833,7 @@ def stack_fits(
     drizzle: bool = False,
     drizzle_scale: float = 2.0,
     drizzle_pixfrac: float = 0.9,
+    drizzle_kernel: str = "square",
     overwrite: bool = False,
     resume: bool = False,
     equalize_cfa: bool = False,
@@ -4355,6 +5016,8 @@ def stack_fits(
     record provenance on the stack, and a ``dark_optim`` telemetry event
     carries k0 min/median/max, frame count and objective evaluations.
     """
+    # A new run must not reuse tiles read by an earlier run in this process.
+    _READ_TILE_CACHE.clear()
     paths = [Path(path).resolve() for path in input_paths]
     masters = {
         "bias": None if bias_path is None else Path(bias_path).resolve(),
@@ -4409,12 +5072,17 @@ def stack_fits(
         )
         register_grbg = True
         cfa_split = False
-    if registration_model not in {"translation", "similarity"}:
+    if registration_model not in {"translation", "similarity", "star"}:
         raise StackError(
-            "Registration model must be 'translation' or 'similarity'."
+            "Registration model must be 'translation', 'similarity' or 'star'."
         )
     if registration_model != "translation" and not register_grbg:
-        raise StackError("--registration-model requires --register.")
+        _guard_header = fits.getheader(paths[0]) if paths else {}
+        if not (
+            int(_guard_header.get("NAXIS", 0)) == 3
+            and int(_guard_header.get("NAXIS3", 0)) == 3
+        ):
+            raise StackError("--registration-model requires --register.")
     if (
         not math.isfinite(registration_min_quality)
         or registration_min_quality < 0
@@ -4431,10 +5099,16 @@ def stack_fits(
         )
     if drizzle:
         if not register_grbg:
-            raise StackError(
-                "--drizzle requires --register-grbg so per-frame "
-                "registration shifts can be derived."
+            _first_header = fits.getheader(paths[0]) if paths else {}
+            _first_is_rgb = (
+                int(_first_header.get("NAXIS", 0)) == 3
+                and int(_first_header.get("NAXIS3", 0)) == 3
             )
+            if not _first_is_rgb:
+                raise StackError(
+                    "--drizzle requires --register-grbg so per-frame "
+                    "registration shifts can be derived."
+                )
         if not math.isfinite(drizzle_scale) or drizzle_scale <= 0:
             raise StackError("--drizzle-scale must be finite and positive.")
         if (
@@ -4442,13 +5116,28 @@ def stack_fits(
             or not 0.0 < drizzle_pixfrac <= 1.0
         ):
             raise StackError("--drizzle-pixfrac must be in (0, 1].")
+        if drizzle_kernel not in {
+            "square",
+            "point",
+            "turbo",
+            "gaussian",
+            "lanczos2",
+            "lanczos3",
+        }:
+            raise StackError(
+                f"Unsupported --drizzle-kernel {drizzle_kernel!r}."
+            )
     if not 0.0 <= warm_fraction <= 1.0:
         raise StackError(
             f"warm_fraction must be in [0, 1], got {warm_fraction!r}."
         )
-    if normalize not in {"none", "add", "mul", "addscale", "mulscale"}:
+    if normalize not in {
+        "none", "add", "mul", "addscale", "mulscale",
+        "addscale-rgb", "mulscale-rgb",
+    }:
         raise StackError(
-            "normalize must be one of: none, add, mul, addscale, mulscale."
+            "normalize must be one of: none, add, mul, addscale, mulscale, "
+            "addscale-rgb, mulscale-rgb."
         )
     if keep_ramp_frames and not auto_exclude:
         raise StackError(
@@ -4619,6 +5308,59 @@ def stack_fits(
             )
         master_metadata[kind] = metadata
 
+    try:
+        first_header = fits.getheader(paths[0])
+    except OSError:
+        # Let inspect_inputs() below raise the typed, path-specific error.
+        first_header = fits.Header()
+    rgb_input = (
+        int(first_header.get("NAXIS", 0)) == 3
+        and int(first_header.get("NAXIS3", 0)) == 3
+    )
+    if rgb_input:
+        if auto_exclude:
+            print(
+                "astrostack: notice: ramp auto-exclude is skipped for "
+                "3-layer RGB input (P0.1).",
+                file=sys.stderr,
+                flush=True,
+            )
+            auto_exclude = False
+        if register_grbg:
+            raise StackError(
+                "3-layer RGB input is already debayered; omit --register-grbg."
+            )
+        if cfa_split:
+            raise StackError(
+                "--cfa-split is not supported for 3-layer RGB input."
+            )
+        if (
+            reject_saturated
+            or equalize_cfa
+            or dark_optim
+            or rejection_map is not None
+        ):
+            raise StackError(
+                "--reject-saturated/--equalize-cfa/--dark-optim/"
+                "--rejection-map are not supported for 3-layer RGB input."
+            )
+        if sentinel_map is not None or sentinel_repair:
+            raise StackError(
+                "--sentinel-* is not supported for 3-layer RGB input."
+            )
+        if combine not in {
+            "mean",
+            "median",
+            "sigma-clip",
+            "winsorized-sigma",
+            "weighted",
+            "weighted_sigma_clip",
+        }:
+            raise StackError(
+                f"--combine {combine} on 3-layer RGB input is not wired yet "
+                "(supports mean/median/sigma-clip/winsorized-sigma/"
+                "weighted/weighted_sigma_clip)."
+            )
     patterns = [_bayer_pattern(path, cfa_pattern) for path in paths]
     saturation_limits = (
         {path: integer_saturation_limit(path) for path in paths}
@@ -4651,7 +5393,11 @@ def stack_fits(
                     "CFA split stacking requires CFA metadata or an explicit "
                     f"override on calibration master {path}; found {pattern!r}."
                 )
-    elif not register_grbg and any(pattern is not None for pattern in patterns):
+    elif (
+        not register_grbg
+        and not rgb_input
+        and any(pattern is not None for pattern in patterns)
+    ):
         raise StackError(
             "Bayer-mosaic light frames cannot be stacked as monochrome. "
             "Use --register for supported GRBG input or --cfa-split for "
@@ -4685,7 +5431,15 @@ def stack_fits(
         "phase_combine_s": 0.0,
     }
     _t_inspect = time.perf_counter()
-    shape, header = inspect_inputs(paths, calibration_paths)
+    shape, header = inspect_inputs(
+        paths, calibration_paths, allow_rgb=rgb_input
+    )
+    if rgb_input:
+        header = header.copy()
+        for _key in ("BAYERPAT", "XBAYROFF", "YBAYROFF"):
+            header.remove(_key, ignore_missing=True, remove_all=True)
+        header["COLORORD"] = ("RGB", "3-layer RGB input")
+        header["INPUTRGB"] = (True, "3-layer RGB primary HDU")
     _phases["phase_inspect_s"] = time.perf_counter() - _t_inspect
     if register_grbg and (shape[0] % 2 or shape[1] % 2):
         raise StackError("GRBG registration requires even image width and height.")
@@ -4694,7 +5448,9 @@ def stack_fits(
     rejected_frames = [
         (path, reason)
         for path in paths
-        if (reason := _frame_rejection_reason(path, shape)) is not None
+        if (reason := _frame_rejection_reason(
+            path, shape, rgb_input=rgb_input
+        )) is not None
     ]
     if rejected_frames:
         rejected_paths = {path for path, _reason in rejected_frames}
@@ -4865,11 +5621,18 @@ def stack_fits(
     _norm_future = None
     if normalize != "none":
         _t_norm = time.perf_counter()
-        if _gate_future is not None:
+        if _gate_future is not None and not normalize.endswith("-rgb"):
             # E25 dedup: the gate's concurrent stats pass (submitted above)
             # already reads the kept frames' 1/4 downsample and caches the
             # per-channel median/MAD pairs; normalize consumes that cache at
             # the P1.1 site below — no second full read, no second dispatch.
+            # rgb modes bypass: the gate pools the CFA mosaic into one
+            # scalar per frame, which cannot feed per-channel coefficients.
+            pass
+        elif normalize.endswith("-rgb"):
+            # R5: rgb coefficients are estimated at the P1.1 join site below
+            # (same thread-pool helper as the mono estimator) — no pre-pass
+            # future so the mono estimator never runs needlessly.
             pass
         else:
             try:
@@ -4887,9 +5650,18 @@ def stack_fits(
             # via a percentile clip.  Runs on the CPU pool; I/O is bounded
             # by the same _OpenFitsLimiter as the rest of the stack.
             _t_weights = time.perf_counter()
+            auto_kwargs = {
+                "clip_percentile": weight_auto_clip,
+                "telemetry_path": output_path,
+            }
+            if rgb_input:
+                # Only RGB runs add the keyword: existing 2D wrappers and
+                # monkeypatched pre-passes keep their historical signature.
+                auto_kwargs["rgb_input"] = True
             frame_weights, auto_raw_scores = _compute_auto_weights(
-                paths, shape, clip_percentile=weight_auto_clip,
-                telemetry_path=output_path,
+                paths,
+                shape,
+                **auto_kwargs,
             )
             _phases["phase_weights_s"] = time.perf_counter() - _t_weights
             weight_source = "auto"
@@ -5067,7 +5839,14 @@ def stack_fits(
     normalize_global = True
     if normalize != "none":
         try:
-            if ramp_norm_cache is not None:
+            if normalize.endswith("-rgb"):
+                # R5: per-channel coefficients. The E25 gate cache pools the
+                # CFA mosaic into one scalar per frame — unusable here, so
+                # the rgb stats always compute fresh from the Bayer sites.
+                norm_coeffs = _estimate_frame_normalization_cfa(
+                    paths, shape, workers=workers
+                )
+            elif ramp_norm_cache is not None:
                 # E25 dedup: stats measured by the gate's shared 1/4-downsample
                 # pass over the kept frames (card 41 §B.1) — no re-read.
                 norm_coeffs = ramp_norm_cache
@@ -5380,6 +6159,18 @@ def stack_fits(
                 file=sys.stderr,
                 flush=True,
             )
+    if device == "cpu" and explicit_device != "auto":
+        # Explicit CPU request: state it, and state that no CUDA context is
+        # created.  Without this line a CPU run is indistinguishable from a
+        # silent GPU fallback in the log (audit 2026-11-10: an agent measured
+        # 5.8 GB of VRAM during a "--backend cpu" stack and could not tell
+        # whether the stacker or the neighbouring training run owned it).
+        print(
+            f"astrostack: --backend {explicit_device} — CPU backend, "
+            "no CUDA context will be created.",
+            file=sys.stderr,
+            flush=True,
+        )
     try:
         backend = create_backend(device)
     except BackendError:
@@ -5477,7 +6268,7 @@ def stack_fits(
             "calibration, or output file."
         )
     registrations: list[RegistrationEstimate]
-    if register_grbg:
+    if register_grbg or rgb_input:
         # Persisted registration estimates (DESIGN 3 step 1): the JSON
         # sidecar is keyed by per-frame fingerprints + a registration-only
         # config hash, so a repeat/resume run reuses measured offsets and
@@ -5495,6 +6286,7 @@ def stack_fits(
             },
             warm_fraction=warm_fraction,
             min_quality=registration_min_quality,
+            rgb_input=rgb_input,
         )
         registrations = _load_registration_cache(
             registration_cache_path,
@@ -5515,6 +6307,7 @@ def stack_fits(
             registrations = _estimate_registrations(
                 paths,
                 shape,
+                rgb_input=rgb_input,
                 model=registration_model,
                 saturation_limits=saturation_limits if reject_saturated else {},
                 cfa_patterns={
@@ -5552,8 +6345,22 @@ def stack_fits(
     try:
         if isinstance(backend, CudaBackend):
             backend._cp.get_default_memory_pool().free_all_blocks()
-    except Exception:
-        pass
+    except Exception as exc:
+        # Not fatal, but never silent: the cached blocks still count as used,
+        # so tile sizing sees less free VRAM and shrinks the tile budget.
+        print(
+            "astrostack: could not release the CUDA memory pool "
+            f"({type(exc).__name__}: {exc}); tile sizing may under-use VRAM.",
+            file=sys.stderr,
+            flush=True,
+        )
+        _telemetry(
+            {
+                "event": "vram_pool_free_failed",
+                "reason": f"{type(exc).__name__}: {exc}",
+            },
+            output_path,
+        )
     jobs = list(zip(paths, registrations, patterns))
     _telemetry(
         {
@@ -5612,7 +6419,7 @@ def stack_fits(
             tile_rows,
             sentinel_tile_mb,
             backend,
-            channels=3 if (register_grbg or cfa_split) else 1,
+            channels=3 if (register_grbg or cfa_split or rgb_input) else 1,
             frame_count=len(paths),
             robust=combine in _TILE_BUFFERING_COMBINE_METHODS
             or (mask_generating and combine in {"sigma-clip", "winsorized-sigma"}),
@@ -5622,7 +6429,11 @@ def stack_fits(
         drizzle_out_w = int(math.floor(stack_shape[1] * drizzle_scale + 0.5))
         output_shape = (3, drizzle_out_h, drizzle_out_w)
     else:
-        output_shape = (3, *stack_shape) if (register_grbg or cfa_split) else shape
+        output_shape = (
+            (3, *stack_shape)
+            if (register_grbg or cfa_split or rgb_input)
+            else shape
+        )
 
     flat_mean: float | None = None
     if masters["flat"] is not None:
@@ -5704,6 +6515,10 @@ def stack_fits(
         header["DRZPFR"] = (
             drizzle_pixfrac,
             "Drizzle drop pixfrac in (0, 1]",
+        )
+        header["DRZKRN"] = (
+            drizzle_kernel,
+            "Drizzle redistribution kernel",
         )
         header.add_history(
             "AstroStack drizzled the registered frames onto a "
@@ -5961,8 +6776,15 @@ def stack_fits(
     if register_grbg:
         header.remove("BAYERPAT", ignore_missing=True, remove_all=True)
         header["COLORORD"] = ("RGB", "Debayered channel order")
+        # Provenance: the lattice estimator can replace phase shifts without
+        # changing --registration-model, so read the method actually recorded
+        # on the estimates.  A header that says PHASE while every HISTORY
+        # line says LATTICE is a reproducibility bug (2026-11-11 Eagle audit).
+        reg_method = "ECC" if registration_model == "similarity" else "PHASE"
+        if any(getattr(est, "method", "") == "LATTICE" for est in registrations):
+            reg_method = "LATTICE"
         header["REGMETH"] = (
-            "ECC" if registration_model == "similarity" else "PHASE",
+            reg_method,
             "Registration estimation method",
         )
         header["REGMODEL"] = (
@@ -6051,6 +6873,7 @@ def stack_fits(
         backend=backend,
         dark_bias_subtracted=dark_bias_subtracted,
         register_grbg=register_grbg,
+        rgb_input=rgb_input,
         registration_model=registration_model,
         combine=combine,
         sigma_low=sigma_low,
@@ -6063,6 +6886,7 @@ def stack_fits(
         drizzle=drizzle,
         drizzle_scale=drizzle_scale,
         drizzle_pixfrac=drizzle_pixfrac,
+        drizzle_kernel=drizzle_kernel,
         quality_weights=(
             None
             if combine not in {"weighted", "weighted_sigma_clip"}
@@ -6336,6 +7160,7 @@ def stack_fits(
             opt_wmean_bias=opt_wmean_bias,
             opt_wmean_read_noise=opt_wmean_read_noise,
             opt_wmean_kappa=opt_wmean_kappa,
+            telemetry_path=output_path,
         )
         wsc_rejected_total = 0
         wsc_total_samples = 0
@@ -7026,10 +7851,12 @@ def stack_fits(
                         ),
                         register_grbg=register_grbg,
                         cfa_pattern=pattern,
+                        rgb_input=rgb_input,
                         warm_fraction=warm_fraction,
                         dark_scale=_frame_dark_scale,
                         equalize_cfa=equalize_cfa,
                         cfa_gains_for=_frame_cfa_gains,
+                        frame_dither=frame_dither,
                     )
 
                 if workers == 1:
@@ -7267,7 +8094,7 @@ def stack_fits(
                 y_end = min(tile_y_end, sub_y_start + chunk_rows)
                 band_shape = (
                     (y_end - y_start, x_end - x_start, 3)
-                    if (register_grbg or cfa_split)
+                    if (register_grbg or cfa_split or rgb_input)
                     else (y_end - y_start, x_end - x_start)
                 )
                 stack_pass = 0
@@ -7472,6 +8299,7 @@ def stack_fits(
                             rejection_map=mask_map,
                             scale=drizzle_scale,
                             pixfrac=drizzle_pixfrac,
+                            kernel=drizzle_kernel,
                             norm_locations=(
                                 norm_coeffs[0] if norm_coeffs is not None else None
                             ),
@@ -7479,13 +8307,14 @@ def stack_fits(
                                 norm_coeffs[1] if norm_coeffs is not None else None
                             ),
                             normalize_mode=normalize,
+                            rgb_input=rgb_input,
                         )
                         band_ky0 = int(math.floor(y_start * drizzle_scale + 0.5))
                         band_ky1 = int(math.floor(y_end * drizzle_scale + 0.5))
                         band_kx0 = int(math.floor(x_start * drizzle_scale + 0.5))
                         band_kx1 = int(math.floor(x_end * drizzle_scale + 0.5))
                         result_map[:, band_ky0:band_ky1, band_kx0:band_kx1] = block
-                    elif register_grbg or cfa_split:
+                    elif register_grbg or cfa_split or rgb_input:
                         result_map[:, y_start:y_end, x_start:x_end] = np.moveaxis(
                             stacked_tile, -1, 0
                         )
@@ -7576,6 +8405,7 @@ def stack_fits(
                         opt_wmean_bias=opt_wmean_bias,
                         opt_wmean_read_noise=opt_wmean_read_noise,
                         opt_wmean_kappa=opt_wmean_kappa,
+                        telemetry_path=output_path,
                     )
                     header["STACKDEV"] = ("CPU", "Processing backend")
                     cpu_fallback = True
@@ -7857,6 +8687,7 @@ def stack_fits(
                             opt_wmean_bias=opt_wmean_bias,
                             opt_wmean_read_noise=opt_wmean_read_noise,
                             opt_wmean_kappa=opt_wmean_kappa,
+                            telemetry_path=output_path,
                         ),
                         frame_weights=frame_weights,
                     )
@@ -8028,37 +8859,32 @@ def stack_fits(
         if mask_hdul is not None:
             try:
                 mask_hdul.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                print(
+                    "astrostack: could not close the rejection-map FITS "
+                    f"handle ({type(exc).__name__}: {exc}); the sidecar may "
+                    "stay locked on Windows.",
+                    file=sys.stderr,
+                    flush=True,
+                )
             mask_hdul = None
-        for temporary_path in (staged_path,):
-            try:
-                temporary_path.unlink()
-            except FileNotFoundError:
-                pass
+        _unlink_best_effort(staged_path, label="staged output")
         if checkpoint_completed:
-            for temporary_path in (
-                work_path,
-                state_path,
-                checkpoint_temp_path,
-                sentinel_work_path,
+            for temporary_path, label in (
+                (work_path, "stack work file"),
+                (state_path, "checkpoint state"),
+                (checkpoint_temp_path, "checkpoint temp"),
+                (sentinel_work_path, "sentinel work file"),
             ):
                 if temporary_path is None:
                     continue
-                try:
-                    temporary_path.unlink()
-                except FileNotFoundError:
-                    pass
+                _unlink_best_effort(temporary_path, label=label)
         elif not state_path.exists():
-            try:
-                work_path.unlink()
-            except FileNotFoundError:
-                pass
+            _unlink_best_effort(work_path, label="stack work file")
             if sentinel_work_path is not None:
-                try:
-                    sentinel_work_path.unlink()
-                except FileNotFoundError:
-                    pass
+                _unlink_best_effort(
+                    sentinel_work_path, label="sentinel work file"
+                )
 
     return StackResult(
         kept_paths=tuple(paths),

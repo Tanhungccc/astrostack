@@ -552,16 +552,51 @@ def frame_norm_scale_offset(
     )
 
 
-def _norm_coefficients(paths, shape, mode: str) -> list[tuple[float, float]]:
+def _norm_coefficients(paths, shape, mode: str):
     """IKSS per-frame ``(k, b)`` pairs, identical to the tiled pre-pass.
 
     Reads the same 1/4-downsampled raw statistics as
     ``fits_stack._estimate_frame_normalization`` so both engines consume
     byte-identical coefficients.  A missing estimate is a loud error, not
     a silent unnormalized stack (doctrine 26 rule 5).
-    """
-    from astrostack.fits_stack import _estimate_frame_normalization
 
+    ``-rgb`` modes (R5 fix) use the Bayer-site per-channel estimator
+    (``_estimate_frame_normalization_cfa``) and return per-frame
+    ``(k, b)`` float32 arrays of shape ``(3,)`` in R, G, B order —
+    applied channel-wise post-warp, where the frames are channels-last.
+    Scalar modes return per-frame scalar pairs as before.
+    """
+    from astrostack.fits_stack import (
+        _estimate_frame_normalization,
+        _estimate_frame_normalization_cfa,
+    )
+
+    if mode.endswith("-rgb"):
+        stats = _estimate_frame_normalization_cfa(paths, shape)
+        if stats is None:
+            raise StackError(
+                "fused: per-channel normalization statistics are not "
+                "computable (reference frame degenerate); refusing to "
+                "stack unnormalized"
+            )
+        locations, scales = stats
+        # Population-median anchor per channel (see
+        # fits_stack._apply_frame_normalization): frame 0's color can be
+        # an AWB-drift outlier — the consensus color is the median.
+        loc0 = np.median(locations, axis=0)
+        scl0 = np.median(scales, axis=0)
+        coeffs = []
+        for loc_i, scl_i in zip(locations, scales):
+            k = np.empty(3, dtype=np.float32)
+            b = np.empty(3, dtype=np.float32)
+            for c in range(3):
+                kc, bc = frame_norm_scale_offset(
+                    mode[: -len("-rgb")], float(loc_i[c]), float(scl_i[c]),
+                    float(loc0[c]), float(scl0[c]),
+                )
+                k[c], b[c] = np.float32(kc), np.float32(bc)
+            coeffs.append((k, b))
+        return coeffs
     stats = _estimate_frame_normalization(paths, shape)
     if stats is None:
         raise StackError(
@@ -893,9 +928,13 @@ def stack_fused_gpu(
         raise StackError(f"combine must be 'mean' or 'sigma', got {combine!r}")
     if sigma_low <= 0 or sigma_high <= 0:
         raise StackError("sigma_low and sigma_high must be positive")
-    if normalize not in {"none", "add", "mul", "addscale", "mulscale"}:
+    if normalize not in {
+        "none", "add", "mul", "addscale", "mulscale",
+        "addscale-rgb", "mulscale-rgb",
+    }:
         raise StackError(
-            "normalize must be one of: none, add, mul, addscale, mulscale."
+            "normalize must be one of: none, add, mul, addscale, mulscale, "
+            "addscale-rgb, mulscale-rgb."
         )
     if weight_source not in {"none", "auto", "file"}:
         raise StackError(
@@ -932,6 +971,29 @@ def stack_fused_gpu(
     )
     if not paths:
         raise StackError("fused GPU stack needs at least one frame")
+    # R4 parity: the tiled path loud-refuses mixed light exposures before
+    # any heavy work; the fused engine must refuse the same inputs with
+    # the same core (one-algorithm-one-implementation).  Live evidence:
+    # the M33 dir mixed 30s (2026-11-08) with 10s (2026-07-25) frames and
+    # the fused stack silently accepted all 987.
+    from astrostack.fits_stack import _calibration_metadata
+
+    light_exposures = [_calibration_metadata(path)[2] for path in paths]
+    known_exposures = [value for value in light_exposures if value is not None]
+    if known_exposures and len(known_exposures) != len(paths):
+        raise StackError(
+            "fused: light-frame exposure metadata is missing from some "
+            "inputs; cannot verify matched exposures."
+        )
+    for path, exposure in zip(paths[1:], light_exposures[1:]):
+        if exposure is not None and not math.isclose(
+            known_exposures[0], exposure, rel_tol=1e-3, abs_tol=1e-6
+        ):
+            raise StackError(
+                f"fused: light exposure mismatch for {path}: {exposure:g}s "
+                f"does not match {known_exposures[0]:g}s. Exposure "
+                "normalization is not implemented."
+            )
     if affine_maps is not None and len(affine_maps) != len(paths):
         raise StackError(
             f"fused affine maps must cover {len(paths)} frames; "
@@ -1260,7 +1322,14 @@ def stack_fused_gpu(
         frame = warped[0]
         if norm_kb is not None:
             k, b = norm_kb[index]
-            frame = frame * np.float32(k) + np.float32(b)
+            if np.ndim(k):
+                # Per-channel (R5): (3,) host vectors must cross to the
+                # device — CuPy refuses numpy-array operands otherwise.
+                frame = frame * cp.asarray(np.asarray(k, np.float32)) + (
+                    cp.asarray(np.asarray(b, np.float32))
+                )
+            else:
+                frame = frame * np.float32(k) + np.float32(b)
         finite = cp.isfinite(frame)
         if frame_weights is not None:
             # Weighted accumulation: ``total`` holds per-pixel Σw·x,
@@ -1316,7 +1385,12 @@ def stack_fused_gpu(
             frame = warped[0]
             if norm_kb is not None:
                 k, b = norm_kb[index]
-                frame = frame * np.float32(k) + np.float32(b)
+                if np.ndim(k):
+                    frame = frame * cp.asarray(
+                        np.asarray(k, np.float32)
+                    ) + cp.asarray(np.asarray(b, np.float32))
+                else:
+                    frame = frame * np.float32(k) + np.float32(b)
             accepted = accept_mask(
                 frame, mean32, spread32, usable, sigma_low, sigma_high
             )
