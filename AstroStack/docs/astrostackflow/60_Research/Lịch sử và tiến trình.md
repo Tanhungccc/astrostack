@@ -50,6 +50,7 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 | 2026-11-13 | **R6 giải quyết** | FWHM 1.51× = đo lệch (master-star 4.64 sắc hơn raw 5.43, cùng scorer); REGMODEL honest stamp; analyzer BZERO fallback; suite **1489/0** (F43) |
 | 2026-11-13 | **S4 hybrid combine (b)** | fused `--combine hybrid` 3-pass moments-winsorized (clamp-to-accepted-bounds, sq-buffer repurpose, winsor-stage resume bit-exact) + `moments_winsorized_ref`; aperture flux ≥0.99× tiled-winsorized & > kappa on train-contaminated star; hybrid+weights loud-refused; 5 tests + 56 critical fused/resume/route regressions passed (F44) |
 | 2026-11-13 | **P0 tự sửa** | tilt `_estimate_fwhm` → moment FWHM trừ nền (fix công thức 2.355·std/Moffat, test pin); sentinel repair test xác nhận pass; không có `QThread.terminate()` trong src — vault Nợ cập nhật (F45) |
+| 2026-11-13 | **P1 sửa (S14,S18)** | stretch SP default None khớp export; cosmetic nanmedian K≤16 parity ghim `TestFastNanmedianAxis0` + comment đo (F46) |
 
 ## Trạng thái tại 2026-11-12
 
