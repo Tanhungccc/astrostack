@@ -8843,16 +8843,28 @@ def stack_fits(
             output_path,
         )
     finally:
+        # R2: flush failures must not leak handles nor mask a pending
+        # exception — flush loudly only when the body succeeded; close
+        # unconditionally so the memmap handles never leak (Windows).
+        pending_exc = sys.exc_info()[0] is not None
         if result_map is not None:
-            result_map.flush()
+            try:
+                result_map.flush()
+            except Exception:
+                if not pending_exc:
+                    raise
             result_map._mmap.close()
             del result_map
-        if sentinel_z_work is not None:
-            sentinel_z_work.flush()
-            sentinel_z_work._mmap.close()
-        if sentinel_n_work is not None:
-            sentinel_n_work.flush()
-            sentinel_n_work._mmap.close()
+        for _work in (sentinel_z_work, sentinel_n_work):
+            if _work is not None:
+                try:
+                    _work.flush()
+                except Exception:
+                    if not pending_exc:
+                        raise
+                _work._mmap.close()
+        sentinel_z_work = None
+        sentinel_n_work = None
         if mask_manager is not None:
             mask_manager.__exit__(*sys.exc_info())
             mask_manager = None
