@@ -231,3 +231,32 @@ def test_fused_loud_refuses_mixed_exposure(tmp_path):
     ])
     assert rc != 0
     assert not (tmp_path / "out.fits").exists()
+
+
+def test_analyzer_handles_uint16_bzero_raws(tmp_path):
+    """R6 side-fix: analyze_fits_quality must measure real Seestar raws.
+
+    uint16 frames with BZERO/BSCALE cannot be memory-mapped; the analyzer
+    used to raise on section access, which the per-frame ``except`` in the
+    --filter-* blocks swallowed — silently disabling the filters on real
+    data.  The buffered fallback keeps them working.
+    """
+    from astrostack.quality.analyzer import analyze_fits_quality
+
+    rng = np.random.default_rng(31)
+    yy, xx = np.mgrid[0:128, 0:128]
+    star = (3000.0 * np.exp(-((xx - 64) ** 2 + (yy - 64) ** 2) / 9.0)).astype(
+        np.float64
+    )
+    data = (rng.normal(500.0, 10.0, (128, 128)) + 1000.0 + star).astype(
+        np.uint16
+    )
+    header = fits.Header()
+    header["BZERO"] = 32768.0
+    header["BSCALE"] = 1.0
+    fits.PrimaryHDU(data=data, header=header).writeto(
+        tmp_path / "raw.fit", overwrite=True
+    )
+    report = analyze_fits_quality(tmp_path / "raw.fit", sample_size=128)
+    assert report.median_fwhm_px is not None
+    assert 1.0 <= report.median_fwhm_px <= 20.0

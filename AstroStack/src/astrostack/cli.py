@@ -1596,6 +1596,7 @@ def main(argv: list[str] | None = None) -> int:
                     weight_source=weight_source,
                     quality_scores_path=args.quality_from,
                     weight_auto_clip=args.weight_auto_clip,
+                    registration_model=args.registration_model,
                 )
                 print(f"Stack written to: {args.output}")
                 return 0

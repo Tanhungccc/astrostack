@@ -301,8 +301,27 @@ def analyze_fits_quality(
             "Quality sample size must be an integer between 24 and 1024 pixels."
         )
 
+    # uint16 frames with BZERO/BSCALE/BLANK cannot be memory-mapped
+    # (astropy refuses); probe once and fall back to a buffered read so
+    # --filter-* actually measures real Seestar raws instead of silently
+    # keeping every frame (the per-frame except in the filter blocks
+    # would hide this — doctrine 26 rule 5).
+    memmap = True
     try:
-        with open_fits(source, memmap=True) as hdus:
+        hdus_probe = open_fits(source, memmap=True)
+        entered_probe = hdus_probe.__enter__()
+        try:
+            # The BZERO refusal fires on SECTION ACCESS, not on enter —
+            # touch one pixel so the probe observes the real failure.
+            _ = entered_probe[0].section[0:1, 0:1]
+        finally:
+            hdus_probe.__exit__(None, None, None)
+    except ValueError as memmap_exc:
+        if "memory-mapped" not in str(memmap_exc):
+            raise
+        memmap = False
+    try:
+        with open_fits(source, memmap=memmap) as hdus:
             hdu = hdus[0]
             shape = hdu.shape
             if shape is None or len(shape) not in (2, 3):

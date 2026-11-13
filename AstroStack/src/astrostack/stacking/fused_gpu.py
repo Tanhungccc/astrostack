@@ -886,6 +886,7 @@ def stack_fused_gpu(
     weight_source: str = "none",
     quality_scores_path: Path | None = None,
     weight_auto_clip: float = 5.0,
+    registration_model: str = "translation",
 ) -> Path:
     """Stack raw CFA frames frame-major and write a channels-first float32 FITS.
 
@@ -1463,7 +1464,12 @@ def stack_fused_gpu(
             )
     out_header["NSTACK"] = (n_used, "number of input frames")
     out_header["REGMETH"] = ("PHASE", "registration method")
-    out_header["REGMODEL"] = ("TRANSLATION", "registration model")
+    # R6 provenance: stamp the model actually used — similarity/star runs
+    # must not masquerade as TRANSLATION (the affine maps differ).
+    out_header["REGMODEL"] = (
+        registration_model.upper(),
+        "registration model",
+    )
     # Debayered-output provenance, same contract as tiled --register-grbg
     # (fits_stack: BAYERPAT removed, COLORORD + DEBAYER + REGMAP stamped).
     out_header.remove("BAYERPAT", ignore_missing=True, remove_all=True)

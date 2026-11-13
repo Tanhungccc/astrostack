@@ -228,3 +228,34 @@ def test_engine_tiled_always_tiles_even_when_fused_eligible(tmp_path):
     header = fits.getheader(out)
     assert "ENGINE" not in header
     assert "NFRAMES" in header
+
+
+def test_engine_fused_similarity_stamps_honest_regmodel(tmp_path):
+    """R6 provenance: REGMODEL must record the model actually used."""
+    _cuda_usable_or_skip()
+    from scipy import ndimage
+
+    frames = tmp_path / "frames"
+    frames.mkdir(parents=True, exist_ok=True)
+    yy, xx = np.mgrid[0:96, 0:96]
+    texture = (
+        100.0
+        + 40.0 * np.sin(xx / 7.0) * np.cos(yy / 9.0)
+        + 15.0 * np.exp(-((xx - 60) ** 2 + (yy - 40) ** 2) / 30.0)
+    ).astype(np.float32)
+    for index in range(3):
+        rotated = ndimage.rotate(texture, 1.5, reshape=False, order=3,
+                                 mode="constant", cval=100.0)
+        hdu = fits.PrimaryHDU(data=rotated)
+        hdu.header["BAYERPAT"] = "GRBG"
+        hdu.header["DATE-OBS"] = "2026-11-12T00:00:00"
+        hdu.writeto(frames / f"f{index}.fit", overwrite=True)
+    out = tmp_path / "out.fits"
+    assert main([
+        "stack", str(frames), str(out),
+        "--registration-model", "similarity", "--register-grbg",
+        "--no-auto-exclude", "--overwrite",
+    ]) == 0
+    header = fits.getheader(out)
+    assert header["ENGINE"] == "FUSED"
+    assert header["REGMODEL"] == "SIMILARITY"
