@@ -81,7 +81,7 @@ def _fused_work_size(height: int, width: int, combine: str, n_frames: int) -> in
     validate the file size like the tiled checkpoint does."""
     px = height * width * 3
     size = _align8(px * 8) + _align8(px * 4)  # total, count
-    if combine == "sigma":
+    if combine in ("sigma", "hybrid"):
         size += _align8(px * 8) + _align8(px * 8) + _align8(px * 4)
     size += _align8(n_frames * 8 * 4)  # affine rows
     size += _FUSED_META_FIELDS * 8
@@ -193,7 +193,7 @@ def _save_fused_checkpoint(
 
         _put("total", accumulators["total"], np.float64)
         _put("count", accumulators["count"], np.float32)
-        if combine == "sigma":
+        if combine in ("sigma", "hybrid"):
             _put("sq", accumulators["sq"], np.float64)
             _put("clip_total", accumulators["clip_total"], np.float64)
             _put("clip_count", accumulators["clip_count"], np.float32)
@@ -204,7 +204,7 @@ def _save_fused_checkpoint(
         meta = np.array(
             [
                 _FUSED_CHECKPOINT_VERSION,
-                {"stats": 0, "clip": 1}[stage],
+                {"stats": 0, "clip": 1, "winsor": 2}[stage],
                 completed,
                 n_used,
                 rejected_samples,
@@ -281,11 +281,16 @@ def _load_fused_checkpoint(
             "Fused checkpoint inputs or processing settings differ from this "
             "run; use --overwrite to start a fresh stack."
         )
-    stage = {0: "stats", 1: "clip"}[stage_id]
-    if stage == "clip" and combine != "sigma":
+    stage = {0: "stats", 1: "clip", 2: "winsor"}[stage_id]
+    if stage in ("clip", "winsor") and combine not in ("sigma", "hybrid"):
         raise StackError(
             f"Fused checkpoint stage {stage!r} is invalid for "
             f"combine={combine!r}; use --overwrite to start a fresh stack."
+        )
+    if stage == "winsor" and combine != "hybrid":
+        raise StackError(
+            f"Fused checkpoint stage 'winsor' requires combine='hybrid'; "
+            f"got {combine!r}; use --overwrite to start a fresh stack."
         )
     if not 0 <= completed <= total_batches or completed == total_batches:
         raise StackError(
@@ -307,7 +312,7 @@ def _load_fused_checkpoint(
         "total": _get("total", np.float64, px),
         "count": _get("count", np.float32, px),
     }
-    if combine == "sigma":
+    if combine in ("sigma", "hybrid"):
         state["sq"] = _get("sq", np.float64, px)
         state["clip_total"] = _get("clip_total", np.float64, px)
         state["clip_count"] = _get("clip_count", np.float32, px)
@@ -925,8 +930,10 @@ def stack_fused_gpu(
     unweighted gate.  All-zero weights fall back to uniform with a loud
     notice — a weighted stack must never silently degrade.
     """
-    if combine not in {"mean", "sigma"}:
-        raise StackError(f"combine must be 'mean' or 'sigma', got {combine!r}")
+    if combine not in {"mean", "sigma", "hybrid"}:
+        raise StackError(
+            f"combine must be 'mean', 'sigma' or 'hybrid', got {combine!r}"
+        )
     if sigma_low <= 0 or sigma_high <= 0:
         raise StackError("sigma_low and sigma_high must be positive")
     if normalize not in {
@@ -1074,7 +1081,7 @@ def stack_fused_gpu(
     off = _align8(px * 8)
     offsets["count"] = off
     off += _align8(px * 4)
-    if combine == "sigma":
+    if combine in ("sigma", "hybrid"):
         offsets["sq"] = off
         off += _align8(px * 8)
         offsets["clip_total"] = off
@@ -1143,7 +1150,14 @@ def stack_fused_gpu(
         None if normalize == "none" else _norm_coefficients(paths, shape, normalize)
     )
 
-    sigma = combine == "sigma"
+    sigma = combine in ("sigma", "hybrid")
+    hybrid = combine == "hybrid"
+    if hybrid and frame_weights is not None:
+        raise StackError(
+            "combine='hybrid' does not support quality weights yet "
+            "(the winsorized third pass would need weighted bounds); "
+            "use --combine sigma-clip with weights."
+        )
     stage = state["stage"] if state else "stats"
     completed_batches = state["completed"] if state else 0
     n_used = state["n_used"] if state else 0
@@ -1365,7 +1379,7 @@ def stack_fused_gpu(
         )
 
     used_sum, used_count = total, count
-    if sigma:
+    if sigma and stage != "winsor":
         safe_count = cp.maximum(count, 1.0)
         mean = total / safe_count
         variance = sq_total / safe_count - mean * mean
@@ -1374,12 +1388,19 @@ def stack_fused_gpu(
         spread32 = spread.astype(cp.float32)
         del mean, spread, variance, safe_count
         usable = count >= _MIN_REJECT_SAMPLES
-        if stage != "clip":
+        if stage == "stats":
             # Fresh entry into the clip stage: publish the stage boundary so
             # a crash during pass 2 resumes here instead of re-running pass 1.
+            # (Only from the stats stage — a 'winsor' resume restores real
+            # accepted moments here and must not zero them.)
             clipped_total.fill(0.0)
             clipped_count.fill(0.0)
             rejected_samples.fill(0)
+            if hybrid:
+                # sq_total is repurposed during pass 2 as Σx'² over the
+                # accepted samples — the pass-1 Σx² is no longer needed
+                # once µ₁/σ₁ exist (no extra buffer for hybrid).
+                sq_total.fill(0.0)
             last_save = _snapshot("clip", 0, force=True, last_save=last_save)
 
         def consume_clip(index, warped):
@@ -1412,6 +1433,10 @@ def stack_fused_gpu(
                     cp.where(accepted, frame, 0.0).astype(cp.float64)
                 )
                 clipped_count.__iadd__(accepted.astype(cp.float32))
+            if hybrid:
+                sq_total.__iadd__(
+                    cp.where(accepted, frame * frame, 0.0).astype(cp.float64)
+                )
             del finite, accepted
 
         last_save = warp_all(
@@ -1421,8 +1446,66 @@ def stack_fused_gpu(
             stage_name="clip",
             last_save=last_save,
         )
-        used_sum, used_count = clipped_total, clipped_count
-        del total, count, mean32, spread32
+        if not hybrid:
+            used_sum, used_count = clipped_total, clipped_count
+            del total, count, mean32, spread32
+
+    if hybrid:
+        # Pass 3 (card S4 §2): analytic-bounds winsorization.  The bounds
+        # come from the ACCEPTED moments of pass 2 — Σx', Σx'², c' — so
+        # σ₁ is outlier-clean, unlike the pass-1 σ₀ the kappa gate used.
+        # On a 'winsor' resume these buffers come restored from the
+        # checkpoint and the bounds derive identically (bit-exact F34).
+        safe_c = cp.maximum(clipped_count, 1.0)
+        mu1 = clipped_total / safe_c
+        var1 = cp.maximum(sq_total / safe_c - mu1 * mu1, 0.0)
+        lo = mu1 - np.float32(sigma_low) * cp.sqrt(var1)
+        hi = mu1 + np.float32(sigma_high) * cp.sqrt(var1)
+        few = clipped_count < _MIN_REJECT_SAMPLES
+        lo = cp.where(few, -1e30, lo)
+        hi = cp.where(few, 1e30, hi)
+        del mu1, var1, safe_c, few
+        if stage != "winsor":
+            # Fresh entry: publish the winsor stage boundary BEFORE
+            # zeroing total (the snapshot must carry the pass-1 Σx for a
+            # crash-free restart), then repurpose total as the Σy
+            # accumulator of the clamped samples.
+            del mean32, spread32
+            last_save = _snapshot("winsor", 0, force=True, last_save=last_save)
+            total.fill(0.0)
+
+        def consume_winsor(index, warped):
+            frame = warped[0]
+            if norm_kb is not None:
+                k, b = norm_kb[index]
+                if np.ndim(k):
+                    frame = frame * cp.asarray(
+                        np.asarray(k, np.float32)
+                    ) + cp.asarray(np.asarray(b, np.float32))
+                else:
+                    frame = frame * np.float32(k) + np.float32(b)
+            # Winsorize: every finite sample is CLAMPED into the bounds —
+            # nothing is discarded, which preserves bright-star flux (the
+            # measured kappa-vs-winsorized peak gap, Canon F32/F35).
+            y = cp.minimum(cp.maximum(frame, lo), hi)
+            finite = cp.isfinite(frame)
+            rejected_samples.__iadd__(
+                cp.count_nonzero(finite & ((frame < lo) | (frame > hi))).astype(
+                    cp.int64
+                )
+            )
+            total.__iadd__(y.astype(cp.float64))
+            del finite, y
+
+        last_save = warp_all(
+            replay=True,
+            consume=consume_winsor,
+            start_batch=completed_batches if stage == "winsor" else 0,
+            stage_name="winsor",
+            last_save=last_save,
+        )
+        used_sum, used_count = total, count
+        del clipped_total, clipped_count, sq_total, lo, hi
 
     image = _finalize_mean(cp, used_sum, used_count)
     data = cp.asnumpy(image)  # (H, W, 3)
@@ -1436,7 +1519,10 @@ def stack_fused_gpu(
             "WEIGHTED-MEAN" if combine == "mean" else "WEIGHTED-SIGMA"
         )
         if frame_weights is not None
-        else ("MEAN" if combine == "mean" else "SIGMA"),
+        else (
+            "MEAN" if combine == "mean"
+            else ("HYBRID" if combine == "hybrid" else "SIGMA")
+        ),
         "combination method",
     )
     if frame_weights is not None:
@@ -1489,12 +1575,14 @@ def stack_fused_gpu(
         )
     if normalize != "none":
         out_header["NORM"] = (normalize, "per-frame IKSS normalization mode")
-    if combine == "sigma":
+    if combine in ("sigma", "hybrid"):
         out_header["KAPPALO"] = (float(sigma_low), "low rejection threshold")
         out_header["KAPPAHI"] = (float(sigma_high), "high rejection threshold")
         out_header["NREJPIX"] = (
             int(cp.asnumpy(rejected_samples)[0]),
-            "finite samples rejected by kappa-sigma",
+            "finite samples rejected by kappa-sigma"
+            if combine == "sigma"
+            else "finite samples clamped by winsorized bounds",
         )
     if flat is not None:
         out_header["FLATMEN"] = (float(flat_mean), "flat normalisation mean")

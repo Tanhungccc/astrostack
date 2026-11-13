@@ -45,6 +45,10 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 | 2026-11-12 | **N5**: WCS output cho fused | seed frame đầu như tiled (F38); stamp verbatim; 5 test ghim |
 | 2026-11-12 | **N6**: ADR 33 — `--engine auto` route fused default (eligible path) | gate 11× + parity 0,000 + verdict F35; suite **1432/0**; golden winsorized-sigma vẫn tiled (F39) |
 | 2026-11-12 | **N7**: filters + quality weights cho fused | `--filter-*` + `--weight auto`/`--quality-from`; weighted accumulators (F40); auto-eligible mở rộng; suite **1438/0** |
+| 2026-11-13 | **Điều tra band cam M33 + card S4 hybrid** | root cause R5 (per-frame color drift × dither một chiều, subset màu); FWHM 1,51× ghi R6 mở; card S4 `research_20261113/01` DRAFT |
+| 2026-11-13 | **R5 fix + R4 fix** | `addscale-rgb` per-channel normalize (2 engine) + fused mixed-exposure guard; M33 thực địa band +266 → −5.8 ADU; suite **1486/0** (F42) |
+| 2026-11-13 | **R6 giải quyết** | FWHM 1.51× = đo lệch (master-star 4.64 sắc hơn raw 5.43, cùng scorer); REGMODEL honest stamp; analyzer BZERO fallback; suite **1489/0** (F43) |
+| 2026-11-13 | **S4 hybrid combine (b)** | fused `--combine hybrid` 3-pass moments-winsorized (clamp-to-accepted-bounds, sq-buffer repurpose, winsor-stage resume bit-exact) + `moments_winsorized_ref`; aperture flux ≥0.99× tiled-winsorized & > kappa on train-contaminated star; hybrid+weights loud-refused; 5 tests + 56 critical fused/resume/route regressions passed (F44) |
 
 ## Trạng thái tại 2026-11-12
 

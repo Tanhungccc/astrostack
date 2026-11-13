@@ -19,6 +19,7 @@ nguon: [reports/, docs/]
 | `research_20261107/` | astrometry.net, star size, tilt/aberration | sửa quality/detection |
 | `research_20261108/` | wave nghiên cứu tiếp | tra thuật toán mới |
 | `research_20261109/` | Alcyone, noise model | train denoiser |
+| `research_20261113/` | S4: hybrid moments-winsorized cho fused (biên từ moment, không sort, O(1)) | kappa cao cấp — target peak-ratio ≥0,99 vs tiled-winsorized |
 | `preview_speckle/` | ảnh side-by-side ASIF | kiểm tra hiển thị |
 | `perf_cpu_gpu/` | probe parity, benchmark | trước khi đổi default GPU |
 | `f50_validation_20261108/` | validate 50 frame | gate registration |

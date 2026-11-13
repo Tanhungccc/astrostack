@@ -260,6 +260,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "mean",
             "median",
             "sigma-clip",
+            "hybrid",
             "winsorized-sigma",
             "weighted",
             "weighted_sigma_clip",
@@ -1203,9 +1204,9 @@ def _fused_unsupported(args, *, include_device: bool = True) -> list[str]:
         unsupported.append(
             "--registration-model (fused supports translation|similarity|star)"
         )
-    if args.combine not in ("mean", "sigma-clip"):
+    if args.combine not in ("mean", "sigma-clip", "hybrid"):
         unsupported.append(
-            f"--combine {args.combine} (fused: mean | sigma-clip)"
+            f"--combine {args.combine} (fused: mean | sigma-clip | hybrid)"
         )
     if args.combine == "sigma-clip" and args.sigma_iterations != 3:
         unsupported.append(
@@ -1581,7 +1582,11 @@ def main(argv: list[str] | None = None) -> int:
                     dark_path=args.dark,
                     flat_path=args.flat,
                     dark_bias_subtracted=args.dark_bias_subtracted,
-                    combine=("sigma" if args.combine == "sigma-clip" else "mean"),
+                    combine=(
+                        "sigma"
+                        if args.combine == "sigma-clip"
+                        else ("hybrid" if args.combine == "hybrid" else "mean")
+                    ),
                     sigma_low=args.sigma_low,
                     sigma_high=(
                         3.0 if args.sigma_high is None else args.sigma_high
