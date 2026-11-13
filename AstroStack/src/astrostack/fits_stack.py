@@ -199,7 +199,7 @@ def _estimate_frame_normalization(
     if len(paths) <= workers:
         stats = [_frame_stats(p) for p in paths]
     else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=min(workers, _OPEN_FITS_LIMIT.capacity)) as pool:
             stats = list(pool.map(_frame_stats, paths))
     locations = np.stack([s[0] for s in stats])
     scales = np.stack([s[1] for s in stats])
@@ -271,7 +271,7 @@ def _estimate_dark_optim_scales(
     if len(paths) <= workers:
         results = [_frame_k0(path) for path in paths]
     else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=min(workers, _OPEN_FITS_LIMIT.capacity)) as pool:
             results = list(pool.map(_frame_k0, paths))
     return [k0 for k0, _evals in results], int(sum(evals for _k0, evals in results))
 
@@ -378,7 +378,7 @@ def _estimate_frame_normalization_cfa(
     if len(paths) <= workers:
         stats = [_frame_stats(p) for p in paths]
     else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=min(workers, _OPEN_FITS_LIMIT.capacity)) as pool:
             stats = list(pool.map(_frame_stats, paths))
     locations = np.stack([s[0] for s in stats])
     scales = np.stack([s[1] for s in stats])
@@ -2463,7 +2463,7 @@ def _compute_auto_weights(
     if len(paths) <= workers:
         scored = [_score_frame(p) for p in paths]
     else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=min(workers, _OPEN_FITS_LIMIT.capacity)) as pool:
             scored = list(pool.map(_score_frame, paths))
     raw_scores = [score for score, _ in scored]
     raw_reasons = [reason for _, reason in scored]
@@ -3490,7 +3490,7 @@ def _estimate_registrations(
                 batch_paths = pending[start:start + batch_size]
                 if workers > 1:
                     with ThreadPoolExecutor(
-                        max_workers=min(workers, len(batch_paths))
+                        max_workers=min(workers, len(batch_paths), _OPEN_FITS_LIMIT.capacity)
                     ) as executor:
                         batch_mosaics = list(executor.map(read_mosaic, batch_paths))
                 else:
@@ -3550,7 +3550,7 @@ def _estimate_registrations(
             reference = get_reference()
             cpu_workers = min(workers, _REGISTRATION_CPU_MAX_WORKERS)
             if cpu_workers > 1:
-                with ThreadPoolExecutor(max_workers=cpu_workers) as executor:
+                with ThreadPoolExecutor(max_workers=min(cpu_workers, _OPEN_FITS_LIMIT.capacity)) as executor:
                     results = list(executor.map(estimate_path, pending))
             else:
                 results = [estimate_path(path) for path in pending]
@@ -7423,7 +7423,7 @@ def stack_fits(
                     for batch_start in range(0, len(jobs), batch_size):
                         batch_jobs = jobs[batch_start:batch_start + batch_size]
                         with ThreadPoolExecutor(
-                            max_workers=min(registration_workers, len(batch_jobs))
+                            max_workers=min(registration_workers, len(batch_jobs), _OPEN_FITS_LIMIT.capacity)
                         ) as executor:
                             raw_frames = list(
                                 executor.map(
@@ -7613,7 +7613,7 @@ def stack_fits(
                     for batch_start in range(0, len(jobs), batch_size):
                         batch_jobs = jobs[batch_start:batch_start + batch_size]
                         with ThreadPoolExecutor(
-                            max_workers=min(registration_workers, len(batch_jobs))
+                            max_workers=min(registration_workers, len(batch_jobs), _OPEN_FITS_LIMIT.capacity)
                         ) as executor:
                             raw_frames = list(
                                 executor.map(
@@ -7725,7 +7725,7 @@ def stack_fits(
                         min(24, int(backend.available_memory() // (12 * max(1, frame_bytes)))),
                     )
                     with ThreadPoolExecutor(
-                        max_workers=min(registration_workers, len(jobs))
+                        max_workers=min(registration_workers, len(jobs), _OPEN_FITS_LIMIT.capacity)
                     ) as executor:
                         for batch_start in range(0, len(jobs), _BATCH):
                             batch_end = min(batch_start + _BATCH, len(jobs))
@@ -7863,7 +7863,7 @@ def stack_fits(
                     for job in jobs:
                         yield prepare(job)
                 else:
-                    with ThreadPoolExecutor(max_workers=workers) as executor:
+                    with ThreadPoolExecutor(max_workers=min(workers, _OPEN_FITS_LIMIT.capacity)) as executor:
                         for frame in executor.map(prepare, jobs):
                             yield frame
 
@@ -7979,7 +7979,7 @@ def stack_fits(
                 for batch_start in range(0, len(jobs), batch_size):
                     batch_jobs = jobs[batch_start:batch_start + batch_size]
                     with ThreadPoolExecutor(
-                        max_workers=min(registration_workers, len(batch_jobs))
+                        max_workers=min(registration_workers, len(batch_jobs), _OPEN_FITS_LIMIT.capacity)
                     ) as executor:
                         raw_frames = list(
                             executor.map(
