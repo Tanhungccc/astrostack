@@ -96,9 +96,13 @@ def _nanmedian_axis0(stack: np.ndarray) -> np.ndarray:
     correction (~12 s/frame on 8 MP, 84 % of the whole pipeline).  The
     equivalent below sorts once in-place (NaN→+inf lands at the end) and
     gathers the middle order statistics.  The cosmetic neighbour stacks
-    (K <= 16, float32) take the Numba kernel path, which is bit-identical
-    to the sort-based reduction; large stacks go through CuPy when the
-    device is cuda; the CPU fallback is bit-identical.
+    take the Numba kernel path: cosmetic builds K=4 (cross) and K=8
+    (same-colour) float32 stacks, the kernel is buffered/verified to
+    K<=16 and bit-identical to this sort-based reduction (S18, pinned
+    in ``test_fast_kernels.TestFastNanmedianAxis0``); the wrapper
+    rejects K>16 so widening the gate requires a kernel buffer
+    change.  Large stacks go through CuPy when cuda; the CPU fallback
+    is bit-identical.
     """
     if stack.ndim == 3 and stack.shape[0] <= 16 and stack.dtype == np.float32:
         fast = _fast_nanmedian_axis0(stack)
@@ -154,11 +158,15 @@ def _gpu_nanmedian_axis0_device(stack2d):
     return cp.where(counts > 0, out, cp.nan).astype(cp.float32)
 
 
-def _gpu_nanmedian_lastaxis(stack):
-    """Median along the last axis ignoring NaN (CuPy), for batched subgrids.
+def _gpu_nanmedian_lastaxis_sorted(stack):
+    """Sorted reference median (parity oracle only; CUB costs 3.4 s/call 1).
 
     Rows of ``stack`` (shape ``(B, N)``) are sorted with NaN→+inf landing at
     the end; the middle order statistics of the finite runs are gathered.
+    Kept verbatim as the independent anchor for the radix-select path
+    (``tests/test_select_parity.py`` pins the two bit-for-bit); production
+    must not call it — ``ndarray.sort`` builds CUB device code at run time
+    on every process (measured 3.4 s for an (8, 2073600) batch).
     """
     import cupy as cp
 
@@ -173,6 +181,22 @@ def _gpu_nanmedian_lastaxis(stack):
     hi = work[rows, idx_hi]
     out = 0.5 * (lo + hi)
     return cp.where(counts > 0, out, cp.nan).astype(cp.float32)
+
+
+def _gpu_nanmedian_lastaxis(stack):
+    """Median along the last axis ignoring NaN (CuPy), for batched subgrids.
+
+    P6: radix select instead of ``ndarray.sort``.  Same two order
+    statistics and the same float32 ``0.5 * (lo + hi)``, so the result is
+    bit-identical to :func:`_gpu_nanmedian_lastaxis_sorted` (pinned by
+    ``tests/test_select_parity.py``), but O(N) and without the CUB runtime
+    build that dominated the fused cold run (P5 card §8).
+    """
+    import cupy as cp
+
+    from astrostack.gpu.select_kernels import median_lastaxis_device
+
+    return median_lastaxis_device(cp, stack)
 
 
 def _cosmetic_gpu_batch_core(v, sigma: float, warm_fraction: float):

@@ -379,3 +379,68 @@ class TestBenchmarks:
             f"numba={t_fast:.3f}s  numpy-ref={t_ref:.3f}s  "
             f"speedup={t_ref / t_fast:.1f}x"
         )
+
+
+class TestFastNanmedianAxis0:
+    """S18: heuristic (K<=16, float32) must be bit-identical and gated."""
+
+    @staticmethod
+    def _reference(stack):
+        finite = np.isfinite(stack)
+        work = np.where(finite, stack, np.inf).astype(np.float32, copy=False)
+        work.sort(axis=0)
+        counts = finite.sum(axis=0)
+        idx_lo = np.maximum((counts - 1) // 2, 0)[None].astype(np.intp)
+        idx_hi = (counts // 2)[None].astype(np.intp)
+        lo = np.take_along_axis(work, idx_lo, axis=0)[0]
+        hi = np.take_along_axis(work, idx_hi, axis=0)[0]
+        out = 0.5 * (lo + hi)
+        return np.where(counts > 0, out, np.nan).astype(np.float32)
+
+    @pytest.mark.parametrize("k", [1, 2, 3, 4, 8, 15, 16])
+    def test_bit_identical_for_cosmetic_ks(self, k):
+        from astrostack.algorithms.fast_kernels import (
+            _NUMBA_AVAILABLE,
+            fast_nanmedian_axis0,
+        )
+
+        if not _NUMBA_AVAILABLE:
+            pytest.skip("numba unavailable")
+        rng = np.random.default_rng(41)
+        stack = rng.normal(1000.0, 50.0, size=(k, 64, 48)).astype(np.float32)
+        # inject NaNs (including all-NaN pixels) to exercise the nan path
+        mask = rng.random(stack.shape) < 0.15
+        stack[mask] = np.nan
+        stack[:, 3, 5] = np.nan  # all-NaN pixel
+        got = fast_nanmedian_axis0(stack)
+        assert got is not None
+        ref = self._reference(stack)
+        np.testing.assert_array_equal(np.isnan(got), np.isnan(ref))
+        finite = np.isfinite(ref)
+        np.testing.assert_array_equal(got[finite], ref[finite])
+
+    def test_gate_rejects_k_above_16(self):
+        from astrostack.algorithms.fast_kernels import (
+            _NUMBA_AVAILABLE,
+            fast_nanmedian_axis0,
+        )
+
+        if not _NUMBA_AVAILABLE:
+            pytest.skip("numba unavailable")
+        stack = np.ones((17, 8, 8), dtype=np.float32)
+        assert fast_nanmedian_axis0(stack) is None
+
+    def test_cosmetic_neighbor_counts_are_fast_path(self):
+        """Cosmetic builds K=4 (cross) and K=8 (same-colour) stacks."""
+        from astrostack.algorithms.fast_kernels import (
+            _NUMBA_AVAILABLE,
+            fast_nanmedian_axis0,
+        )
+
+        if not _NUMBA_AVAILABLE:
+            pytest.skip("numba unavailable")
+        for k in (4, 8):
+            stack = np.random.default_rng(k).normal(
+                500.0, 10.0, (k, 32, 32)
+            ).astype(np.float32)
+            assert fast_nanmedian_axis0(stack) is not None
