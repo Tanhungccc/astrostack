@@ -20,6 +20,7 @@ References:
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -245,6 +246,16 @@ def query_gaia_field(
                     ))
             if len(stars) >= 20:
                 logger.info("Gaia cache hit: %d stars from %s", len(stars), chosen.name)
+                return stars
+            # ASTROSTACK_GAIA_OFFLINE=1 (tests / air-gapped runs): the sparse
+            # cache is the honest answer — never fall through to the network
+            # (the TAP fallback would otherwise turn a deterministic offline
+            # test into a rate-limit 429, i.e. order-dependent flakiness).
+            if os.environ.get("ASTROSTACK_GAIA_OFFLINE") == "1":
+                logger.warning(
+                    "Gaia offline mode: returning the %d cached stars as-is",
+                    len(stars),
+                )
                 return stars
             logger.warning("Gaia cache too sparse (%d) — re-querying", len(stars))
         except Exception as exc:

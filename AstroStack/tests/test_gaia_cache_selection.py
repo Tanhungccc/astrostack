@@ -88,9 +88,15 @@ class TestGaiaCacheSelection:
                                      cache_dir=tmp_path)
         assert stars == []
 
-    def test_magnitude_filter_applies_to_cached_rows(self, tmp_path):
+    def test_magnitude_filter_applies_to_cached_rows(self, tmp_path, monkeypatch):
         rows = [_star(150.0, 10.0, mag=10.0 + i * 0.4, sid=i) for i in range(40)]
         _write_cache(tmp_path, "gaia_150.0000_10.0000_1.000_18.0", rows)
+        # The sparse-cache guard (<=19 stars -> "too sparse, re-query")
+        # must NOT send this offline test to the network: the cache has
+        # only the 5 rows under mag 12 (mags 10.0..11.6).  Block the TAP
+        # path so a fallback query would fail loudly instead of hitting
+        # Gaia (rate-limit 429 made this test order-dependent).
+        monkeypatch.setenv("ASTROSTACK_GAIA_OFFLINE", "1")
         stars = query_gaia_field(150.0, 10.0, 0.5, mag_limit=12.0,
                                  cache_dir=tmp_path)
         assert stars and all(s.phot_g_mean_mag < 12.0 for s in stars)

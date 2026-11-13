@@ -39,6 +39,7 @@ nguon: [AGENTS.md, pyproject.toml]
 | Biến | Tác dụng |
 |---|---|
 | `ASTROSTACK_MAX_OPEN` | budget file descriptor (mặc định 96) |
+| `ASTROSTACK_GAIA_OFFLINE` | `1`: PCC dùng cache Gaia như-không-ước lượng (sparse cache trả nguyên, KHÔNG fallback TAP — chế độ offline/air-gapped/test) |
 | `ASTROSTACK_GPU` | tắt GPU (`0`) |
 | `PYTHONUTF8=1` | bắt buộc khi chạy `torch.onnx.export` (in "✅") |
 | `PYTHONPATH=src` | để `python -m astrostack...` không cần install |
