@@ -706,12 +706,19 @@ def epf_denoise(
     return out.astype(np.float32)
 
 
+_TELEMETRY_WRITE_FAILURES = 0
+_TELEMETRY_WARNING_EMITTED = False
+
+
 def _telemetry(event: dict, output_path: Path | str | None) -> None:
     """Append one JSON telemetry line beside the output (best-effort).
 
     Telemetry must never fail post-processing: any error opening or writing
     the log is swallowed (same contract as the stacking telemetry line).
+    The first failure prints one stderr line and is counted (S10) - a
+    silently missing audit trail defeats the purpose of the log.
     """
+    global _TELEMETRY_WRITE_FAILURES, _TELEMETRY_WARNING_EMITTED
     try:
         record = {"ts": datetime.now(timezone.utc).isoformat(), **event}
         directory = (
@@ -720,8 +727,17 @@ def _telemetry(event: dict, output_path: Path | str | None) -> None:
         log_path = directory / ".astrostack-telemetry.jsonl"
         with log_path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+    except Exception as exc:
+        _TELEMETRY_WRITE_FAILURES += 1
+        if not _TELEMETRY_WARNING_EMITTED:
+            _TELEMETRY_WARNING_EMITTED = True
+            print(
+                "astrostack: telemetry disabled - cannot append "
+                f".astrostack-telemetry.jsonl ({type(exc).__name__}: {exc}); "
+                "continuing without an audit log.",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 def _probe_luminance(
