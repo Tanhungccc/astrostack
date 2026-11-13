@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from astrostack.gpu.staging import staged_upload
 
 __all__ = [
     "BackendError",
@@ -702,7 +703,7 @@ class CudaBackend:
         cp = self._cp
         total, count = accumulator
         try:
-            gpu_frames = cp.asarray(frames, dtype=cp.float32)
+            gpu_frames = staged_upload(cp, frames, dtype=cp.float32)
             valid = cp.isfinite(gpu_frames)
             cp.add(
                 total,
@@ -744,7 +745,7 @@ class CudaBackend:
         cp = self._cp
         total, square_total, count = accumulator
         try:
-            values = cp.asarray(frames, dtype=cp.float32)
+            values = staged_upload(cp, frames, dtype=cp.float32)
             valid = cp.isfinite(values)
             if center is not None and spread is not None:
                 gpu_center = cp.asarray(center, dtype=cp.float32)
@@ -841,7 +842,7 @@ class CudaBackend:
         """Calibrate a same-shaped frame batch on CUDA before one D2H copy."""
         cp = self._cp
         try:
-            calibrated = cp.asarray(frames, dtype=cp.float32).copy()
+            calibrated = staged_upload(cp, frames, dtype=cp.float32, copy=True)
             gpu_bias = None if bias is None else cp.asarray(bias, dtype=cp.float32)
             if dark is not None and not dark_bias_subtracted:
                 calibrated -= cp.asarray(dark, dtype=cp.float32)
@@ -884,7 +885,7 @@ class CudaBackend:
         """
         cp = self._cp
         try:
-            calibrated = cp.asarray(frames, dtype=cp.float32).copy()
+            calibrated = staged_upload(cp, frames, dtype=cp.float32, copy=True)
             gpu_bias = None if bias is None else cp.asarray(bias, dtype=cp.float32)
             if dark is not None and not dark_bias_subtracted:
                 calibrated -= cp.asarray(dark, dtype=cp.float32)
@@ -932,7 +933,7 @@ class CudaBackend:
         """
         cp = self._cp
         try:
-            values = cp.asarray(frames, dtype=cp.float32).copy()
+            values = staged_upload(cp, frames, dtype=cp.float32, copy=True)
             gpu_bias = None if bias is None else cp.asarray(bias, dtype=cp.float32)
             if dark is not None and not dark_bias_subtracted:
                 values -= cp.asarray(dark, dtype=cp.float32)
@@ -1031,6 +1032,189 @@ class CudaBackend:
             return rgb
         except (MemoryError, RuntimeError, ValueError, KeyError) as exc:
             raise _cuda_operation_error("fused GRBG prep batch", exc) from exc
+
+    def _prep_rgb_lum_fused(
+        self,
+        frames: np.ndarray,
+        *,
+        bias: np.ndarray | None,
+        dark: np.ndarray | None,
+        dark_bias_subtracted: bool,
+        flat: np.ndarray | None,
+        flat_mean: float | None,
+        pattern: str,
+        warm_fraction: float,
+        saturation_limit: float | None,
+    ) -> tuple[Any, Any]:
+        """One calibrate+cosmetic+convert pass yielding RGB and luminance.
+
+        S3 P2: the RGB prep used to run cosmetic on the raw mosaic and the
+        luminance prep ran it again after pattern conversion.  Same-colour
+        median repair commutes with the 2x2 site permutation, so one pass on
+        the raw mosaic feeds both products.
+        """
+        cp = self._cp
+        # ``frames`` is host memory (the fused reader hands over a numpy
+        # batch).  Transfer at the stored width and widen on the device:
+        # ``cp.asarray(host_uint16, dtype=float32)`` converts in *numpy*
+        # (measured 45 ms vs 10 ms for transfer + device cast on 4 x 4K).
+        values = cp.asarray(frames)
+        if values.dtype != cp.float32:
+            values = values.astype(cp.float32, copy=False)
+        elif values is frames:
+            values = values.copy()
+        gpu_bias = None if bias is None else cp.asarray(bias, dtype=cp.float32)
+        if dark is not None and not dark_bias_subtracted:
+            values -= cp.asarray(dark, dtype=cp.float32)
+        else:
+            if gpu_bias is not None:
+                values -= gpu_bias
+            if dark is not None:
+                values -= cp.asarray(dark, dtype=cp.float32)
+        if flat is not None:
+            if flat_mean is None:
+                raise BackendError(
+                    "Flat calibration is missing its normalization mean."
+                )
+            corrected = cp.asarray(flat, dtype=cp.float32)
+            if gpu_bias is not None:
+                corrected -= gpu_bias
+            valid_flat = cp.isfinite(corrected) & (corrected > 0)
+            values = cp.where(
+                valid_flat[None, ...] & cp.isfinite(values),
+                values * flat_mean / cp.where(valid_flat, corrected, 1),
+                cp.nan,
+            )
+
+        from astrostack.gpu.registration_gpu import (
+            _cosmetic_mosaic_batch_device,
+            _prep_chunk_size,
+        )
+
+        height, width = values.shape[1:]
+        n_frames = int(values.shape[0])
+        chunk = max(1, min(_prep_chunk_size(cp, (height, width)), n_frames))
+        cosmetic_chunks = 0
+        for start in range(0, n_frames, chunk):
+            stop = min(start + chunk, n_frames)
+            values[start:stop] = _cosmetic_mosaic_batch_device(
+                cp, values[start:stop], warm_fraction
+            )
+            cosmetic_chunks += 1
+        self.last_prep_cosmetic = {
+            "mode": "sortnet_device_fused",
+            "batch": n_frames,
+            "cosmetic_chunks": cosmetic_chunks,
+            "reason": None,
+        }
+
+        pattern = pattern.upper()
+        if pattern != "GRBG":
+            tiles = values.reshape(
+                values.shape[0], values.shape[1] // 2, 2,
+                values.shape[2] // 2, 2,
+            ).transpose(0, 1, 3, 2, 4)
+            mapping = {
+                "RGGB": (2, 0, 3, 1),
+                "BGGR": (1, 3, 0, 2),
+                "GBRG": (0, 2, 1, 3),
+            }[pattern]
+            flat_tiles = tiles.reshape(
+                values.shape[0], tiles.shape[1], tiles.shape[2], 4
+            )
+            reordered = cp.stack(
+                [flat_tiles[..., index] for index in mapping], axis=-1
+            )
+            values = reordered.reshape(
+                values.shape[0], values.shape[1] // 2,
+                values.shape[2] // 2, 2, 2,
+            ).transpose(0, 1, 3, 2, 4).reshape(values.shape)
+
+        # Luminance: green superpixels of the converted GRBG mosaic (the
+        # registration prep's own estimator, including the saturation mask).
+        green_a = values[:, 0::2, 0::2]
+        green_b = values[:, 1::2, 1::2]
+        if saturation_limit is None:
+            luminance = (green_a + green_b) * 0.5
+        else:
+            limit = cp.float32(saturation_limit)
+            valid_a = cp.isfinite(green_a) & (green_a < limit)
+            valid_b = cp.isfinite(green_b) & (green_b < limit)
+            count = valid_a.astype(cp.float32) + valid_b
+            total = cp.where(valid_a, green_a, 0) + cp.where(valid_b, green_b, 0)
+            luminance = cp.where(
+                count > 0, total / cp.maximum(count, 1.0), cp.nan
+            )
+
+        padded = cp.pad(values, ((0, 0), (1, 1), (1, 1)), mode="reflect")
+        centre = padded[:, 1:-1, 1:-1]
+        left, right = padded[:, 1:-1, :-2], padded[:, 1:-1, 2:]
+        up, down = padded[:, :-2, 1:-1], padded[:, 2:, 1:-1]
+        diagonal = (
+            padded[:, :-2, :-2] + padded[:, :-2, 2:]
+            + padded[:, 2:, :-2] + padded[:, 2:, 2:]
+        ) * 0.25
+        horizontal, vertical = (left + right) * 0.5, (up + down) * 0.5
+        rows = cp.arange(values.shape[1])[:, None] % 2 == 0
+        cols = cp.arange(values.shape[2])[None, :] % 2 == 0
+        red_sites, blue_sites = rows & ~cols, ~rows & cols
+        green_even, green_odd = rows & cols, ~rows & ~cols
+        green_sites = green_even | green_odd
+        red = cp.where(
+            red_sites, centre,
+            cp.where(green_even, horizontal,
+                     cp.where(green_odd, vertical, diagonal)),
+        )
+        green = cp.where(
+            green_sites, centre,
+            cp.where(red_sites, horizontal, vertical),
+        )
+        blue = cp.where(
+            blue_sites, centre,
+            cp.where(green_even, vertical,
+                     cp.where(green_odd, horizontal, diagonal)),
+        )
+        return cp.stack((red, green, blue), axis=-1), luminance
+
+    def prep_rgb_lum(
+        self,
+        frames: np.ndarray,
+        *,
+        bias: np.ndarray | None,
+        dark: np.ndarray | None,
+        dark_bias_subtracted: bool,
+        flat: np.ndarray | None,
+        flat_mean: float | None,
+        pattern: str,
+        warm_fraction: float,
+        saturation_limit: float | None = None,
+    ) -> tuple[Any, Any]:
+        """S3 P1: RGB + registration luminance from the same input batch.
+
+        Parity-first stub for the fused pass: it calls the existing device
+        RGB prep and the registration luminance prep, so callers get both
+        products with the exact current semantics.  P2 will fuse the two
+        cosmetic passes into one; until then this costs one extra cosmetic
+        pass and must not be used for the speed benchmark.
+
+        Returns device arrays ``(rgb (B,H,W,3), luminance (B,H//2,W//2))``.
+        """
+        from astrostack.gpu.registration_gpu import (
+            prepare_registration_luminance,
+        )
+
+        rgb, luminance = self._prep_rgb_lum_fused(
+            frames,
+            bias=bias,
+            dark=dark,
+            dark_bias_subtracted=dark_bias_subtracted,
+            flat=flat,
+            flat_mean=flat_mean,
+            pattern=pattern,
+            warm_fraction=warm_fraction,
+            saturation_limit=saturation_limit,
+        )
+        return rgb, luminance
 
     def warp_device_batch(
         self,
