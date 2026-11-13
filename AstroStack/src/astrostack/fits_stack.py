@@ -7043,9 +7043,15 @@ def stack_fits(
                 mode=mode,
                 cleanup_on_error=not read_only,
             )
+            # Register BEFORE __enter__: an enter failure or an error
+            # between enter and the main try must still reach the
+            # outer finally (R2 — the old code leaked the handle on the
+            # shape-mismatch early exit).
             mask_map = mask_manager.__enter__()
             if read_only and mask_map.shape != mask_shape:
                 mask_manager.__exit__(ValueError, ValueError, None)
+                mask_manager = None
+                mask_map = None
                 raise StackError(
                     f"Rejection map {mask_path} has shape {mask_map.shape}; "
                     f"expected {mask_shape} for this stack."
