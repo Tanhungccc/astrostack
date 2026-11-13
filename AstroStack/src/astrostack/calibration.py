@@ -15,6 +15,7 @@ from typing import Sequence
 import numpy as np
 from astropy.io import fits
 
+from astrostack.atomic_memmap import AtomicMemmap
 from astrostack.backends import BackendError, CpuBackend, CudaBackend, create_backend
 from astrostack.errors import StackError
 from astrostack.fits_io import (
@@ -293,119 +294,122 @@ def create_master(
     started = time.monotonic()
 
     try:
-        result_map = np.memmap(
+        with AtomicMemmap(
             output_temp_path,
-            mode="w+",
             dtype=np.float32,
             shape=shape,
+            mode="w+",
             order="C",
-        )
-        if combine == "median":
-            scratch_handle = tempfile.NamedTemporaryFile(
-                prefix=".astrostack-master-input-",
-                suffix=".dat",
-                dir=output_path.parent,
-                delete=False,
-            )
-            scratch_path = Path(scratch_handle.name)
-            scratch_handle.close()
-            source_map = np.memmap(
-                scratch_path,
-                mode="w+",
-                dtype=np.float32,
-                shape=(len(paths), *shape),
-                order="C",
-            )
-            read_rows = max(
-                1,
-                min(
-                    shape[0],
-                    tile_rows or shape[0],
-                    tile_mb * 1024 * 1024 // max(1, shape[1] * 8),
-                ),
-            )
-            for frame_index, path in enumerate(paths):
-                for y_start in range(0, shape[0], read_rows):
-                    y_end = min(shape[0], y_start + read_rows)
-                    frame_tile = read_tile(
-                        path,
-                        y_start,
-                        y_end,
-                    )
-                    if reject_saturated:
-                        frame_tile[frame_tile >= saturation_limits[path]] = np.nan
-                    source_map[frame_index, y_start:y_end, :] = frame_tile
-                print(
-                    f"Staged calibration frame {frame_index + 1}/{len(paths)}",
-                    flush=True,
+        ) as result_map:
+            if combine == "median":
+                scratch_handle = tempfile.NamedTemporaryFile(
+                    prefix=".astrostack-master-input-",
+                    suffix=".dat",
+                    dir=output_path.parent,
+                    delete=False,
                 )
-            source_map.flush()
-            source_map._mmap.close()
-            del source_map
-            source_map = None
-            source_map = np.memmap(
-                scratch_path,
-                mode="r",
-                dtype=np.float32,
-                shape=(len(paths), *shape),
-                order="C",
-            )
-
-            total_tiles = math.ceil(shape[0] / tile_height) * math.ceil(
-                shape[1] / tile_width
-            )
-            tile_index = 0
-            for y_start in range(0, shape[0], tile_height):
-                y_end = min(shape[0], y_start + tile_height)
-                for x_start in range(0, shape[1], tile_width):
-                    x_end = min(shape[1], x_start + tile_width)
-                    tile_stack = np.array(
-                        source_map[:, y_start:y_end, x_start:x_end],
-                        dtype=np.float32,
-                        copy=True,
-                    )
-                    result_map[y_start:y_end, x_start:x_end] = backend.median(
-                        tile_stack
-                    )
-                    tile_index += 1
-                    if tile_index == 1 or tile_index == total_tiles or tile_index % 100 == 0:
+                scratch_path = Path(scratch_handle.name)
+                scratch_handle.close()
+                read_rows = max(
+                    1,
+                    min(
+                        shape[0],
+                        tile_rows or shape[0],
+                        tile_mb * 1024 * 1024 // max(1, shape[1] * 8),
+                    ),
+                )
+                with AtomicMemmap(
+                    scratch_path,
+                    dtype=np.float32,
+                    shape=(len(paths), *shape),
+                    mode="w+",
+                    order="C",
+                ) as source_map_w:
+                    for frame_index, path in enumerate(paths):
+                        for y_start in range(0, shape[0], read_rows):
+                            y_end = min(shape[0], y_start + read_rows)
+                            frame_tile = read_tile(
+                                path,
+                                y_start,
+                                y_end,
+                            )
+                            if reject_saturated:
+                                frame_tile[
+                                    frame_tile >= saturation_limits[path]
+                                ] = np.nan
+                            source_map_w[frame_index, y_start:y_end, :] = frame_tile
                         print(
-                            f"Combined master tile {tile_index}/{total_tiles}",
+                            f"Staged calibration frame {frame_index + 1}/{len(paths)}",
                             flush=True,
                         )
-            source_map._mmap.close()
-            del source_map
-            source_map = None
-        else:
-            total_tiles = math.ceil(shape[0] / tile_height)
-            for tile_index, y_start in enumerate(
-                range(0, shape[0], tile_height),
-                start=1,
-            ):
-                y_end = min(shape[0], y_start + tile_height)
-                accumulator = backend.create_accumulator((y_end - y_start, shape[1]))
-                try:
-                    for path in paths:
-                        frame_tile = read_tile(path, y_start, y_end)
-                        if reject_saturated:
-                            frame_tile[frame_tile >= saturation_limits[path]] = np.nan
-                        backend.add_frame(
-                            accumulator,
-                            frame_tile,
-                        )
-                    result_map[y_start:y_end, :] = backend.finish(accumulator)
-                finally:
-                    backend.release(accumulator)
-                print(
-                    f"Combined master tile {tile_index}/{total_tiles}",
-                    flush=True,
+                # w+ scratch flushed/closed loudly by context; reopen read-only.
+                source_map_r = np.memmap(
+                    scratch_path,
+                    mode="r",
+                    dtype=np.float32,
+                    shape=(len(paths), *shape),
+                    order="C",
                 )
+                try:
+                    total_tiles = math.ceil(shape[0] / tile_height) * math.ceil(
+                        shape[1] / tile_width
+                    )
+                    tile_index = 0
+                    for y_start in range(0, shape[0], tile_height):
+                        y_end = min(shape[0], y_start + tile_height)
+                        for x_start in range(0, shape[1], tile_width):
+                            x_end = min(shape[1], x_start + tile_width)
+                            tile_stack = np.array(
+                                source_map_r[:, y_start:y_end, x_start:x_end],
+                                dtype=np.float32,
+                                copy=True,
+                            )
+                            result_map[y_start:y_end, x_start:x_end] = backend.median(
+                                tile_stack
+                            )
+                            tile_index += 1
+                            if (
+                                tile_index == 1
+                                or tile_index == total_tiles
+                                or tile_index % 100 == 0
+                            ):
+                                print(
+                                    f"Combined master tile {tile_index}/{total_tiles}",
+                                    flush=True,
+                                )
+                finally:
+                    source_map_r._mmap.close()
+                    del source_map_r
+            else:
+                total_tiles = math.ceil(shape[0] / tile_height)
+                for tile_index, y_start in enumerate(
+                    range(0, shape[0], tile_height),
+                    start=1,
+                ):
+                    y_end = min(shape[0], y_start + tile_height)
+                    accumulator = backend.create_accumulator(
+                        (y_end - y_start, shape[1])
+                    )
+                    try:
+                        for path in paths:
+                            frame_tile = read_tile(path, y_start, y_end)
+                            if reject_saturated:
+                                frame_tile[
+                                    frame_tile >= saturation_limits[path]
+                                ] = np.nan
+                            backend.add_frame(
+                                accumulator,
+                                frame_tile,
+                            )
+                        result_map[y_start:y_end, :] = backend.finish(accumulator)
+                    finally:
+                        backend.release(accumulator)
+                    print(
+                        f"Combined master tile {tile_index}/{total_tiles}",
+                        flush=True,
+                    )
 
-        result_map.flush()
-        result_map._mmap.close()
-        del result_map
-        result_map = None
-
+        # result_map w+ flushed/closed loudly by context; read back for FITS.
         staged_handle = tempfile.NamedTemporaryFile(
             prefix=".astrostack-master-output-",
             suffix=".fits",
@@ -445,7 +449,9 @@ def create_master(
                 f"Output appeared during processing; refusing to replace: {output_path}"
             ) from exc
         except OSError as exc:
-            raise StackError(f"Could not finalize master output {output_path}: {exc}") from exc
+            raise StackError(
+                f"Could not finalize master output {output_path}: {exc}"
+            ) from exc
         staged_output = None
     except MemoryError as exc:
         raise BackendError(
@@ -455,13 +461,6 @@ def create_master(
     except OSError as exc:
         raise StackError(f"Calibration master disk I/O failed: {exc}") from exc
     finally:
-        if result_map is not None:
-            result_map.flush()
-            result_map._mmap.close()
-            del result_map
-        if source_map is not None:
-            source_map._mmap.close()
-            del source_map
         for temporary_path in (output_temp_path, scratch_path, staged_output):
             if temporary_path is not None:
                 try:
