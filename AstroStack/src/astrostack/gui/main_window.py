@@ -1933,6 +1933,26 @@ class PreviewPanel(QWidget):
             )
             self.statusBar().showMessage("Đang tải Gaia DR3 và lưu cache…")
             QApplication.processEvents()
+            # P1.4: preflight — loud guidance instead of a fake "cached 0 stars".
+            from astrostack.celestial.catalog_provider import (
+                GaiaCatalogProvider,
+                assess_catalog_readiness,
+                is_gaia_offline,
+            )
+            pre = assess_catalog_readiness(
+                GaiaCatalogProvider(), float(ra[0]), float(dec[0]), radius, mag_limit=18.0
+            )
+            if not pre.covered and is_gaia_offline():
+                self.statusBar().showMessage(
+                    "Offline + không có coverage cục bộ cho trường này — "
+                    "tắt ASTROSTACK_GAIA_OFFLINE hoặc tải patch Gaia trước.", 10000
+                )
+                return
+            if pre.covered:
+                self.statusBar().showMessage(
+                    f"Đã có coverage cục bộ ({pre.source}, {pre.n_stars} sao) — làm mới cache…"
+                )
+                QApplication.processEvents()
             stars = query_gaia_field(
                 float(ra[0]), float(dec[0]), radius,
                 mag_limit=18.0, min_bp_rp=-0.5, max_bp_rp=3.5,

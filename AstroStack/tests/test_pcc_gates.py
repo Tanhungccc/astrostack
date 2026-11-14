@@ -179,6 +179,22 @@ def test_linear_input_contract(monkeypatch, caplog):
     assert any("uint8" in r.message for r in caplog.records)
 
 
+def test_no_fallback_raises_typed(monkeypatch):
+    """fallback_method="none" must raise a typed StackError with the labeled
+    reason — previously "none" silently degraded to gray_world."""
+    from astrostack.errors import StackError
+
+    image, wcs, gaia, positions = _synthetic_field(
+        lambda i, c: 300.0 * c * (1.0, 1.0, 1.0)
+    )
+    _patch_query(monkeypatch, [])
+    with pytest.raises(StackError, match="fallback is disabled"):
+        photometric_color_calibration(
+            image, wcs, detected_stars=positions,
+            fallback_method="none",
+        )
+
+
 def test_gate_config_validation():
     with pytest.raises(ValueError):
         PCCGateConfig(min_matches=2)

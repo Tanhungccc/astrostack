@@ -935,8 +935,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="star-to-catalog matching tolerance in arcsec (default: 3)",
     )
     color_parser.add_argument(
-        "--no-fallback", action="store_true",
-        help="disable the gray-world fallback when too few stars are found",
+        "--no-fallback",
+        action="store_true",
+        help="fail loudly (exit 2) when Gaia photometry cannot be trusted "
+        "instead of degrading to star WB / gray world",
     )
     color_parser.add_argument(
         "--overwrite", action="store_true",
@@ -2020,9 +2022,32 @@ def _run_color_calibrate(args) -> None:
                 f"color-calibrate requires RGB data (3,H,W or H,W,3); got {data.shape}"
             )
         wcs = WCS(header) if any(k in header for k in ("CTYPE1", "CRVAL1")) else None
+        if wcs is not None and wcs.pixel_n_dim > 2 and wcs.has_celestial:
+            # Stacked RGB cubes carry a 2-axis sky WCS; slice the celestial
+            # axes out (same contract as cli_advanced.cmd_spcc) so geometry
+            # calls get 2 coordinates instead of failing on the cube axis.
+            wcs = wcs.sub([1, 2])
 
     method = args.method
     if method == "gaia" or (method == "auto" and wcs is not None):
+        if wcs is not None:
+            # P1.4: preflight the local catalog coverage for the exact cone
+            # PCC will query, with loud guidance instead of a quiet fallback.
+            from astrostack.celestial.catalog_provider import (
+                GaiaCatalogProvider,
+                assess_catalog_readiness,
+            )
+            from astrostack.photometric_calib import field_geometry_from_wcs
+
+            ra_c, dec_c, radius_deg = field_geometry_from_wcs(wcs, rgb.shape)
+            preflight = assess_catalog_readiness(
+                GaiaCatalogProvider(), ra_c, dec_c, radius_deg,
+                mag_limit=args.gaia_mag_limit,
+            )
+            src_txt = f" [source: {preflight.source}]" if preflight.source else ""
+            print(f"Catalog preflight: {preflight.readiness} — {preflight.detail}{src_txt}")
+            if not preflight.ok:
+                print(f"  catalog guidance: {preflight.guidance}")
         result = photometric_color_calibration(
             rgb, wcs,
             gaia_mag_limit=args.gaia_mag_limit,
@@ -2032,9 +2057,29 @@ def _run_color_calibrate(args) -> None:
         calibrated = result.rgb
         method_used = result.method
         print(f"Method: {method_used}  matches: {result.n_matches}")
+        if result.provenance is not None:
+            p = result.provenance
+            print(
+                f"  catalog: {p.catalog_source or 'unknown'} | "
+                f"detected: {p.n_detected} | catalog stars: {p.n_catalog} | "
+                f"pairs: {p.n_pairs} | usable: {p.n_usable}"
+            )
+            if p.flags_rejected:
+                print(
+                    "  rejected by flags: "
+                    + ", ".join(f"{k}={v}" for k, v in p.flags_rejected)
+                )
+        if result.fallback_reason:
+            print(f"  fallback used: {result.fallback_reason}")
         header["COLMETH"] = method_used
         header["PCCNMT"] = int(result.n_matches)
         header["PCCMAG"] = float(args.gaia_mag_limit)
+        header["PCCSRC"] = (
+            (result.provenance.catalog_source or "unknown")
+            if result.provenance is not None else "unknown"
+        )
+        if result.fallback_reason:
+            header["PCCRSN"] = result.fallback_reason[:60]
     else:
         result = color_calibrate(
             rgb,

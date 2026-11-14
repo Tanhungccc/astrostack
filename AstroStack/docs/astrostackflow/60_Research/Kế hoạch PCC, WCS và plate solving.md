@@ -26,7 +26,8 @@ nguon:
 > - **R-CAT-3 DONE** — parity CSV↔vendored↔`GaiaStar` (`tests/test_catalog_schema_parity.py`): float32 tolerance, strict mag filter, cone, source_id semantics (vendored không có `source_id` — đúng contract `build_patch`).
 > - **P1.2 DONE** — `photometry.py` + PCC dùng chung (commit `0ffb34c`).
 > - **P1.3 core DONE** — gates (`min_matches`, `max_outlier_ratio=1/3`, gain bounds 0.5–2.0, r² warn-only) + `PCCProvenance` + `fallback_reason` + linear contract (`assume_linear`) trong `photometric_color_calibration`; card `reports/research_20261106/40_research_card_p1_pcc_gates_preflight.md`.
-> - **Còn lại P1.4** — surface typed errors lên CLI/GUI; wire preflight vào GUI Gaia flow.
+> - **P1.4 core DONE (2026-11-15, phiên 2)** — CLI `color-calibrate`: preflight + guidance in stdout, provenance/fallback in header cards `PCCSRC`/`PCCRSN`, `--no-fallback` giờ raise typed `StackError` (exit 2) thay vì rơi im lặng vào gray_world; fix latent: stacked RGB cube 3-axis làm `WCS(header)` 3-dim ⇒ Gaia path luôn fallback — giờ slice celestial axes như `cmd_spcc`. GUI `_download_gaia_field`: preflight trước khi tải, offline+uncovered báo guidance thay vì "cached 0 sao". `spcc` (cli_advanced) đã typed sẵn.
+> - **Còn lại P1.4** — "còn lại: đo r²/outlier thực địa 3 field canon để siết ngưỡng gate; quyết định số phận `celestial/pcc.py` (legacy, không caller ngoài export).
 
 > [!summary] Mục tiêu
 > Đưa PCC/WCS/plate solving từ "dùng được từng phần" thành pipeline có **độ tin cậy đo được, offline-first, provenance rõ, và contract thống nhất** giữa CLI/GUI/stack. Kế hoạch này ưu tiên: **(P1) PCC offline + nền tảng photometry/catalog**, **(P2) hạ tầng detector chung**, **(P3) WCS propagation end-to-end**, **(P4) SPCC**, **(P5) annotation/reporting**. Không làm ngược thứ tự trừ khi có blocker có bằng chứng.

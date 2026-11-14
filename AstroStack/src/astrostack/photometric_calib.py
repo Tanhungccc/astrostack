@@ -30,6 +30,26 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
+def field_geometry_from_wcs(
+    wcs, image_shape: tuple[int, ...]
+) -> tuple[float, float, float]:
+    """Field center (RA, Dec deg) and half-diagonal radius (deg) from a WCS.
+
+    Same corner-separation geometry that :func:`photometric_color_calibration`
+    uses to choose its query cone; CLI/GUI preflight consumers call this so
+    the coverage assessment covers exactly the cone PCC will query.
+    """
+    import astropy.units as u
+    from astropy.coordinates import SkyCoord
+
+    h, w = int(image_shape[0]), int(image_shape[1])
+    ra_center, dec_center = wcs.all_pix2world(w / 2.0, h / 2.0, 0)
+    corner_ra, corner_dec = wcs.all_pix2world(w, h, 0)
+    center = SkyCoord(ra=float(ra_center) * u.deg, dec=float(dec_center) * u.deg)
+    corner = SkyCoord(ra=float(corner_ra) * u.deg, dec=float(corner_dec) * u.deg)
+    return float(ra_center), float(dec_center), float(center.separation(corner).deg)
+
+
 @dataclass
 class GaiaStar:
     """Gaia DR3 catalog entry."""
@@ -684,7 +704,9 @@ def photometric_color_calibration(
         detected_stars: Pre-detected star list (x, y). If None, auto-detect.
         gaia_mag_limit: Maximum G magnitude for catalog query
         match_radius_arcsec: Matching tolerance in arcseconds
-        fallback_method: Method if Gaia fails ("star_wb" or "gray_world")
+        fallback_method: Method if Gaia fails ("star_wb", "gray_world" or
+            "none" — "none" raises a typed :class:`StackError` instead of
+            silently degrading, for ``--no-fallback`` CLI callers)
         gates: Quality gates; defaults to :class:`PCCGateConfig`.
         assume_linear: Records the linear-input assumption (plan R-PCC-4);
             a uint8 input cannot be linear astro data and is warned about.
@@ -727,18 +749,7 @@ def photometric_color_calibration(
     # Step 2: Query Gaia catalog
     catalog_source: Optional[str] = None
     try:
-        # Get field center from WCS
-        h, w = rgb.shape[:2]
-        ra_center, dec_center = wcs.all_pix2world(w/2, h/2, 0)
-
-        # Estimate radius (diagonal / 2)
-        corner_ra, corner_dec = wcs.all_pix2world(w, h, 0)
-        import astropy.units as u
-        from astropy.coordinates import SkyCoord
-        center = SkyCoord(ra=ra_center*u.deg, dec=dec_center*u.deg)
-        corner = SkyCoord(ra=corner_ra*u.deg, dec=corner_dec*u.deg)
-        radius_deg = center.separation(corner).deg
-
+        ra_center, dec_center, radius_deg = field_geometry_from_wcs(wcs, rgb.shape)
         catalog_source = _pcc_catalog_source(ra_center, dec_center, radius_deg, gaia_mag_limit)
         gaia_stars = query_gaia_field(ra_center, dec_center, radius_deg, mag_limit=gaia_mag_limit)
 
@@ -867,8 +878,21 @@ def _fallback_calibration(
     r_squared: tuple[float, float] = (0.0, 0.0),
     gains: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> PhotometricCalibrationResult:
-    """Fallback to non-photometric calibration (labeled, plan R-PCC-3)."""
+    """Fallback to non-photometric calibration (labeled, plan R-PCC-3).
+
+    ``method == "none"`` disables degradation entirely (no-silent-fallback
+    doctrine): raises a typed :class:`StackError` carrying the labeled
+    reason so CLI ``--no-fallback`` surfaces a real failure with exit code 2.
+    """
     from astrostack import color_calib
+
+    if method == "none":
+        from astrostack.errors import StackError
+
+        raise StackError(
+            "photometric color calibration failed and fallback is disabled "
+            f"(method=none): {reason or 'unspecified'}"
+        )
 
     provenance = PCCProvenance(
         catalog_source=catalog_source,
@@ -926,6 +950,7 @@ __all__ = [
     "PCCProvenance",
     "bp_rp_to_temperature",
     "temperature_to_rgb",
+    "field_geometry_from_wcs",
     "query_gaia_field",
     "match_stars_to_catalog",
     "fit_photometric_model",
