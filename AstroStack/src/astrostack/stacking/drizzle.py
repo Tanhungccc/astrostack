@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import numpy as np
+
+from astrostack.errors import StackError
 from typing import Tuple, Sequence, Optional
 from dataclasses import dataclass
 
@@ -46,7 +48,9 @@ __device__ __forceinline__ long long round_half_even(double x) {
     return r;
 }
 
-__global__ void drizzle_scatter(
+// extern "C" keeps the symbol unmangled: RawKernel/cuModuleGetFunction
+// look up "drizzle_scatter" verbatim, and NVRTC compiles as C++ here.
+extern "C" __global__ void drizzle_scatter(
     const float* __restrict__ frame, int H, int W,
     const double* __restrict__ mat, int has_mat,
     double dx, double dy, double scale,
@@ -454,6 +458,12 @@ class DrizzleResampler:
         process(first, 0)
         for idx, frame in enumerate(source, start=1):
             process(frame, idx)
+        # One weight map is shared by all channels, so each scatter added the
+        # weight once per channel.  Normalise back to one channel (S1 audit
+        # 2026-11-11); otherwise every drizzled master is `channels` times
+        # too dark.  max_weight/coverage are ratios, so they are unchanged.
+        if channels > 1:
+            weight_map /= float(channels)
         n_valid = int((weight_map > 0).sum())
 
         normalized = xp.where(
@@ -599,8 +609,13 @@ class DrizzleResampler:
         drop_size: float,
         matrix=None,
     ) -> bool:
-        """Scatter one frame on CUDA with the raw kernel; False on any
-        failure so the caller falls back to the CPU loop."""
+        """Scatter one frame on CUDA with the raw kernel.
+
+        Raises :class:`StackError` on execution failure: the CPU loop
+        would re-scatter into the SAME output/weight buffers and double
+        the flux (S6 audit 2026-11-11).  Callers that want the CPU path
+        must construct the resampler with ``use_gpu=False``.
+        """
         xp = self._xp
         try:
             in_h, in_w = frame.shape
@@ -643,8 +658,12 @@ class DrizzleResampler:
                 ),
             )
             return True
-        except Exception:
-            return False
+        except Exception as exc:  # noqa: BLE001 - re-raised as typed
+            raise StackError(
+                f"drizzle GPU kernel failed ({type(exc).__name__}: {exc}); " 
+                "the CPU fallback would re-scatter into the same buffers " 
+                "and double the flux. Re-run with use_gpu=False."
+            ) from exc
 
     def _drizzle_frame(
         self,

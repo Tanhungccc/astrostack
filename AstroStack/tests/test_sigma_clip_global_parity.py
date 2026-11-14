@@ -53,7 +53,17 @@ def cuda_backend():
     _cuda_usable_or_skip()
     from astrostack.backends import CudaBackend
 
-    return CudaBackend()
+    # Explicit pool cap: earlier suites may have shrunk the SHARED CuPy
+    # memory-pool limit (e.g. test_registration_batch_size_stays_bounded
+    # sets 64 MiB); a stale tiny cap changes this file's batch allocation
+    # behaviour and flaps the CPU<->CUDA parity in suite order.  Pin a
+    # known-good 2 GiB cap for the parity run (restored on module exit).
+    import cupy
+
+    original_limit = cupy.get_default_memory_pool().get_limit()
+    backend = CudaBackend(memory_limit_mb=2048)
+    yield backend
+    cupy.get_default_memory_pool().set_limit(original_limit)
 
 
 def _pin_batch(monkeypatch, batch: int) -> None:

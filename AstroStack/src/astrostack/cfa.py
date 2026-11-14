@@ -33,6 +33,9 @@ from astrostack.registration.phase import (  # noqa: E402
     parabolic_offset as _parabolic_offset,
     phase_correlate_surface as _correlation_surface,
     prepare_phase_image as _prepare_phase_image,
+    star_map_translation as _star_map_translation,
+    centroid_mode_shift as _centroid_mode_shift,
+    select_shift_by_star_match as _select_shift_by_star_match,
     refine_subpixel_guizar_1d as _refine_peak,
     resample_1d as _resample_1d,
 )
@@ -71,6 +74,9 @@ def convert_pattern_to_grbg(mosaic: np.ndarray, pattern: str) -> np.ndarray:
     return np.ascontiguousarray(result, dtype=mosaic.dtype)
 
 
+STAR_SHIFT_OVERRIDES = 0
+
+
 @dataclass(frozen=True)
 class RegistrationEstimate:
     """Map output/reference sensor coordinates to source sensor coordinates."""
@@ -80,6 +86,7 @@ class RegistrationEstimate:
     method: str
     dx: float
     dy: float
+    homography: np.ndarray | None = None
 
 
 def grbg_green_superpixels(
@@ -219,6 +226,71 @@ def _phase_shift_fftw(
     return _phase_shift_core(reference, moving, fft_backend="pyfftw")
 
 
+def _prefer_star_shift(
+    reference_green: np.ndarray,
+    moving_green: np.ndarray,
+    dx: float,
+    dy: float,
+) -> tuple[float, float]:
+    """Override a phase-correlation answer that the star map contradicts.
+
+    Measured failure (2026-11-10, Eagle/M16 475-frame stack): a static sensor
+    pattern correlates at zero lag with amplitude 0.25 while the dithered sky
+    correlates at the true shift with 0.010, so PHASE reports (0, 0) for
+    frames that really moved 15-60 px.  Those masters then had 0 px above
+    2000 ADU while one frame through the same pipeline had 142.
+
+    The sparse star map carries no static-pattern signal (zero-lag value
+    0.000) and its centroid-refined peak reproduces the independently
+    measured star offsets, so when it disagrees with PHASE by more than a
+    pixel it wins.  ``PHASE``/``PHASE_HIER`` stay the reported method to keep
+    existing contracts; overrides are counted in ``STAR_SHIFT_OVERRIDES``.
+    """
+    global STAR_SHIFT_OVERRIDES
+    limit = 0.25 * min(reference_green.shape)
+    candidates: list[tuple[float, float]] = [(float(dx), float(dy))]
+    star_map = _star_map_translation(reference_green, moving_green)
+    if star_map is not None:
+        candidates.append((float(star_map[0]), float(star_map[1])))
+    mode_shift = _centroid_mode_shift(reference_green, moving_green)
+    if mode_shift is not None:
+        candidates.append((float(mode_shift[0]), float(mode_shift[1])))
+
+    # Decide between the candidates by which one actually pairs up the stars.
+    # Measured 2026-11-10 on 18 Eagle frames spread over 1.2 h: PHASE alone was
+    # off by >1 px on 7 of them, twice by hundreds of px (-529/-394 and
+    # +225/+934 for a real (-39/-26) px dither), because a sparse field lets a
+    # correlation peak land on noise.  The star-match fraction rejects those.
+    chosen = _select_shift_by_star_match(reference_green, moving_green, candidates)
+    if chosen is not None:
+        chosen_dx, chosen_dy, fraction = chosen
+        if abs(chosen_dx) > limit or abs(chosen_dy) > limit:
+            raise StackError(
+                f"star-matched shift ({chosen_dx:.1f}, {chosen_dy:.1f}) px "
+                f"exceeds {limit:.0f} px (fraction {fraction:.2f})"
+            )
+        if abs(chosen_dx - dx) > 1.0 or abs(chosen_dy - dy) > 1.0:
+            STAR_SHIFT_OVERRIDES += 1
+            dx, dy = chosen_dx, chosen_dy
+    elif abs(dx) > limit or abs(dy) > limit:
+        raise StackError(
+            f"implausible registration shift ({dx:.1f}, {dy:.1f}) px exceeds "
+            f"{limit:.0f} px and no star-based estimate is available"
+        )
+    if abs(dx) > reference_green.shape[1] * 0.5 or abs(dy) > reference_green.shape[0] * 0.5:
+        raise StackError(
+            "Estimated translation exceeds the supported 25% frame size; "
+            "check the input order or choose a closer reference frame."
+        )
+    return float(dx), float(dy)
+
+
+def prefer_star_shift(reference_green: np.ndarray, moving_green: np.ndarray,
+                      dx: float, dy: float) -> tuple[float, float]:
+    """Public entry point for the stacker's GPU registration batch."""
+    return _prefer_star_shift(reference_green, moving_green, dx, dy)
+
+
 def estimate_translation(
     reference_green: np.ndarray,
     moving_green: np.ndarray,
@@ -231,6 +303,8 @@ def estimate_translation(
     reference = _prepare_phase_image(reference_green)
     moving = _prepare_phase_image(moving_green)
     dx, dy, response = _phase_shift(reference, moving)
+    # NOTE: _prefer_star_shift is deliberately NOT applied here yet -- see
+    # its docstring; the stacker's D8 shift guard is the active defence.
     if (
         abs(dx) > reference_green.shape[1] * 0.5
         or abs(dy) > reference_green.shape[0] * 0.5

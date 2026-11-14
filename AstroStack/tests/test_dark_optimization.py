@@ -136,8 +136,19 @@ def _stack_fingerprint(path: Path) -> str:
     data_sha = hashlib.sha256(data.tobytes()).hexdigest()
     datasum_value = str(header.pop("DATASUM", ""))
     header.remove("CHECKSUM", ignore_missing=True)
+    # The writer stamps a HISTORY wall-clock line ("AstroStack elapsed
+    # time: ... seconds"); that is timing provenance, not stack content,
+    # and differs between two otherwise bit-identical runs.
+    stable_cards = [
+        str(card)
+        for card in header.cards
+        if not (
+            card.keyword == "HISTORY"
+            and "AstroStack elapsed time" in str(card)
+        )
+    ]
     cards_sha = hashlib.sha256(
-        "".join(str(card) for card in header.cards).encode("utf-8")
+        "".join(stable_cards).encode("utf-8")
     ).hexdigest()
     return f"{data_sha}|{datasum_value}|{cards_sha}"
 

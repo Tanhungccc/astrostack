@@ -227,6 +227,7 @@ def test_registered_stack_equalize_cfa_rebalances_drifted_red(tmp_path) -> None:
         registration_model="translation",
         equalize_cfa=True,
         overwrite=True,
+        virtual_dither=False,
     )
     plain = tmp_path / "plain.fits"
     stack_fits(
@@ -235,6 +236,7 @@ def test_registered_stack_equalize_cfa_rebalances_drifted_red(tmp_path) -> None:
         register_grbg=True,
         registration_model="translation",
         overwrite=True,
+        virtual_dither=False,
     )
 
     with fits.open(equalized) as hdus:

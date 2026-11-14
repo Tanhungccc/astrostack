@@ -64,6 +64,7 @@ from pathlib import Path
 
 import numpy as np
 from astropy.io import fits
+from astropy.wcs import InconsistentAxisTypesError
 from scipy import ndimage
 
 from astrostack.cfa import debayer_any_pattern, split_cfa_planes
@@ -826,21 +827,45 @@ def _world_to_pixel(ra: float, dec: float, wcs, header):
         try:
             xy = wcs.world_to_pixel(ra, dec)
             return tuple(map(float, xy))
-        except Exception:
+        except InconsistentAxisTypesError as exc:
+            # Structural mismatch: a broken WCS must never look like
+            # "this catalog star is off frame".
+            raise WcsMappingError(
+                f"WCS axis mismatch while mapping ({ra:.6f}, {dec:.6f}): {exc}"
+            ) from exc
+        except (ValueError, TypeError):
+            # Per-coordinate failure (off-frame/NaN): benign, skip star.
             return None
+        except Exception as exc:  # noqa: BLE001 - re-raised as typed
+            raise WcsMappingError(
+                f"WCS mapping failed unexpectedly ({type(exc).__name__}): {exc}"
+            ) from exc
     if not _header_has_wcs(header):
         raise WcsMappingError(
             "the master header carries no celestial WCS keywords "
             f"(missing among {_WCS_KEEP_KEYS}) — cannot map Gaia positions"
         )
-    try:
-        from astropy.wcs import WCS
+    from astropy.wcs import WCS
 
+    try:
         w = WCS(header)
+    except Exception as exc:  # noqa: BLE001 - structural parse failure
+        raise WcsMappingError(
+            f"failed to parse a celestial WCS from the master header: {exc}"
+        ) from exc
+    try:
         xy = w.world_to_pixel(ra, dec)
         return tuple(map(float, xy))
-    except Exception:
+    except InconsistentAxisTypesError as exc:
+        raise WcsMappingError(
+            f"WCS axis mismatch while mapping ({ra:.6f}, {dec:.6f}): {exc}"
+        ) from exc
+    except (ValueError, TypeError):
         return None
+    except Exception as exc:  # noqa: BLE001 - re-raised as typed
+        raise WcsMappingError(
+            f"WCS mapping failed unexpectedly ({type(exc).__name__}): {exc}"
+        ) from exc
 
 
 def _gaia_position_candidates(

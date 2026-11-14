@@ -328,6 +328,9 @@ def test_repair_with_registered_frames_removes_shifted_trail(tmp_path):
         sentinel_repair=True,
         sentinel_cap=10.0,
         overwrite=True,
+        # The trail-width gate is calibrated on the undithered sampling
+        # grid; virtual dither would add sub-pixel blur.
+        virtual_dither=False,
     )
     import astropy.io.fits as fitsmod
 

@@ -648,6 +648,9 @@ def test_saturated_grbg_samples_are_masked_before_debayering(tmp_path: Path) -> 
         register_grbg=True,
         reject_saturated=True,
         tile_rows=32,
+        # This test pins the saturation mask at the exact site; the
+        # FPN-mixing virtual dither would sample neighbours instead.
+        virtual_dither=False,
     )
 
     with fits.open(output, memmap=False) as hdus:
@@ -729,6 +732,7 @@ def test_grbg_registration_outputs_rgb_fits_and_records_transform(
         device,
         "--tile-rows",
         "24",
+        "--no-virtual-dither",
     ]
     assert main(arguments) == 0
 
@@ -758,6 +762,7 @@ def test_grbg_registration_outputs_rgb_fits_and_records_transform(
                 register_grbg=True,
                 device="cpu",
                 tile_rows=24,
+                virtual_dither=False,
             )
             with fits.open(cpu_output, memmap=False) as cpu_hdus:
                 # Cubic warp: OpenCV INTER_CUBIC and CuPy map_coordinates

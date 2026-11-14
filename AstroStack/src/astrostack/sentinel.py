@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy import ndimage
 
+from astrostack.errors import StackError
+
 __all__ = [
     "GROUP_A",
     "GROUP_B",
@@ -1630,6 +1632,14 @@ def build_protected_mask(
     """
     stack = np.asarray(stack, dtype=np.float32)
     if stack.ndim == 3:
+        # Channels-first contract: ``fits_stack`` writes (C, H, W).  A
+        # channels-last (H, W, 3) input would silently average *rows*, so
+        # the transposed layout is rejected loudly (S16).
+        if stack.shape[0] > 8 and stack.shape[-1] == 3:
+            raise StackError(
+                "build_protected_mask expects a channels-first (C, H, W) "
+                f"stack; got {stack.shape}. Transpose to (3, H, W) first."
+            )
         with np.errstate(invalid="ignore"):
             luminance = np.nanmean(stack, axis=0)
     else:

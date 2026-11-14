@@ -99,8 +99,16 @@ class TestAutoFinish:
     """One-button post-stack finish: BE + WB + SCNR + denoise written to
     <stem>_finish.fits; the linear main stack stays untouched."""
 
-    def test_finish_file_created_and_flatter(self, tmp_path):
+    def test_finish_file_created_and_flatter(self, tmp_path, monkeypatch):
         from astropy.io import fits
+
+        # No ONNX model installed: the finish chain must take the NL-means
+        # fallback (loud policy = a model that exists but fails to load
+        # raises; absent model is the only quiet path).
+        import astrostack.ai.onnx_denoise as _od
+
+        monkeypatch.setattr(_od.OnnxDenoiser, "default_model_path",
+                           staticmethod(lambda: None))
 
         # 256x256 frames with a sky gradient + a few stars: enough valid
         # background regions for the BE surface fitter (64x64 is too small).

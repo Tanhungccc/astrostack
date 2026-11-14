@@ -151,6 +151,8 @@ def test_register_flow_without_masters_repairs_hot_pixel(tmp_path: Path) -> None
         registration_model="translation",
         warm_fraction=0.3,
         combine="mean",
+        # Fixed hot site: virtual dither would move the sampled site.
+        virtual_dither=False,
     )
 
     assert bool(header["BIASCOR"]) is False

@@ -332,7 +332,26 @@ def test_estimate_normalization_preflight_streams_frames_below_1gb(
         )
         return arr
 
+    def fake_read_strided(
+        path, *, step=4, y_start=0, y_end=None, x_start=0, x_end=None
+    ):
+        height = ((shape[0] if y_end is None else y_end) - y_start + step - 1) // step
+        width = ((shape[1] if x_end is None else x_end) - x_start + step - 1) // step
+        arr = np.zeros((height, width), dtype=np.float32)
+        state["live"] += 1
+        state["peak"] = max(state["peak"], state["live"])
+        refs.append(
+            weakref.ref(
+                arr,
+                lambda ref, st=state: st.__setitem__("live", st["live"] - 1),
+            )
+        )
+        return arr
+
     monkeypatch.setattr(fits_stack_module, "_read_tile", fake_read_tile)
+    monkeypatch.setattr(
+        fits_stack_module, "read_tile_strided", fake_read_strided
+    )
     result = fits_stack_module._estimate_frame_normalization(paths, shape, workers=4)
     assert result is not None
     locations, scales = result

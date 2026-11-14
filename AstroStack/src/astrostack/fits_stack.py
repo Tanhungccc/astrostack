@@ -8462,10 +8462,6 @@ def stack_fits(
                 _perf_end_run()
             except Exception:
                 pass
-        if _plan_batch_prev is not None:
-            os.environ["ASTROSTACK_CUDA_BATCH"] = _plan_batch_prev
-        elif _plan_batch_pin is not None:
-            os.environ.pop("ASTROSTACK_CUDA_BATCH", None)
 
         if combine == "weighted_sigma_clip" and wsc_total_samples > 0:
             _telemetry(
@@ -8859,6 +8855,13 @@ def stack_fits(
         # exception — flush loudly only when the body succeeded; close
         # unconditionally so the memmap handles never leak (Windows).
         pending_exc = sys.exc_info()[0] is not None
+        # R3: restore the batch-plan env override BEFORE returning
+        # (or unwinding) — a leaked pinned batch makes every later
+        # CUDA batch-size pin in-process order-dependent.
+        if _plan_batch_prev is not None:
+            os.environ["ASTROSTACK_CUDA_BATCH"] = _plan_batch_prev
+        elif _plan_batch_pin is not None:
+            os.environ.pop("ASTROSTACK_CUDA_BATCH", None)
         if result_map is not None:
             try:
                 result_map.flush()
