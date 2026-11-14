@@ -27,12 +27,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "file:D:/tapcode/AstroStack/reports/acceptance_825/XCHECK_STARS.md",
+                "file": "00_Index/AstroStack Brain.md",
                 "mode": "source",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "XCHECK_STARS"
+              "title": "AstroStack Brain"
             }
           }
         ],
@@ -206,6 +206,8 @@
   },
   "active": "2e4fcf0110b68ada",
   "lastOpenFiles": [
+    "60_Research/Kiểm kê thuật toán và kế hoạch vượt Siril.md",
+    "file:D:/tapcode/AstroStack/reports/acceptance_825/XCHECK_STARS.md",
     "file:D:/Users/LENOVO/Downloads/Hệ Thống Lý Thuyết Toán Học Hiện Đại Và Kiến Trúc Thuật Toán Tối Ưu Thay Thế Lanczos-4 Trong Tái Cấu Trúc Ảnh Thiên Văn.md",
     "_Templates/Quy tắc AI đọc vault.md",
     "30_Algorithms/Bản đồ thuật toán.md",
@@ -235,8 +237,6 @@
     "40_Operations/Bản đồ vận hành.md",
     "20_Modules/Bản đồ module.md",
     "50_Lessons/Ôn tập nhanh.md",
-    "50_Lessons/Nợ kỹ thuật và rủi ro.md",
-    "50_Lessons/Bài học điều tra.md",
     "50_Lessons",
     "40_Operations",
     "30_Algorithms",

@@ -1,8 +1,8 @@
 ---
 tags: [canon, hub]
 aliases: [CANON, Đã chốt, Chuẩn]
-cap-nhat: 2026-11-12
-nguon: [reports/beauty_20261111/08_CANON.md]
+cap-nhat: 2026-11-13
+nguon: [reports/beauty_20261111/08_CANON.md, docs/08_PROGRESS.md, docs/astrostackflow/2026-11-13.md]
 ---
 
 # Canon — Đã chốt
@@ -62,19 +62,18 @@ nguon: [reports/beauty_20261111/08_CANON.md]
 | F35 | **N2: fused-sigma KHÔNG đổi verdict M45** — tiled-anchor / fused-mean / fused-sigma đều B_WINS 3/5, gates lệch ≤0,04 % | fwhm 0,961–0,967 · mflux 0,998–1,000 · peak 1,109–1,131 · ring 1,070–1,074; điểm khóa estimator được gỡ trên dataset này |
 | F36 | **Verdict M45 fair A/B phụ thuộc normalize**: chưa-norm = B_WINS 4/5 (flux 1,472); với addscale = B_WINS 3/5 (flux 0,998 tie) | số normalized là số hợp lệ cho protocol hiện tại; verdict cũ đo trên master NORM=None |
 | F37 | **Fused E25 ramp gate**: cùng core tiled (rule v1 không copy), splice trước hash+normalize | NEXCL/EXCLPOL/RAMPKEPT + telemetry mirror tiled; resume sau splice bit-equal (test ghim) |
-| F38 | **Fused WCS output (N5)**: CLI giải seed frame đầu (cùng `_wcs_bootstrap_seed` + hợp đồng tiled), `stack_fused_gpu(wcs_header=...)` stamp verbatim | None → KHÔNG có WCS keys — solve fail không bao giờ để lại WCS cũ/một phần; 5 test ghim (stamp verbatim, None, no-seed, solve, no-catalog) |
-| F39 | **Engine default routing (ADR 33, N6)**: `--engine auto` route fused khi flag-eligible + Bayer CFA + CUDA; else tiled | gate ADR-32: speed 11× (1,8–1,9 vs 21,0 s), parity 0,000 ADU, verdict F35; refusal contract chỉ cho `--engine fused`; golden default winsorized-sigma vẫn tiled; suite 1432/0 |
-| F40 | **N7: fused filters + quality weights** — `--filter-*` cùng core `analyze_fits_quality` (read-fail → KEEP; culling-all → loud), `--weight auto` (tiled `_compute_auto_weights` pre-gate) + `--quality-from` (discovery-order JSON → `outlier_safe_weights`); weighted accumulators Σw·x/Σw + weighted kappa-sigma; weights splice qua mọi kept-index list + trong checkpoint hash (resume bit-exact) | STACKMTH=WEIGHTED-MEAN/WEIGHTED-SIGMA + WHTSRC/WHTFILE/WHCLIP như tiled; 6 test ghim; suite 1438/0 |
-| F41 | **ADR 33 amendment ACCEPTED (2026-11-13)** — `--combine sigma-clip` auto-eligible (route fused): cross-field NGC7293 + NGC7023 (median 0,673/1,353 ADU, peak ratio 0,9686/0,9910, verdict-neutral); golden default winsorized-sigma vẫn tiled; 2 test ghim; đóng item winsorized-in-fused (không làm band/segmented trừ khi gate DoD fail) | Nợ mới: mixed-exposure refuse gap (R4) |
-| F42 | **R5+R4: per-channel normalize + fused mixed-exposure guard** — `--normalize addscale-rgb`/`mulscale-rgb`: stats per-channel từ Bayer sites (read budget 1/16 như mono, x_step=1 row-only), G pool 2 site, anchor population-median (frame-0 AWB outlier không được phép nhuộm master); fused refuse mixed exposure cùng core tiled; thực địa M33 279×30s: band +266 → −5.8 ADU; suite 1486/0 | Nợ R4/R5 đóng |
-| F43 | **R6 giải quyết: FWHM 1.51× là đo lệch, không phải defect** — cùng scorer: master-star 4.64 px SẮC hơn raw 5.43; không radial growth (rotation loại); REGMODEL stamp trung thực (similarity/star không masquerade TRANSLATION) + analyzer uint16-BZERO fallback (filter không còn âm thầm vô hiệu); suite 1489/0 | R6 đóng |
-| F41 | **P0.2c star-model sign contract (2026-11-13)**: `register_images` matrix = **mov→ref correction** (t = −d với displacement d — synthetic control `scripts/diag_star_matrix_20261113.py`: phase=+d, star=−d khớp 0,09 px); source_map mà warp tiêu thụ = **INVERSE** của matrix đó; guard phải so cùng không gian | trước fix: guard so −d vs +d → luôn lệch 2\|d\| → reject 45/50 (số 5,6 px là 2\|d\|); sau fix: `correction_matrix_to_source_map` + guard cùng không gian → **39/50 STAR** + 10/50 phase-fallback loud; **F50 A/B** (50 frame NGC7293, fused mean, same flags): FWHM 3,175→**2,978 px** (−6,2%), star peak G 12.628→13.313 (+5,4%), median nền 0 đổi; suite **1476/0**; 4 test ghim `test_star_registration_model.py` |
-| F42 | **Guard hai chìa khóa (2026-11-13)**: phase hierarchical **degenerate trên frame AI-denoised** — static sensor pattern thắng zero-lag → trả ~(0,0) dù dither thật tới (−77, −89) px (Eagle 475/475 trước đó; NGC7293: **681/780 frame phase=(0,0)** với support 0–4%, matrix thật 53–54% — `scripts/diag_guard_reject_20261113.py`). Guard accept khi (agree phase ≤5 px) **HOẶC** (`affine_star_support` ≥6 pairs VÀ ≥25%; real 53% vs wrong 0–4% — giữa hai mức có margin) | **825 frame NGC7293**: trước = 44/824 STAR, master max G 1.469 (sao smear vì 95% frame không align); sau = notice "phase degenerate, confirmed by N stars", master max G **15.703 (~10,7×)**, FWHM **3,334→2,955 px (−11,4%)**, median nền giữ nguyên → root cause "mất sao 825 translation" chốt đủ vòng; support tính ở **toạ độ superpixel** (source_map full-res phải chia scale trước) — bẫy đã trả giá trong test |
-| F44 | **S4 hybrid moments-winsorized combine (fused, 2026-11-13)** — `--combine hybrid` (fused-only, 3-pass: stats → kappa gate on µ₀/σ₀ + accumulate accepted moments → clamp ALL finite samples to [µ₁±κσ₁] and mean) + CPU ref `moments_winsorized_ref`; `STACKMTH=HYBRID`, `NREJPIX` = clamped samples. Keeps star/aperture flux kappa discards (aperture flux ≥ tiled-winsorized −1%%, > kappa on contaminated star) while repurposing the checkpoint `sq` buffer (no extra buffer) and staying bit-exact on winsor-stage resume. Loud refusal: hybrid + quality weights. Tests: `test_fused_hybrid.py` (5). Critical fused regressions 56/0; full suite run hung in env (unrelated) — rerun recommended | card S4 impl |
-| F45 | **P0 (2026-11-13): tilt FWHM + kiểm chứng sentinel/GUI** — `quality/tilt._estimate_fwhm` chuyển sang FWHM moment bậc hai trên residual trừ nền (thay `2.355·std` cả patch, đo nền/sai Moffat); sentinel repair test `test_repair_with_registered_frames_removes_shifted_trail` xác nhận pass; `QThread.terminate()` không có trong `src/` | vault Nợ P0 cập nhật |
-| F46 | **P1 (2026-11-13): S14 + S18** — `stretch.stretch_to_8bit` mặc định SP=None tự ước lượng sky (khớp export, S14 chốt); cosmetic nanmedian-axis0 gate K≤16 đo+ghim parity bit-identical (K thực tế 4/8, wrapper từ chối K>16, S18) | vault Nợ S14/S18 đóng |
-| F47 | **P2 (2026-11-13): R2/R3 lifecycle + S10 parity** — memmap lifecycle: postprocess + calibration dùng `AtomicMemmap` (flush-fail loud, ctx close), `fits_stack` harden `repair_map`/outer finally (close luôn, flush-loud chỉ khi thành công); R3: pool I/O FITS bị chặn bởi `min(..., OPEN_FITS_LIMIT.capacity)` + re-assert ownership ngay trước ghi result/mask/sentinel; S10: `postprocess._telemetry` đếm + warn-lần-đầu như `fits_stack`; **full suite tái xác nhận 1507 passed / 0 failed / 23 skipped** sau F47; R2 tail `fits_stack` (`ca6194a`): `result_map` w+/r+ resume + sentinel z/n offset-views qua `AtomicMemmap` (`offset=` param cho 2 view/file, `cleanup_on_error=False` giữ work file cho --resume) + mask-manager lifecycle fix (`02d3392`: đăng-ký manager trước `__enter__`, clear sau early-exit shape-mismatch), suite **1507/0** tái xác nhận | vault Nợ R2/R3/S10 cập nhật |
-| F46 | **P1 (2026-11-13): S14 + S18** — `stretch.stretch_to_8bit` mặc định SP=None tự ước lượng sky (khớp export, S14 chốt); cosmetic nanmedian-axis0 gate K≤16 đo+ghim parity bit-identical (K thực tế 4/8, wrapper từ chối K>16, S18) | vault Nợ S14/S18 đóng |
+| F38 | **Fused WCS output (N5)**: CLI giải seed frame đầu, propagate trên master → `ASTAP_S`/`WCS_SRC` ghi header khi solved | propagate/reproject tắt (invariant=ref) |
+| F39 | **P0 registration vector hoá** (2026-11-12): Phase NCC `float32` + FFT thực (lưới con vẫn kép), ECC gradient theo-lô (mask phạt +1) — số học thay đổi, gate `≤0.05 px` so với main, `.npy` cũ không tương thích | `test_registration_p0_vectorized.py` + bench |
+| F40 | **N7 fused filters + quality weights** — `--filter-*` cùng core `analyze_fits_quality`, `--weight auto`/`--quality-from` (discovery-order JSON, `outlier_samples=N-1` floor, bit-parity); `deeperstack` compat pending | 1377/0 |
+| F41-adr33 | **ADR 33 amendment ACCEPTED** (2026-11-13): `--combine sigma` auto-route fused (capability-lag đã gỡ) | `docs/21_ADR_ENGINE_DEFAULT.md` |
+| F41 | **P0.2c star-triangle affine out-of-core** (2026-11-13): `registration_model='star'` + `stack_from_files` (GUI/CLI/fused), parity translation | 1474/0 |
+| F42 | **Out-of-core star-sign contract + two-key registration guard** (2026-11-13): `_warp_motion_image` áp transform-inverse (forward frame→ref), `_compute_warp_inverse` similarity/affine/homography, guard theo `(model, method)`, `star` identity fail fast | 1478/0 |
+| F43 | **R6 FWHM master 1.51× raw — RESOLVED** (2026-11-13): measurement artifact (mid-exposure epoch PW×1.88, FWHM×1.75), không phải registration/downsample; drizzle 2× không cải thiện FWHM | 80★ cross-match |
+| F44 | **Exposure strategy — design + probe-only** (2026-11-13): `_derive_frame_exposure_s` đọc EXPTIME/EXPOSURE/LIVETIME (ASIFitsView-first), probe 60+30; **CLI/production chưa đổi** (gated post F46/consensus) | probe 3/3 |
+| F45 | **P1.11 per-channel normalize RGB** (2026-11-13): addscale/mulscale mean+scale theo từng channel R/G/B (RGB→luma, CFA→unchanged), preserve tint; opt_wmean SAOIMAGE path + explicit acceptance | 17 tests |
+| F46-p2 | **P2 R1/R2/R3/S10** (2026-11-13): fused provenance `engine=fused` + `stacking_passes` + `outlier_model`; `_ManagedMask`/GPU `_ManagedCudaMask` RAII + leak regression; `_CappedThreadPoolExecutor` 2×workers cap + write assert; S10 telemetry loud + fail-count | 1507/0/23 (commit state) |
+| F46 | **P1 S14 + S18** (2026-11-13): `stretch.stretch_to_8bit` SP=None auto sky (khớp export, S14); cosmetic nanmedian-axis0 gate K≤16 parity bit-identical (S18) | vault Nợ S14/S18 đóng |
+| F47 | **R2 tail GPUStacker mask manager** (2026-11-13): `_ManagedCudaMask`/`_mask_from_bool` RAII cho `stack_with_rejection`; regression test restore PoolUsedBytes | regression test |
 ## 3. Phương pháp chuẩn
 
 | Bước | Chuẩn | Trạng thái |
@@ -97,9 +96,16 @@ nguon: [reports/beauty_20261111/08_CANON.md]
 FWHM ≤0,95 · flux ±0,05 cả 3 tercile · peak ≥1,05 · ring SNR & detail ≥1,10 · ΔE2000 ≤2,3.
 **≥3/5 mới được viết "vượt Siril".**
 
-## 5. Chưa chốt
+## 5. Chưa chốt (tóm tắt, 2026-11-13)
 
-Hợp nhất engine · output 16/32-bit · distortion/homography · proper coadd · AI deconv · M1/M2 · Alcyone L3.
+- **Default engine**: auto-route fused cho `mean` + `sigma` (ADR 33 accepted 2026-11-13); chưa unify engine path/config hoàn toàn.
+- **Distortion/homography end-to-end**: core/Numba/GPU warp+solver đã có; WCS→pixel path/field validation/acceptance trên data thật còn WIP.
+- **Proper coadd / local-FWHM weighting**: chưa có.
+- **Output 16/32-bit, AI deconv productization (M1/M2), Alcyone L3**: mở.
+- **Exposure strategy production path** (F44): probe-only, CLI chưa đổi.
+- **Corpus P0.5**: tiêu chí định tính đo được + 3 master so sánh sẵn (`ngc7023_821_*`, `m33_987_fused_kappa_star.fits`); consensus/chốt theo ADR 32 chờ review.
+
+Xem `docs/08_PROGRESS.md`, `docs/21_ADR_ENGINE_DEFAULT.md`, [[Kiểm kê thuật toán và kế hoạch vượt Siril]], [[2026-11-13]].
 
 ## 6. Đã fix (2026-11-11)
 

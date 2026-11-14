@@ -1,110 +1,47 @@
-# Handoff — BÁO CÁO CHỐT PHIÊN 2026-11-07 (cho user xác nhận)
+# Handoff — 2026-11-13 (vault maintenance + continuity)
 
-> Báo cáo consolidated toàn phiên: **display ASIFitsView-alignment + MCP installs +
-> star-quality research wave + cards**. Mọi con số đều đo/verified, nguồn ghi trong từng mục.
+> Mục tiêu: giúp phiên sau tiếp tục nhanh. Phân biệt rõ **commit state** vs **working tree dirty**. Nguồn chi tiết: `docs/08_PROGRESS.md`, `docs/astrostackflow/2026-11-13.md`, `docs/astrostackflow/00_Index/Canon — Đã chốt.md`.
 
-## 0. Trạng thái repo
+## 1) Trạng thái repo
 
-| Hạng mục | Giá trị |
-|---|---|
-| Git | HEAD ~`3c19f7b`; **working tree CHƯA commit** — chứa work của nhiều session AI song song (display của tôi + P0/PR1-5 của session khác đã report DONE 910 tests). **Chờ user đồng bộ rồi commit** |
-| Tests (phần tôi) | `test_preview.py` 18/18 + `test_gui_status.py` — **33/33 pass** (run cuối); test dft từng fail do edits concurrent — đã xanh sau khi session kia sửa |
-| Runtime | `py -3.13` (numba, cupy-cuda12x RTX 5060, PySide6) — lệnh cấm `python` |
-| Environment | MCP mới: `arxiv`, `env-doctor`, `duckdb` (đã register `~/.zcode/cli/config.json`, JSON validated, **cần restart ZCode để load tools**) |
+- **HEAD (committed)**: `14a75b6` — `fix(pcc): ASTROSTACK_GAIA_OFFLINE — sparse cache is the offline answer`
+- **Working tree**: **DIRTY** (chưa commit). `git status --short` cho thấy nhiều file sửa trong `AstroStack/` (README, docs/08_PROGRESS, drizzle/cfa/fits_stack/cli/gui, registration/phase+pipeline, gpu/registration_gpu, sentinel, star_recovery, ai/n2v, ai/onnx_denoise, stacking/*, utils, nhiều tests) và thay đổi vault obsidian; có untracked như `.archify/`, `AstroStackCli.spec`, `conftest_probe.py`, `docs/FILE_INVENTORY.md`, `open_3d_architecture.bat`, v.v.
+- **Ý nghĩa**: kết quả test/behavior hiện tại phụ thuộc working tree; không suy ra từ HEAD.
 
-## 1. Phần A — Display pipeline (ASIFitsView-aligned) — TRẠNG THÁI CUỐI
+## 2) Kiểm tra đã chạy trong phiên này (trên dirty tree)
 
-### 1.1 Hành trình (4 vòng user phản hồi — bài học đã chốt thành 7 rules STANDING)
-Đốm trắng (white point p99.9 clip hot pixel) → fix p99.99 → stats panel (phát hiện bug
-`ndarray` không có `__dict__` — mọi setattr im lặng fail từ trước, GUI re-read FITS mỗi render
-→ cache per-file) → REA ASIFitsView nhiều vòng (4 lần sửa: domain raw, dấu black, byte-config,
-**12-bit ×16 scaling**) → **verify bằng cách chạy thật app + log runtime + screenshot** →
-side-by-side khớp.
+- **52 passed** (21.94s, warnings môi trường cupy/astropy):
+  - `py -3.13 -m pytest tests/test_registration_phase.py tests/test_drizzle_similarity_geometry.py tests/test_p111_normalize.py tests/test_sentinel_repair.py tests/test_firststep_drizzle_denoise.py -q`
+- **Chưa chạy**: full suite, và regression rộng hơn cho toàn bộ diff (registration/stacking/gpu/fits_stack/cfa/sentinel/AI paths).
 
-### 1.2 Mô hình display ASIFitsView (REA + runtime-log VERIFIED)
-```
-debayer → gray-world AWB (R,B scale về mean G) → histogram 4096-bin (exclude bin 0)
-→ median + 1.4826·MAD → black = median − 2.8σ → midtones GIẢI MTF để median → screen 0.15
-(m = 0.85t/(0.7t+0.15)) → white = full scale → LUT 65536 → >>8 screen (linear, no gamma)
-```
-- **On-open CÓ auto-stretch + AWB** — chứng cứ: runtime log `autoStretch minValue 18659 /
-  midValue 29244` = (median−2.8σ)·16 với median_raw 1301 → **data 12-bit được scale ×16**
-  (white hiệu dụng 4096, không phải 65535). File sáng (avg 22743) cũng 12-bit scaled.
-- Tilt của ASIF: 4 quadrant + center zone, stat = mean top-75%, ≥21 sao,
-  arrow `d_k = R·(1+(q_k−q̄)/q̄)` — không arcmin. **"Aberration detection" = 9 crop
-  visual, KHÔNG thuật toán** → AstroStack vượt được.
-- `convertRaw16ToRaw8` = `>>8` thuần (không gamma); Reset stretch = linear identity {0,0.5,1}.
+## 3) Mốc gần nhất (committed / ghi nhận theo progress+canon)
 
-### 1.3 Đã ship trong AstroStack
-- **Modes**: `auto` (default = AWB + autoStretch + 12-bit×16) · `native` (linear >>8) ·
-  `manual` (2 slider %lo/%hi) · `linear` · `ghs` — + checkboxes **Mono**, **Auto-WB**
-- **Stats panel**: min/max/avg/std per R-G-B/L dưới histogram (kiểu ASIF), cache per-file
-- Fix cũ giữ nguyên: white-point display (7068→191 px clip), export path giữ 99.9 (test ghim)
-- **Evidence**: `reports/preview_speckle/side_by_side_live.png` (cùng file 051941: AstroStack
-  vs ASIFitsView LIVE — khớp mây/nền/sky 69 vs 60), `native_vs_auto_m45.png`,
-  `speckle_before_after.png`, `modes_*.png`
+- **P0.2c/F41–F42**: star-triangle affine out-of-core + out-of-core star-sign contract + two-key registration guard `(model, method)`; `star` identity fail fast. (1474→1478/0 theo progress)
+- **R6/F43**: FWHM master 1.51× raw trên NGC7293 resolved là measurement artifact (epoch/exposure khác), không phải regression registration/downsample.
+- **F44**: exposure strategy helper/probe done, **CLI/production chưa đổi** (probe-only).
+- **F45/P1.11 + P1.12**: per-channel normalize RGB (CPU) + GPU parity path work.
+- **P2 R1/R2/R3/S10 + F47**: pinned-staging upload pool (R1), `_ManagedMask`/`_ManagedCudaMask` RAII + leak regression (R2/F47), FD-budget caps + write-site ownership assert (R3), telemetry write-failure loud/count (S10). Canon/progress ghi **1507 passed / 0 failed / 23 skipped** tại mốc commit tương ứng.
+- **S14/S18/F46**: `stretch_to_8bit` SP=None auto sky (khớp export) + cosmetic nanmedian-axis0 gate K≤16 parity.
+- **ADR 33 amendment ACCEPTED (2026-11-13)**: `--combine sigma` auto-route fused (`docs/21_ADR_ENGINE_DEFAULT.md`).
+- **Corpus P0.5**: tiêu chí định tính đo được + 3 master/QA artifacts (NGC7023 821, M33 987) phục vụ review/consensus (ADR 32 context).
 
-## 2. Phần B — MCP installs (ngoài repo)
+## 4) Vault (neural brain / `docs/astrostackflow`) đã cập nhật phiên này
 
-| Server | Điểm | Trạng thái |
-|---|---|---|
-| `arxiv` (0.8.2) | 5/5 research-card payoff (BibTeX/LaTeX/citation graph) | ✅ probe OK, registered |
-| `env-doctor` (1.30.0) | CUDA12/RTX5060 diagnostics | ✅ probe OK, registered |
-| `duckdb` (0.1.0) | SQL trên benchmark CSV/Parquet | ✅ probe OK, registered |
-| craft-anything | KHÔNG cài (user chọn) — verdict đã ghi memory | — |
+- `00_Index/AstroStack Brain.md`: HEAD/dirty state, smoke 52-test, next steps, tri thức cập nhật.
+- `00_Index/Canon — Đã chốt.md`: cap-nhat 2026-11-13, dedupe/sửa xung đột F-id (F41–F47 block), tóm tắt "chưa chốt" hiện tại.
+- `60_Research/Lịch sử và tiến trình.md`: trạng thái hiện tại + bước kế tiếp khả thi.
+- `10_Architecture/Fused engine (frame-major).md`: sigma auto-route (ADR 33 accepted), provenance/RAII/N7 context.
+- `60_Research/Kiểm kê thuật toán và kế hoạch vượt Siril.md`: cập nhật trạng thái P0/P1/P2/P3 theo tiến độ đã ghi nhận.
+- `50_Lessons/Nợ kỹ thuật và rủi ro.md`: cap-nhat (nội dung R4–R6 đã có trạng thái giải quyết trong note).
 
-## 3. Phần C — Star-quality research wave (`reports/research_20261107/`, 3/3 digests + 3 cards)
+## 5) Bước kế tiếp khả thi (đề xuất)
 
-| Digest | Nội dung | Kết luận chính |
-|---|---|---|
-| 41 ✅ | astrometry.net (C source thật, local copy `_src/`) | simplexy constants (dpsf=1.0/plim=8/saddle=5σ); **negative: detection KHÔNG có PSF fit**; borrow dsigma pair-diff noise + saddle deblend + **log-odds Bayes verify** plate-solve + dmedsmooth (10× rẻ); SKIP index-files |
-| 42 ✅ | Star size (siril/ASTAP/DSS/nightlight/astra_lite — file:line) | 3 họ size chỉ trùng khi Gaussian; Moffat β≤2.5 moment phân kỳ → HFR gravity-center + aperture cut; weight chuẩn `n·snr/HFR²`; **phát hiện `quality/tilt.py:_estimate_fwhm` SAI** (2.355·std) |
-| 43 ✅ | REA tilt/aberration (decompile-verified) | xem §1.2 — aberration = visual-only |
+1. **Regression mục tiêu trên dirty tree** (ưu tiên cao): chạy nhóm tests bao phủ diff chính, ví dụ registration/stacking/fits_stack/gpu-guarded/drizzle/cfa/sentinel; ghi kết quả + môi trường. Mở rộng dần đến full suite nếu cần trước commit.
+2. **Triage & tách commit theo chủ đề**: (a) registration + guard/tests, (b) stacking/resource/provenance/RAII, (c) drizzle/cfa/similarity/AI paths, (d) docs/vault/scripts. Tránh commit hỗn hợp khó review.
+3. **Reconcile canon đầy đủ**: đồng bộ `reports/beauty_20261111/08_CANON.md` với F41–F47, P1/P2, S14/S18, ADR notes (nguồn: `docs/08_PROGRESS.md`, daily 2026-11-13, vault canon).
+4. **Không tự đổi production mà không quyết định**: F44 exposure strategy CLI/weighting vẫn probe-only; bất kỳ thay đổi default behavior/CLI/acceptance criteria cần evidence và xác nhận.
 
-**Cards viết xong (chờ duyệt):** `44_research_card_hfr_core.md` (item 17) ·
-`45_research_card_tilt_aberration.md` (item 18) · `46_research_card_simplexy_annotation.md`
-(item 19) — đủ 11 sections: domain contract, golden tests, perf budget, fallback loud,
-open questions gắn gate (cần đo frames50).
+## 6) Lưu ý kỷ luật
 
-**PLAN/REPORT đã cập nhật**: `BUILD_PLAN_FROM_SCRATCH.md` §2.11 amended + build order items
-17-19; `docs/08_PROGRESS.md` rows; `INDEX.md` đầy đủ.
-
-## 4. Phần D — Tự kiểm điểm (STANDING memory `hard-topic-investigation-lessons.md`)
-
-7 rules rút từ 4 vòng sai: (1) domain contract trước công thức, (2) runtime log > decompile,
-(3) mỗi assumption 1 falsification observable, (4) cấm tự vệ bằng số sinh từ model bị nghi,
-(5) DONE = side-by-side tham chiếu thật, (6) test tolerance = precision phương pháp,
-(7) capture vệ sinh (đã xóa 1 file chụp trúng browser cá nhân).
-
-## 5. Files thay đổi (phần display của phiên này — chưa commit)
-
-- `src/astrostack/preview.py` — white-point, `channel_stats`, `asif_*` (params/LUT/render),
-  modes auto/native/manual, stats cache helpers
-- `src/astrostack/stretch.py` — `shadows_value`/`highlights_value` explicit (export giữ 99.9)
-- `src/astrostack/gui/main_window.py` — combo modes, Mono/Auto-WB checkboxes, manual %lo/%hi,
-  stats label + `_load_linear_meta` cache, reset
-- `src/astrostack/gui/post_worker.py` — passthrough mono/awb/manual
-- `tests/test_preview.py` — 18 tests (7 mới: white-point pin, export-default pin,
-  channel_stats, midtones golden, params golden, LUT monotonic, 12-bit window, native >>8,
-  AWB neutralize)
-- `docs/08_PROGRESS.md`, `BUILD_PLAN_FROM_SCRATCH.md`, `docs/09_HANDOFF.md` (file này)
-- `reports/preview_speckle/*` (8 PNG evidence), `reports/research_20261107/*` (digests+cards)
-- Ngoài repo: `~/.zcode/cli/config.json` (+3 MCP), `~/AppData/.../memory/*` (4 memory files)
-
-## 6. CHỜ USER XÁC NHẬN (3 quyết định)
-
-1. **COMMIT**: display work (preview/stretch/gui/tests/docs) — tree còn trộn work session
-   khác (P0/PR1-5 đã report 910 tests). Đề xuất: commit riêng phần display của tôi
-   sau khi session kia commit phần của họ, hoặc user gộp 1 commit.
-2. **CARDS 44/45/46**: duyệt (hoặc sửa) → thứ tự code đề xuất 44 → 45 → 46.
-3. **RESTART ZCode** để load 3 MCP mới.
-
-## 7. Parked / chưa pin (không chặn)
-
-- Vị trí phép ×16 trong code ASIF (nghi `runDeBayer` RAW16 wrapper FUN_180012020) — hành vi
-  đã khớp render thật.
-- AWB channel-mapping: gray-world R,B→G là assumption chuẩn khớp stats (3 avg bằng nhau) —
-  pin byte cần decompile `runAutoWhiteBalance` (chỉ làm nếu so màu lệch).
-- `getStretchParams_seestar` biến thể tồn tại trong DLL, exe đường display không dùng —
-  đã ghi, chưa đào.
-- ASIFitsView app đang mở trên desktop (PID 4940) — user tự đóng khi thấy phù hợp.
+- Theo `AGENTS.md` / vault rules: phân biệt LOCKED vs PROVISIONAL; không claim "vượt Siril" hay "fixed" nếu chưa có bằng chứng/A-B phù hợp.
+- Dirty tree lớn: luôn kiểm tra `git diff --stat`, `git status`, và test liên quan trước khi kết luận.

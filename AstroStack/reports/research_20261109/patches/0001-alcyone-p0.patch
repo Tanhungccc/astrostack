@@ -1,0 +1,163 @@
+--- a/scripts/train_alcyone.py	2026-11-09 14:45:07.070556000 +0700
++++ b/scripts/train_alcyone.py	2026-11-09 23:51:04.685878000 +0700
+@@ -96,7 +96,8 @@
+         k = np.random.randint(0, 4)
+         xi = np.rot90(xi, k)
+         yi = np.rot90(yi, k)
+-        if np.random.rand() < 0.5:
++        flip = np.random.rand() < 0.5
++        if flip:
+             xi = xi[:, ::-1]
+             yi = yi[:, ::-1]
+         jit = np.random.uniform(0.9, 1.1)
+@@ -104,7 +105,15 @@
+         yi *= jit
+         x[i] = np.moveaxis(xi, -1, 0)
+         y[i] = np.moveaxis(yi, -1, 0)
+-        w[i, 0] = np.rot90(c.weight[..., 0], k)
++        # The weight map follows the image through EVERY augmentation, not
++        # just rot90: a flipped image with an unflipped mask masks the wrong
++        # pixels (anomalies leak into the loss, clean pixels are dropped).
++        # Measured 2026-11-09: 4/4 cosmic-ray pixels of a test crop leaked
++        # for every rot90 k with the old code.
++        wi = np.rot90(c.weight[..., 0], k)
++        if flip:
++            wi = wi[:, ::-1]
++        w[i, 0] = wi
+     return (torch.from_numpy(x).to(device),
+             torch.from_numpy(y).to(device),
+             torch.from_numpy(w).to(device))
+@@ -567,6 +576,14 @@
+         opset_version=17, do_constant_folding=True, dynamo=False,
+     )
+     sidecar = {
++        # Normalisation actually used in training (see _batch_from_crops):
++        #   z = (x - median(crop)) / sigma
++        # Consumers MUST follow this, not ``scale`` (the legacy N2V 99.9th
++        # percentile divisor): mixing them measured -154 ADU of bias and a
++        # x5 noise amplification on a real master (2026-11-09).
++        "normalisation": "sigma",
++        "sigma": args.sigma,
++        "sky": "per-image median",
+         "scale": scale,
+         "source": str(masters[0]["path"]),
+         "masters": [{p: m["scale"], "sha256": m["sha256"]}
+--- a/src/astrostack/ai/onnx_denoise.py	2026-11-08 21:41:47.349175500 +0700
++++ b/src/astrostack/ai/onnx_denoise.py	2026-11-09 23:51:04.685878000 +0700
+@@ -136,19 +136,30 @@
+         self, image: np.ndarray, tile: int = 512, overlap: int = 32,
+         scale: float | None = None, mode: str = "rgb",
+         chroma_sigma: float = 0.6, chroma_subsample: int = 4,
++        sigma: float | None = None, sky: float | None = None,
+     ) -> np.ndarray:
+         """Denoise a large image tile-by-tile with feathered blending.
+ 
+         A U-Net cannot take an 8 MP frame in one shot; tiles of ``tile`` px
+         with ``overlap`` feather are blended linearly so no seams show.
+-        ``scale`` is the training-time normalisation (sidecar JSON).
++        ``sigma``/``sky`` implement the Alcyone training contract
++        ``z = (x - sky) / sigma`` (sky defaults to the image median, exactly
++        like the trainer's per-crop median).  ``scale`` is the LEGACY N2V
++        divisor (99.9th percentile) and is only used when ``sigma`` is None.
++        Mixing the two measured -154 ADU of bias and a x5 noise increase on a
++        real master (2026-11-09).
+         ``mode="luma"`` denoises luminance only and leaves the chroma
+         difference untouched (colour-preserving; ``chroma_sigma`` is a
+         gentle full-res Gaussian on the chroma planes, 0 disables).  The
+         net runs on 512-px tiles in both modes.
+         """
+         arr = np.asarray(image, dtype=np.float32)
+-        if scale:
++        sky_level = None
++        if sigma:
++            sky_level = (float(np.median(arr[..., 0]))
++                         if sky is None else float(sky))
++            arr = (arr - sky_level) / float(sigma)
++        elif scale:
+             arr = arr / scale
+         h, w = arr.shape[:2]
+         luma = chroma = None
+@@ -234,7 +245,9 @@
+                 out[y:y + tile, x:x + tile] += d * f[..., None]
+                 weight[y:y + tile, x:x + tile, 0] += f
+         out /= np.maximum(weight, 1e-6)
+-        if scale:
++        if sigma:
++            out = out * float(sigma) + float(sky_level)
++        elif scale:
+             out = out * scale
+         return out.astype(np.float32)
+ 
+--- a/src/astrostack/integration/pipeline.py	2026-11-08 01:50:56.998450600 +0700
++++ b/src/astrostack/integration/pipeline.py	2026-11-09 23:52:58.229181400 +0700
+@@ -1926,16 +1926,31 @@
+             import json
+ 
+             sidecar = Path(denoiser.model_path).with_suffix(".json")
+-            scale = 1.0
++            meta = {}
+             if sidecar.exists():
+                 try:
+-                    scale = float(json.loads(sidecar.read_text())["scale"])
++                    meta = json.loads(sidecar.read_text())
+                 except Exception:
+-                    scale = 1.0
++                    meta = {}
+             _mode = "luma" if self.config.finish_denoise_luma else "rgb"
+-            work = denoiser.denoise_tiled(
+-                work, tile=512, overlap=32, scale=scale, mode=_mode
+-            )
++            # Alcyone declares {"normalisation": "sigma", "sigma": s}; legacy
++            # N2V models only carry {"scale": p99.9}.  Picking the wrong one is
++            # silently destructive, so the choice is explicit.
++            # Every Alcyone sidecar carries "sigma_ref"; legacy N2V ones
++            # carry only "scale".  So a model trained before this patch still
++            # resolves to the sigma contract.
++            norm = str(meta.get("normalisation",
++                                "sigma" if meta.get("sigma_ref") else "scale"))
++            sig = meta.get("sigma") or meta.get("sigma_ref")
++            if norm == "sigma" and sig:
++                work = denoiser.denoise_tiled(
++                    work, tile=512, overlap=32, sigma=float(sig), mode=_mode,
++                )
++            else:
++                work = denoiser.denoise_tiled(
++                    work, tile=512, overlap=32,
++                    scale=float(meta.get("scale", 1.0)), mode=_mode,
++                )
+             chain_tag += "+N2V-ONNX" + ("-L" if _mode == "luma" else "")
+             self.logger.info("Finish denoiser: N2V ONNX (%s, mode=%s)",
+                              denoiser.model_path, _mode)
+--- a/src/astrostack/gui/main_window.py	2026-11-08 18:04:06.527426700 +0700
++++ b/src/astrostack/gui/main_window.py	2026-11-09 23:52:58.229181400 +0700
+@@ -530,15 +530,24 @@
+             import json as _json
+ 
+             sidecar = Path(denoiser.model_path).with_suffix(".json")
+-            scale = 1.0
++            meta = {}
+             if sidecar.exists():
+                 try:
+-                    scale = float(_json.loads(sidecar.read_text())["scale"])
++                    meta = _json.loads(sidecar.read_text())
+                 except Exception:
+-                    scale = 1.0
+-            out = denoiser.denoise_tiled(
+-                work, tile=512, overlap=32, scale=scale, mode="luma"
+-            )
++                    meta = {}
++            norm = str(meta.get("normalisation",
++                                "sigma" if meta.get("sigma_ref") else "scale"))
++            sig = meta.get("sigma") or meta.get("sigma_ref")
++            if norm == "sigma" and sig:
++                out = denoiser.denoise_tiled(
++                    work, tile=512, overlap=32, sigma=float(sig), mode="luma",
++                )
++            else:
++                out = denoiser.denoise_tiled(
++                    work, tile=512, overlap=32,
++                    scale=float(meta.get("scale", 1.0)), mode="luma",
++                )
+             out = np.asarray(out, dtype=np.float32)
+             if channels_first:
+                 out = np.moveaxis(out, -1, 0)

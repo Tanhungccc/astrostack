@@ -1,7 +1,8 @@
 ---
 tags: [hub, module]
 aliases: [Module map, Bản đồ module]
-cap-nhat: 2026-11-12
+cap-nhat: 2026-11-13
+nguon: [src/astrostack/, docs/astrostackflow/20_Modules/, docs/astrostackflow/10_Architecture/, docs/astrostackflow/30_Algorithms/]
 ---
 
 # Bản đồ module
@@ -31,7 +32,7 @@ cap-nhat: 2026-11-12
 
 | Module | Một câu | Note |
 |---|---|---|
-| `stacking/` | sigma/median/weighted/linear-fit/drizzle | [[Sigma clipping và rejection]] |
+| `stacking/` | combine/reject/drizzle/fused/outlier helpers (sigma/median/weighted/linear-fit/drizzle, fused GPU) | [[Sigma clipping và rejection]], [[Drizzle]], [[Fused engine (frame-major)]] |
 | `registration/` | thang 4 nấc star → lattice → WCS → phase | [[registration]] |
 | `quality/` | PSF/FWHM/score/tilt | [[quality]] |
 | `sentinel.py` | split-half phát hiện trail | [[sentinel]] |

@@ -421,6 +421,10 @@ def main() -> int:
     ap.add_argument("--w-kd", type=float, default=1.0)
     ap.add_argument("--sigma", type=float, default=2.8,
                     help="deployment noise sigma ADU/px (master domain, D1)")
+    ap.add_argument("--noise-corr", type=float, default=0.0,
+                    help="lag-1 spatial autocorrelation of the synthetic "
+                         "master noise (measured on our v3 masters: 0.66-0.76; "
+                         "0 keeps the old white-noise behaviour)")
     ap.add_argument("--residual-scale", type=float, default=3.0,
                     help="tanh residual bound in σ units (D2 amended: 1.0 "
                          "left a measured positive floor on +2..3σ noise)")
@@ -504,9 +508,11 @@ def main() -> int:
     # Stage 1: synthetic pretrain (anomalies ON — masked losses) with a
     # 30% flat-scene mix (anti over-smooth, G3 root cause 2026-11-09).
     synth_params = SynthParams(noise_mode=args.noise_mode,
-                               master_sigma=args.sigma)
+                               master_sigma=args.sigma,
+                               master_noise_corr=args.noise_corr)
     flat_params = SynthParams(noise_mode=args.noise_mode,
                               master_sigma=args.sigma,
+                              master_noise_corr=args.noise_corr,
                               bg_gradient_max=0.0, vignette_depth=0.0)
     synth_gen = _mix_synth_gen(args.seed, args.crop, synth_params,
                                flat_params, args.flat_frac)

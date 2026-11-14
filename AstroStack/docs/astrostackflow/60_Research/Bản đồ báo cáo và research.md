@@ -1,59 +1,69 @@
 ---
 tags: [nghien-cuu]
 aliases: [Reports, Research map, Báo cáo]
-cap-nhat: 2026-11-11
-nguon: [reports/, docs/]
+cap-nhat: 2026-11-13
+nguon: [reports/, docs/, docs/astrostackflow/00_Index/Canon — Đã chốt.md, docs/08_PROGRESS.md, docs/09_HANDOFF.md]
 ---
 
 # Bản đồ báo cáo và research
 
 > [!summary] Quy ước
-> `docs/` = kiến trúc và vận hành ổn định. `reports/` = bằng chứng một-lần (số đo, ảnh, quyết định). Đừng trích report cũ như thể là trạng thái hiện tại.
+> `docs/` = kiến trúc và vận hành ổn định. `reports/` = bằng chứng một-lần (số đo, ảnh, quyết định, QA). Đừng trích report cũ như thể là trạng thái hiện tại; ưu tiên note đã reconcile ([[Canon — Đã chốt]], [[Lịch sử và tiến trình]], [[2026-11-13]]).
 
-## `reports/`
+## `reports/` — phân loại nhanh
 
-| Thư mục | Chứa gì | Dùng khi |
+| Thư mục / file | Chứa gì | Vai trò hiện tại (đường vào brain) |
 |---|---|---|
-| `acceptance_825/` | telemetry, log, benchmark Siril, ảnh final | cần số đo thật 412/825 frame |
-| `research_20261106/` | doctrine, research cards, survey 10 app | viết card trước khi code |
-| `research_20261107/` | astrometry.net, star size, tilt/aberration | sửa quality/detection |
+| `beauty_20261111/` | bằng chứng/chương trình ảnh đẹp; **`08_CANON.md`** | nguồn canon đầy đủ được [[Canon — Đã chốt]] trỏ tới; đọc khi cần chi tiết F-id/gate/changelog gốc |
+| `program_20261111/` | tài liệu chương trình 2026-11-11 (plans/cards/notes theo đợt) | bối cảnh chương trình; đối chiếu với `60_Research/Chương trình*` và [[Lịch sử và tiến trình]] |
+| `audit_20261112/` | audit stacking/postprocess (ví dụ `01_stacking_audit.md`, `02_postprocess_audit.md`) | nguồn của [[Kiểm kê thuật toán và kế hoạch vượt Siril]] |
+| `acceptance_825/` | telemetry, log, benchmark/A-B, ảnh final (có thể chứa artifacts lớn/untracked con) | bằng chứng acceptance/data thật (412/825 frame); mở telemetry gốc khi cần số |
+| `firststep/` | first-step / acceptance artifacts theo flow | đối chiếu với `docs/13_FIRSTSTEP.md`, `docs/14..19_*_GATES.md` |
+| `reg_bottleneck/` | đo bottleneck registration | nền cho P0.2/P0.2c/R6 discussions trong [[Kiểm kê thuật toán và kế hoạch vượt Siril]] và [[registration]] |
+| `NGC7293_validation/` | validation NGC 7293 | evidence theo dataset (xem ngày/commit trong report) |
+| `eagle_flux_20261111/` | flux/injection evidence (Eagle/M45 context tùy nội dung) | đối chiếu F35/flux notes trong [[Canon — Đã chốt]] và [[2026-11-13]] |
+| `preview_speckle/` | ảnh side-by-side sửa preview/speckle | kiểm chứng preview/display (liên quan [[preview]], [[stretch và export]]) |
+| `sentinel_probe/` | probe trail/hot pixel | debug [[sentinel]] |
+| `research_20261106/` | doctrine, research cards, survey; có thêm artifacts debug `rea_*.err`, `zhist_*.err` (untracked) | cards/nguồn triết lý ([[Coding doctrine]]); `*.err` là log điều tra, không phải nguồn chuẩn |
+| `research_20261107/` | astrometry/star-size/tilt cards; **untracked cards hiện tại**: `29_research_card_siril_star_color_filters.md`, `30_research_card_unclip.md`, `31_research_card_unpurple_lab.md`, `32_research_card_overlap_norm.md`, `33_research_card_adaptive_scheduler.md`, `34_research_card_platesolve_quadhash.md` | cards mới cần review/link khi dùng; map tới [[Registration]], [[BGE và photometric]]/postprocess, [[Kiểm kê thuật toán và kế hoạch vượt Siril]] tùy chủ đề |
 | `research_20261108/` | wave nghiên cứu tiếp | tra thuật toán mới |
-| `research_20261109/` | Alcyone, noise model | train denoiser |
-| `research_20261113/` | S4: hybrid moments-winsorized cho fused (biên từ moment, không sort, O(1)) | kappa cao cấp — target peak-ratio ≥0,99 vs tiled-winsorized |
-| `preview_speckle/` | ảnh side-by-side ASIF | kiểm tra hiển thị |
-| `perf_cpu_gpu/` | probe parity, benchmark | trước khi đổi default GPU |
-| `f50_validation_20261108/` | validate 50 frame | gate registration |
-| `NGC7293_validation/` | báo cáo khoa học | so với Siril |
-| `reg_bottleneck/` | phân tích registration | tối ưu pre-pass |
+| `research_20261109/` | Alcyone, noise model | train denoiser ([[AI và mô hình]]) |
+| `research_20261111/` | research/cards theo đợt 2026-11-11 | đối chiếu với [[Chương trình ảnh đẹp 2026-11]], [[Chương trình 2026-11]] |
+| `research_20261113/` | S4 hybrid moments-winsorized cho fused (ghi chú trong map; nội dung chi tiết xem file trong thư mục) | liên quan [[Fused engine (frame-major)]], [[Winsorized sigma clip]]; không suy parity tổng quát nếu chưa có A/B |
+| `perf_cpu_gpu/`, `artifacts/`, `f50_validation_20261108/` | perf/validation artifacts (có thể lớn) | tra khi cần đo hiệu năng/validation lịch sử; không trích số cũ làm hiện trạng |
+| `HANDOFF_FIX_METHOD_20261111.md`, `HANDOFF_PER_AREA_PLAYBOOK_20261111.md` | playbook/handoff theo vùng | liên kết từ [[Nợ kỹ thuật và rủi ro]]; dùng khi triage/fix theo vùng |
+| `CLEANUP_2026-11-06.md`, `OPS_BASELINE_2026-11-06.md` (hoặc tên tương đương theo thực tế trong `reports/`) | dọn dẹp/baseline vận hành | bối cảnh lịch sử/ops |
 
-## `docs/` quan trọng
+> [!note] Trạng thái hiện tại
+> Một số thư mục/file trong `reports/` có thể là untracked/dirty trong working tree hoặc chứa artifact lớn đã dọn bớt; luôn kiểm tra `git status`, ngày/commit, và nội dung thực trước khi trích dẫn.
 
-| File | Nội dung |
-|---|---|
-| `00_OVERVIEW/REPO_MAP.md` | cây, luồng, Green/Red, 3 rủi ro |
-| `01_ARCHITECTURE/ARCHITECTURE_MATSIX.md` | 3 ma trận + dispatcher |
-| `02_OPERATIONS/OPERATIONS.md` | CLI cookbook |
-| `03_PARITY/SIRIL_PARITY.md` | đối chiếu từng feature |
-| `08_PROGRESS.md` | nhật ký phiên (bắt buộc cập nhật) |
-| `09_HANDOFF.md` | trạng thái mới nhất + việc tiếp |
-| `11_PIPELINE_STAGES.md` | 14 giai đoạn + số đo |
-| `12_TEST_PLAN.md` | kế hoạch test tuần tự |
-| `14..19_*_GATES.md` | gate từng tầng |
-| `20_RESEARCH_OPEN_SOURCE_STACKERS.md` | survey 7 app |
+## `docs/` đáng tra
+
+| File | Nội dung | Khi dùng |
+|---|---|---|
+| `08_PROGRESS.md` | nhật ký kỹ thuật dài, có chi tiết & mốc dirty/HEAD | tra lịch sử số liệu/trạng thái phiên; nguồn chính cho vault progress notes |
+| `09_HANDOFF.md` | handoff liên phiên (trạng thái HEAD/dirty/tests/next steps) | tiếp phiên; phối hợp với [[Lịch sử và tiến trình]] |
+| `10_ARCHITECTURE_TREE.md` | cây thư mục ASCII | xem layout nhanh |
+| `11_PIPELINE_STAGES.md` | 14 giai đoạn | hiểu từng bước (lưu ý số đo có thể trôi) |
+| `12_TEST_PLAN.md` | kế hoạch test tuần tự | bổ sung/triage test |
+| `13_FIRSTSTEP.md`, `14..19_*_GATES.md` | first step & gate từng tầng | hiểu tiêu chí pass/acceptance |
+| `20_RESEARCH_OPEN_SOURCE_STACKERS.md` | survey 7 app | so sánh thuật toán |
+| `21_ADR_ENGINE_DEFAULT.md` | ADR engine/default routing (nếu có) | quyết định P1.4/P2 sigma auto-route (xem [[Canon — Đã chốt]], [[Fused engine (frame-major)]]) |
+| `FILE_INVENTORY.md` *(untracked, working artifact)* | liệt kê file/thư mục trong `AstroStack/` | tra nhanh đường dẫn hiện có; không phải nguồn chuẩn kiến trúc/thuật toán |
 
 ## Research card
 
 Mẫu: `reports/research_20261106/28_research_card_p2_pc_path.md`.
 Card phải có 11 mục: domain contract, algorithm, công thức, refs, params có nguồn, file map, interface pure, golden tests, perf budget, fallback loud, open questions.
 
-Card đã viết (chờ duyệt/đã dùng): 44 HFR core, 45 tilt/aberration, 46 simplexy annotation.
+Card đã viết/được nhắc tới (ví dụ): 44 HFR core, 45 tilt/aberration, 46 simplexy annotation; các card 29–34 (2026-11-07, untracked tại thời điểm cập nhật) cần được mở và link khi đưa vào kế hoạch/implementation.
 
 ## Cách đọc report đúng
 
-1. Xem **ngày** và **commit** trong report.
-2. Xem input là dataset nào (30/412/825 frame).
+1. Xem **ngày** và **commit/HEAD** trong report hoặc ngữ cảnh tạo.
+2. Xem input là dataset nào (30/412/825 frame, NGC 7293/M45/M33/NGC 7023, v.v.).
 3. Xem kết luận có gate định lượng hay chỉ "trông đẹp".
-4. Nếu số liệu quan trọng: mở telemetry gốc, đừng trích bảng.
+4. Nếu số liệu quan trọng: mở telemetry/QA gốc, đừng trích bảng. Status chuẩn phải reconcile ở [[Canon — Đã chốt]] (F-id) hoặc card/note có `nguon` rõ.
 
 ## Liên kết
 

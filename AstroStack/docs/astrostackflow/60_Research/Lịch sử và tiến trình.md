@@ -1,7 +1,7 @@
 ---
 tags: [nghien-cuu, lich-su]
 aliases: [Timeline, Lịch sử, Progress]
-cap-nhat: 2026-11-12
+cap-nhat: 2026-11-13
 nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 ---
 
@@ -53,37 +53,27 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 | 2026-11-13 | **P1 sửa (S14,S18)** | stretch SP default None khớp export; cosmetic nanmedian K≤16 parity ghim `TestFastNanmedianAxis0` + comment đo (F46) |
 | 2026-11-13 | **P2 R2/R3 + S10** | postprocess+calibration AtomicMemmap; fits_stack repair/finally harden; FD-capped pools + ownership re-assert; postprocess telemetry S10 (đếm+warn 1 lần) — commits `268b220`,`ca0b8a1`,`76db345`,`eb21fcc`,`d0fdb27`; full suite 1506 pass + S10 fix → 1517/0 target; (F47) |
 
-## Trạng thái tại 2026-11-12
+## Trạng thái hiện tại (2026-11-13, vault maintenance)
 
 | Hạng mục | Giá trị |
 |---|---|
-| Test collect | **1461** |
-| Test run | **1438 passed / 0 failed / 23 skipped** (571 s, sau N7) — skip là guard môi trường + slow-gate |
-| Runtime | `py -3.13` |
-| Note vault | 55 note, 0 wikilink gãy, canvas 48 node / 57 edge |
-
-## Trạng thái tại 2026-11-11
-
-| Hạng mục | Giá trị |
-|---|---|
-| HEAD | `1a145b1` (2026-11-10) |
-| Working tree | **dirty** (nhiều file M + untracked) |
-| Test collect | 1377 |
-| Test run cuối ngày | **1377 passed / 0 failed / 5 skipped** (576 s) |
+| HEAD commit | `14a75b6` — `fix(pcc): ASTROSTACK_GAIA_OFFLINE — sparse cache is the offline answer` |
+| Working tree | **Dirty** — ~32 tracked file sửa + untracked (`.archify/`, `AstroStackCli.spec`, probe scripts...). Vùng chính: registration (phase/pipeline/gpu), drizzle, cfa, sentinel, fits_stack, star_recovery, ai/n2v, ai/onnx_denoise, tests, docs, vault obsidian |
+| Test (committed, theo canon/progress 2026-11-13) | Mốc F41/F42/F46-p2/F47: 1474→1478→1507 passed / 0 failed / 23 skipped (chi tiết `docs/08_PROGRESS.md`, [[Canon — Đã chốt]]) |
+| Smoke dirty tree (phiên này) | **52 passed**: `test_registration_phase`, `test_drizzle_similarity_geometry`, `test_p111_normalize`, `test_sentinel_repair`, `test_firststep_drizzle_denoise` (21.94s) |
+| Canon đầy đủ | `reports/beauty_20261111/08_CANON.md` cần reconcile với F41–F47/P1/P2/S14/S18 |
 | Runtime | `py -3.13` |
 
-## Quy ước tiến trình
+> [!warning] Dirty tree
+> Phân biệt commit state vs working tree. Trước khi hứa "đã fix/xong", luôn `git status` + test mục tiêu/full suite phù hợp.
 
-`docs/08_PROGRESS.md` là nhật ký **bắt buộc**: mỗi phiên thêm dòng `YYYY-MM-DD | việc | trạng thái | ghi chú`.
+## Bước kế tiếp khả thi
 
-> [!warning] File này có lỗi format
-> Một số dòng bị trộn/bảng vỡ (ví dụ dòng "Commit theo cụm docs reorganization" có ký tự lạ). Đừng parse máy móc; đọc theo ngữ cảnh.
-
-## Bài học lịch sử
-
-- Những "fix" lớn nhất thường là **bỏ một bước tưởng đúng** (percentile clip, native C, pool cap).
-- Nhiều wave chạy **song song nhiều agent** trên các vùng file khác nhau — vì vậy working tree có thể trộn work chưa commit.
-- Report một-lần không được xoá; chúng là bằng chứng cho quyết định.
+1. **Regression mục tiêu trên dirty tree**: mở rộng smoke sang nhóm registration/stacking/fits_stack/gpu/cfa/drizzle liên quan diff; ghi pass/fail + môi trường.
+2. **Triage & commit theo chủ đề**: gom registration+tests, stacking/resource/provenance, drizzle/cfa/AI, docs/vault thành commit rõ ràng sau khi có tín hiệu test đủ.
+3. **Cập nhật `docs/09_HANDOFF.md`**: thay handoff stale 2026-11-07 bằng trạng thái hiện tại (HEAD, dirty tree, test gần nhất, blocker F44 exposure production probe-only, reconcile canon).
+4. **Reconcile canon đầy đủ**: đồng bộ `reports/beauty_20261111/08_CANON.md` với F41–F47/P1/P2/S14/S18 (nguồn: `docs/08_PROGRESS.md`, [[2026-11-13]]).
+5. **Chờ quyết định user (không tự đổi production)**: exposure strategy CLI/weighting (F44) và mọi thay đổi default behavior cần evidence + quyết định. ADR 33 amendment sigma auto-route đã ACCEPTED.
 
 ## Liên kết
 

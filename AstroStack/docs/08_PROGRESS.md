@@ -128,3 +128,432 @@
 | 2026-11-09 (sáng, 3) | **Ops hardening trước seed queue (4 điểm session cũ nêu, đã xử lý hết)**: (a) **checkpoint/resume** `train_alcyone.py` — `_save_ckpt`/`_load_ckpt` (model+optim+sched+step, atomic tmp→replace) + `--ckpt-every 2500` + `--resume` + save cuối stage; verify thật 60→resume→80 (chỉ 20 step); (b) **gỡ legacy assert 8ADU≥0.90 + flag `--no-final-gate`** — D3 đã loại metric này, canary thuần diagnostics, gate thật = battery; (c) **docstring `alcyone.py` stale** (ELU+L1 → residual_scale·tanh + L2+mf+flux); (d) 22/22 tests pass. **Nhất quán holdout**: D3 = **M87 holdout duy nhất** (M45 vào train pool, ngôn ngữ "M45 holdout" chỉ còn cho giai đoạn trước D3). **OPS**: GPU đang chia sẻ `llama-server` (LM Studio) → tắt trước khi queue 4 seed. Card 56 rev 8 + §14 Ops runbook | ✅ | B-run #2 (exec_5e8f93b9) step 22500, loss 2.018 < runA@30k 2.459, ETA ~11:20 |
 | 2026-11-09 (trưa) | **B-run #2 30k HOÀN TẤT + battery + queue seeds**: loss cuối 2.139 (runA 2.459). Battery mới: G1 FPR 0.58% ✅ · G3 ρ₁=−0.051 ✅ (flat-mix sửa whiteness) · G4 C(32)=C(64)=1.0 ✅ · G5 flux-ratio 1.009 (n=120) ✅ gate cứng PASS · G2 bias +0.51 ADU (0.14σ) ⚠️ biên. **5/6 gate pass**. Queue **seeds 1–4 tuần tự** launch (exec_cbf2c1d7) — mỗi seed 30k + checkpoint + status mới + battery riêng; script `queue_seeds.sh`; seed 1 ETA ~133 phút (GPU chia sẻ LM Studio). Xem tiến trình: `py -3.13 scripts/watch_training.py D:/tapcode/astro_models/run_s1` | 🔄 | card 56 rev 9; next: seeds 1–4 (~9h) → M87 holdout + tổng hợp 5 seeds → teacher pre-gate → fine-tune |
 | 2026-11-09 11:40 | **TẠM DỪNG queue (user chuẩn bị tắt máy, đợi mở máy train tiếp)**: seed 1 dừng an toàn tại **step 2550** — `ckpt.pt` (13MB) đã ghi + status/status.jsonl. Khi mở máy: `bash scripts/queue_seeds.sh` → auto `--resume` seed 1 từ 2550 (script đã thêm --resume) → tiếp seeds 2–4 → battery từng seed. GPU đã free | ⏸️ | resume: `bash scripts/queue_seeds.sh` |
+
+## 2026-11-11 — Eagle flux audit + Alcyone seed-11 battery + provenance fix
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Eagle flux audit**: tái lập gate 0.753/0.756; aperture ratio **phẳng theo bán kính** (peak 0.686–0.689) → không phải smear do dither/rotation. Fit Gaussian 2D: PSF **0.90 → 1.53 px (1.72×)**, model flux **0.807**. Chọn 25% frame sắc nhất (80 frame): σ **1.67**, flux **0.81** → frame selection KHÔNG cải thiện; block-stacking theo thời gian không giải quyết nguyên nhân. Report: `reports/eagle_flux_20261111/REPORT.md` | ✅ (đo) | 344 frame, MEAN, lattice; sharp25 `_diag_eagle_sharp25.fits` |
+| 2026-11-11 | **Fix provenance `REGMETH`**: header ghi PHASE dù HISTORY từng frame ghi `method=LATTICE`; nay lấy method thực tế từ estimates. Tests: `test_firststep_registration.py::test_g1_registration_truth_under_005px` + `test_fits_stack.py::test_grbg_registration_outputs_rgb_fits_and_records_transform` → 3 passed | ✅ | fits_stack.py |
+| 2026-11-11 | **Alcyone seed 11**: train 30k xong (00:49, ONNX exported). Watchdog kẹt vì chờ `battery.json` nhưng không tự chạy battery → chạy tay `bench_denoise_battery` (σ4.0, corr0.72, seeds 0/1/2). Verdict: **G1/G2/G3/G6 FAIL**, G4/G5 PASS (flux 1.045, completeness 1.0, FPR 0.0042, null σ 14.1, ρ1 0.597, FWHM 1.33). Watchdog mở khoá seed 12/13 lúc 00:55 | ⚠️ | `run_v4_s11/battery.json`; không kết luận từ 1 seed |
+| 2026-11-11 | **Vault Obsidian** `docs/astrostackflow`: 49 note (6 nhánh + canvas 44 node) để tra cứu kiến trúc/thuật toán/bài học | ✅ | `00_Index/AstroStack Brain.md` |
+
+## 2026-11-11 (2) — Cluster triage toàn hệ + P0 drizzle
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Cluster 6 nhánh**: inventory (122 module/54.832 LOC, 14 orphan, 27,2% LOC = 3 engine), silent bugs (2 P0/6 P1/12 P2), plan reconciliation (19 DONE/16 WIP/4 STALE/22 UNKNOWN), drizzle F&H, Alcyone audit, Siril bloat + engine divergence. Tổng hợp: `reports/program_20261111/00_MASTER_TRIAGE.md` | ✅ | 6 report + 2 script đo |
+| 2026-11-11 | **Fix P0 S1 — drizzle tối 3×**: một `weight_map` dùng chung 3 kênh; chia lại theo `channels` ở `fits_stack._drizzle_tile` và `drizzle_stream`. Đo: constant 1000 → 333,33 trước, 1000 sau. Test mới `tests/test_drizzle_level.py` (2) + `test_drizzle.py` (3) = **5 pass** | ✅ | ảnh hưởng mọi master `--drizzle` và GUI |
+| 2026-11-11 | **Phát hiện**: AstroStack output **6,00×** sub (float32 RGB), Siril **2,00×** (float32 mono); Siril chỉ tốn working dir 3,04×. Sigma-clip 2 họ estimator lệch 9,33% pixel (n=8). Alcyone 6 module test-only, battery σ 1,31 vs 4,0. | ✅ (đo) | xem master §1–§3 |
+
+## 2026-11-11 (3) — Research "ảnh đẹp vượt Siril" + scoreboard
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Cluster 6 nhánh beauty**: golden path 12 bước (01), drizzle v2 (02), disk budget (03), GPU speed (04), AI map (05), scoreboard Siril (06). Tổng hợp `reports/beauty_20261111/00_BEAUTY_MASTER.md` | ✅ | 6 report + 5 script đo |
+| 2026-11-11 | **Scoreboard A/B 50 frame (NGC7293)**: Siril thắng **3/5** gate (FWHM 2,83 vs 3,03; model flux B/A 1,682; peak 1,124), AstroStack 1/5 (ring SNR 12,26 vs 11,46), màu không kết luận. AstroStack giữ **0,681** flux sao so frame gốc (Siril 1,155), CPU 346 s vs 9,7 s, file 3× | ⚠️ baseline | `reports/beauty_20261111/06_siril_scoreboard.md` |
+| 2026-11-11 | **Root-cause mất flux**: loại combiner (mean=sigma-clip), virtual dither (bật/tắt y hệt), đơn vị (sky khớp 1,000) → còn `--register-grbg` (debayer từng frame + warp); mất tập trung ở lõi sao (nền 1,000; p99,99 lệch 4%; đỉnh lệch 35%) | 🔴 P0 | test `--cfa-split` 5 frame để chốt |
+| 2026-11-11 | **Disk**: 12 GB raw → AstroStack peak 116 MB in-place (0,97%); Siril 24 GB cơ bản / ~200 GB thực tế (16,7×); drizzle 475 frame Siril 236 GB vs AstroStack 398 MB | ✅ đo | `03_disk_budget.md` |
+| 2026-11-11 | **Speed**: GPU thực thi ~7% run; registration 898 s, normalize 298 s, guard 481 s. S1 1,5–1,9×; S2 2,5–3,0×; S3 3,4–9,4×; trần 29–47× | ✅ đo | `04_gpu_speed.md` |
+
+## 2026-11-11 (4) — P0 injection–recovery: không mất photon
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Probe 5 frame cfa-split**: tổng flux = **1,000** cả 3 plane; max drop 31–56% do hot pixel/PSF, không phải mất photon; virtual dither bật/tắt không đổi | ✅ | `reports/beauty_20261111/07_flux_probe.md` |
+| 2026-11-11 | **Injection–recovery quyết định**: chèn sao Moffat flux 127.897 ADU vào 5 frame, bù shift, stack `--register-grbg`; thu hồi 127.790/127.789/127.760 (R/G/B) = **0,9992 mỗi kênh**, peak offset (0,0) | ✅ | `_test5_inj/`, `_test5_rgb_inj.fits` |
+| 2026-11-11 | **Kết luận sửa lại**: đường stack không mất photon; con số 0,681 trong scoreboard là **PSF giãn + aperture r=7 quá chặt**. Fix là CFA drizzle/bỏ warp-trước-scatter, không phải "cứu flux" | ✅ | master §6.1 + `07_flux_probe.md` |
+
+| 2026-11-11 | **Injection 20 frame, dither lớn** (dx −39…0,7; dy −30…28 superpixel ≈78 px sensor): recovery R/G/B **0,9925/0,9981/0,9982** = **0,9962** trung bình, peak offset (0,0) | ✅ chốt | pipeline giữ 99,6% flux nguồn điểm → không mất photon |
+| 2026-11-11 | **Kết luận cuối P0**: mọi "flux 0,68–0,81" là PSF giãn + aperture/background; nỗ lực chuyển sang CFA drizzle/PSF, không phải cứu flux | ✅ | `07_flux_probe.md` §C |
+
+## 2026-11-11 (5) — CANON + neural map
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Tạo CANON** `reports/beauty_20261111/08_CANON.md`: hợp đồng AI, 8 sự thật đo LOCKED, 12-step method-of-record (LOCKED/PROVISIONAL/OPEN), 5 ngưỡng công bố, 7 mục OPEN, changelog | ✅ | nguồn duy nhất cho "chuẩn" |
+| 2026-11-11 | **Cập nhật neural map**: note `00_Index/Canon — Đã chốt`, hub link, canvas +1 node/+1 edge (45/50), graph color `tag:#canon` | ✅ | 52 note, 0 link chết |
+| 2026-11-11 | Rule mới: sau mỗi fix → code → test → CANON changelog → note vault → kiểm wikilink/canvas | ✅ | ghi trong Canon note |
+
+## 2026-11-11 (6) — P0 silent bugs S2/S3/S4
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **S2 fix**: `export.stretch_to_8bit` + `stretch.stretch_to_8bit` — all-NaN raise `StackError`; partial NaN đếm + `RuntimeWarning` + zero; không còn cast NaN→0 im lặng | ✅ | `tests/test_export_silent_failures.py` 4 test |
+| 2026-11-11 | **S3 fix**: `save_png_preview` kiểm `cv2.imwrite` return; fail → raise, không trả file cũ | ✅ | cùng file test |
+| 2026-11-11 | **S4 fix**: `AtomicMemmap.__exit__/publish` — flush fail → `StackError`, không `os.replace`; body exception vẫn được ưu tiên; cleanup đúng | ✅ | `tests/test_atomic_memmap.py` + 2 test mới |
+| 2026-11-11 | **Test**: 30 (export/atomic/stretch) + 32 (postprocess/preview) = **62 pass** | ✅ | không regression |
+| 2026-11-11 | **Neural map**: CANON changelog + mục "Đã fix", note Canon, `01_silent_bugs.md` đánh dấu S1–S4 fixed | ✅ | 52 note, 0 link chết |
+
+## 2026-11-11 (7) — P1 silent bugs S5/S7
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **S5 fix**: `_cached_read_tile` key + `st_mtime_ns`/`st_size`; `stack_fits` clear cache đầu run; docstring read-only contract | ✅ | `tests/test_tile_cache_freshness.py` |
+| 2026-11-11 | **S7 fix**: `_world_to_pixel` — `InconsistentAxisTypesError`/unexpected → `WcsMappingError`; per-coordinate `ValueError/TypeError` → None; parse header fail → raise | ✅ | `tests/test_wcs_loud.py` + `test_star_recovery.py` |
+| 2026-11-11 | **Test**: 22 (S5/S7/star recovery) + 43 (fits stack/open guard) = **65 pass** | ✅ | không regression |
+| 2026-11-11 | **NEURAL MAP**: CANON status/changelog + note Canon + `01_silent_bugs` đánh dấu S5/S7 | ✅ | 0 link chết |
+
+## 2026-11-11 (8) — S8 sidecar denoise
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **S8 fix**: `normalisation_from_sidecar` dùng chung GUI + finish chain; sidecar missing/corrupt/zero → `StackError`; không còn đoán `scale=1.0` | ✅ | `tests/test_onnx_sidecar.py` 7 test |
+| 2026-11-11 | **Fix kèm**: `onnx_denoise.py` thiếu `from pathlib import Path` → DLL dir torch bị NameError nuốt; đã thêm | ✅ | test `Path in vars` |
+| 2026-11-11 | **Test**: 18 (ONNX/stage0) + 26 (pipeline/gui) = **44 pass** | ✅ | không regression |
+| 2026-11-11 | **NEURAL MAP**: CANON status/changelog + note Canon + `01_silent_bugs` | ✅ | 0 link chết |
+
+## 2026-11-11 (9) — S6 + S1 e2e gate
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **S6 fix**: `_drizzle_frame_gpu` fail → `StackError`, không trả False để CPU re-scatter vào cùng buffer (double flux); test mới | ✅ | `tests/test_drizzle_gpu_fail.py` |
+| 2026-11-11 | **S1 e2e gate**: test cũ so truth tuyệt đối; fixture stamp nửa-res vào 4 CFA site (4×) và gate 15% calib quanh bug 1/3. Đổi sang **drizzle vs direct stack cùng fixture** (relative), D4 5% tuyệt đối vẫn giữ | ✅ | `test_drizzle_e2e_star_flux_matches_direct_stack` |
+| 2026-11-11 | **Test**: 12 pass module drizzle/denoise + S6 | ✅ | wall 10,1 s < 90 s |
+| 2026-11-11 | **NEURAL MAP**: CANON S6/S1-e2e + note Canon + `01_silent_bugs` S1–S8 fixed | ✅ | 0 link chết |
+
+## 2026-11-11 (10) — Drizzle v2 core
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **`stacking/drizzle_core.py`**: pure CPU reference — F&H eq.(2)-(5), counts/cps, exact polygon (S–H), CFA routing, band accumulator, NaN/weight-0 coverage, kernel square-only | ✅ | không I/O, không FITS |
+| 2026-11-11 | **Tests T1–T4/T6–T7** + kernel/pixfrac validation = **9 pass** | ✅ | `tests/test_drizzle_core_v2.py` |
+| 2026-11-11 | **CANON**: step 8 → LOCKED(spec+core)/OPEN(CLI); changelog + `02_drizzle_v2.md` status | ✅ | neural map |
+| — | **NEXT**: driver band-major + header `DRZUNIT` + wire `_drizzle_tile`; E1/E2 trên Eagle | ⏳ OPEN | chưa chạm CLI cũ |
+
+## 2026-11-11 (11) — Drizzle driver + E1 thật
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **`drizzle_stack`** driver in-memory (N frame + affine + weights + frame weights), stats coverage/nhit/nmiss; 2 test mới (coverage dither, determinism) | ✅ | `tests/test_drizzle_core_v2.py` 11 pass |
+| 2026-11-11 | **E1 thật**: 5 frame NGC7293 crop 256², counts giữ **0,99767** (S=1), **0,99623** (S=2); cps = 4× counts; hụt do biên (nmiss 256/512) | ✅ | `reports/beauty_20261111/09_e1_real_crop.md` |
+| 2026-11-11 | **NEURAL MAP**: CANON step 8 → spec+core+driver; changelog + `02_drizzle_v2` status | ✅ | 0 link chết |
+| — | **NEXT**: band driver I/O + header `DRZUNIT` + wire `_drizzle_tile` | ⏳ OPEN | chưa chạm CLI |
+
+## 2026-11-11 (12) — Drizzle band I/O reference
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **`stacking/drizzle_io.py`**: đọc dải hàng FITS, affine global/local, đầu ra `(C,H*S,W*S)`, header `BUNIT/DRZUNIT/DRZSC/DRZPFR/DRZKRN/NSTACK`; từ chối output tồn tại | ✅ | reference, chưa calibration |
+| 2026-11-11 | **Bug tìm thấy khi test**: affine band-local bị core hiểu là global → nửa ảnh dưới NaN; sửa truyền global + crop offset | ✅ | 3 test synthetic pass |
+| 2026-11-11 | **Test**: 16 pass (core + IO + level) | ✅ | không regression |
+| — | **OPEN**: calibration/normalize/rejection hooks; wire `_drizzle_tile`; Numba/GPU speed | ⏳ | Python core chỉ reference |
+
+## 2026-11-11 (12) — Drizzle band I/O reference
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **`stacking/drizzle_io.py`**: đọc dải hàng FITS, affine global/local, đầu ra `(C,H*S,W*S)`, header `BUNIT/DRZUNIT/DRZSC/DRZPFR/DRZKRN/NSTACK`; từ chối output tồn tại | ✅ | reference, chưa calibration |
+| 2026-11-11 | **Bug tìm thấy khi test**: affine band-local bị core hiểu là global → nửa ảnh dưới NaN; sửa truyền global + crop offset | ✅ | 3 test synthetic pass |
+| 2026-11-11 | **Test**: 16 pass (core + IO + level) | ✅ | không regression |
+| — | **OPEN**: calibration/normalize/rejection hooks; wire `_drizzle_tile`; Numba/GPU speed | ⏳ | Python core chỉ reference |
+
+## 2026-11-11 (13) — Drizzle calibration hooks
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **`drizzle_io.py` calibration**: bias/dark/flat (full-size masters, crop theo band), `dark_bias_subtracted`, `flat_mean`; normalize add/mul/addscale/mulscale; rejection mask; saturation limit | ✅ | `CpuBackend.calibrate_frame` tái dùng |
+| 2026-11-11 | **Header provenance**: `BIASCOR/DARKCOR/FLATCOR/NORMMODE/REJMAP` + `DRZUNIT` | ✅ | |
+| 2026-11-11 | **Test**: 5 IO (bias+normalize, rejection, saturation, counts/header, overwrite) + 11 core = **16 pass** | ✅ | |
+| — | **OPEN**: wire `_drizzle_tile` sau flag `--drizzle-engine v2`; Numba/GPU scatter; E2 PSF | ⏳ | chưa đổi CLI mặc định |
+
+## 2026-11-11 (14) — E2: drizzle không sửa PSF
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **E2 PSF**: 5 frame crop 256², inject Moffat FWHM 4 px; raw drizzle G FWHM **4,304** input px vs warp+mean **4,372** — chỉ 1,5% | ✅ | `10_e2_psf_probe.md` |
+| 2026-11-11 | **Kết luận đổi ưu tiên**: warp-trước-drizzle không phải nguyên nhân PSF 1,53×; registration/seeing còn lại. CLI v2 wiring hạ ưu tiên (v2 vẫn đúng cho counts/disk/determinism) | ✅ | CANON F11 |
+| — | **NEXT**: đo centroid residual sau lattice trên cặp frame thật; nếu ~1 px → sửa estimator, không phải drizzle | ⏳ | |
+
+## 2026-11-11 (15) — Residual registration
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Đo residual sau lattice** trên 5 cặp (drift tới 77 px): phase oracle sau khi áp shift cho **0,043–0,078 px**; lattice p50 nội bộ 0,32–0,49 px là nhiễu centroid | ✅ | `11_residual_registration.md` |
+| 2026-11-11 | **Kết luận**: registration không phải nút thắt PSF; "0,90→1,53" là artifact fit, scoreboard chỉ lệch **5,6%**. Dừng tối ưu registration/drizzle cho PSF | ✅ | CANON F12 |
+| — | **NEXT**: color/background (ΔE 9,08, sky chroma 0,40), speed S2, output counts+16-bit | ⏳ | |
+
+## 2026-11-11 (16) — Fair A/B addscale
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | Stack lại 50 frame với `--normalize addscale` (cùng Siril), scoreboard lại | ✅ | `as_master_50_norm.fits`, `score_pair50_norm.md` |
+| 2026-11-11 | **Kết quả**: ΔE 9,15 (vs 9,08), model flux 1,86 (vs 1,68), retention A 0,624 (vs 0,681), FWHM 3,031 (không đổi) → normalization **không phải** nguyên nhân | ✅ | `12_fair_ab.md` |
+| 2026-11-11 | **Giả thuyết mới**: debayer-từng-frame vs raw-CFA + LP star suppression 5/40; không sửa màu trước khi có PCC/Landolt | ✅ | CANON F13 |
+| — | **NEXT**: fair A/B trên M45 (không LP); thử `--star-recovery` 50 frame; đo retention | ⏳ | |
+
+## 2026-11-11 (17) — M45 fair A/B + v2 crop
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **M45 fair A/B 20 frame** (Siril `rej 3 3 -norm=addscale` vs AstroStack `sigma-clip 3/3 --normalize addscale`): Siril thắng **4/5**; FWHM 3,27 vs 3,03; peak 1,658; ΔE **5,75** (giảm từ 9,15); retention A 0,886 vs B 1,308 | ✅ | `13_m45_v2_crop.md` |
+| 2026-11-11 | **`--cfa-split` invalid**: không registration → G FWHM 6,17 sensor px (smeared) | ✅ | không dùng để so PSF |
+| 2026-11-11 | **v2 raw-CFA crop 512²**: G FWHM **2,515** vs RGB 2,794 vs Siril 2,852 sensor px — v2 nét hơn ~10%, nhưng mẫu sao khác, chưa gate | ✅ | chỉ dấu |
+| — | **NEXT**: wire `--drizzle-engine v2` full M45 20 frame, cùng grid/star list; scoreboard lại | ⏳ | |
+
+## 2026-11-11 (18) — CLI v2 + Numba gather
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Numba gather kernel** `drizzle_core_numba.py`: output-pixel gather, deterministic, không atomic; parity core ≤1e-6; **127×** (20×512² 2,4 s vs ~306 s core) | ✅ | `test_drizzle_numba_parity.py` 4 pass |
+| 2026-11-11 | **`--drizzle-engine v2`**: CLI branch → `stack_drizzle_v2` (in-memory, cap 100 frame, 2,5 GB), raw CFA, counts, header `DRZUNIT/DRZSC/DRZPFR/DRZBACK` | ✅ | `drizzle_v2_stack.py`, `cli.py` |
+| 2026-11-11 | **Full M45 20 frame**: output 398 MB `(3,7680,4320)`, finite 99,9%, header counts; smoke test 2 pass | ✅ | `v2_m45_20.fits` |
+| — | **OPEN**: adapter CFA planes → RGB cho scoreboard; out-of-core band; GPU; rejection/sentinel/quality filters | ⏳ | v2 chưa dùng được scoreboard trực tiếp |
+
+## 2026-11-11 (19) — M1 same-grid v2 vs Siril
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Adapter CFA→RGB** `stacking/drizzle_rgb.py`: block-sum S×S (counts) → mosaic → debayer một lần; 3 test | ✅ | `test_drizzle_rgb.py` |
+| 2026-11-11 | **v2 same-grid M45 20 frame**: FWHM 3,193 vs 3,010; flux 1,397; peak 1,388; ΔE **4,09** (từ 5,75); retention **0,966** (từ 0,886) | ✅ | `15_m1_same_grid.md` |
+| 2026-11-11 | **Verdict**: Siril vẫn **3/5**; v2 0/5; 2 không kết luận (ring/màu) | ✅ | M1 xong |
+| 2026-11-11 | **Bug mở**: rerun v2 với provenance timeout 15 phút (chỉ log Found frames) → cần profile registration/normalize/Numba | ⏳ | chưa chặn M1 |
+| — | **M2**: color/background, flux/peak, FWHM ≤0,95, 16-bit | ⏳ | |
+
+| 2026-11-11 | **Scoreboard retention correction**: gate flux/peak dùng ratio/retention (scale A/B 0,7388); raw 1,397/1,388 → 1,032/1,025 | ✅ | verdict đổi B_WINS 3/5 → **TIE** (B 2, hoà 1, 2 không kết luận) |
+| 2026-11-11 | **M1 chốt**: v2 flux tương đương Siril; còn FWHM 4,5%, ΔE 4,09, file 3× | ✅ | M2 targets |
+
+## 2026-11-11 (20) — M1 TIE + v2 RGB/16-bit
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Scoreboard retention correction**: gate flux/peak chia retention (scale 0,7388); M1 verdict đổi **B_WINS 3/5 → TIE** (B 2, hoà 1, 2 không kết luận) | ✅ | `score_pair_m45_v2.md` |
+| 2026-11-11 | **v2 `--drizzle-output rgb --drizzle-bitpix 16`**: adapter block-sum + debayer, uint16; 6 test pass | ✅ | `drizzle_v2_stack.py`, `cli.py` |
+| 2026-11-11 | **Full M45 RGB16 run HUNG** ở stage đầu (log chỉ “Found 20 FITS frames”, CPU 0,34 s/26 s, 83 MB); đã kill PID 27184; chưa có output | 🔴 | cần profile; nghi trước registration/normalize |
+| — | **NEXT**: thêm progress marker vào `stack_drizzle_v2`, tìm điểm treo; rồi color/backgound + FWHM | ⏳ | |
+
+## 2026-11-11 (21) — M2 RGB16 + fix Numba
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Fix treo Numba**: allocation per-pixel → per-row + buffer cho `_clip_area`; 20×512² 2,4 s → **0,87 s** | ✅ | `drizzle_core_numba.py` |
+| 2026-11-11 | **Full M45 20 frame RGB16**: 49.769.280 B = **1,50× Siril**; FWHM 0,955, flux 1,032, peak 1,025, ΔE 4,11; verdict TIE | ✅ | `16_m2_rgb16.md` |
+| 2026-11-11 | **M2 còn**: FWHM ≤0,95 (0,955), ΔE ≤2,3 (4,11), speed S2 | ⏳ | |
+
+| 2026-11-11 | **Sửa metric M2**: mục tiêu là **peak disk trong lúc stack**, không phải file xuất. Đo v2 5 frame M45: **49,77 MB, 1 file, 0 temp**; Siril 12 GB raw → 24–200 GB | ✅ | 16_m2_rgb16.md |
+
+| 2026-11-11 | **Band fallback**: drizzle_accumulate_numba + drizzle_io backend=numba; tự chọn khi N>100/>2,5 GB; 14 test pass | ✅ | drizzle_core_numba.py, drizzle_io.py |
+| 2026-11-11 | **475 frame disk projection**: CFA 398 MB + RGB 50 MB = ~448 MB peak (<1 GB); runtime chưa đo | ✅ (projection) | 16_m2_rgb16.md |
+| 2026-11-11 | **Sửa lỗi renderer**: S=2 + box-sum về 1x là box filter; đổi default scale 1.0, RGB S>1 raise. FWHM 3,193→3,115 (ratio 0,970), ΔE 4,11→3,76, CFA 398→99,5 MB | ✅ | drizzle_rgb.py, cli.py |
+| 2026-11-11 | **Debayer A/B**: bilinear flux 1,033; RCD 1,112 + peak 0,923; VNG 1,128 → loại RCD/VNG | ✅ | 16_m2_rgb16.md |
+| 2026-11-11 | **S9**: `extern "C"` cho `drizzle_scatter`; GPU drizzle chạy thật (10 fail → 15 pass); checkpoint hash bỏ drizzle knobs khi drizzle=False | ✅ | `drizzle.py`, `fits_stack.py` |
+| 2026-11-11 | **Full suite**: **1331 passed / 0 failed / 5 skipped** (583 s) — lần đầu sạch sau S1–S9 | ✅ | `full_suite_final.log` |
+
+## 2026-11-11 (39) — S3 fused pass: research card
+
+| Ngày | Việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Card S3** `reports/research_20261111/02_research_card_s3_fused_gpu.md`: kiến trúc frame-major, prep RGB+lum một lần, online registration, full-frame accumulator, double buffer, gate parity + <9,7 s, file map, P1–P5 | ✅ (design) | chưa code |
+| 2026-11-11 | **P2**: `_prep_rgb_lum_fused` gộp calibrate+cosmetic+convert+debayer+luminance; parity exact với 2 prep cũ; prep nhanh ~2× (0,99 → 0,48–0,60 s/4 frame) | ✅ (parity) | `backends.py` |
+| 2026-11-11 | **P3 prototype** `stacking/fused_gpu.py`: frame-major, một đọc/frame, phase online, warp từng frame, accumulator full-frame mean; 5 frame parity **0,0001 ADU**, 50 frame **22,9 s** (batch4) — từ 37,8 s | ✅ (prototype) | `_fused50.fits` |
+| 2026-11-11 | **Giới hạn**: batch >4 OOM (pool 7,4 GB); chưa nối CLI, chưa sigma-clip/double buffer; Siril 9,7 s → **2,36×** | ⏳ | |
+| 2026-11-11 | **S3 P4**: cosmetic kernel NVRTC (`gpu/cosmetic_kernels.py`) bit-exact, 190× (0,442 → 0,002 s/4 frame 4K); tiled 50 frame **37,4 → 28,8 s** (output bit-identical); fused 50 frame **16,3–16,8 s** (parity 5,7e-5 ADU); `prepare_phase_reference` tái dùng FFT reference | ✅ | `_std50_p4`, `_fused50_s` |
+| 2026-11-11 | **Còn lại**: Siril 9,7 s → **1,7×**; nghẽn: phase ~5,9 s (FFT full-res per batch) + read/prep ~5 s → P5 double-buffer/stream overlap rồi mới wire CLI | ⏳ | `03_research_card_cosmetic_kernel.md` §7 |
+| 2026-11-11 | **Test**: prep 2 test pass; **full suite 1361 passed / 23 skipped / 0 failed** (603 s) — 23 skip do Discord đang giữ GPU (strict sequential), không phải lỗi code | ✅ | `full_suite_s3_p3.log` |
+| 2026-11-11 | **S3 P4 cosmetic kernel** `gpu/cosmetic_kernels.py`: NVRTC một launch thay chuỗi ~30 temporary của twin; **bit-exact** (0 pixel lệch), 4 frame 4K **0,442 → 0,002 s (190×)**; card `reports/research_20261111/03_research_card_cosmetic_kernel.md` | ✅ | `tests/test_cosmetic_kernel_parity.py` (5 test) |
+| 2026-11-11 | **Chuẩn (tiled) 50 frame**: **37,4 → 28,8 s**; output **bit-identical** với `_reg50_gpu2` (0,0 ADU) → kernel là drop-in thật | ✅ | `_std50_p4.fits` |
+| 2026-11-11 | **Fused 50 frame**: **22,9 → 16,3–16,8 s** (batch 4, mean), parity vs standard **5,7e-5 ADU / 8,8e-6 pixel >1**; thêm `prepare_phase_reference` (FFT reference tính một lần). Siril 9,7 s → **1,7×** | ✅ | `_fused50_s.fits` |
+| 2026-11-11 | **Test**: **full suite 1366 passed / 23 skipped / 0 failed** (607 s) — 23 skip cùng lý do Discord giữ GPU | ✅ | `full_suite_p4_cosmetic.log` |
+| — | **P1**: `prep_rgb_lum` + parity 1 frame; **P2** online reg; **P3** full-frame mean; **P4** sigma-clip; **P5** benchmark | ⏳ | |
+
+## 2026-11-11 (38) — GPU registration: sửa guard, dùng được --device auto
+
+| Ngày | Việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Root cause**: `prefer_star_shift` (GPU path) override phase bằng candidate star-map **sai** trên field dày NGC7293; CPU path **không dùng guard** → lệch tới 37,9 px | ✅ | `_prefer_star_shift` |
+| 2026-11-11 | **Fix parity-first**: tắt guard trên GPU mặc định; opt-in `ASTROSTACK_STAR_GUARD=1` khi CPU path có cùng guard; GPU shift **khớp CPU 100%** (max 0,0 trên 49 frame) | ✅ | `fits_stack.py` GPU branch |
+| 2026-11-11 | **Speed**: GPU auto mean **37,4 s**, sigma-clip **37,8 s** (trước 52 s); parity mean **0,108 ADU**, 1,34% pixel >1 so CPU | ✅ | `_reg50_gpu2`, `_speed_gpu_fixed` |
+| 2026-11-11 | **Còn**: Siril 9,7 s → **3,9×**; muốn <9,7 phải S3 fuse pass | ⏳ | |
+| 2026-11-11 | **Test**: 74 test GPU/registration/fits_stack pass; **full suite 1377 passed / 0 failed / 5 skipped** (576 s) | ✅ | `full_suite_gpu_reg_fix.log` |
+
+## 2026-11-11 (37) — Sửa thuật toán virtual dither
+
+| Ngày | Việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **CPU path áp dither đúng**: thêm `frame_dither` vào `_prepare_aligned_tile`; cộng offset vào **map toàn cục** trước khi trừ tile origin (giống kernel `[a0..a5,fdx,fdy]`) | ✅ | tile-independent |
+| 2026-11-11 | **Mở source bbox** theo dither ±1,125 px — không thì seam ở tile boundary (test bắt được) | ✅ | tile-boundary test pass |
+| 2026-11-11 | **1 frame dither ON**: CPU vs GPU mean **0,009 ADU**, 0,07% pixel >1 | ✅ | `_one_*_dither2` |
+| 2026-11-11 | **50 frame dither ON, CPU reg + GPU stack**: mean **0,107 ADU**, 1,34% >1; CPU 121,3 s vs GPU **40,8 s** | ✅ | `_50_*_dither` |
+| 2026-11-11 | **Dither khác**: `repair_dither` dùng cùng `_virtual_dither_offset`; path `cfa_split` vẫn không dither (OPEN); GPU registration vẫn sai peak | ⏳ | |
+| 2026-11-11 | **Test**: 1 frame parity 0,009 ADU; 50 frame dither ON 0,107 ADU; 3 test dither-sensitive cập nhật (saturation/hot-site/trail pin no-dither); **full suite 1377 passed / 0 failed / 5 skipped** (599 s) | ✅ | `full_suite_dither_fix2.log` |
+
+## 2026-11-11 (36) — Virtual dither là gốc lệch; no-dither parity
+
+| Ngày | Việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Root cause**: CPU per-frame path **cố ý không áp virtual dither** (comment: làm sampling phụ thuộc tile geometry), GPU fused batch **có áp** → mọi so sánh mặc định lệch ~1,16 px | ✅ | `_prepare_aligned_tile` comment |
+| 2026-11-11 | **1 frame + `--no-virtual-dither`**: CPU vs GPU **max diff 0.0, shift 0** → debayer/warp/route parity thật sự OK | ✅ | loại trừ kernel |
+| 2026-11-11 | **50 frame no-dither, CPU reg + GPU stack**: mean diff **0,071 ADU**, 1,14% pixel >1, max 53; wall CPU 129,6 s vs GPU **42,2 s** (<173) | ✅ (parity gần) | `_50_cpu_novd`, `_50_gpu_cpureg_novd` |
+| 2026-11-11 | **Còn**: GPU registration batch sai peak (37,9 px) — chưa dùng được `--device auto`; Siril 9,7 s ⇒ còn **4,3×** | ❌ | |
+
+## 2026-11-11 (35) — Kernel parity OK; lệch ở route map
+
+| Ngày | Việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Debayer parity**: `fused_grbg_prep_batch` (GPU) vs `debayer_grbg_bilinear` (CPU) trên mosaic synthetic → **bit-identical**, cùng peak 3 kênh | ✅ | loại debayer |
+| 2026-11-11 | **Warp kernel parity**: `warp_rgb_batch_device` vs `_keys_remap_channel` với affine identity → **max diff 0.0** | ✅ | loại kernel warp |
+| 2026-11-11 | **Còn lại**: lệch 1,16 px phát sinh ở **map/route pipeline** (cách CPU và GPU dựng `source_map`/tile origin), không phải kernel; cần so tile-level identity | ⏳ | bước tiếp theo |
+
+## 2026-11-11 (34) — Identity warp parity: lệch 1,16 px
+
+| Ngày | Việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **1 frame, không registration** (`_one/one.fit`, CPU vs GPU): mean **46,2 ADU**, 98,6% pixel >1; phase shift **(1,16, 1,16) px** trên kênh G | ❌ | `_one_cpu.fits`, `_one_gpu.fits` |
+| 2026-11-11 | Dịch GPU −1 px: mean còn **6,5 ADU** → có **offset nguyên ~1 px** cộng sai khác kernel/debayer ~0,5% | ❌ | không thể fix bằng một hằng số |
+| 2026-11-11 | **Kết luận**: GPU stack sai **gốc warp/debayer**; mọi số 52–61 s đều không dùng được. Phải sửa warp origin + debayer parity trước khi nói tốc độ. | ⛔ P0 | Siril 9,7 s |
+
+## 2026-11-11 (33) — Chẩn đoán parity: registration + warp đều lệch
+
+| Ngày | Việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **So shift 50 frame NGC7293**: CPU `PHASE_HIER` vs GPU `PHASE` lệch tới **37,9 px** ở một số frame (quality tương đương) → GPU batch phase chọn sai peak | ❌ | `_reg50_cpu/gpu.txt` |
+| 2026-11-11 | **Thêm kill-switch `ASTROSTACK_REG_DEVICE=cpu`**: buộc CPU registration, giữ GPU stack | ✅ | dùng để isolate |
+| 2026-11-11 | **CPU reg + GPU stack**: wall 61,6 s, vẫn lệch shift 0,02/0,05 px, mean **4,24 ADU**, 83% pixel >1 ADU so CPU → **warp GPU kernel cũng không parity** (cubic fused vs cv2) | ❌ | `_speed_cpureg_gpustack.fits` |
+| 2026-11-11 | **Kết luận**: cả **registration GPU** và **warp GPU** đều đổi pixel; không thể dùng 52 s làm số “nhanh hơn Siril”. Muốn <9,7 s phải viết lại S3 với kernel parity (registration hierarchical + warp Keys) và fuse pass | ⛔ blocker | Siril 9,7 s |
+
+## 2026-11-11 (32) — Chốt S2: đo 50 frame, verdict
+
+| Ngày | Việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Benchmark 50 frame đúng baseline** (`bench_siril/in`, sigma-clip 3/3, tile 384/96): CPU `--device cpu` **344,0 s** (baseline 346,3 s) | ❌ gate 173 | A1/A9 không cải thiện cấu hình này (normalize=off; guard không phải nút thắt) |
+| 2026-11-11 | **CPU phase breakdown**: registration 50,1 s; combine **277,3 s** (cosmetic/tile prep chiếm chủ yếu); normalize 0 s | ✅ đo | muốn ≤173 phải cắt combine ~120 s |
+| 2026-11-11 | **GPU auto** cùng lệnh: **52,1 s** (6,65× baseline) | ⚠️ thời gian đạt | nhưng **không parity**: CPU vs GPU lệch toàn cục ~0,02/0,13 px; 11% pixel lệch >1%; mean 5,9 ADU; max 2246 ADU |
+| 2026-11-11 | **Isolate nguyên nhân**: GPU `--combine mean` cũng lệch **0,13 px**, mean 5,2 ADU, 86% pixel >1 ADU so với master mean CPU → **registration GPU batch khác CPU hierarchical**, không phải combiner | ❌ | `_speed_auto_mean.fits` |
+| 2026-11-11 | **So Siril cùng script** (`link → register -2pass → seqapplyreg → stack rej 3 3 addscale`): **9,7 s** cho 50 frame; AstroStack GPU **52,1 s** = còn **5,4× chậm hơn** (CPU 344 s = 35,5×) | ❌ | `run_siril50.log` |
+| 2026-11-11 | **Verdict S2**: **KHÔNG ĐẠT** theo hợp đồng “không đổi toán”. GPU nhanh nhưng pixel khác (nghi registration GPU batch vs CPU hierarchical + float32 accumulator), CPU vẫn 344 s. | ❌ | không tuyên bố gate pass |
+| — | **NEXT**: isolate parity GPU registration (batch phase vs hierarchical), rồi mới được dùng 52 s làm số S2; A4 cosmetic vẫn mở | ⏳ | |
+
+## 2026-11-11 (31) — A8 combiner device: thử và loại (đo)
+
+| Ngày | Việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Thử A8**: nối `_WeightedSigmaClipTileCombiner` → `CudaBackend.weighted_sigma_clip` (thêm stats rejected/total), guard mask/host, fallback loud + `wsc_cpu_fallback`; parity host/GPU pass | ✅ (prototype) | 3 test tạm |
+| 2026-11-11 | **Benchmark tile production 50×512²**: host **1,479 s** vs GPU **3,205 s** = **2,17× chậm hơn** (hai sort float32 13M sample + transfer); rejection count khớp | ❌ reject | luật measure-first: regression >5% reject |
+| 2026-11-11 | **Revert toàn bộ A8** (combiner, backend stats, test); giữ host path; ghi nhận cần kernel histogram/partial-select thay vì full sort mới có thể thắng | ✅ | không để regression |
+| 2026-11-11 | **Xác nhận**: 59 test combiner/fits_stack pass; **full suite 1377 passed / 0 failed / 5 skipped** (576 s) sau revert | ✅ | `full_suite_a8_rejected.log` |
+| — | **CÒN**: A4 cosmetic fused; benchmark 50 frame cold; gate ≤173 s chưa chốt | ⏳ | |
+
+## 2026-11-11 (30) — Speed S1: A2 hybrid centroid
+
+| Ngày | Việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **`_centroids_batch`** (gather 5×5, median/pairwise sums float64) + **hybrid threshold 512**: field thường per-star, field dày (star_map tới 4000 peak) batch | ✅ | bit-identical với `_centroid` (kể cả biên) |
+| 2026-11-11 | **Đo**: 4000 peak ngẫu nhiên batch **0,0031 s** vs loop **0,1011 s = 32,5×**; real 140 peak batch 0,054 vs per-star 0,0056 → hybrid giữ per-star, **không regression** | ✅ (đo) | A2 không tăng tốc field thường |
+| 2026-11-11 | **Test**: batch = per-star (kể cả biên), `star_centroids` = manual loop; **full suite 1377 passed / 0 failed / 5 skipped** (599 s) | ✅ | `full_suite_speed_a2.log` |
+| — | **CÒN**: A4 cosmetic fused, A8 combiner device, benchmark 50 frame cold; gate ≤173 s chưa chốt | ⏳ | |
+
+## 2026-11-11 (29) — Speed S1: A1 reference cache + A9 strided normalize
+
+| Ngày | Việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **A1**: cache star map + centroids của reference (identity + tham số, strong ref) trong `phase.py`; guard không tính lại reference mỗi frame | ✅ | bit-identical |
+| 2026-11-11 | **A9**: `fits_io.read_tile_strided` đọc **mỗi hàng thứ 4 full width** rồi cắt cột (không strided từng pixel — đo 3,35 s/frame); normalize stats dùng hàm này | ✅ | bit-identical |
+| 2026-11-11 | **Đo thật 5 frame M45**: guard `prefer_star_shift` 0,383 → 0,271 s/frame = **1,41×**; normalize stats 0,190 → 0,121 s/5 frame = **1,57×** (warm) | ✅ (đo) | chưa đạt gate 2× toàn run |
+| 2026-11-11 | **Test**: cache gọi 1 lần/ref + parity cached/uncached; strided = full sample (2-D/3-D); normalize stats khớp full sample; **full suite 1375 passed / 0 failed / 5 skipped** (575 s) sau khi sửa mock cũ của preflight memory | ✅ | `full_suite_speed_a1_a9_final.log` |
+| — | **CÒN**: A2 vector centroid, A4 cosmetic fused, A8 combiner device, A9 cold-IO 50 frame benchmark; gate CPU ≤173 s/50 frame chưa chốt | ⏳ | |
+
+## 2026-11-11 (28) — Homography band + CFA crop parity
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Band driver nhận homography**: source bbox qua H⁻¹ (chia w), local H = H·shift(crop), `drizzle_fits_reference(backend=core/numba/cuda)` dùng `estimate.homography`; header `DRZMODEL` | ✅ | `drizzle_io.py` |
+| 2026-11-11 | **v2 >100 frame homography**: bỏ chặn band; CUDA band cũng nhận H (GpuBand đã hỗ trợ) | ✅ | `drizzle_v2_stack.py` |
+| 2026-11-11 | **Bug CFA parity**: crop band gốc lẻ làm parity pixel input đổi → R/G/B flip, lệch tới 13 ADU; sửa bằng ép `sx0/sy0` chẵn khi có CFA | ✅ | ảnh hưởng cả affine band |
+| 2026-11-11 | **Test**: homography band vs full core; affine band CFA parity vs full core; v2 band header (`DRZBACK=numba-band`, `DRZMODEL=homography`); **full suite 1369 passed / 0 failed / 5 skipped** (568 s) | ✅ | `full_suite_homog_band.log` |
+| — | **NEXT**: distortion radial; validate field rộng/alt-az thật | ⏳ | |
+
+## 2026-11-11 (27) — Homography estimator + v2 wiring
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **`registration/homography.py`**: DLT chuẩn hoá (Hartley), RANSAC trên **2 nhóm tam giác** (6 điểm, homography cần ≥4), refit inlier, plausibility (w>0 ở góc, det Jacobian 0,5–2,0, xoay ≤45°) | ✅ | `fit_homography_dlt`, `estimate_homography_from_triangles`, `estimate_homography_from_images` |
+| 2026-11-11 | **`RegistrationEstimate.homography`** (optional 3×3); v2 `registration_model="homography"`: detect + triangle match trên green superpixel → H → đổi sang sensor `S·H·S⁻¹`, `source_map` là xấp xỉ nghịch đảo cho log | ✅ | `cfa.py`, `drizzle_v2_stack.py` |
+| 2026-11-11 | **v2 params/affines**: `DrizzleParams.model="homography"`, affines = H 3×3; band backend → `StackError` (chưa wire); CLI thêm choice `homography`, guard ngoài v2 | ✅ | `drizzle_v2_stack.py`, `cli.py` |
+| 2026-11-11 | **Test**: 5 estimator (DLT, triangle RANSAC + noise, outliers, too few, invalid w) + 2 wiring (scale metadata matrix, band refuse) = **16 pass** nhóm v2/estimator; **full suite 1367 passed / 0 failed / 5 skipped** (559 s) | ✅ | `full_suite_homog_estimator.log` |
+| 2026-11-11 | **Real 5 frame M45**: `REGMODEL=homography`, `REGQUAL=0,181`, finite **1,0**, mean R/G/B 1190,2/1201,9/1212,0 | ✅ (đo) | `_smoke_v2_homog.fits` |
+| — | **OPEN**: homography band out-of-core, distortion radial, validation trên field rộng/alt-az thật | ⏳ | |
+
+## 2026-11-11 (26) — Homography drizzle (O3) core + backends
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **Research card** `reports/research_20261111/01_research_card_homography_drizzle.md`: toán projective, interface, file map, test plan, perf, fallback | ✅ | card trước khi code |
+| 2026-11-11 | **Core**: `DrizzleParams.model="affine"|"homography"`; `_map_quad` chia w; validate shape/model; affine giữ nguyên bit-exact | ✅ | `drizzle_core.py` |
+| 2026-11-11 | **Numba**: luôn chia w (affine dùng hàng `[0,0,1]`, chia 1.0 exact); validate w ở 4 góc input **và** output (w affine ⇒ dương toàn vùng) | ✅ | fix bug `w` đè `data.shape[1]` |
+| 2026-11-11 | **GPU**: kernel nhận mat 3×3 + `homog`, chia w khi map drop corners; affine path không đổi | ✅ | `drizzle_core_gpu.py` |
+| 2026-11-11 | **Test**: 5 homography (affine≡homography khi hàng 3 = [0,0,1]; constant-field; parity 3 backend; loud shape; w≤0); **full suite 1360 passed / 0 failed / 5 skipped** (563 s); targeted 26 pass sau patch validate GPU | ✅ | `full_suite_homography.log` |
+| — | **OPEN**: estimator homography (star/WCS), band driver + v2 CLI nhận homography, distortion radial | ⏳ | |
+
+## 2026-11-11 (25) — GPU band out-of-core (v2)
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **`GpuBand`** trong `drizzle_core_gpu.py`: accumulator device theo band (img/wht float64, ncont int32), `add_frame`/`finalize`/`release`; `drizzle_stack_gpu` dùng lại cùng class | ✅ | một implementation finalize |
+| 2026-11-11 | **`drizzle_fits_reference(backend="cuda")`**: mỗi band cấp device band, nạp từng frame (calib/normalize/rejection như cũ), ghi band ra host; header `DRZBACK=cuda-band` | ✅ | `drizzle_io.py` |
+| 2026-11-11 | **Wiring v2**: `--device cuda` → band CUDA; `auto` giữ Numba vì **đo 120×512²: Numba 4,69 s vs CUDA 4,90 s** (IO-bound, GPU không lợi); CUDA thiếu → notice + Numba | ✅ (đo) | `drizzle_v2_stack.py` |
+| 2026-11-11 | **Parity**: 3 frame 24², `band_rows=5` (nhiều band) — core vs cuda rtol 1e-6, `DRZBACK` đúng | ✅ | `tests/test_drizzle_io.py` |
+| 2026-11-11 | **Test**: 36 pass drizzle subset; **full suite 1355 passed / 0 failed / 5 skipped** (578 s) | ✅ | `full_suite_gpu_band.log` |
+| — | **NEXT**: homography/distortion (O3); color ΔE; speed S2 | ⏳ | |
+
+## 2026-11-11 (24) — GPU scatter cho drizzle v2
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **`stacking/drizzle_core_gpu.py`**: CUDA scatter (mỗi thread 1 input pixel), square drop → exact polygon clip với từng output pixel, float64 atomicAdd, CFA routing theo pixel input (khớp core/Numba) | ✅ | kernel NVRTC + `extern "C"` |
+| 2026-11-11 | **Parity gate**: 5 test (scale 1,0/1,7; CFA None/GRBG; xoay 17°) — ảnh/weight rtol 1e-6, `ncont` exact | ✅ | `tests/test_drizzle_gpu_parity.py` |
+| 2026-11-11 | **Wiring `--device`**: auto/cuda → GPU, cpu → Numba; GPU fail khi `cuda` → raise, khi `auto` → notice + Numba; header `DRZBACK=cuda-scatter` | ✅ | `drizzle_v2_stack.py`, `cli.py` |
+| 2026-11-11 | **Benchmark synthetic 20×1024²**: Numba 5,145 s vs GPU 0,191 s = **26,9×**; max |Δ| 6,1e-5 (~6e-8 rel), `ncont` exact | ✅ | warm compile 0,155 s |
+| 2026-11-11 | **Benchmark thật 5 frame M45**: CPU 38,92 s → GPU 13,41 s = **2,9×** end-to-end (gồm registration+IO); output uint16 **bit-identical** | ✅ | `_smoke_v2_cpu/gpu.fits` |
+| 2026-11-11 | **Test**: 14 pass (5 parity + 9 v2); full suite 1354 passed / 0 failed / 5 skipped (795 s) | ✅ | `full_suite_gpu_drizzle2.log` |
+| 2026-11-11 | **Test flake fix**: `test_dark_optimization` fingerprint gồm card `HISTORY AstroStack elapsed time` (0,15 vs 0,04 s) → bỏ card thời gian khỏi SHA; pixel + DATASUM vẫn giống hệt | ✅ | 9 test module pass |
+| — | **NEXT**: GPU band out-of-core; homography/distortion (O3); color ΔE; speed S2 | ⏳ | |
+
+## 2026-11-11 (23) — v2 rotation (similarity) wired
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **`forward_affine_from_source_map`** vào `drizzle_core.py` (công thức + nguồn F&H/Siril); `drizzle_io._inverse_affine` delegate — một implementation cho cả band driver | ✅ | test roundtrip xoay 3° |
+| 2026-11-11 | **`stack_drizzle_v2` nhận `registration_model`/`registration_min_quality`**: similarity = ECC ±5°/scale 0,90–1,10 (cùng model legacy); guard mean ECC < ngưỡng → fallback translation **in stderr**, không âm thầm bỏ rotation | ✅ | `_estimate_registrations` |
+| 2026-11-11 | **CLI** truyền `--registration-model`/`--registration-min-quality` vào v2 (trước đó bị bỏ qua im lặng) | ✅ | `cli.py` |
+| 2026-11-11 | **Header provenance**: `REGMODEL` (model thực dùng), `REGQUAL` (ECC, chỉ similarity), `REGFALL` (guard từ chối ECC) — cả in-memory lẫn band/RGB | ✅ | `drizzle_v2_stack.py`, `drizzle_io.py` |
+| 2026-11-11 | **Test**: 8 pass `test_drizzle_v2_cli.py` (affine roundtrip, wiring xoay 2,5°, guard loud, e2e xoay 3° centroid <2 px); **full suite 1348 passed / 0 failed / 5 skipped** (774 s) | ✅ | `full_suite_rotation.log` |
+| 2026-11-11 | **Smoke thật 5 frame M45**: ECC 0,140 < 0,25 → fallback translation đúng (`REGFALL=True`), output finite 1.0, mean R/G/B 1190,99/1202,47/1212,97 | ✅ (đo) | `_smoke_v2_rot.fits` |
+| — | **NEXT**: GPU scatter cho v2; out-of-core band làm default >100 frame; distortion/homography (O3); đo rotation thật trên set alt-az dài | ⏳ | |
+| 2026-11-11 | **NEURAL MAP**: Drizzle note thêm mục v2/rotation; Canon step 8 cập nhật; Brain + Lịch sử ghi test 1348; **0 link chết** | ✅ | `docs/astrostackflow/` |
+
+## 2026-11-11 (22) — Silent bugs S9–S13 + S19/S20
+
+| Ngày | Công việc | Trạng thái | Ghi chú |
+|---|---|---|---|
+| 2026-11-11 | **S9**: `_OptWMeanTileCombiner` GPU fail → 1 dòng stderr + `opt_wmean_cpu_fallback` telemetry (một lần/combiner); host result khớp tuyệt đối | ✅ | `fits_stack.py`; `telemetry_path` thêm vào factory + 3 call site |
+| 2026-11-11 | **S10**: `_telemetry` (fits_stack + postprocess) lần ghi lỗi đầu in stderr + đếm `_TELEMETRY_WRITE_FAILURES`, vẫn không fail run | ✅ | `test_silent_fallbacks.py` |
+| 2026-11-11 | **S11**: mosaic cache atomic (temp + `os.replace`, mask trước image), đọc hỏng → `cache_file = None` (hết no-op) | ✅ | `test_mosaic_cache_atomic.py` |
+| 2026-11-11 | **S12**: degenerate affine `det<0,1` → `StackError`; GPU/cv2 resampling fallback log một lần/process | ✅ | `registration/pipeline.py` |
+| 2026-11-11 | **S13/S19/S20**: sidecar `close`/`unlink` fail báo stderr; CUDA pool free fail loud + telemetry; `OSError` không còn bị coi là backend failure | ✅ | `fits_stack.py` |
+| 2026-11-11 | **S15–S17**: hằng số tile có tên + nguồn; sentinel từ chối stack channels-last; normalize 3-D nhận cả `(h,w,3)` và `(3,h,w)`, layout khác → `StackError` | ✅ | `test_silent_fallbacks.py` |
+| 2026-11-11 | **Test**: 13 test mới pass; subset 107 pass; **full suite 1344 passed / 0 failed / 5 skipped** (587 s) | ✅ | `full_suite_s9_s17.log` |
+| 2026-11-11 | **Smoke thật 5 frame M45** (`--register-grbg --combine opt_wmean`): 3×3840×2160, finite 1.0, mean R/G/B 1191,6/1202,9/1213,7 (G/R 1,0095 · B/G 1,0089) | ✅ | `_smoke_s9_s17.fits` |
+| 2026-11-11 | **NEURAL MAP**: note mới `Silent bugs và fallback` (S1–S20 + 4 luật + checklist); cập nhật Canon/Telemetry/Nợ kỹ thuật/Hai layout/Brain hub/Lịch sử; canvas **45→46 node, 50→54 edge**; **53 note, 0 link chết** | ✅ | `docs/astrostackflow/` |
+| 2026-11-11 | **P5 stream overlap**: reader thread 1 batch ahead + phase device-side. Steady 6,58→4,05 s (Siril 9,7 → 2,4×), cold 20,99→13,98 s, parity 0 diff | ✅ | `fused_gpu.py`, `registration_gpu.py` |
+| 2026-11-11 | **Đo lại P4**: 16,8 s = 6,3 s thật + 10 s JIT/process; IO warm chỉ 1,7–2,0 s → giả định P5 sai | ✅ | card §8 |
+| 2026-11-11 | **Full suite**: 1369 passed / 0 failed / 23 skipped (629 s) | ✅ | `full_suite_p5.log` |
+| 2026-11-12 | **P6 bỏ CUB**: radix select thay `ndarray.sort`/`cp.nanmedian`. Cold 13,94→8,4–8,9 s (≈ hoà Siril 9,7), steady 4,01→2,44–2,55 s (**3,8–4,0×**), parity 0 diff | ✅ | `select_kernels.py` |
+| 2026-11-12 | **Full suite**: 1382 passed / 0 failed / 23 skipped (600 s) | ✅ | `full_suite_p6.log` |
+| 2026-11-12 | **P7 quét reduce**: `sum`/`mean`/`std`/`argmax` đều CUB 2,2–2,6 s. Thay bằng kernel riêng. Cold 8,4→**6,4–6,7 s**, phase batch 4,18→1,87 s. Steady không đổi. Parity 0,0029 ADU nhưng hoà 5/5 gate | ✅ | `select_kernels.py` |
+| 2026-11-12 | **Full suite**: 1389 passed / 0 failed / 23 skipped (633 s) | ✅ | `full_suite_p7.log` |
+| 2026-11-12 | **P8 fusion**: bỏ `.copy()` thừa; transfer uint16 + cast trên device. Steady 2,60→**1,80–1,90 s** (5,1–5,4× Siril), cold 6,4→5,2–6,0 s, parity 0 diff | ✅ | `backends.py`, `fused_gpu.py` |
+| 2026-11-12 | **Full suite**: 1407 passed / 0 failed / 5 skipped (632 s) | ✅ | `full_suite_p8.log` |
+| 2026-11-12 | **Bước 1 cho fused**: masters (bias/dark/flat) + `combine="sigma"` kappa-sigma 2 pass (replay affine) + bỏ trần 120 frame. 50f: sigma 8,07 s cold / **4,15 s warm**. Clip đổi 0,000 ADU median trên dữ liệu sạch | ✅ | `fused_gpu.py` |
+| 2026-11-12 | **Phát hiện**: fused không có normalize frame → lệch 2,882 ADU median so với tiled (có mặt cả khi không clip) | ⚠️ | card §12 |
+| 2026-11-12 | **Full suite**: 1415 passed / 1 failed (Gaia TAP 500→429, mạng) / 5 skipped | ⚠️ | `full_suite_p9.log` |
+| 2026-11-13 | **P0.2c sign fix**: star matrix = mov→ref correction (t=−d, synthetic control `diag_star_matrix_20261113`); guard cũ so −d với +d (luôn lệch 2\|d\|) + source_map thiếu inverse → 45/50 reject. Fix: `correction_matrix_to_source_map` + guard so cùng không gian | ✅ | `registration/pipeline.py`, `fits_stack.py`, `test_star_registration_model.py` |
+| 2026-11-13 | **F50 A/B** (frames50, fused mean, --no-auto-exclude): STAR 39/50 (trước 5/50) + 10 PHASE_FALLBACK loud; FWHM 3,175→**2,978 px** (−6,2%); star peak G +5,4%; median nền 0 đổi | ✅ | `measure_f50_master_20261113.py` |
+| 2026-11-13 | **Full suite**: 1476 passed / 0 failed / 23 skipped (620 s) | ✅ | gồm 4 test star-model mới |
+| 2026-11-13 | **Guard hai chìa khóa**: phase hierarchical degenerate trên frame AI-denoised (681/780 frame trả (0,0) dù dither tới 89 px; matrix thật support 53–54% vs phase 0–4%). Accept khi agree-phase ≤5 px HOẶC `affine_star_support` ≥6 pairs + ≥25%. **825 rerun: max G 1.469→15.703 (~10,7×), FWHM 3,334→2,955 px** — root cause "mất sao 825 translation" chốt đủ vòng | ✅ | CANON F42, `diag_guard_reject_20261113.py` |
+| 2026-11-13 | **P0.4 A/B** (200 frame, cùng protocol): tiled winsorized vs fused kappa — \|Δ\| median 0,673 ADU (0,06% nền), p99 2,961, per-star peak 0,9686 (kappa −3% vì loại thay vì kẹp) → khác biệt estimator đã đo/hiểu, verdict-neutral với F35 | ✅ | `compare_masters_p04_20261113.py` |
+| 2026-11-13 | **Corpus benchmark kiểm**: NGC 7023 823f nửa-res + M33 987f 4K (GRBG) = 2.635 frame Bayer-ready / 3 field; Rosette là CR2 DSLR (cần RAW import) | ℹ️ | P0.5 corpus |
+| 2026-11-13 | **Full suite** (sau guard hai chìa khóa): 1478 passed / 0 failed / 23 skipped (677 s) | ✅ | 6 test star-model |
+| 2026-11-13 | **NGC7023 field 2** (821×20s-only): fused kappa star vs translation — max +31–46%, FWHM 4,427→**3,836 px (−13,4%)**, preview mắt xác nhận (trans smear thành vệt, star tròn nét). Phase KHÔNG degenerate ở field này (support 54–66%) nhưng translation-only vẫn smear do dither lớn (p95 82 px) | ✅ | `_qa_ngc7023_*.png` |
+| 2026-11-13 | **Phát hiện parity gap**: tiled loud-refuse mixed exposure (10s vs 20s) nhưng fused KHÔNG check → đã stack nhầm mixed trước đó. Cần thêm exposure-mismatch guard vào fused | ⚠️ | backlog |
+| 2026-11-13 | **P0.4 cross-field NGC7023** (821 frame): tiled winsorized vs fused kappa — \|Δ\| median 1,353 ADU (0,04% nền), per-star peak **0,9910** (−0,9%). Gộp 2 field: peak gap 1–3%, pixel ≤0,06% nền, verdict-neutral → bằng chứng ADR amendment đủ, chờ user chốt (đã soạn PROPOSED trong docs/21) | ✅ | `compare_masters_p04_20261113.py` |
+| 2026-11-13 | **M33 field 3** (987×30s 4K): fused kappa + star model — FWHM **2,946 px**, sao tròn nét, M33 rõ; mép trái có band coverage (xử lý tầng sau) | ✅ | `_qa_m33_star.png` |

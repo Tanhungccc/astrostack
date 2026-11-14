@@ -341,6 +341,25 @@ stacking it unaligned. DFT registration was removed on 2026-11-04:
 `--reg-method dft` is now a CLI error (use `auto` or `star`).
 Optional `--drizzle` uses a 2× output scale by default and supports RGB
 frames. Preview exports can be selected with `--export jpg|png|both|none`.
+
+The experimental v2 drizzle engine (`--drizzle --drizzle-engine v2
+--register-grbg`) accepts the same `--registration-model` as the tile path:
+`similarity` feeds a full rotation + uniform-scale affine into the drizzle
+scatter (ECC bounded to ±5°/0.90–1.10), and falls back to translation with a
+stderr notice when the mean ECC response is below
+`--registration-min-quality` (default 0.25). The header records `REGMODEL`
+(model actually used), `REGQUAL` (mean ECC response, similarity only) and
+`REGFALL` when the guard rejected the ECC fit. `--device cuda` runs the
+counts scatter on the GPU (float64 atomics, exact polygon) and, for
+>100-frame runs, the out-of-core band accumulator; `auto` uses the GPU
+in-memory path and keeps the Numba band path (measured I/O-bound).
+
+The drizzle core also accepts a 3×3 homography
+(`DrizzleParams(model="homography")`) for distortion/plate-solve maps;
+core, Numba and GPU paths are parity-gated. `--registration-model
+homography` (v2 only) estimates that map from star triangles with DLT +
+RANSAC, and the out-of-core band path accepts it as well; radial lens
+distortion is still out of scope.
 The Siril comparison is limited to logic reviewed in the vendored
 `siril-master/src/registration/matching/match.c`,
 `siril-master/src/registration/3stars.c`, and `siril-master/src/stacking/sum.c`;

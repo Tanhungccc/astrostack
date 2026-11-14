@@ -179,6 +179,7 @@ def _run_battery(model, sigma: float, crop: int, seeds, self_check: bool,
     flux_ratio_all = []
     fwhm_ratio_by_amp = {32: [], 64: []}
     resid_rho1 = []
+    noise_ratio_synth = []
 
     for seed in seeds:
         rng2 = np.random.default_rng(seed * 1000)
@@ -191,6 +192,16 @@ def _run_battery(model, sigma: float, crop: int, seeds, self_check: bool,
             patch = pred[40:88, 40:88] - sky
             resid_rho1.append(float(np.corrcoef(patch[:-1].ravel(),
                                                 patch[1:].ravel())[0, 1]))
+            # G8: does the model actually REMOVE noise?  Measured 2026-11-11:
+            # an identity model (output == input) passed G1-G6 (6/8) because
+            # every other gate is one-sided -- keeping the noise white, the
+            # flux identical and the PSF untouched is exactly what doing
+            # nothing does.  Sky-noise reduction is the discriminator.
+            in_patch = crop_img[40:88, 40:88] - float(np.median(crop_img))
+            out_patch = pred[40:88, 40:88] - sky
+            sigma_in = float(np.std(in_patch))
+            if sigma_in > 0:
+                noise_ratio_synth.append(float(np.std(out_patch)) / sigma_in)
         # injections: real detection = aperture flux ≥ threshold;
         # G5 conditions on ≥5σ (5·null_sigma) per conference D3
         for amp in (32, 64):
@@ -249,6 +260,8 @@ def _run_battery(model, sigma: float, crop: int, seeds, self_check: bool,
     res["fpr_calibration"] = fpr
     res["fpr_n"] = len(holdout)
     res["whiteness_rho1"] = float(np.mean(resid_rho1)) if resid_rho1 else None
+    res["noise_ratio_synth"] = (float(np.median(noise_ratio_synth))
+                                if noise_ratio_synth else None)
     res["completeness_32"] = (n_det[0] / max(n_inj_total[0], 1)
                                if n_inj_total[0] else None)
     res["completeness_64"] = (n_det[1] / max(n_inj_total[1], 1)
@@ -480,6 +493,12 @@ def main() -> int:
     # (≤10% change; a 0.0 ratio = star erased → guaranteed fail).
     fwhm_med = report.get("fwhm_ratio_median_all")
     verdict["G6_psf_ok"] = (fwhm_med is not None and 0.9 <= fwhm_med <= 1.1)
+
+    # G8 noise reduction: identity passes every other gate, so this one is the
+    # only gate that can tell a denoiser from doing nothing (measured: identity
+    # gives noise_ratio 1.000 and scores 6/8).
+    nr = report.get("noise_ratio_synth")
+    verdict["G8_noise_reduction_ok"] = (nr is not None and nr <= 0.85)
 
     verdict.update(_holdout_gates(
         report.get("holdout_g7", {}).get("flux_ratio_median"),

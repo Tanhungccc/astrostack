@@ -431,6 +431,10 @@ def main(argv: list[str] | None = None) -> int:
                 frames = [f for f in frames if f.name not in excluded]
                 print(f"[{field}] v2 parity: dropped "
                       f"{before - len(frames)} excluded frame(s)", flush=True)
+        if args.frames_limit and args.frames_limit > 0:
+            frames = frames[:args.frames_limit]
+            print(f"[{field}] frames-limit: using first {len(frames)} frame(s)",
+                  flush=True)
         if not frames:
             print(f"ERROR {field}: no raw lights under {FIELDS[field]}",
                   file=sys.stderr)

@@ -1,7 +1,7 @@
 ---
 tags: [bai-hoc, rui-ro]
 aliases: [Tech debt, Rủi ro, Open items]
-cap-nhat: 2026-11-12
+cap-nhat: 2026-11-13
 nguon: [docs/00_OVERVIEW/REPO_MAP.md, docs/08_PROGRESS.md, AGENTS.md]
 ---
 
