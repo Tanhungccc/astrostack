@@ -93,26 +93,28 @@ def _detect_bright_stars(
 
 def _aperture_flux(rgb: np.ndarray, x: float, y: float, r_apt: int = 6, r_ann: int = 12) -> tuple[float, float, float] | None:
     """Aperture photometry: sum inside r_apt minus scaled annulus
-    (r_apt..r_ann) background, per channel."""
-    h, w = rgb.shape[:2]
-    xi, yi = int(round(x)), int(round(y))
-    if xi - r_ann < 0 or yi - r_ann < 0 or xi + r_ann >= w or yi + r_ann >= h:
+    (r_apt..r_ann) background, per channel.
+
+    Legacy-compatible wrapper over :func:`astrostack.photometry.measure_star_photometry`.
+    Returns None when the measurement is unusable or any channel flux is
+    non-finite/non-positive (matching historical behavior).
+    """
+    from astrostack.photometry import PhotometryParams, measure_star_photometry
+
+    params = PhotometryParams(
+        r_aperture=float(r_apt),
+        r_in_annulus=float(r_apt),
+        r_out_annulus=float(r_ann),
+        min_snr=0.0,
+        crowd_sep_px=None,
+    )
+    m = measure_star_photometry(rgb, [(float(x), float(y))], params=params)[0]
+    if not m.usable:
         return None
-
-    yy, xx = np.ogrid[yi - r_ann:yi + r_ann + 1, xi - r_ann:xi + r_ann + 1]
-    dist2 = (xx - x) ** 2 + (yy - y) ** 2
-    apt = dist2 <= r_apt * r_apt
-    ann = (dist2 > r_apt * r_apt) & (dist2 <= r_ann * r_ann)
-
-    fluxes = []
-    for c in range(3):
-        sub = rgb[yi - r_ann:yi + r_ann + 1, xi - r_ann:xi + r_ann + 1, c]
-        sky = float(np.median(sub[ann])) if np.any(ann) else 0.0
-        flux = float(np.sum(sub[apt] - sky))
-        if not np.isfinite(flux) or flux <= 0:
-            return None
-        fluxes.append(flux)
-    return fluxes[0], fluxes[1], fluxes[2]
+    flux = m.flux
+    if any((not np.isfinite(f)) or f <= 0.0 for f in flux):
+        return None
+    return (float(flux[0]), float(flux[1]), float(flux[2]))
 
 
 def _gray_world_fallback(rgb: np.ndarray, clip_high: float = 0.95) -> tuple[float, float, float]:

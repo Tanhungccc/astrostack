@@ -247,11 +247,13 @@ def query_gaia_field(
             if len(stars) >= 20:
                 logger.info("Gaia cache hit: %d stars from %s", len(stars), chosen.name)
                 return stars
-            # ASTROSTACK_GAIA_OFFLINE=1 (tests / air-gapped runs): the sparse
-            # cache is the honest answer — never fall through to the network
-            # (the TAP fallback would otherwise turn a deterministic offline
-            # test into a rate-limit 429, i.e. order-dependent flakiness).
-            if os.environ.get("ASTROSTACK_GAIA_OFFLINE") == "1":
+            # Offline mode (truthy ASTROSTACK_GAIA_OFFLINE): the sparse cache is
+            # the honest answer — never fall through to the network (the TAP
+            # fallback would otherwise turn a deterministic offline test into
+            # a rate-limit 429, i.e. order-dependent flakiness).
+            from astrostack.celestial.catalog_provider import is_gaia_offline
+
+            if is_gaia_offline():
                 logger.warning(
                     "Gaia offline mode: returning the %d cached stars as-is",
                     len(stars),
@@ -606,17 +608,24 @@ def photometric_color_calibration(
         logger.warning("Too few matches (%d), falling back", len(matches_idx))
         return _fallback_calibration(rgb, fallback_method)
 
-    # Step 4: Measure fluxes
+    # Step 4: Measure fluxes (shared photometry contract, legacy geometry).
+    from astrostack.photometry import PhotometryParams, measure_star_photometry
+
+    params = PhotometryParams()  # r_ap=6, r_in=6, r_out=12
+    det_indices = [det_idx for det_idx, _ in matches_idx]
+    det_coords = [detected_stars[i] for i in det_indices]
+    measurements = measure_star_photometry(rgb, det_coords, params=params)
     star_matches = []
-    for det_idx, gaia_idx in matches_idx:
-        x, y = detected_stars[det_idx]
-        flux = color_calib._aperture_flux(rgb, x, y)
-        if flux is not None:
-            star_matches.append(StarMatch(
-                x=x, y=y,
-                gaia=gaia_stars[gaia_idx],
-                measured_flux=flux
-            ))
+    for (det_idx, gaia_idx), m in zip(matches_idx, measurements):
+        if not m.usable:
+            continue
+        if any((not np.isfinite(f)) or f <= 0.0 for f in m.flux):
+            continue
+        star_matches.append(StarMatch(
+            x=m.x, y=m.y,
+            gaia=gaia_stars[gaia_idx],
+            measured_flux=tuple(float(f) for f in m.flux),
+        ))
 
     if len(star_matches) < 10:
         logger.warning("Too few photometric matches (%d), falling back", len(star_matches))

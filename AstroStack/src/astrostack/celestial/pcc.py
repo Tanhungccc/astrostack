@@ -95,22 +95,29 @@ def photometric_color_calibrate(
     # Per-star measured R/G and B/G (aperture photometry on the raw stack,
     # before any white-balancing) regressed against catalog B-V through the
     # shared photometric fitter: R/G = a_r + b_r*(B-V), B/G = a_b + b_b*(B-V).
-    from astrostack.color_calib import _aperture_flux, neutralize_background
+    from astrostack.color_calib import neutralize_background
+    from astrostack.photometry import PhotometryParams, measure_star_photometry
     from astrostack.photometric_calib import GaiaStar, StarMatch, fit_photometric_model
 
     neu, _ = neutralize_background(rgb)
     catalog_color = np.asarray(catalog_color, dtype=float)
+    params = PhotometryParams()  # legacy geometry r_ap=6, r_in=6, r_out=12
+    # Measure all matched detections in one call (enables crowding flags).
+    det_indices = [det_idx for det_idx, _ in pairs]
+    det_coords = [(stars[i].x, stars[i].y) for i in det_indices]
+    measurements = measure_star_photometry(rgb, det_coords, params=params)
     matches: list[StarMatch] = []
-    for det_idx, cat_idx in pairs:
-        s = stars[det_idx]
-        flux = _aperture_flux(rgb, s.x, s.y)
-        if flux is None:
+    for (det_idx, cat_idx), m in zip(pairs, measurements):
+        if not m.usable:
             continue
+        if any((not np.isfinite(f)) or f <= 0.0 for f in m.flux):
+            continue
+        flux = tuple(float(f) for f in m.flux)
         bv = float(catalog_color[cat_idx]) if cat_idx < len(catalog_color) else 0.0
         matches.append(
             StarMatch(
-                x=s.x,
-                y=s.y,
+                x=m.x,
+                y=m.y,
                 gaia=GaiaStar(
                     source_id=cat_idx,
                     ra_deg=float(catalog_ra_dec[cat_idx][0]),
@@ -118,7 +125,7 @@ def photometric_color_calibrate(
                     g_mag=0.0,
                     bp_rp=bv,
                 ),
-                measured_flux=flux,
+                measured_flux=flux,  # type: ignore[arg-type]
             )
         )
     if len(matches) < 5:

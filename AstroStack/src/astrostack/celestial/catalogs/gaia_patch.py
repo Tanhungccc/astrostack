@@ -26,6 +26,7 @@ offline without any cache present.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 
@@ -39,6 +40,9 @@ __all__ = [
     "builtin_test_catalog",
     "catalog_cache_root",
     "catalog_cache_path",
+    "load_patch_index",
+    "find_covering_patches",
+    "merge_patch_catalogs",
     "load_cached_patch",
 ]
 
@@ -98,6 +102,103 @@ class StarCatalog:
             if max_stars is not None:
                 idx = idx[: int(max_stars)]
         return stars[idx]
+
+
+
+
+def load_patch_index(cache_root: str | Path | None = None) -> dict:
+    """Load ``index.json`` from a Gaia patch cache root (empty dict if missing)."""
+    index_path = catalog_cache_root(cache_root) / "index.json"
+    if not index_path.exists():
+        return {}
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise WCSBootstrapError(
+            "wcs_no_catalog",
+            f"gaia_patch: index.json unreadable at {index_path} ({exc})",
+        ) from exc
+    return data if isinstance(data, dict) else {}
+
+
+def _patch_angular_sep_deg(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
+    """True angular separation in degrees (RA-wrap/cos(dec) aware)."""
+    dra = ((float(ra1) - float(ra2) + 180.0) % 360.0) - 180.0
+    ddec = float(dec1) - float(dec2)
+    mean_dec = math.radians((float(dec1) + float(dec2)) * 0.5)
+    x = dra * math.cos(mean_dec)
+    return math.degrees(math.hypot(math.radians(x), math.radians(ddec)))
+
+
+def find_covering_patches(
+    ra: float,
+    dec: float,
+    radius_deg: float,
+    *,
+    mag_limit: float | None = None,
+    cache_root: str | Path | None = None,
+) -> list[dict]:
+    """Return index entries for vendored patches covering a query cone."""
+    ra = float(ra) % 360.0
+    dec = float(dec)
+    radius_deg = float(radius_deg)
+    index = load_patch_index(cache_root)
+    matches: list[dict] = []
+    eps = 1e-6
+    for key, meta in index.items():
+        if not isinstance(meta, dict):
+            continue
+        try:
+            pra = float(meta.get("ra", float("nan")))
+            pdec = float(meta.get("dec", float("nan")))
+            pradius = float(meta.get("radius_deg", 0.0))
+            pmag = meta.get("mag_limit", None)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(pra) and math.isfinite(pdec) and pradius > 0):
+            continue
+        if mag_limit is not None and pmag is not None and float(pmag) + eps < float(mag_limit):
+            continue
+        sep = _patch_angular_sep_deg(ra, dec, pra, pdec)
+        if sep + radius_deg <= pradius + eps:
+            entry = dict(meta)
+            entry.setdefault("patch_key", key)
+            entry.setdefault("path", f"{key}.parquet")
+            entry["_sep_deg"] = sep
+            matches.append(entry)
+    matches.sort(key=lambda m: (-int(m.get("n_stars", 0)), -float(m.get("radius_deg", 0.0)), m.get("_sep_deg", 0.0)))
+    for m in matches:
+        m.pop("_sep_deg", None)
+    return matches
+
+
+def merge_patch_catalogs(catalogs: list[StarCatalog]) -> StarCatalog:
+    """Concatenate :class:`StarCatalog` patches, deduping by rounded coords."""
+    if not catalogs:
+        return StarCatalog(stars=np.empty((0, 3), dtype=np.float64), catalog_id="merged-empty")
+    rows = []
+    seen: set[tuple[int, int, int]] = set()
+    catalog_ids = []
+    for cat in catalogs:
+        cid = getattr(cat, "catalog_id", None)
+        if cid:
+            catalog_ids.append(str(cid))
+        stars = np.asarray(getattr(cat, "stars", np.empty((0, 3))), dtype=np.float64)
+        if stars.size == 0 or stars.ndim != 2:
+            continue
+        for row in stars:
+            ra_s = float(row[0]) if row.shape[0] > 0 else float("nan")
+            dec_s = float(row[1]) if row.shape[0] > 1 else float("nan")
+            gmag = float(row[2]) if row.shape[0] > 2 else float("nan")
+            dkey = (int(round(ra_s * 1e6)), int(round(dec_s * 1e6)), int(round(gmag * 1e4)))
+            if dkey in seen:
+                continue
+            seen.add(dkey)
+            rows.append(np.asarray(row, dtype=np.float64))
+    if not rows:
+        return StarCatalog(stars=np.empty((0, 3), dtype=np.float64), catalog_id="+".join(catalog_ids) or "merged-empty")
+    return StarCatalog(stars=np.vstack(rows), catalog_id="+".join(catalog_ids) if catalog_ids else "merged")
+
 
 
 def load_cached_patch(
