@@ -119,6 +119,9 @@ class CoverageInfo:
     patch_keys: tuple[str, ...] = ()
     paths: tuple[str, ...] = ()
 
+    @property
+    def patch_key(self) -> str | None:
+        return self.patch_keys[0] if self.patch_keys else None
 
 @dataclass
 class CatalogQueryResult:
@@ -126,6 +129,7 @@ class CatalogQueryResult:
 
     records: list[CatalogRecord]
     provenance: CatalogProvenance
+    coverage: CoverageInfo | None = None
 
     def __iter__(self):
         return iter(self.records)
@@ -293,7 +297,7 @@ class GaiaCatalogProvider:
                     continue
                 graw = row.get("gmag") if "gmag" in cols else row.get("phot_g_mean_mag")
                 gval = _safe_float(graw)
-                if mag_limit is not None and gval is not None and gval > float(mag_limit):
+                if mag_limit is not None and gval is not None and gval >= float(mag_limit):
                     continue
                 sid_i = _safe_int(row.get("source_id"))
                 dedupe = (
@@ -370,7 +374,7 @@ class GaiaCatalogProvider:
                     if not _in_cone(rra, rdec, ra_deg, dec_deg, radius_deg):
                         continue
                     gval = _safe_float(row.get("phot_g_mean_mag"))
-                    if mag_limit is not None and gval is not None and gval > float(mag_limit):
+                    if mag_limit is not None and gval is not None and gval >= float(mag_limit):
                         continue
                     records.append(
                         CatalogRecord(
@@ -402,70 +406,135 @@ class GaiaCatalogProvider:
         if self.offline or not self.allow_network:
             return None
         try:
-            from astrostack.photometric_calib import query_gaia_field
+            from astrostack.photometric_calib import _fetch_gaia_field_network
         except Exception:
             return None
         ml = float(mag_limit) if mag_limit is not None else 18.0
-        # Temporarily ensure offline env not blocking inside query_gaia_field when
-        # caller explicitly allowed network (query_gaia_field has its own checks).
-        prev = os.environ.get("ASTROSTACK_GAIA_OFFLINE")
+        cache_dir = self.csv_cache_dir or (Path.home() / ".astrostack" / "gaia_cache")
+        cache_dir = Path(cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = f"gaia_{float(ra_deg):.4f}_{float(dec_deg):.4f}_{float(radius_deg):.3f}_{ml:.1f}"
+        cache_file = cache_dir / f"{cache_key}.csv"
+        fields = "source_id, ra, dec, phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag, bp_rp, parallax"
         try:
-            if prev is not None and not self.offline:
-                os.environ.pop("ASTROSTACK_GAIA_OFFLINE", None)
-            stars = query_gaia_field(ra_deg, dec_deg, radius_deg, mag_limit=ml, cache_dir=self.csv_cache_dir)
-        except Exception as exc:
-            logger.warning("network catalog query failed: %s", exc)
+            stars = _fetch_gaia_field_network(
+                float(ra_deg), float(dec_deg), float(radius_deg), ml,
+                -0.5, 3.5, cache_dir, cache_file, fields,
+            )
+        except Exception:
             return None
-        finally:
-            if prev is not None:
-                os.environ["ASTROSTACK_GAIA_OFFLINE"] = prev
-            elif not self.offline:
-                os.environ.pop("ASTROSTACK_GAIA_OFFLINE", None)
         records = [
             CatalogRecord(
-                ra=float(getattr(s, "ra", float("nan"))),
-                dec=float(getattr(s, "dec", float("nan"))),
+                source_id=_safe_int(getattr(s, "source_id", None)) or 0,
+                ra=_safe_float(getattr(s, "ra", None)) or float("nan"),
+                dec=_safe_float(getattr(s, "dec", None)) or float("nan"),
                 phot_g_mean_mag=_safe_float(getattr(s, "phot_g_mean_mag", None)),
-                bp_rp=_safe_float(getattr(s, "bp_rp", None)),
-                source_id=_safe_int(getattr(s, "source_id", None)),
                 phot_bp_mean_mag=_safe_float(getattr(s, "phot_bp_mean_mag", None)),
                 phot_rp_mean_mag=_safe_float(getattr(s, "phot_rp_mean_mag", None)),
+                bp_rp=_safe_float(getattr(s, "bp_rp", None)),
                 parallax=_safe_float(getattr(s, "parallax", None)),
             )
             for s in (stars or [])
         ]
         prov = CatalogProvenance(
             source="network",
+            patch_keys=(),
+            paths=(str(cache_file),),
             row_count=len(records),
             query=self._query_params(ra_deg, dec_deg, radius_deg, mag_limit, None),
         )
-        return CatalogQueryResult(records=records, provenance=prov)
+        return CatalogQueryResult(
+            records=records,
+            provenance=prov,
+            coverage=CoverageInfo(
+                covered=True,
+                source="network",
+                detail=f"fetched from Gaia TAP network (cache {cache_file.name})",
+                patch_keys=(),
+                paths=(str(cache_file),),
+            ),
+        )
+
+    def describe_coverage(self, *args, **kwargs):
+        return self.coverage(*args, **kwargs)
 
     def coverage(
         self,
         ra_deg: float,
         dec_deg: float,
         radius_deg: float,
-        *,
         mag_limit: float | None = None,
     ) -> CoverageInfo:
-        """Report whether local sources cover the requested cone."""
+        """Report local coverage for a cone (vendored patch or CSV cache)."""
+        ra_deg = float(ra_deg)
+        dec_deg = float(dec_deg)
+        radius_deg = float(radius_deg)
+
+        # Vendored patches (highest local precedence)
         try:
             from astrostack.celestial.catalogs.gaia_patch import catalog_cache_root, find_covering_patches
-
-            root = Path(self.vendored_root) if self.vendored_root is not None else catalog_cache_root(None)
-            if (root / "index.json").exists():
-                covering = find_covering_patches(ra_deg, dec_deg, radius_deg, mag_limit=mag_limit, cache_root=root)
-                if covering:
-                    keys = tuple(str(m.get("patch_key") or Path(str(m.get("path", ""))).stem) for m in covering)
-                    paths = tuple(str(root / str(m.get("path", f"{k}.parquet"))) for m, k in zip(covering, keys))
-                    return CoverageInfo(True, "local_patch", "covered by vendored Gaia patch(es)", keys, paths)
+            root = catalog_cache_root(self.vendored_root) if self.vendored_root is not None else catalog_cache_root(None)
+            covering = find_covering_patches(ra_deg, dec_deg, radius_deg, mag_limit=mag_limit, cache_root=root) or []
         except Exception:
-            pass
-        res = self._query_csv_cache(ra_deg, dec_deg, radius_deg, mag_limit)
-        if res is not None:
-            return CoverageInfo(True, "local_csv_cache", "covered by local CSV Gaia cache", res.provenance.patch_keys, res.provenance.paths)
-        return CoverageInfo(False, None, "no local catalog coverage for requested cone")
+            covering = []
+        if covering:
+            meta = covering[0] if isinstance(covering[0], dict) else {}
+            patch_key = None
+            if isinstance(meta, dict):
+                patch_key = meta.get("patch_key") or meta.get("key") or meta.get("id") or meta.get("name")
+            if patch_key is None:
+                path = meta.get("path") or meta.get("file") if isinstance(meta, dict) else None
+                if path:
+                    patch_key = Path(str(path)).stem
+            if patch_key is None:
+                patch_key = "local_patch"
+            patch_keys = tuple(str((m.get("patch_key") or m.get("key") or m.get("id") or patch_key)) for m in covering if isinstance(m, dict)) or (str(patch_key),)
+            paths = tuple(str(m.get("path") or m.get("file") or "") for m in covering if isinstance(m, dict) and (m.get("path") or m.get("file")))
+            return CoverageInfo(
+                covered=True,
+                source="local_patch",
+                detail=f"vendored Gaia patch coverage ({len(covering)} patch(es))",
+                patch_keys=patch_keys,
+                paths=paths,
+            )
+
+        # Local CSV cache
+        cache_dir = Path(self.csv_cache_dir) if self.csv_cache_dir is not None else (Path.home() / ".astrostack" / "gaia_cache")
+        chosen: Path | None = None
+        best_score = None
+        if cache_dir.exists():
+            for cf in cache_dir.glob("gaia_*.csv"):
+                try:
+                    parts = cf.stem.split("_")
+                    # gaia_RA_DEC_RAD_MAG
+                    cra, cdec = float(parts[1]), float(parts[2])
+                    crad, cmag = float(parts[3]), float(parts[4])
+                except Exception:
+                    continue
+                dra = (cra - ra_deg + 180.0) % 360.0 - 180.0
+                cosr = float(math.cos(math.radians(max(abs(dec_deg), 1e-6))))
+                offset = float(math.hypot(dra * cosr, cdec - dec_deg))
+                if offset + radius_deg <= crad and (mag_limit is None or cmag >= float(mag_limit)):
+                    score = (cmag, crad)
+                    if best_score is None or score > best_score:
+                        best_score = score
+                        chosen = cf
+        if chosen is not None:
+            return CoverageInfo(
+                covered=True,
+                source="csv_cache",
+                detail=f"local Gaia CSV cache covers request ({chosen.name})",
+                patch_keys=(),
+                paths=(str(chosen),),
+            )
+
+        return CoverageInfo(
+            covered=False,
+            source=None,
+            detail="no local Gaia coverage",
+            patch_keys=(),
+            paths=(),
+        )
 
     def query_cone(
         self,
@@ -497,12 +566,112 @@ class GaiaCatalogProvider:
         raise CatalogCoverageError(ra_deg, dec_deg, radius_deg, mag_limit, detail)
 
 
+@dataclass(frozen=True)
+class CatalogPreflight:
+    """Preflight readiness for a cone (plan R-CAT-2).
+
+    Answers "are there enough usable local stars before solve/PCC?" without
+    touching the network. ``readiness`` is one of ``ok`` / ``insufficient_stars``
+    / ``uncovered``; ``guidance`` carries remediation text when not ``ok``.
+    """
+
+    readiness: str
+    covered: bool
+    source: str | None
+    n_stars: int
+    detail: str
+    guidance: str
+
+    @property
+    def ok(self) -> bool:
+        return self.readiness == "ok"
+
+
+def assess_catalog_readiness(
+    provider: GaiaCatalogProvider,
+    ra_deg: float,
+    dec_deg: float,
+    radius_deg: float,
+    mag_limit: float | None = None,
+    *,
+    min_stars: int = 20,
+) -> CatalogPreflight:
+    """Assess local catalog readiness for a cone (offline, never networked).
+
+    ``min_stars`` default 20 follows the ``query_gaia_field`` CSV-cache
+    density threshold (a cache with >= 20 covering stars is considered
+    dense enough). Uses only local sources (vendored patches / CSV cache),
+    so it is cheap and deterministic; consumers (PCC, plate-solve bootstrap,
+    GUI) call this before committing to a solve that would otherwise fail
+    quietly on star-poor coverage.
+    """
+    ra_deg = float(ra_deg)
+    dec_deg = float(dec_deg)
+    radius_deg = float(radius_deg)
+    cov = provider.coverage(ra_deg, dec_deg, radius_deg, mag_limit=mag_limit)
+    if not cov.covered:
+        return CatalogPreflight(
+            readiness="uncovered",
+            covered=False,
+            source=None,
+            n_stars=0,
+            detail=cov.detail,
+            guidance=(
+                "No local Gaia coverage for this field: fetch a vendored patch "
+                "(gaia_patch.build / GUI catalog download) or enable network "
+                "access; offline PCC/plate-solve cannot proceed without it."
+            ),
+        )
+    # Local-only count (never networked; preflight must stay cheap/offline).
+    result = provider._query_vendored(ra_deg, dec_deg, radius_deg, mag_limit)
+    if result is None:
+        result = provider._query_csv_cache(ra_deg, dec_deg, radius_deg, mag_limit)
+    if result is None:
+        # coverage() said covered but local query found nothing: treat as
+        # uncovered rather than pretending readiness.
+        return CatalogPreflight(
+            readiness="uncovered",
+            covered=False,
+            source=cov.source,
+            n_stars=0,
+            detail=f"coverage() reported {cov.source} but local query returned nothing",
+            guidance=(
+                "Local coverage metadata is stale or unreadable: rebuild the "
+                "patch/cache for this field."
+            ),
+        )
+    n = len(result.records)
+    if n < int(min_stars):
+        return CatalogPreflight(
+            readiness="insufficient_stars",
+            covered=True,
+            source=result.provenance.source,
+            n_stars=n,
+            detail=f"{n} stars within cone (mag_limit={mag_limit}) < required {min_stars}",
+            guidance=(
+                "Local coverage is too sparse for reliable matching: request a "
+                "deeper patch (higher mag_limit) or larger radius, or enable "
+                "network re-query."
+            ),
+        )
+    return CatalogPreflight(
+        readiness="ok",
+        covered=True,
+        source=result.provenance.source,
+        n_stars=n,
+        detail=f"{n} stars within cone (mag_limit={mag_limit})",
+        guidance="",
+    )
+
+
 __all__ = [
     "CatalogCoverageError",
+    "CatalogPreflight",
     "CatalogProvenance",
     "CatalogQueryResult",
     "CatalogRecord",
     "CoverageInfo",
     "GaiaCatalogProvider",
+    "assess_catalog_readiness",
     "is_gaia_offline",
 ]

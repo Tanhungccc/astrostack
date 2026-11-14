@@ -139,6 +139,40 @@ def test_coverage_reports_vendored(tmp_path):
     assert miss.covered is False
 
 
+def test_query_cone_network_path_contract(tmp_path, monkeypatch):
+    """Regression: network path must map GaiaStar -> CatalogRecord with the
+    correct field names (ra/dec), provenance and coverage (was broken by the
+    catalog-unification refactor: ra_deg/dec_deg + CoverageInfo.complete)."""
+    import astrostack.photometric_calib as pc_mod
+
+    fetched = {}
+
+    def fake_fetch(ra, dec, radius, ml, lo, hi, cache_dir, cache_file, fields):
+        fetched["args"] = (ra, dec, radius, ml)
+        return _fake_frame(ra, dec, radius, ml)
+
+    monkeypatch.setattr(pc_mod, "_fetch_gaia_field_network", fake_fetch)
+    monkeypatch.delenv("ASTROSTACK_GAIA_OFFLINE", raising=False)
+    provider = GaiaCatalogProvider(
+        vendored_root=tmp_path / "empty",
+        csv_cache_dir=tmp_path / "csv",
+        offline=False,
+        allow_network=True,
+    )
+    res = provider.query_cone(150.0, 10.0, 0.5, mag_limit=17.0)
+    assert fetched["args"] == (150.0, 10.0, 0.5, 17.0)
+    assert res.provenance.source == "network"
+    assert res.coverage is not None and res.coverage.source == "network"
+    assert len(res.records) > 0
+    first = res.records[0]
+    assert first.ra == pytest.approx(res.records[0].ra)
+    assert 149.9 <= first.ra <= 150.1 and 9.9 <= first.dec <= 10.1
+    assert first.phot_g_mean_mag is not None and first.phot_g_mean_mag <= 17.0
+    gaia = res.to_gaia_stars()
+    assert len(gaia) == len(res.records)
+    assert gaia[0].source_id == 1000
+
+
 def test_to_star_catalog(tmp_path, monkeypatch):
     csv_dir = tmp_path / "csv"
     csv_dir.mkdir()

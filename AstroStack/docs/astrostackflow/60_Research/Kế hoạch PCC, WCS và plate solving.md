@@ -1,0 +1,195 @@
+---
+tags: [nghien-cuu, ke-hoach, thien-van, mau-sac, astrometry]
+aliases: [Kế hoạch PCC WCS, PCC WCS plate solving plan, Rủi ro PCC WCS]
+cap-nhat: 2026-11-14
+nguon:
+  - src/astrostack/celestial/pcc.py
+  - src/astrostack/photometric_calib.py
+  - src/astrostack/color_calib.py
+  - src/astrostack/celestial/plate_solving/solver.py
+  - src/astrostack/registration/wcs_bootstrap.py
+  - src/astrostack/cli.py
+  - src/astrostack/gui/main_window.py
+  - src/astrostack/celestial/catalogs/
+  - data/catalogs/gaia_dr3/v1/
+  - docs/astrostackflow/00_Index/Canon — Đã chốt.md
+  - docs/astrostackflow/20_Modules/celestial.md
+  - docs/astrostackflow/30_Algorithms/Plate solve quad-hash.md
+  - docs/astrostackflow/60_Research/Kiểm kê thuật toán và kế hoạch vượt Siril.md
+---
+
+# Kế hoạch PCC, WCS và plate solving
+
+> [!progress] Tiến độ P1 (2026-11-15)
+> - **P1.1 DONE** — `GaiaCatalogProvider` là interface chính thức; regression network path đã ghim test (bug latent `ra_deg`/`CoverageInfo.complete` trong working tree đã sửa).
+> - **R-CAT-2 DONE** — `assess_catalog_readiness()` (`catalog_provider.py`): 3 trạng thái `ok/insufficient_stars/uncovered` + guidance, offline-only, test ghim.
+> - **R-CAT-3 DONE** — parity CSV↔vendored↔`GaiaStar` (`tests/test_catalog_schema_parity.py`): float32 tolerance, strict mag filter, cone, source_id semantics (vendored không có `source_id` — đúng contract `build_patch`).
+> - **P1.2 DONE** — `photometry.py` + PCC dùng chung (commit `0ffb34c`).
+> - **P1.3 core DONE** — gates (`min_matches`, `max_outlier_ratio=1/3`, gain bounds 0.5–2.0, r² warn-only) + `PCCProvenance` + `fallback_reason` + linear contract (`assume_linear`) trong `photometric_color_calibration`; card `reports/research_20261106/40_research_card_p1_pcc_gates_preflight.md`.
+> - **Còn lại P1.4** — surface typed errors lên CLI/GUI; wire preflight vào GUI Gaia flow.
+
+> [!summary] Mục tiêu
+> Đưa PCC/WCS/plate solving từ "dùng được từng phần" thành pipeline có **độ tin cậy đo được, offline-first, provenance rõ, và contract thống nhất** giữa CLI/GUI/stack. Kế hoạch này ưu tiên: **(P1) PCC offline + nền tảng photometry/catalog**, **(P2) hạ tầng detector chung**, **(P3) WCS propagation end-to-end**, **(P4) SPCC**, **(P5) annotation/reporting**. Không làm ngược thứ tự trừ khi có blocker có bằng chứng.
+
+> [!important] Ràng buộc (theo [[Canon — Đã chốt]] / [[Coding doctrine]])
+> - Chỉ biến đổi pixel khi có mô hình vật lý, provenance, opt-in và gate (flux/PSF/phantom). PCC/SPCC là hiệu chuẩn màu dựa trên catalog/photometry, không phải "AI fill".
+> - Ảnh đầu vào PCC phải **linear** (chưa stretch phi tuyến). Sai không gian màu/độ sáng là lỗi hệ thống, không phải tuỳ chọn thẩm mỹ.
+> - Không silent fallback: thiếu WCS/catalog/sao khớp/phép đo không tin cậy phải **raise hoặc telemetry-loud + trạng thái rõ**; không trả kết quả "trông ổn" mà không có bằng chứng.
+> - Một thuật toán/một contract đo sao/photometry dùng chung (adapter migration), không nhân bản heuristic rẽ nhánh âm thầm.
+
+## 0. Hiện trạng (grounded, 2026-11-14)
+
+| Mảng | Trạng thái quan sát được trong mã | File / điểm neo |
+|---|---|---|
+| PCC (photometric, Gaia) | `photometric_color_calibrate` detect sao bằng `quality.star_detection.detect_stars_log`, plate solve gray (`solve_plate`), lấy cặp sao từ `sol.matches` + chiếu WCS (`wcs.all_world2pix`), đo flux aperture tròn `r=4` trừ median nền hình vuông `2r+4`, neutralize nền rồi fit model (`fit_photometric_model`) trên `StarMatch(measured_flux, gaia.bp_rp)`; fallback `star_white_balance` nếu match < 5 | `src/astrostack/celestial/pcc.py` |
+| PCC/SPCC infra | `photometric_calib.py` có `GaiaStar/StarMatch/PhotometricCalibrationResult`, query Gaia (`astroquery`) + cache CSV tại `~/.astrostack/gaia_cache` (chọn cache phủ dày nhất theo offset+radius/mag; RA wrap), helper BP-RP→temp→RGB, và fit photometric model | `src/astrostack/photometric_calib.py` |
+| Color calib (non-photometric) | Đường hiệu chuẩn màu khác tồn tại (`color_calib.py`, CLI `color-calibrate` chọn Gaia/photometric hoặc star white balance) | `src/astrostack/color_calib.py`, `src/astrostack/cli.py` (`_run_color_calibrate`, cmd `color-calibrate`) |
+| Plate solving | Quad-hash solver offline, seed RA/Dec + scale nominal, typed errors (`wcs_seed_missing/wcs_no_catalog/wcs_few_stars/wcs_no_match/wcs_clip_exhausted/wcs_sanity_failed...`), dựng TAN WCS + SIP; solve core `solve_from_pixels` tách khỏi detect | `src/astrostack/celestial/plate_solving/solver.py` |
+| WCS bootstrap (registration ladder) | Rung giải WCS tham chiếu (memoized) và đăng ký cặp qua compose WCS; catalog inject được; invoked có thứ tự trong ladder; per-frame WCS relative có thể compose từ ref WCS + affine | `src/astrostack/registration/wcs_bootstrap.py` |
+| Catalog nội bộ | `celestial/catalogs/` có `CatalogQuery` (k-d tree, cone/batch, spherical), `gaia_patch.py`, importer/query; dữ liệu local có `data/catalogs/gaia_dr3/v1/*.parquet` + `index.json` | `src/astrostack/celestial/catalogs/query.py`, `.../gaia_patch.py`, `data/catalogs/gaia_dr3/v1/` |
+| GUI/CLI WCS usage | GUI đọc/plate-solve/annotate/PCC theo WCS/cache; CLI có stack-time/command WCS bootstrap và color-calibrate. **Propagation/contract end-to-end giữa output FITS header ↔ GUI/CLI consumers ↔ layout chưa được coi là đã đóng** (cần audit có bằng chứng). | `src/astrostack/cli.py`, `src/astrostack/gui/main_window.py` |
+| Star detection | Nhiều detector/heuristic: `quality/star_detection.detect_stars_log` (PCC đang dùng), `detection/source_extraction.py`, detector phục vụ registration/lattice/phase — API và ngưỡng chưa thống nhất | `src/astrostack/quality/`, `src/astrostack/detection/`, `src/astrostack/registration/` |
+
+> [!note] Bằng chứng vận hành đã biết
+> Gaia TAP rộng+mờ có thể 500 → retry/chia hexagonal 7 ô R/2; chọn cache offline theo phủ dày nhất + RA wrap (xem [[celestial]], commit `14a75b6` `ASTROSTACK_GAIA_OFFLINE` nêu "sparse cache is the offline answer" — cần thống nhất chiến lược cache/offline trong plan này).
+
+## 1. Rủi ro và khoảng trống cần theo dõi
+
+### R-PCC (Photometry / Color)
+| ID | Rủi ro / khoảng trống | Ảnh hưởng | Trạng thái cần đạt |
+|---|---|---|---|
+| R-PCC-1 | **Aperture/background không nhất quán**: PCC dùng aperture tròn cố định + nền median vuông; không có annulus/crowding mask/PSF-aware flux; detector và đo flux tách rời registration/quality | Gain màu lệch khi sao dày, nebula, gradient nền, seeing khác nhau | Photometry module dùng chung: aperture/annulus cấu hình, ước lượng nền robust, cờ crowding/nebula contamination |
+| R-PCC-2 | **Saturation / non-linear / clipped pixels** | Sao bão hoà kéo sai tỉ số kênh; PCC cho kết quả giả ổn định | Loại/cờ sao bão hoà theo ngưỡng + profile; báo `n_rejected_saturation` trong provenance/telemetry |
+| R-PCC-3 | **Thiếu cổng chất lượng match/WCS residual**: fallback chỉ dựa `n_matched < 5`; chưa có gate RMS/dispersion/outlier rate/mag consistency | Match sai hình học → gain sai nhưng vẫn áp dụng | Gate đa tiêu chí: `n_matched`, RMS/median residual (px/arcsec), inlier ratio, phân bố màu/sáng, sanity gain range; fail loud hoặc hạ cấp có nhãn |
+| R-PCC-4 | **Tính đúng của không gian linear/pre-stretch** chưa được ép thành contract ở mọi lối vào (CLI/GUI/postprocess) | PCC trên ảnh đã stretch cho màu sai hệ thống | Assert/telemetry trạng thái linear; chặn hoặc cảnh báo typed khi input không linear (trừ mode tường minh) |
+| R-PCC-5 | **Sensor QE / filter / color terms / extinction** chưa mô hình hoá (SPCC-level) | PCC Gaia BP-RP xấp xỉ nhưng sai với hệ lọc/sensor thực | SPCC (P4): dữ liệu QE/filter, mô hình chuyển đổi, provenance model version |
+
+### R-CAT (Catalog / Offline)
+| ID | Rủi ro / khoảng trống | Ảnh hưởng | Trạng thái cần đạt |
+|---|---|---|---|
+| R-CAT-1 | **Hai chiến lược catalog/cache**: `photometric_calib` dùng CSV `~/.astrostack/gaia_cache` (+ online astroquery); `data/catalogs/gaia_dr3/v1/*.parquet` và `celestial/catalogs/*` là nguồn nội bộ khác; `ASTROSTACK_GAIA_OFFLINE` cần contract rõ | Kết quả/phủ khác nhau theo máy/cache; offline không tái lập | Một abstraction truy cập catalog (offline-first) với precedence rõ: vendored/packaged patch → user cache → network opt-in |
+| R-CAT-2 | **Coverage / mag depth / field size**: cache thưa hoặc mag limit thấp → `wcs_few_*`/match yếu; không có metric "đủ sao dùng được" trước solve/PCC | PCC thất bại im lặng ở cảm nhận người dùng hoặc phải online | Preflight: ước lượng mật độ sao kỳ vọng trong FOV/mag; chọn patch sâu hơn hoặc báo thiếu dữ liệu có hướng dẫn |
+| R-CAT-3 | **Sai khác schema/đơn vị** (RA/Dec deg, mag, BP-RP, source_id) giữa CSV/parquet/query API | Match/fit sai âm thầm | Typed catalog record + validation + test parity CSV↔parquet↔query |
+
+### R-WCS (Astrometry / Propagation)
+| ID | Rủi ro / khoảng trống | Ảnh hưởng | Trạng thái cần đạt |
+|---|---|---|---|
+| R-WCS-1 | **WCS propagation end-to-end chưa được chứng minh**: FITS header stack output, CLI report, GUI annotate/overlay/PCC reuse, layout (3,H,W)/(H,W,3) consumers | WCS "solve được" nhưng bước sau không thấy/dùng sai | Ma trận propagation + tests: solve → write header → reopen → annotate/PCC/reproject dùng đúng |
+| R-WCS-2 | **Chất lượng WCS (RMS/pointing/SIP)** chưa thành gate/provenance chuẩn; SIP bậc cao có thể overfit | Annotation/PCC lệch mép trường, nhất là méo quang học | Báo RMS (px), n_inliers, SIP order, sanity checks; từ chối/hạ cấp khi RMS vượt ngưỡng cấu hình |
+| R-WCS-3 | **Distortion / SIP edge effects**: solver fit SIP nhưng consumers có thể giả định TAN thuần hoặc bỏ SIP; composition WCS↔affine có thể tích luỹ sai | Sai vị trí sao ở góc ảnh; warp/WCS mismatch | Test tổng hợp có méo; đảm bảo mọi đường pixel↔world dùng cùng WCS object/API; document giới hạn affine-vs-WCS |
+| R-WCS-4 | **Seed/scale/fov assumptions** (Seestar nominal 3.74"/px ±20%, header RA/DEC) | Thiết bị/scale khác fail | Param hoá seed/scale từ metadata/args; typed reason khi outside assumption |
+
+### R-INFRA (Detection / Architecture / Observability)
+| ID | Rủi ro / khoảng trống | Ảnh hưởng | Trạng thái cần đạt |
+|---|---|---|---|
+| R-INFRA-1 | **Detector API không thống nhất** (quality LoG, detection region-based, registration star extract) | PCC/solve/quality đo khác "sao" → match và metric không so sánh được | `StarDetection`/`DetectedSource` contract + adapters; config profile theo use-case nhưng cùng schema kết quả |
+| R-INFRA-2 | **Match quality metrics thiếu hoặc rải rác** | Không audit được vì sao PCC tốt/xấu | Telemetry chuẩn: n_detected, n_catalog, n_matched, n_rejected{sat,crowd,edge,low_snr,outlier}, RMS, gains, model, catalog source, linearity flag |
+| R-INFRA-3 | **Tái lập/hiệu năng**: query online, solve lặp, detect lặp giữa các bước GUI/CLI | Chậm, khác kết quả giữa lần chạy | Cache có key (field/radius/mag/WCS/detector params) + provenance; không cache sai ngữ cảnh |
+| R-INFRA-4 | **Parity CPU/GPU và determinism** cho bước astrometry/photometry mới | Khác số giữa backend | Math cores pure + golden/parity tests khi thêm đường GPU/fast-path (sau CPU reference) |
+
+## 2. Kế hoạch thực thi (theo thứ tự ưu tiên)
+
+### P1 — PCC offline + nền tảng photometry/catalog (ưu tiên cao nhất)
+
+**Mục tiêu:** PCC chạy offline tái lập trên field có catalog local, có gate chất lượng và provenance; fail loud khi không đủ điều kiện.
+
+**Công việc:**
+1. **Catalog abstraction (offline-first):** thống nhất truy cập Gaia/local catalog cho PCC và plate-solve bootstrap.
+   - Định nghĩa `CatalogProvider`/query interface: `query_cone(ra,dec,radius,mag_limit,need_fields)` trả typed records.
+   - Precedence rõ: `data/catalogs/gaia_dr3/v1` (vendored/parquet, `index.json`) → `~/.astrostack/gaia_cache` (CSV) → network chỉ khi opt-in và không offline-mode.
+   - Chuẩn hoá `ASTROSTACK_GAIA_OFFLINE` / env/config: offline => không gọi astroquery; báo thiếu patch/coverage có gợi ý (field, radius, mag).
+   - Parity schema CSV↔parquet↔k-d query (`CatalogQuery` / `gaia_patch`).
+2. **Photometry contract tối thiểu (CPU reference):**
+   - Tách `measure_star_photometry(image_linear, detections, params)` (pure/side-effect-free trên array): aperture + local background (annulus hoặc ring robust), SNR, saturation/crowding/edge flags.
+   - PCC dùng contract này thay vì aperture ad-hoc nội tuyến; giữ tham số có nguồn (r_ap, r_in, r_out, sat_limit, min_snr).
+3. **PCC hardening:**
+   - Input contract: yêu cầu RGB linear; expose/record `linear_input` assumption.
+   - Match quality gates: `n_matched`, WCS solve RMS/inliers, residual distribution, min stars sau lọc photometry, gain sanity bounds (config + default có nguồn).
+   - Kết quả có provenance: `catalog_source`, `n_detected/n_catalog/n_matched/n_rejected_*`, `rms_px`, `gains`, `model`, `fallback_used`.
+4. **CLI/GUI surface:** thông điệp lỗi typed, không silent; CLI exit code/log phản ánh fail thật; GUI hiển thị lý do (thiếu WCS/seed/catalog/sao khớp).
+
+**Bằng chứng/gates:**
+- Unit tests: catalog precedence offline, CSV/parquet parity, photometry trên synthetic stars + nền dốc + saturation + crowding, gain sanity/fallback labeling.
+- Golden/integration: field có `data/catalogs/gaia_dr3/v1` patch → PCC deterministic, không network.
+- Telemetry/provenance ghi đủ trường tối thiểu.
+
+**Rủi ro cần canh:** thay đổi detector/photometry có thể đổi gain trên data cũ → cần benchmark trước/sau trên dataset chuẩn và ghi provenance version.
+
+### P2 — Hạ tầng detector chung (shared star detection/measurement)
+
+**Mục tiêu:** Một contract phát hiện/đo sao dùng chung cho PCC, plate solve, quality/registration (qua adapters), giảm phân kỳ heuristic.
+
+**Công việc:**
+1. **Chuẩn hoá schema:** `DetectedSource` (x,y, flux/peak, fwhm/hfr, roundness, background, flags: saturated/edge/crowded/low_snr, score, detector_id).
+2. **Adapter hoá hiện trạng:** bọc `quality.star_detection.detect_stars_log`, `detection/source_extraction`, registration extractors để trả schema chung; không xóa đường cũ trước khi parity chứng minh.
+3. **Chọn detector theo use-case có config tường minh:** photometry/PCC cần centroid+flux ổn định; registration cần số lượng/vị trí robust; phase/lattice có nhu cầu khác — profile, không heuristic ẩn.
+4. **Benchmark:** recall/precision proxy trên synthetic + real frames (star-rich, nebula, bright star, sparse), chi phí CPU.
+
+**Gates:** parity/không-regress cho caller hiện có (ít nhất PCC + plate solve path dùng detector mới), test contract, không đổi hành vi ngầm.
+
+### P3 — WCS propagation end-to-end
+
+**Mục tiêu:** WCS là artifact nhất quán từ solve/stack đến mọi consumer.
+
+**Công việc:**
+1. **Audit ma trận đường đi:** `wcs_bootstrap`/solver output → header writer (CLI `wcs_to_header` path, stack outputs) → FITS reopen → GUI `_current_wcs_*`/annotate/fetch Gaia/PCC → registration relative WCS. Liệt kê gaps thực tế bằng test/trace.
+2. **Contract header/layout:** đảm bảo WCS/SIP keywords ghi đúng cho output channels-first/channels-last consumers; consumer đọc qua một helper (không parse rải rác).
+3. **WCS quality object:** chuẩn hoá `WCSQuality` (rms_px, n_inliers, n_candidates, sip_order/order_requested, seed, catalog, solver_reason) và persist vào header/HISTORY/comments có cấu trúc hoặc sidecar/telemetry theo chuẩn repo.
+4. **Distortion/SIP correctness:** mọi chuyển pixel↔world dùng `astropy.wcs.WCS` (hoặc wrapper chung) có SIP; test biên mép trường với WCS méo tổng hợp.
+5. **Tái sử dụng WCS:** CLI/GUI reuse WCS đã solve hợp lệ thay vì solve lại không cần thiết; invalidation rõ khi input/params đổi.
+
+**Gates:** integration tests: write→read→roundtrip pixel/world, annotate/PCC nhận WCS từ stack output, SIP không bị rơi ở consumer; typed errors khi WCS thiếu/sai.
+
+### P4 — SPCC (sau P1–P3 ổn định)
+
+**Mục tiêu:** hiệu chuẩn màu nhạy phổ tốt hơn PCC BP-RP xấp xỉ, khi có dữ liệu và gates.
+
+**Công việc (research + implementation):**
+1. **Data/model prerequisites:** sensor QE curve, filter transmission (RGB/OSC/filters), optional atmospheric extinction/reflection assumptions; định dạng lưu (`data/calibration/...` hoặc package data) + provenance version.
+2. **Mô hình màu:** map catalog photometry (Gaia BP/RP/G, hoặc nguồn phù hợp) qua passband → expected channel response; fit gains/white balance có ràng buộc vật lý.
+3. **Khả năng fallback:** nếu thiếu QE/filter data → PCC (P1) hoặc white-balance với nhãn rõ; không giả vờ SPCC.
+4. **Validation:** so residual màu sao/catalog trên field chuẩn; regression test với dữ liệu mô hình cố định.
+
+**Gate mở đầu:** research card/ADR nhỏ chốt nguồn dữ liệu QE/filter được phép phân phối và format.
+
+### P5 — Annotation / reporting (CLI & GUI parity)
+
+**Mục tiêu:** annotation là lớp hiển thị/report dựa trên WCS + catalog đã validate, không đoán.
+
+**Công việc:**
+1. Dùng WCS + catalog provider chung (P1) + match/provenance (P3).
+2. CLI/report xuất danh sách object/label có toạ độ, magnitude/id, confidence/RMS context (khi có).
+3. GUI overlay tái dùng cùng dữ liệu/logic, không duplicate query/match.
+4. Không gán nhãn khi WCS/match dưới gate; hiển thị lý do.
+
+## 3. Kế hoạch nghiên cứu / đo đạc bổ sung (trước và trong khi làm)
+
+| Chủ đề | Câu hỏi cần trả lời | Đầu ra |
+|---|---|---|
+| Catalog coverage | `data/catalogs/gaia_dr3/v1` phủ field nào, mag limit bao nhiêu, mật độ sao/FOV đủ cho PCC/solve? | Bảng coverage + script kiểm tra preflight; tiêu chí "đủ sao" theo use-case |
+| Offline strategy | Hành vi thực tế của `ASTROSTACK_GAIA_OFFLINE`, ưu tiên `~/.astrostack/gaia_cache` vs `data/catalogs`, trường hợp sparse cache | Research note/test matrix, chốt precedence |
+| Photometry baseline | Sai số gain do aperture cố định vs annulus trên nebula/crowded/saturated stars | Benchmark synthetic + 3 dataset thật (M45/NGC7023/NGC7293 hoặc tương đương) |
+| WCS residual | RMS/inlier distribution hiện tại của quad-hash trên frame chuẩn; ngưỡng chấp nhận cho PCC/annotation | Histogram + ngưỡng đề xuất trong config |
+| End-to-end propagation | WCS có sống sót qua stack CLI, stack GUI, save/reopen, color-calibrate, annotate không? | Test matrix pass/fail theo đường đi |
+| Detector divergence | `detect_stars_log` vs `source_extraction` vs registration detector: khác count/centroid/flux thế nào | So sánh định lượng, chọn adapter/profile |
+
+## 4. Acceptance / Definition of Done (cho từng pha)
+
+- **P1:** offline PCC chạy trên field có catalog local; không network khi offline; provenance đầy đủ; gate match/photometry hoạt động; tests synthetic + integration pass; fallback có nhãn.
+- **P2:** contract `DetectedSource` + adapters; PCC/ít nhất một solve path dùng contract; không regress metric đã benchmark.
+- **P3:** ma trận propagation xanh; WCS quality được ghi/đọc; SIP roundtrip đúng ở biên; consumers dùng helper chung.
+- **P4:** có dữ liệu QE/filter + model + provenance; SPCC chỉ bật khi đủ dữ liệu; fallback rõ.
+- **P5:** annotation/report dùng cùng nguồn WCS/catalog/match; không nhãn khi dưới gate.
+
+## 5. Liên kết
+
+- [[Canon — Đã chốt]] · [[Coding doctrine]] · [[celestial]] · [[Plate solve quad-hash]] · [[registration]] · [[quality]] · [[star_recovery]]
+- [[Kiểm kê thuật toán và kế hoạch vượt Siril]] (P1.1 WCS→pixel distortion, P2.3 PCC UX parity)
+- [[Nợ kỹ thuật và rủi ro]] · [[Bản đồ báo cáo và research]] · [[Lịch sử và tiến trình]]
+
+> [!question]- Tự kiểm tra
+> 1. Vì sao PCC phải chạy trên dữ liệu linear và có provenance?
+> 2. Ba cổng tối thiểu để tin một kết quả PCC là gì (match, photometry, WCS)?
+> 3. Vì sao SPCC phải đứng sau PCC offline + WCS propagation?
+> 4. "Offline-first" trong catalog nghĩa là precedence nào, và khi thiếu dữ liệu hệ thống phải làm gì?
+> 5. Detector chung cần giải quyết bất biến nào giữa PCC, plate solve và quality?

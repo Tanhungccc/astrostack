@@ -62,6 +62,62 @@ class PhotometricCalibrationResult:
     n_outliers_removed: int
     r_squared: tuple[float, float]  # R/G and B/G fit quality
     method: str  # "photometric_gaia", "star_wb", or "gray_world"
+    # P1.3 hardening (plan R-PCC-3/4, R-INFRA-2): provenance + labeled fallback.
+    # Defaults keep existing constructors/callers compatible.
+    fallback_reason: Optional[str] = None
+    provenance: Optional["PCCProvenance"] = None
+
+
+@dataclass(frozen=True)
+class PCCGateConfig:
+    """Quality gates for photometric color calibration (plan R-PCC-3).
+
+    Sources for defaults (report 40_research_card_p1_pcc_gates_preflight §6):
+    - ``min_matches``: current behavior (10) in ``photometric_color_calibration``.
+    - ``max_outlier_ratio``: repeated-median (Theil-Sen family) fits have a
+      50% breakdown point, so rejecting more than ~1/3 of the matches leaves
+      too little margin for a trustworthy estimate; >1/3 rejected matches
+      implies inconsistent geometry/photometry (measured band; refine when
+      real-field r²/outlier stats are collected).
+    - ``gain_bounds``: gains are max-normalized white-balance multipliers; a
+      balanced field measures gain ~1.0 (NGC 7293 canon F42 channel means
+      1153/1160/1162), so a gain beyond ±2x cannot be a sane linear
+      correction and indicates wrong matches/photometry.
+    - ``min_r_squared_warn``: warning only — Siril SPCC does not gate on r².
+    """
+
+    min_matches: int = 10
+    max_outlier_ratio: float = 1.0 / 3.0
+    gain_bounds: tuple[float, float] = (0.5, 2.0)
+    min_r_squared_warn: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.min_matches < 3:
+            raise ValueError(f"min_matches must be >= 3, got {self.min_matches}")
+        if not (0.0 <= self.max_outlier_ratio <= 1.0):
+            raise ValueError(
+                f"max_outlier_ratio must be in [0, 1], got {self.max_outlier_ratio}"
+            )
+        lo, hi = self.gain_bounds
+        if not (0.0 < lo <= hi):
+            raise ValueError(f"gain_bounds must satisfy 0 < lo <= hi, got {self.gain_bounds}")
+
+
+@dataclass(frozen=True)
+class PCCProvenance:
+    """Provenance/telemetry record for one PCC run (plan R-INFRA-2)."""
+
+    catalog_source: Optional[str] = None  # provider coverage source label
+    n_detected: int = 0
+    n_catalog: int = 0
+    n_pairs: int = 0
+    n_usable: int = 0
+    flags_rejected: tuple[tuple[str, int], ...] = ()
+    outlier_ratio: Optional[float] = None
+    r_squared: tuple[float, float] = (0.0, 0.0)
+    gains: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    fallback_reason: Optional[str] = None
+    linear_input: bool = True  # assumption recorded per plan R-PCC-4
 
 
 def bp_rp_to_temperature(bp_rp: float) -> float:
@@ -132,28 +188,22 @@ def temperature_to_rgb(temp_k: float) -> tuple[float, float, float]:
     return (max(0.0, r), max(0.0, g), max(0.0, b))
 
 
-def query_gaia_field(
+def _fetch_gaia_field_network(
     ra_center: float,
     dec_center: float,
     radius_deg: float,
-    mag_limit: float = 18.0,
-    min_bp_rp: float = -0.5,
-    max_bp_rp: float = 3.5,
-    cache_dir: "Path | None" = None,
+    mag_limit: float,
+    min_bp_rp: float,
+    max_bp_rp: float,
+    cache_dir: Path,
+    cache_file: Path,
+    fields: str,
 ) -> list[GaiaStar]:
-    """Query Gaia DR3 catalog for stars in a circular field.
+    """Network fetch (Gaia TAP) with chunking fallback and CSV cache write.
 
-    Args:
-        ra_center: Right ascension of field center (degrees)
-        dec_center: Declination of field center (degrees)
-        radius_deg: Search radius (degrees)
-        mag_limit: Maximum G magnitude
-        min_bp_rp: Minimum BP-RP color (filter out hot/blue stars)
-        max_bp_rp: Maximum BP-RP color (filter out cool/red giants)
-        cache_dir: Override the Gaia cache directory (tests only)
-
-    Returns:
-        List of GaiaStar objects
+    Internal helper used by :func:`query_gaia_field` and
+    :class:`~astrostack.celestial.catalog_provider.GaiaCatalogProvider`.
+    Returns ``[]`` on failure to preserve legacy ``query_gaia_field`` behavior.
     """
     try:
         from astroquery.gaia import Gaia
@@ -161,140 +211,61 @@ def query_gaia_field(
         logger.error("astroquery not installed. Install: pip install astroquery")
         return []
 
-    query = f"""
-    SELECT source_id, ra, dec, phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag,
-           bp_rp, parallax
-    FROM gaiadr3.gaia_source
-    WHERE CONTAINS(
-        POINT('ICRS', ra, dec),
-        CIRCLE('ICRS', {ra_center}, {dec_center}, {radius_deg})
-    ) = 1
-    AND phot_g_mean_mag < {mag_limit}
-    AND bp_rp BETWEEN {min_bp_rp} AND {max_bp_rp}
-    AND phot_bp_mean_mag IS NOT NULL
-    AND phot_rp_mean_mag IS NOT NULL
-    ORDER BY phot_g_mean_mag
-    """
-
-    logger.info("Querying Gaia DR3: RA=%.4f, Dec=%.4f, radius=%.4f deg",
-                ra_center, dec_center, radius_deg)
-
-    # --- local cache: query online once per field, offline forever after ---
-    # Tolerant lookup: ANY cached field whose centre is within 0.3 deg and
-    # whose radius/mag-limit cover the request satisfies it (cached rows are
-    # then filtered to the requested circle/magnitude).  This keeps PCC
-    # offline even when the caller's centre/radius differ slightly from the
-    # original query.
-    if cache_dir is None:
-        cache_dir = Path.home() / ".astrostack" / "gaia_cache"
-    cache_dir = Path(cache_dir)
-    cache_file = (
-        cache_dir / f"gaia_{ra_center:.4f}_{dec_center:.4f}_"
-        f"{radius_deg:.3f}_{mag_limit:.1f}.csv"
-    )
-    candidates_cache = sorted(cache_dir.glob("gaia_*.csv")) if cache_dir.exists() else []
-    chosen = None
-    if cache_file.exists():
-        chosen = cache_file
-    else:
-        # Pick the DENSEST cached field that fully covers the request
-        # (largest mag limit, then largest radius) — with several caches on
-        # disk, name-order could otherwise pick a sparser one.  Coverage
-        # needs true angular separation: the old planar hypot() ignored
-        # cos(dec) and the RA wrap, so it both wrongly rejected valid
-        # off-axis caches and accepted non-covering far-away ones.
-        from astropy.coordinates import SkyCoord
-        import astropy.units as u
-
-        want = SkyCoord(ra_center * u.deg, dec_center * u.deg)
-        best = None  # (cmag, crad, path)
-        for cf in candidates_cache:
-            try:
-                parts = cf.stem.split("_")
-                cra, cdec, crad, cmag = (
-                    float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
-                )
-            except Exception:
-                continue
-            offset = want.separation(SkyCoord(cra * u.deg, cdec * u.deg)).deg
-            if offset + radius_deg <= crad and cmag >= mag_limit:
-                if best is None or (cmag, crad) > best[:2]:
-                    best = (cmag, crad, cf)
-        if best is not None:
-            chosen = best[2]
-    if chosen is not None:
-        try:
-            import csv as _csv
-
-            cosr = float(np.cos(np.deg2rad(max(abs(dec_center), 1e-6))))
-            stars = []
-            with open(chosen, newline="", encoding="utf-8") as f:
-                for row in _csv.DictReader(f):
-                    sra, sdec = float(row["ra"]), float(row["dec"])
-                    dra = (sra - ra_center + 180.0) % 360.0 - 180.0  # RA wrap
-                    off = float(np.hypot(dra * cosr, sdec - dec_center))
-                    if off > radius_deg or float(row["phot_g_mean_mag"]) >= mag_limit:
-                        continue
-                    stars.append(GaiaStar(
-                        source_id=int(row["source_id"]),
-                        ra=sra, dec=sdec,
-                        phot_g_mean_mag=float(row["phot_g_mean_mag"]),
-                        phot_bp_mean_mag=float(row["phot_bp_mean_mag"]),
-                        phot_rp_mean_mag=float(row["phot_rp_mean_mag"]),
-                        bp_rp=float(row["bp_rp"]),
-                        parallax=float(row["parallax"]) if row["parallax"] else None,
-                    ))
-            if len(stars) >= 20:
-                logger.info("Gaia cache hit: %d stars from %s", len(stars), chosen.name)
-                return stars
-            # Offline mode (truthy ASTROSTACK_GAIA_OFFLINE): the sparse cache is
-            # the honest answer — never fall through to the network (the TAP
-            # fallback would otherwise turn a deterministic offline test into
-            # a rate-limit 429, i.e. order-dependent flakiness).
-            from astrostack.celestial.catalog_provider import is_gaia_offline
-
-            if is_gaia_offline():
-                logger.warning(
-                    "Gaia offline mode: returning the %d cached stars as-is",
-                    len(stars),
-                )
-                return stars
-            logger.warning("Gaia cache too sparse (%d) — re-querying", len(stars))
-        except Exception as exc:
-            logger.warning("Gaia cache unreadable (%s) — re-querying", exc)
-
-    def _run_query(sql: str, attempts: int = 2):
-        """Launch a TAP job with one retry — the Gaia server intermittently
-        500s under load."""
-        last: Exception = RuntimeError("unreachable")
-        for i in range(attempts):
-            try:
-                return Gaia.launch_job_async(sql).get_results()
-            except Exception as exc:
-                last = exc
-                logger.warning("Gaia query attempt %d failed: %s", i + 1, exc)
-        raise last
-
     try:
+        logger.info(
+            "Querying Gaia DR3: RA=%.4f, Dec=%.4f, radius=%.3f°, mag<%.1f, bp_rp in (%.2f,%.2f)",
+            ra_center, dec_center, radius_deg, mag_limit, min_bp_rp, max_bp_rp,
+        )
+
+        query = f"""
+        SELECT TOP 100000
+            {fields}
+        FROM gaiadr3.gaia_source
+        WHERE CONTAINS(
+            POINT('ICRS', ra, dec),
+            CIRCLE('ICRS', {ra_center}, {dec_center}, {radius_deg})
+        ) = 1
+        AND phot_g_mean_mag < {mag_limit}
+        AND phot_bp_mean_mag IS NOT NULL
+        AND phot_rp_mean_mag IS NOT NULL
+        AND bp_rp IS NOT NULL
+        AND bp_rp > {min_bp_rp}
+        AND bp_rp < {max_bp_rp}
+        ORDER BY phot_g_mean_mag ASC
+        """
+
+        Gaia.ROW_LIMIT = 50000
+        from time import sleep
+
+        def _run_query(sql: str, attempts: int = 2):
+            last_exc = None
+            for attempt in range(attempts):
+                try:
+                    job = Gaia.launch_job_async(sql)
+                    return job.get_results()
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning("Gaia TAP attempt %d failed: %s", attempt + 1, exc)
+                    sleep(2 + attempt * 3)
+            raise last_exc
+
         try:
             table = _run_query(query)
         except Exception as big_exc:
-            # Wide+faint queries blow the TAP server up (HTTP 500).  Cover
-            # the circle with a hexagonal 7-cell pattern — centre + 6 cells
-            # at R/2 offset, each of radius R/2, reaching exactly R — and
-            # merge; every chunk stays small enough to serve.
             logger.warning("Full-field Gaia query failed (%s) — chunking", big_exc)
-            cosd = max(float(np.cos(np.deg2rad(dec_center))), 0.2)
-            cells = [(ra_center, dec_center)]
-            for k in range(6):
-                ang = np.deg2rad(60.0 * k)
-                cells.append((
-                    ra_center + radius_deg / 2 * float(np.cos(ang)) / cosd,
-                    dec_center + radius_deg / 2 * float(np.sin(ang)),
-                ))
-            merged = []
-            seen_ids: set[int] = set()
-            for cra, cdec in cells:
+            import math as _m
+
+            r_sub = radius_deg / 2.0
+            d = r_sub * _m.sqrt(3)
+            dec_r = _m.radians(dec_center)
+            offsets = [(0.0, 0.0)] + [
+                (d * _m.cos(a) / max(_m.cos(dec_r), 1e-3), d * _m.sin(a))
+                for a in [i * _m.pi / 3 for i in range(6)]
+            ]
+            merged, seen_ids = [], set()
+            for dra, ddec in offsets:
+                cra = ra_center + dra
+                cdec = max(-89.5, min(89.5, dec_center + ddec))
                 sub = query.replace(
                     f"CIRCLE('ICRS', {ra_center}, {dec_center}, {radius_deg})",
                     f"CIRCLE('ICRS', {cra}, {cdec}, {radius_deg / 2 + 0.01})",
@@ -310,6 +281,18 @@ def query_gaia_field(
         stars = []
         rows_for_cache = []
         for row in table:
+            # chunked results may be plain dict-like from astroquery table rows
+            try:
+                par = row['parallax']
+            except Exception:
+                par = None
+            if par is None or par == '':
+                par_val = None
+            else:
+                try:
+                    par_val = float(par)
+                except Exception:
+                    par_val = None
             star = GaiaStar(
                 source_id=int(row['source_id']),
                 ra=float(row['ra']),
@@ -318,7 +301,7 @@ def query_gaia_field(
                 phot_bp_mean_mag=float(row['phot_bp_mean_mag']),
                 phot_rp_mean_mag=float(row['phot_rp_mean_mag']),
                 bp_rp=float(row['bp_rp']),
-                parallax=float(row['parallax']) if row['parallax'] else None,
+                parallax=par_val,
             )
             stars.append(star)
             rows_for_cache.append({
@@ -326,19 +309,19 @@ def query_gaia_field(
                 "phot_g_mean_mag": star.phot_g_mean_mag,
                 "phot_bp_mean_mag": star.phot_bp_mean_mag,
                 "phot_rp_mean_mag": star.phot_rp_mean_mag,
-                "bp_rp": star.bp_rp, "parallax": star.parallax or "",
+                "bp_rp": star.bp_rp, "parallax": star.parallax if star.parallax is not None else "",
             })
 
-        # persist for offline reuse
         try:
             cache_dir.mkdir(parents=True, exist_ok=True)
             import csv as _csv
 
-            with open(cache_file, "w", newline="", encoding="utf-8") as f:
-                writer = _csv.DictWriter(f, fieldnames=list(rows_for_cache[0].keys()))
-                writer.writeheader()
-                writer.writerows(rows_for_cache)
-            logger.info("Gaia results cached to %s", cache_file)
+            if rows_for_cache:
+                with open(cache_file, "w", newline="", encoding="utf-8") as f:
+                    writer = _csv.DictWriter(f, fieldnames=list(rows_for_cache[0].keys()))
+                    writer.writeheader()
+                    writer.writerows(rows_for_cache)
+                logger.info("Gaia results cached to %s", cache_file)
         except Exception as exc:
             logger.warning("Gaia cache write failed: %s", exc)
 
@@ -348,6 +331,95 @@ def query_gaia_field(
     except Exception as e:
         logger.error("Gaia query failed: %s", e)
         return []
+
+
+def query_gaia_field(
+    ra_center: float,
+    dec_center: float,
+    radius_deg: float,
+    mag_limit: float = 18.0,
+    min_bp_rp: float = -0.5,
+    max_bp_rp: float = 3.5,
+    cache_dir: "Path | None" = None,
+) -> list[GaiaStar]:
+    """Query Gaia DR3 catalog for stars in a field.
+
+    Compatibility wrapper over :class:`~astrostack.celestial.catalog_provider.GaiaCatalogProvider`
+    (vendored patch + local CSV cache precedence) with legacy sparse-cache
+    refresh semantics: an online request treats a covering CSV cache with
+    <20 stars as stale and re-queries the network (chunked on 500s). Offline
+    mode (``ASTROSTACK_GAIA_OFFLINE``) never contacts the network and returns
+    the sparse local cache as the honest answer.
+
+    Args:
+        ra_center: Field center RA (degrees, ICRS)
+        dec_center: Field center Dec (degrees, ICRS)
+        radius_deg: Search radius (degrees)
+        mag_limit: Magnitude limit (G-band)
+        min_bp_rp: Minimum BP-RP color (network query filter)
+        max_bp_rp: Maximum BP-RP color (network query filter)
+        cache_dir: Directory for caching Gaia queries (default: ~/.astrostack/gaia_cache)
+
+    Returns:
+        List of GaiaStar objects with photometry
+    """
+    if cache_dir is None:
+        cache_dir = Path.home() / ".astrostack" / "gaia_cache"
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    cache_key = f"gaia_{ra_center:.4f}_{dec_center:.4f}_{radius_deg:.3f}_{mag_limit:.1f}"
+    cache_file = cache_dir / f"{cache_key}.csv"
+    fields = "source_id, ra, dec, phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag, bp_rp, parallax"
+
+    from astrostack.celestial.catalog_provider import GaiaCatalogProvider, is_gaia_offline
+
+    offline = is_gaia_offline()
+    provider = GaiaCatalogProvider(csv_cache_dir=cache_dir, allow_network=False)
+    try:
+        local_res = provider.query_cone(
+            ra_center, dec_center, radius_deg, mag_limit=mag_limit, allow_empty=True,
+        )
+    except Exception:
+        local_res = None
+
+    if local_res is not None:
+        src = getattr(local_res.provenance, "source", None)
+        if src in ("vendored_patch", "vendored"):
+            logger.info(
+                "Gaia query served from vendored patch (%d stars, %s)",
+                len(local_res.records), local_res.provenance.patch_keys,
+            )
+            return local_res.to_gaia_stars()
+        if src in ("csv_cache", "local_csv_cache"):
+            stars = local_res.to_gaia_stars()
+            cache_name = "cache"
+            paths = getattr(local_res.provenance, "cache_paths", None) or getattr(local_res.provenance, "paths", None) or ()
+            if paths:
+                try:
+                    cache_name = Path(paths[0]).name
+                except Exception:
+                    cache_name = str(paths[0])
+            if len(stars) >= 20:
+                logger.info("Gaia cache hit: %d stars from %s", len(stars), cache_name)
+                return stars
+            if offline:
+                logger.info("Gaia cache hit (offline, %d stars) from %s", len(stars), cache_name)
+                return stars
+            logger.info("Gaia cache has only %d stars — re-querying with wider field", len(stars))
+            # fall through to network fetch (sparse-refresh)
+
+    if offline:
+        logger.warning(
+            "Gaia offline and no local coverage for RA=%.4f Dec=%.4f r=%.3f mag<%.1f",
+            ra_center, dec_center, radius_deg, mag_limit,
+        )
+        return []
+
+    return _fetch_gaia_field_network(
+        ra_center, dec_center, radius_deg, mag_limit,
+        min_bp_rp, max_bp_rp, cache_dir, cache_file, fields,
+    )
 
 
 def match_stars_to_catalog(
@@ -531,6 +603,58 @@ def apply_photometric_calibration(
     return out
 
 
+def _pcc_catalog_source(
+    ra_center: float, dec_center: float, radius_deg: float, mag_limit: float
+) -> Optional[str]:
+    """Coverage provenance label for the PCC field (cheap, offline-only)."""
+    try:
+        from astrostack.celestial.catalog_provider import GaiaCatalogProvider
+
+        return GaiaCatalogProvider().coverage(
+            float(ra_center), float(dec_center), float(radius_deg), mag_limit=mag_limit
+        ).source
+    except Exception:
+        return None
+
+
+def _pcc_measure(
+    rgb: np.ndarray,
+    detected_stars: list[tuple[float, float]],
+    gaia_stars: list[GaiaStar],
+    matches_idx: list[tuple[int, int]],
+) -> tuple[list[StarMatch], dict[str, int]]:
+    """Measure matched stars via the shared photometry contract.
+
+    Returns ``(star_matches, flags_rejected)`` where ``flags_rejected`` counts
+    measurement flags of matched-but-unusable stars (plan R-INFRA-2).
+    """
+    from astrostack.photometry import PhotometryParams, measure_star_photometry
+
+    params = PhotometryParams()  # r_ap=6, r_in=6, r_out=12
+    det_indices = [det_idx for det_idx, _ in matches_idx]
+    det_coords = [detected_stars[i] for i in det_indices]
+    measurements = measure_star_photometry(rgb, det_coords, params=params)
+    star_matches: list[StarMatch] = []
+    flags_rejected: dict[str, int] = {}
+    for (_det_idx, gaia_idx), m in zip(matches_idx, measurements):
+        if not m.usable:
+            for f in m.flags:
+                flags_rejected[f] = flags_rejected.get(f, 0) + 1
+            continue
+        if any((not np.isfinite(f)) or f <= 0.0 for f in m.flux):
+            flags_rejected["nonpositive_flux"] = flags_rejected.get("nonpositive_flux", 0) + 1
+            continue
+        star_matches.append(
+            StarMatch(
+                x=m.x,
+                y=m.y,
+                gaia=gaia_stars[gaia_idx],
+                measured_flux=tuple(float(f) for f in m.flux),
+            )
+        )
+    return star_matches, flags_rejected
+
+
 def photometric_color_calibration(
     rgb: np.ndarray,
     wcs,  # astropy.wcs.WCS object
@@ -538,46 +662,70 @@ def photometric_color_calibration(
     gaia_mag_limit: float = 18.0,
     match_radius_arcsec: float = 3.0,
     fallback_method: str = "star_wb",  # "star_wb" or "gray_world"
+    *,
+    gates: Optional[PCCGateConfig] = None,
+    assume_linear: bool = True,
 ) -> PhotometricCalibrationResult:
     """Full photometric color calibration using Gaia catalog.
 
     Workflow:
     1. Query Gaia for field stars
     2. Match detected stars to catalog
-    3. Measure fluxes via aperture photometry
+    3. Measure fluxes via shared aperture-photometry contract
     4. Fit linear model
-    5. Apply calibration
+    5. Gate quality (matches, outlier ratio, gain sanity) and apply
 
-    Falls back to star_white_balance or gray_world if insufficient matches.
+    Falls back to star_white_balance or gray_world when quality gates fail;
+    every fallback is labeled via ``fallback_reason`` + ``provenance``.
 
     Args:
-        rgb: Input RGB image (H, W, 3)
+        rgb: Input RGB image (H, W, 3). Assumed linear (see ``assume_linear``).
         wcs: WCS transformation (from plate solving)
         detected_stars: Pre-detected star list (x, y). If None, auto-detect.
         gaia_mag_limit: Maximum G magnitude for catalog query
         match_radius_arcsec: Matching tolerance in arcseconds
         fallback_method: Method if Gaia fails ("star_wb" or "gray_world")
+        gates: Quality gates; defaults to :class:`PCCGateConfig`.
+        assume_linear: Records the linear-input assumption (plan R-PCC-4);
+            a uint8 input cannot be linear astro data and is warned about.
 
     Returns:
-        PhotometricCalibrationResult with calibrated image and metadata
+        PhotometricCalibrationResult with calibrated image, provenance and
+        labeled fallback reason.
     """
     from astrostack import color_calib
 
     if rgb.ndim != 3 or rgb.shape[2] != 3:
         raise ValueError("Expected RGB image (H, W, 3)")
+    if not assume_linear:
+        raise ValueError(
+            "photometric_color_calibration requires linear input; "
+            "stretch/undo the stretch before PCC (plan R-PCC-4)"
+        )
+    if rgb.dtype == np.uint8:
+        # Typed telemetry, not silent: display-range data is not linear.
+        logger.warning(
+            "PCC linear-input contract: input is uint8 (display range); "
+            "gains may be systematically wrong — convert to linear float first"
+        )
+    if gates is None:
+        gates = PCCGateConfig()
+    n_detected = 0
 
     # Step 1: Detect stars if not provided
     if detected_stars is None:
         logger.info("Auto-detecting stars for photometry")
         luminance = rgb[..., 1].copy()
         detected_stars = color_calib._detect_bright_stars(luminance, n_stars=200, bg_sigma=4.0)
+    n_detected = len(detected_stars)
 
-    if len(detected_stars) < 10:
-        logger.warning("Too few detected stars (%d), falling back to %s",
-                      len(detected_stars), fallback_method)
-        return _fallback_calibration(rgb, fallback_method)
+    if n_detected < gates.min_matches:
+        reason = f"too_few_detected_stars ({n_detected} < {gates.min_matches})"
+        logger.warning("Too few detected stars (%d), falling back to %s", n_detected, fallback_method)
+        return _fallback_calibration(rgb, fallback_method, reason=reason, n_detected=n_detected)
 
     # Step 2: Query Gaia catalog
+    catalog_source: Optional[str] = None
     try:
         # Get field center from WCS
         h, w = rgb.shape[:2]
@@ -591,55 +739,106 @@ def photometric_color_calibration(
         corner = SkyCoord(ra=corner_ra*u.deg, dec=corner_dec*u.deg)
         radius_deg = center.separation(corner).deg
 
+        catalog_source = _pcc_catalog_source(ra_center, dec_center, radius_deg, gaia_mag_limit)
         gaia_stars = query_gaia_field(ra_center, dec_center, radius_deg, mag_limit=gaia_mag_limit)
 
-        if len(gaia_stars) < 10:
+        if len(gaia_stars) < gates.min_matches:
+            reason = f"too_few_catalog_stars ({len(gaia_stars)} < {gates.min_matches})"
             logger.warning("Too few Gaia stars (%d), falling back", len(gaia_stars))
-            return _fallback_calibration(rgb, fallback_method)
+            return _fallback_calibration(
+                rgb, fallback_method, reason=reason,
+                n_detected=n_detected, n_catalog=len(gaia_stars),
+                catalog_source=catalog_source,
+            )
 
     except Exception as e:
+        reason = f"gaia_query_failed ({e})"
         logger.error("Gaia query failed: %s, falling back", e)
-        return _fallback_calibration(rgb, fallback_method)
+        return _fallback_calibration(
+            rgb, fallback_method, reason=reason,
+            n_detected=n_detected, catalog_source=catalog_source,
+        )
 
     # Step 3: Match stars
     matches_idx = match_stars_to_catalog(detected_stars, gaia_stars, wcs, match_radius_arcsec)
 
-    if len(matches_idx) < 10:
+    if len(matches_idx) < gates.min_matches:
+        reason = f"too_few_matches ({len(matches_idx)} < {gates.min_matches})"
         logger.warning("Too few matches (%d), falling back", len(matches_idx))
-        return _fallback_calibration(rgb, fallback_method)
+        return _fallback_calibration(
+            rgb, fallback_method, reason=reason,
+            n_detected=n_detected, n_catalog=len(gaia_stars),
+            catalog_source=catalog_source, n_pairs=len(matches_idx),
+        )
 
     # Step 4: Measure fluxes (shared photometry contract, legacy geometry).
-    from astrostack.photometry import PhotometryParams, measure_star_photometry
+    star_matches, flags_rejected = _pcc_measure(rgb, detected_stars, gaia_stars, matches_idx)
 
-    params = PhotometryParams()  # r_ap=6, r_in=6, r_out=12
-    det_indices = [det_idx for det_idx, _ in matches_idx]
-    det_coords = [detected_stars[i] for i in det_indices]
-    measurements = measure_star_photometry(rgb, det_coords, params=params)
-    star_matches = []
-    for (det_idx, gaia_idx), m in zip(matches_idx, measurements):
-        if not m.usable:
-            continue
-        if any((not np.isfinite(f)) or f <= 0.0 for f in m.flux):
-            continue
-        star_matches.append(StarMatch(
-            x=m.x, y=m.y,
-            gaia=gaia_stars[gaia_idx],
-            measured_flux=tuple(float(f) for f in m.flux),
-        ))
-
-    if len(star_matches) < 10:
+    if len(star_matches) < gates.min_matches:
+        reason = f"too_few_photometric_matches ({len(star_matches)} < {gates.min_matches})"
         logger.warning("Too few photometric matches (%d), falling back", len(star_matches))
-        return _fallback_calibration(rgb, fallback_method)
+        return _fallback_calibration(
+            rgb, fallback_method, reason=reason,
+            n_detected=n_detected, n_catalog=len(gaia_stars),
+            catalog_source=catalog_source, n_pairs=len(matches_idx),
+            n_usable=len(star_matches), flags_rejected=flags_rejected,
+        )
 
     # Step 5: Fit model
     gains, offsets, n_outliers, r_squared = fit_photometric_model(star_matches)
+    outlier_ratio = float(n_outliers) / float(len(star_matches))
 
     logger.info("Photometric fit: %d stars, %d outliers, R²=(%.3f, %.3f)",
                len(star_matches), n_outliers, r_squared[0], r_squared[1])
     logger.info("Gains: R=%.3f, G=%.3f, B=%.3f", gains[0], gains[1], gains[2])
 
+    # Quality gates (plan R-PCC-3): labeled downgrade, never silent.
+    lo, hi = gates.gain_bounds
+    if outlier_ratio > gates.max_outlier_ratio:
+        reason = (
+            f"outlier_ratio {outlier_ratio:.2f} > {gates.max_outlier_ratio:.2f} "
+            f"({n_outliers}/{len(star_matches)})"
+        )
+        logger.error("PCC gate failed: %s — falling back to %s", reason, fallback_method)
+        return _fallback_calibration(
+            rgb, fallback_method, reason=reason,
+            n_detected=n_detected, n_catalog=len(gaia_stars),
+            catalog_source=catalog_source, n_pairs=len(matches_idx),
+            n_usable=len(star_matches), flags_rejected=flags_rejected,
+            outlier_ratio=outlier_ratio, r_squared=r_squared, gains=gains,
+        )
+    if not all(lo <= float(g) <= hi for g in gains):
+        reason = f"gain_outside_sanity_bounds {tuple(round(float(g), 3) for g in gains)} not within [{lo}, {hi}]"
+        logger.error("PCC gate failed: %s — falling back to %s", reason, fallback_method)
+        return _fallback_calibration(
+            rgb, fallback_method, reason=reason,
+            n_detected=n_detected, n_catalog=len(gaia_stars),
+            catalog_source=catalog_source, n_pairs=len(matches_idx),
+            n_usable=len(star_matches), flags_rejected=flags_rejected,
+            outlier_ratio=outlier_ratio, r_squared=r_squared, gains=gains,
+        )
+    if max(r_squared) < gates.min_r_squared_warn:
+        logger.warning(
+            "PCC fit r² low (%.3f, %.3f) < %.2f: gains may be unreliable "
+            "(warning only, no gate — refine threshold with real-field stats)",
+            r_squared[0], r_squared[1], gates.min_r_squared_warn,
+        )
+
     # Step 6: Apply calibration
     calibrated = apply_photometric_calibration(rgb, gains, offsets)
+    provenance = PCCProvenance(
+        catalog_source=catalog_source,
+        n_detected=n_detected,
+        n_catalog=len(gaia_stars),
+        n_pairs=len(matches_idx),
+        n_usable=len(star_matches),
+        flags_rejected=tuple(sorted(flags_rejected.items())),
+        outlier_ratio=outlier_ratio,
+        r_squared=r_squared,
+        gains=tuple(float(g) for g in gains),
+        fallback_reason=None,
+        linear_input=True,
+    )
 
     return PhotometricCalibrationResult(
         rgb=calibrated,
@@ -648,16 +847,44 @@ def photometric_color_calibration(
         n_matches=len(star_matches),
         n_outliers_removed=n_outliers,
         r_squared=r_squared,
-        method="photometric_gaia"
+        method="photometric_gaia",
+        provenance=provenance,
     )
 
 
-def _fallback_calibration(rgb: np.ndarray, method: str) -> PhotometricCalibrationResult:
-    """Fallback to non-photometric calibration."""
+def _fallback_calibration(
+    rgb: np.ndarray,
+    method: str,
+    *,
+    reason: Optional[str] = None,
+    n_detected: int = 0,
+    n_catalog: int = 0,
+    catalog_source: Optional[str] = None,
+    n_pairs: int = 0,
+    n_usable: int = 0,
+    flags_rejected: Optional[dict[str, int]] = None,
+    outlier_ratio: Optional[float] = None,
+    r_squared: tuple[float, float] = (0.0, 0.0),
+    gains: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> PhotometricCalibrationResult:
+    """Fallback to non-photometric calibration (labeled, plan R-PCC-3)."""
     from astrostack import color_calib
 
+    provenance = PCCProvenance(
+        catalog_source=catalog_source,
+        n_detected=n_detected,
+        n_catalog=n_catalog,
+        n_pairs=n_pairs,
+        n_usable=n_usable,
+        flags_rejected=tuple(sorted((flags_rejected or {}).items())),
+        outlier_ratio=outlier_ratio,
+        r_squared=r_squared,
+        gains=tuple(float(g) for g in gains),
+        fallback_reason=reason,
+        linear_input=True,
+    )
     if method == "star_wb":
-        logger.info("Using star white balance fallback")
+        logger.info("Using star white balance fallback (reason: %s)", reason)
         calibrated, gains, n_stars = color_calib.star_white_balance(
             rgb, n_stars=200, enable_fallback=True
         )
@@ -668,10 +895,12 @@ def _fallback_calibration(rgb: np.ndarray, method: str) -> PhotometricCalibratio
             n_matches=n_stars,
             n_outliers_removed=0,
             r_squared=(0.0, 0.0),
-            method="star_wb"
+            method="star_wb",
+            fallback_reason=reason,
+            provenance=provenance,
         )
     else:  # gray_world
-        logger.info("Using gray world fallback")
+        logger.info("Using gray world fallback (reason: %s)", reason)
         gains = color_calib._gray_world_fallback(rgb)
         calibrated = rgb.astype(np.float32, copy=True)
         for c in range(3):
@@ -683,7 +912,9 @@ def _fallback_calibration(rgb: np.ndarray, method: str) -> PhotometricCalibratio
             n_matches=0,
             n_outliers_removed=0,
             r_squared=(0.0, 0.0),
-            method="gray_world"
+            method="gray_world",
+            fallback_reason=reason,
+            provenance=provenance,
         )
 
 
@@ -691,6 +922,8 @@ __all__ = [
     "GaiaStar",
     "StarMatch",
     "PhotometricCalibrationResult",
+    "PCCGateConfig",
+    "PCCProvenance",
     "bp_rp_to_temperature",
     "temperature_to_rgb",
     "query_gaia_field",
