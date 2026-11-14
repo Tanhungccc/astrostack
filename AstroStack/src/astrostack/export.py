@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from astrostack.errors import StackError
-from astrostack.stretch import color_preserving_stretch
+from astrostack.stretch import _quantize_uint8, color_preserving_stretch
 
 
 def stretch_to_8bit(
@@ -53,12 +53,11 @@ def stretch_to_8bit(
 
         img, _ = background_neutralization(img)
 
-    if img.ndim == 3 and img.shape[2] == 3:
-        finite_mask = np.isfinite(img)
-        if not finite_mask.any():
-            return np.zeros(img.shape, dtype=np.uint8)
-    elif not np.isfinite(img).any():
-        return np.zeros(img.shape, dtype=np.uint8)
+    if not np.isfinite(img).any():
+        raise StackError(
+            "export.stretch_to_8bit: every pixel is non-finite (NaN/Inf); "
+            "refusing to write a black image. Check the stack/rejection output."
+        )
 
     # Legacy single-curve paths kept for compatibility; they share the
     # luminance limits (never per-channel) so colour is not neutralised.
@@ -72,7 +71,7 @@ def stretch_to_8bit(
             stretched = np.log1p(normed * 9) / np.log1p(9)
         else:
             stretched = normed
-        return np.rint(np.clip(stretched * 255.0, 0, 255)).astype(np.uint8)
+        return _quantize_uint8(stretched, source="export.stretch_to_8bit")
 
     if method not in {"ghs", "asinh", "mtf"}:
         raise StackError(f"Unknown stretch method: {method!r}.")
@@ -110,7 +109,7 @@ def stretch_to_8bit(
         ghs_hp=ghs_hp,
         rgb_blend=rgb_blend,
     )
-    return np.rint(np.clip(stretched * 255.0, 0.0, 255.0)).astype(np.uint8)
+    return _quantize_uint8(stretched, source="export.stretch_to_8bit")
 
 
 def save_jpg_preview(
@@ -245,10 +244,12 @@ def save_png_preview(
     else:
         raise StackError(f"Unsupported image shape: {image.shape}")
     if image.ndim == 3 and image.shape[2] == 3:
-        cv2.imwrite(str(output_path), cv2.cvtColor(img_8bit, cv2.COLOR_RGB2BGR))
+        ok = cv2.imwrite(
+            str(output_path), cv2.cvtColor(img_8bit, cv2.COLOR_RGB2BGR)
+        )
     else:
-        cv2.imwrite(str(output_path), img_8bit)
-    if not Path(output_path).exists():
+        ok = cv2.imwrite(str(output_path), img_8bit)
+    if not ok:
         raise StackError(f"Failed to write PNG: {output_path}")
     return output_path
 

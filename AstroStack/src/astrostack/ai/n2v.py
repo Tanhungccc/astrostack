@@ -79,6 +79,22 @@ def train_n2v(
     data = fits.getdata(stack_path).astype(np.float32)
     if data.ndim == 3 and data.shape[0] == 3:
         data = np.moveaxis(data, 0, -1)
+    # Stage-0 guard: mono/2D stacks used to crash at the blind-spot
+    # broadcast (`shifted[my, mx] = pn[ny, nx]` with 2-D patches).
+    # Reject loud — N2V is an RGB-only denoiser.
+    if data.ndim != 3 or data.shape[2] != 3:
+        raise ValueError(
+            "N2V training requires an RGB stack (3, H, W) or (H, W, 3); "
+            f"got shape {data.shape}"
+        )
+    n_nonfinite = int(
+        np.isnan(data).sum() + np.isposinf(data).sum() + np.isneginf(data).sum()
+    )
+    if n_nonfinite:
+        logger.warning(
+            "N2V training stack contains %d non-finite pixels — zero-filled",
+            n_nonfinite,
+        )
     data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
     h, w = data.shape[:2]
     rng = np.random.default_rng(seed)
@@ -87,6 +103,11 @@ def train_n2v(
     scale = max(float(np.percentile(np.abs(data), 99.9)), 1e-6)
 
     torch.manual_seed(seed)
+    try:
+        torch.use_deterministic_algorithms(True)
+        torch.backends.cudnn.deterministic = True
+    except Exception:  # pragma: no cover - platform-dependent
+        logger.warning("N2V deterministic algorithms unavailable on this build")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     net = _tiny_unet().to(device)
     opt = torch.optim.Adam(net.parameters(), lr=1e-3)
@@ -136,14 +157,18 @@ def train_n2v(
 
     Path(out_path).with_suffix(".json").write_text(
         json.dumps({"scale": scale, "iterations": iterations,
-                    "source": str(stack_path)}), encoding="utf-8"
+                    "source": str(stack_path), "seed": seed,
+                    "device": device, "non_finite_replaced": n_nonfinite,
+                    "opset": 17}), encoding="utf-8"
     )
-    dummy = torch.zeros(1, 3, 256, 256)
+    dummy = torch.zeros(1, 3, 256, 256, device=next(net.parameters()).device)
     torch.onnx.export(
         net.eval(), dummy, str(out_path),
         input_names=["input"], output_names=["output"],
         dynamic_axes={"input": {0: "batch", 2: "h", 3: "w"},
                       "output": {0: "batch", 2: "h", 3: "w"}},
+        opset_version=17, do_constant_folding=True,
+        dynamo=False,  # legacy TorchScript exporter — no onnxscript dep
     )
     logger.info("N2V ONNX exported to %s", out_path)
     return out_path

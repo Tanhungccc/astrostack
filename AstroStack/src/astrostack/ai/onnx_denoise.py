@@ -6,7 +6,9 @@ when onnxruntime is not installed so the rest of the app keeps working.
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -19,6 +21,61 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     ort = None
     _ORT_AVAILABLE = False
+
+
+def normalisation_from_sidecar(model_path) -> tuple[str, float]:
+    """Read the trained normalisation contract next to an ONNX model.
+
+    Returns ``("sigma", sigma_ref)`` or ``("scale", p99.9)``.  A
+    missing/corrupt sidecar used to fall through to ``scale=1.0``, which
+    silently denoises at the wrong scale (S8 audit 2026-11-11).  Guessing
+    is not allowed: callers must provide a readable sidecar.
+    """
+    sidecar = Path(model_path).with_suffix(".json")
+    if not sidecar.exists():
+        raise StackError(
+            f"Denoise model sidecar missing: {sidecar}. Cannot determine " 
+            "normalisation (sigma_ref/scale); refusing to guess scale=1.0."
+        )
+    try:
+        meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - re-raised as typed
+        raise StackError(
+            f"Denoise model sidecar is unreadable: {sidecar}: {exc}"
+        ) from exc
+    if not isinstance(meta, dict):
+        raise StackError(f"Denoise model sidecar is not an object: {sidecar}")
+    declared = str(meta.get("normalisation", "")).lower()
+    if declared:
+        norm = declared
+    elif "sigma_ref" in meta or "sigma" in meta:
+        norm = "sigma"
+    elif "scale" in meta:
+        norm = "scale"
+    else:
+        raise StackError(
+            f"Denoise sidecar {sidecar} declares no normalisation " 
+            "(expected sigma_ref/sigma or scale)."
+        )
+    if norm == "sigma":
+        value = meta.get("sigma_ref", meta.get("sigma"))
+    elif norm == "scale":
+        value = meta.get("scale")
+    else:
+        raise StackError(
+            f"Denoise sidecar {sidecar} has unknown normalisation {norm!r}."
+        )
+    try:
+        value = float(value)
+    except (TypeError, ValueError) as exc:
+        raise StackError(
+            f"Denoise sidecar {sidecar} has non-numeric {norm} value {value!r}."
+        ) from exc
+    if not np.isfinite(value) or value <= 0.0:
+        raise StackError(
+            f"Denoise sidecar {sidecar} has invalid {norm}={value}; must be > 0."
+        )
+    return norm, value
 
 
 def wavelet_chroma_denoise(

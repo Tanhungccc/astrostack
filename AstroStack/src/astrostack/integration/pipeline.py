@@ -29,6 +29,41 @@ from astrostack.gpu.stacking_gpu import StreamingStack
 
 logger = logging.getLogger(__name__)
 
+_CACHE_WRITE_WARNED = False
+
+
+def _atomic_save_npy(path: Path, array: np.ndarray) -> None:
+    """Write ``array`` to ``path`` atomically (sibling temp + ``os.replace``).
+
+    A crash mid-``np.save`` used to leave a truncated cache file that the
+    next run could load as if it were complete; writing to a temp sibling
+    and replacing makes each cache entry all-or-nothing.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "wb") as stream:
+            np.save(stream, array)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _warn_cache_write_failed(exc: BaseException) -> None:
+    """Report a mosaic-cache write failure once per process (derived data)."""
+    global _CACHE_WRITE_WARNED
+    if _CACHE_WRITE_WARNED:
+        return
+    _CACHE_WRITE_WARNED = True
+    logger.warning(
+        "Mosaic cache write failed (%s: %s); continuing without the disk cache.",
+        type(exc).__name__,
+        exc,
+    )
+
 
 class ProcessingMode(Enum):
     """Processing mode selection"""
@@ -596,7 +631,9 @@ class IntegratedPipeline:
                     pattern = _peek_cfa(path, self.config.cfa_pattern_override)
                     return np.asarray(corrected, dtype=np.float32), pattern
                 except Exception:
-                    cache_file = cache_file  # fall through to recompute
+                    # The cache is derived data: recompute, and do not write
+                    # it back over the entry we just failed to read.
+                    cache_file = None
 
         image, cfa_pattern = _load_image_with_cfa(
             path, self.config.cfa_pattern_override
@@ -626,11 +663,18 @@ class IntegratedPipeline:
                 self._artifact_seen.add(str(path))
         corrected = np.ascontiguousarray(image, dtype=np.float32)
         if cache_file is not None:
+            mask = (
+                cosmetic_mask
+                if cfa_pattern is not None
+                else np.zeros(image.shape, dtype=bool)
+            )
             try:
-                np.save(cache_file, corrected)
-                np.save(cache_file.with_suffix(".mask.npy"), cosmetic_mask if cfa_pattern is not None else np.zeros_like(image, dtype=bool))
-            except Exception:
-                pass
+                # Mask first, image last: the image replace is the commit
+                # point, so a crash can never leave a half-written image.
+                _atomic_save_npy(cache_file.with_suffix(".mask.npy"), mask)
+                _atomic_save_npy(cache_file, corrected)
+            except Exception as exc:  # derived data: never fail the pipeline
+                _warn_cache_write_failed(exc)
         return corrected, cfa_pattern
 
     def _finish_from_corrected(
@@ -1923,33 +1967,17 @@ class IntegratedPipeline:
                 except Exception:
                     denoiser = None
         if denoiser is not None:
-            import json
+            from astrostack.ai.onnx_denoise import normalisation_from_sidecar
 
-            sidecar = Path(denoiser.model_path).with_suffix(".json")
-            meta = {}
-            if sidecar.exists():
-                try:
-                    meta = json.loads(sidecar.read_text())
-                except Exception:
-                    meta = {}
             _mode = "luma" if self.config.finish_denoise_luma else "rgb"
-            # Alcyone declares {"normalisation": "sigma", "sigma": s}; legacy
-            # N2V models only carry {"scale": p99.9}.  Picking the wrong one is
-            # silently destructive, so the choice is explicit.
-            # Every Alcyone sidecar carries "sigma_ref"; legacy N2V ones
-            # carry only "scale".  So a model trained before this patch still
-            # resolves to the sigma contract.
-            norm = str(meta.get("normalisation",
-                                "sigma" if meta.get("sigma_ref") else "scale"))
-            sig = meta.get("sigma") or meta.get("sigma_ref")
-            if norm == "sigma" and sig:
+            norm, value = normalisation_from_sidecar(denoiser.model_path)
+            if norm == "sigma":
                 work = denoiser.denoise_tiled(
-                    work, tile=512, overlap=32, sigma=float(sig), mode=_mode,
+                    work, tile=512, overlap=32, sigma=value, mode=_mode,
                 )
             else:
                 work = denoiser.denoise_tiled(
-                    work, tile=512, overlap=32,
-                    scale=float(meta.get("scale", 1.0)), mode=_mode,
+                    work, tile=512, overlap=32, scale=value, mode=_mode,
                 )
             chain_tag += "+N2V-ONNX" + ("-L" if _mode == "luma" else "")
             self.logger.info("Finish denoiser: N2V ONNX (%s, mode=%s)",

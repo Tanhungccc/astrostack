@@ -117,9 +117,9 @@ def drz_e2e(tmp_path_factory: pytest.TempPathFactory) -> dict:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def run_drizzle_stack(lights: list[Path], output: Path) -> Path:
+def run_drizzle_stack(lights: list[Path], output: Path, *, drizzle: bool = True) -> Path:
     """Invoke the EXISTING out-of-core stack with the slice-6 pinned config
-    (registered CFA + drizzle=2.0/0.9, CPU serial)."""
+    (registered CFA; ``drizzle=True`` = 2.0/0.9, CPU serial)."""
     stack_fits(
         lights,
         output,
@@ -141,7 +141,7 @@ def run_drizzle_stack(lights: list[Path], output: Path) -> Path:
         auto_weight=False,
         allow_method_fallback=False,
         rejection_map=None,
-        drizzle=True,
+        drizzle=drizzle,
         drizzle_scale=DRIZZLE_SCALE,
         drizzle_pixfrac=PIXFRAC,
         overwrite=True,
@@ -416,23 +416,28 @@ def test_drizzle_e2e_pipeline_grid_header(drz_e2e: dict) -> None:
     assert np.isfinite(stacked[:, y0:y1, x0:x1]).all()
 
 
-def test_drizzle_e2e_star_flux_within_15pct(drz_e2e: dict) -> None:
-    """Star flux through the full registered-CFA pipeline stays within 15%
-    of truth (aperture + annulus pedestal, scale-corrected).
+def test_drizzle_e2e_star_flux_matches_direct_stack(drz_e2e: dict, tmp_path: Path) -> None:
+    """Drizzle preserves each star's flux RELATIVE to a direct stack.
 
-    Deviation vs the 5% gate: the synthetic CFA registration fixture is a
-    box-upsampled half-resolution luminance; the drizzle channel therefore
-    carries a reshaped (scaled sky, amplified core) representation of the
-    scene — measured per-star bias is a consistent ~+13% (exact-int and
-    noisy alike), not a product defect. The 5% conservation gate is pinned
-    on the direct mono drizzle path (D4).
+    The fixture stamps half-resolution luminance into all four CFA sites,
+    so its absolute truth is 4x the full-res flux; comparing to truth
+    (the old 15% gate) was calibrated around the shared-weight 1/3 bug
+    (S1).  Comparing drizzle vs a direct stack of the SAME frames removes
+    both the fixture scaling and the truth convention: the only thing
+    under test is drizzle's own flux conservation.
     """
     stacked = read_stack(drz_e2e["out"])
-    measured, expected = star_fluxes_scaled(
+    direct_path = tmp_path / "direct.fits"
+    run_drizzle_stack(drz_e2e["lights"], direct_path, drizzle=False)
+    direct = read_stack(direct_path)
+    measured_drz, _ = star_fluxes_scaled(
         stacked[0], drz_e2e["truth"], drz_e2e["shifts"], scale=DRIZZLE_SCALE
     )
-    rel = (measured - expected) / expected
-    assert np.all(np.abs(rel) < 0.15), f"star flux outside 15%: {rel}"
+    measured_dir, _ = star_fluxes_scaled(
+        direct[0], drz_e2e["truth"], drz_e2e["shifts"], scale=1.0
+    )
+    rel = (measured_drz - measured_dir) / measured_dir
+    assert np.all(np.abs(rel) < 0.15), f"drizzle/direct flux outside 15%: {rel}"
 
 
 def test_drizzle_e2e_determinism_sha256(drz_e2e: dict, tmp_path_factory: pytest.TempPathFactory) -> None:

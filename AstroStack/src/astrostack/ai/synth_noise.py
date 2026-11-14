@@ -46,6 +46,7 @@ class SynthParams:
     dropout_rate: float = 0.20  # star knock-out (Seestar-style suppression)
     noise_mode: str = "frame_poisson"  # or "master_gaussian"
     master_sigma: float = 2.8  # ADU/pixel when noise_mode = master_gaussian
+    master_noise_corr: float = 0.0  # lag-1 autocorrelation of the noise (0 = white)
 
 
 def _moffat_kernel(fwhm: float, beta: float, size: int) -> np.ndarray:
@@ -233,8 +234,20 @@ def _one_crop(rng: np.random.Generator, crop: int, p: SynthParams,
     # Master-domain mode: additive Gaussian at deployment stack depth
     # (CLT) — σ = master_sigma per pixel (conference D1).
     if p.noise_mode == "master_gaussian":
-        noisy = clean + rng.normal(0.0, p.master_sigma, clean.shape)
-        noisy = noisy.astype(np.float32)
+        noise = rng.normal(0.0, p.master_sigma, clean.shape).astype(np.float32)
+        if p.master_noise_corr > 0:
+            # Real master noise is NOT white: stacking plus sub-pixel
+            # resampling correlates neighbouring pixels.  Measured on the v3
+            # masters 2026-11-10 (high-pass on an empty-sky block):
+            #   M45 lag-1 0.76 · M42 0.73 · M87 0.66, lag-2 ~0.15-0.28
+            # while the synthetic noise was iid.  A separable recursive filter
+            # reproduces that shape: out = (1-a)·eps + a·out(neighbour) gives
+            # lag-1 = a along each axis, then renormalise to keep sigma.
+            noise = _correlate_noise(noise, float(p.master_noise_corr))
+            std = float(noise.std())
+            if std > 0:
+                noise *= p.master_sigma / std
+        noisy = (clean + noise).astype(np.float32)
     else:
         signal_e = np.maximum(clean - p.bias, 0.0) / p.gain
         noisy = rng.poisson(signal_e).astype(np.float32) * p.gain
@@ -257,6 +270,42 @@ def _one_crop(rng: np.random.Generator, crop: int, p: SynthParams,
 # ---------------------------------------------------------------------------
 # Golden stats probe (test contract)
 # ---------------------------------------------------------------------------
+
+def _correlate_noise(noise: np.ndarray, rho: float) -> np.ndarray:
+    """Give white noise the lag structure measured on real stacks.
+
+    Real master noise is correlated by stacking plus sub-pixel resampling.  On
+    the v3 masters (high-pass over an empty-sky block, 2026-11-10) the lag-1
+    autocorrelation is 0.76 (M45) / 0.73 (M42) / 0.66 (M87), lag-2 is
+    0.15-0.28, lag-3 ~0 — while the synthetic noise was iid white.
+
+    Blurring white noise gives autocorr(lag) = exp(-lag^2/(4 sigma^2)), so
+    lag-1 = rho fixes sigma = 0.5*sqrt(-1/ln rho) (0.83 px at rho 0.66, 0.95 px
+    at 0.76) and lag-2 follows as rho^4 = 0.19/0.33 (measured 0.15-0.28).
+    A three-tap [c,1,c] kernel was tried first and cannot exceed lag-1 = 0.667,
+    so it silently returned white noise for rho > 0.71.
+    """
+    rho = float(np.clip(rho, 0.0, 0.95))
+    if rho <= 0.01:
+        return noise
+    sigma = 0.5 * math.sqrt(-1.0 / math.log(rho))
+    radius = max(1, int(math.ceil(3.0 * sigma)))
+    taps = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma) ** 2)
+    taps = (taps / taps.sum()).astype(np.float32)
+    out = np.array(noise, dtype=np.float32, copy=True)
+    for axis in (0, 1):
+        padded = np.pad(out, [(radius, radius) if a == axis else (0, 0)
+                              for a in (0, 1)], mode="edge")
+        acc = np.zeros_like(out)
+        length = out.shape[axis]
+        for index, tap in enumerate(taps):
+            if axis == 0:
+                acc += tap * padded[index:index + length, :]
+            else:
+                acc += tap * padded[:, index:index + length]
+        out = acc
+    return out
+
 
 def probe_noise_stats(noisy: np.ndarray, clean: np.ndarray, params: SynthParams):
     """Return (mean_diff, std_noisy, std_expected) on a flat crop.

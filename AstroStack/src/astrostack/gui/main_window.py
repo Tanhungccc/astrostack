@@ -526,27 +526,17 @@ class OnnxDenoiseWorker(QThread):
             work = np.moveaxis(data, 0, -1) if channels_first else data
             if work.ndim != 3 or work.shape[2] != 3:
                 raise ValueError("AI denoise needs an RGB image (H, W, 3)")
-            # Mirror the finish chain: sidecar scale + luma-only N2V.
-            import json as _json
+            # Mirror the finish chain: sidecar contract + luma-only N2V.
+            from astrostack.ai.onnx_denoise import normalisation_from_sidecar
 
-            sidecar = Path(denoiser.model_path).with_suffix(".json")
-            meta = {}
-            if sidecar.exists():
-                try:
-                    meta = _json.loads(sidecar.read_text())
-                except Exception:
-                    meta = {}
-            norm = str(meta.get("normalisation",
-                                "sigma" if meta.get("sigma_ref") else "scale"))
-            sig = meta.get("sigma") or meta.get("sigma_ref")
-            if norm == "sigma" and sig:
+            norm, value = normalisation_from_sidecar(denoiser.model_path)
+            if norm == "sigma":
                 out = denoiser.denoise_tiled(
-                    work, tile=512, overlap=32, sigma=float(sig), mode="luma",
+                    work, tile=512, overlap=32, sigma=value, mode="luma",
                 )
             else:
                 out = denoiser.denoise_tiled(
-                    work, tile=512, overlap=32,
-                    scale=float(meta.get("scale", 1.0)), mode="luma",
+                    work, tile=512, overlap=32, scale=value, mode="luma",
                 )
             out = np.asarray(out, dtype=np.float32)
             if channels_first:
