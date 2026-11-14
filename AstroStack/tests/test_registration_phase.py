@@ -45,11 +45,13 @@ import numpy as np
 import pytest
 
 from astrostack.errors import PCRegistrationError
+from astrostack.cfa import estimate_translation_hierarchical
 from astrostack.registration.phase import (
     PCParams,
     estimate_pc_translation,
     extract_registration_plane,
     peak_secondary_ratio,
+    prepare_phase_image,
 )
 from tests.synth import frames as fx
 
@@ -448,3 +450,70 @@ def test_pc_hann_guard_and_effective_flag() -> None:
     assert est_big.hann is True
     assert abs(est_big.dx - 12.0) <= SHIFT_TOL_PX
     assert abs(est_big.dy - (-8.0)) <= SHIFT_TOL_PX
+
+
+# ---------------------------------------------------------------------------
+# C2 criterion 1: sub-pixel accuracy of the hierarchical estimator
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dy,dx", [(0.3, 0.0), (-1.7, 0.0), (5.0, 0.0), (27.0, 0.0)])
+def test_hierarchical_subpixel_accuracy_005(dy, dx):
+    """C2 criterion 1: known sub-pixel shifts must land within 0.05 px.
+
+    Measured 2026-11-10 before the 2-D refine: fractional shifts came back
+    biased by -0.1 px (0.30 -> 0.20, -1.70 -> -1.80), which smears an
+    undersampled PSF a little more every with each dithered frame.
+    """
+    ref = _scene((512, 512), REG_STARS)
+    # _shift(img, dx, dy) shifts x first — keep the truth in the same order.
+    mov = _shift(ref, float(dx), float(dy))
+    est = estimate_translation_hierarchical(
+        prepare_phase_image(ref), prepare_phase_image(mov))
+    assert abs(est.dx - dx) <= 0.05, f"dx {est.dx:.3f} vs {dx}"
+    assert abs(est.dy - dy) <= 0.05, f"dy {est.dy:.3f} vs {dy}"
+
+
+def test_star_map_beats_static_pattern_zero_lag():
+    """A static sensor pattern must not pin the shift to (0, 0).
+
+    Measured on real Eagle/M16 frames (2026-11-10): the pattern correlates at
+    zero lag with 0.25 while the dithered sky only reaches 0.010, so PHASE
+    reported (0, 0) for frames that had moved 15-60 px; those frames were
+    then stacked unaligned and every star was erased (master had 0 px above
+    2000 ADU, a single frame through the same pipeline had 142).
+    """
+    from astrostack.cfa import prefer_star_shift
+    from astrostack.registration.phase import star_map_translation
+
+    rng = np.random.default_rng(1234)
+    height, width = 320, 320
+    pattern = rng.normal(0.0, 40.0, (height, width)).astype(np.float32)
+    sky = 1000.0
+    star_y = rng.integers(40, height - 40, 70)
+    star_x = rng.integers(40, width - 40, 70)
+    stars = np.zeros((height, width), np.float32)
+    stars[star_y, star_x] = 4000.0
+
+    def frame(dy: float, dx: float) -> np.ndarray:
+        sky_part = sky + pattern.copy()
+        moved = np.zeros_like(stars)
+        for y, x in zip(star_y, star_x):
+            yy, xx = int(round(y + dy)), int(round(x + dx))
+            if 0 <= yy < height and 0 <= xx < width:
+                moved[yy, xx] += 4000.0
+        img = sky_part + moved + rng.normal(0.0, 12.0, (height, width))
+        return img.astype(np.float32)
+
+    reference = frame(0, 0)
+    truth = (17.0, -11.0)          # (dx, dy)
+    moving = frame(truth[1], truth[0])
+
+    found = star_map_translation(reference, moving)
+    assert found is not None, "star map must see enough stars"
+    assert abs(found[0] - truth[0]) <= 0.4, found
+    assert abs(found[1] - truth[1]) <= 0.4, found
+
+    # the guarded estimator must not keep the (0, 0) answer PHASE would give
+    dx, dy = prefer_star_shift(reference, moving, 0.0, 0.0)
+    assert abs(dx - truth[0]) <= 0.4, (dx, dy)
+    assert abs(dy - truth[1]) <= 0.4, (dx, dy)

@@ -61,8 +61,46 @@ import logging
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 
 from astrostack.errors import PCRegistrationError, StackError
+
+# Reference-frame caches for the star-map guard (S1/A1).  The guard runs once
+# per frame against the SAME reference array; recomputing its star map and
+# centroids every frame cost ~1.17 s/frame.  Caches hold a strong reference
+# to the array (so its id cannot be reused) and one entry per kind; a
+# different reference object or parameter invalidates them.  Every cached
+# value is the exact output of the uncached function (bit-identical).
+_REFERENCE_STAR_MAP_CACHE: tuple[np.ndarray, float, np.ndarray, int] | None = None
+_REFERENCE_CENTROID_CACHE: tuple[np.ndarray, int, np.ndarray] | None = None
+
+
+def _cached_reference_star_map(
+    reference: np.ndarray, *, k_sigma: float
+) -> tuple[np.ndarray, int]:
+    """``star_map_image`` for a run's reference frame, computed once."""
+    global _REFERENCE_STAR_MAP_CACHE
+    array = np.asarray(reference)
+    cached = _REFERENCE_STAR_MAP_CACHE
+    if cached is not None and cached[0] is array and cached[1] == float(k_sigma):
+        return cached[2], cached[3]
+    star_map, count = star_map_image(array, k_sigma=k_sigma)
+    _REFERENCE_STAR_MAP_CACHE = (array, float(k_sigma), star_map, int(count))
+    return star_map, int(count)
+
+
+def _cached_reference_centroids(
+    reference: np.ndarray, *, max_stars: int
+) -> np.ndarray:
+    """``star_centroids`` for a run's reference frame, computed once."""
+    global _REFERENCE_CENTROID_CACHE
+    array = np.asarray(reference)
+    cached = _REFERENCE_CENTROID_CACHE
+    if cached is not None and cached[0] is array and cached[1] == int(max_stars):
+        return cached[2]
+    points = star_centroids(array, max_stars=int(max_stars))
+    _REFERENCE_CENTROID_CACHE = (array, int(max_stars), points)
+    return points
 
 # CAP-EXCEED(file>400): promoted move-table module (card 41 A.2) — the
 # measured estimator bodies plus the ratio gate, params and the A/B plan
@@ -233,6 +271,539 @@ def prepare_phase_image(image: np.ndarray, *, hann: bool = False) -> np.ndarray:
             * np.hanning(width).astype(np.float32)[None, :]
         )
     return np.ascontiguousarray(highpass, dtype=np.float32)
+
+
+def star_map_image(
+    image: np.ndarray,
+    *,
+    k_sigma: float = 8.0,
+    max_stars: int = 4000,
+    box: int = 5,
+    subpixel: bool = True,
+) -> tuple[np.ndarray, int]:
+    """Sparse map with a 1 at every compact source; 0 elsewhere.
+
+    Why this exists (measured 2026-11-10, Eagle/M16 475-frame stack): a
+    fixed-pattern (static sensor) signal shared by every frame correlates at
+    ZERO lag with amplitude 0.25, while the dithered sky correlates at the
+    true shift with amplitude 0.010 — 25x weaker.  Phase correlation
+    therefore locks onto (0, 0), the frames are stacked unaligned, and the
+    master ends up flat (max 1 588 ADU vs 10 982 for one frame through the
+    same pipeline; every star erased).  Replacing the image by its sparse
+    star map drops the zero-lag value to 0.000 and puts the true peak at
+    (-15, +26) px, exactly the offset measured independently from star
+    centroid matching.
+    """
+    values = np.asarray(image, dtype=np.float32)
+    finite = np.isfinite(values)
+    sky = float(np.median(values[finite])) if finite.any() else 0.0
+    spread = 1.4826 * float(np.median(np.abs(values[finite] - sky))) if finite.any() else 0.0
+    spread = max(spread, 1e-6)
+    work = np.where(finite, values, sky).astype(np.float32)
+    # Peaks must be found on the UNSMOOTHED quarter-sample image: these stars
+    # are 1-2 px wide, so even a sigma=1 blur removes ~40% of the peak and the
+    # 8-sigma gate then keeps 7 stars instead of 44 (measured).
+    local_max = work >= cv2.dilate(work, np.ones((box, box), np.uint8))
+    ys = xs = np.empty(0, dtype=np.int64)
+    for gate in (k_sigma, 5.0, 3.5):
+        peaks = local_max & (work > sky + gate * spread)
+        ys, xs = np.nonzero(peaks)
+        if ys.size >= 3 * max_stars or ys.size >= 40:
+            break
+    if ys.size > max_stars:
+        order = np.argsort(work[ys, xs])[::-1][:max_stars]
+        ys, xs = ys[order], xs[order]
+    star_map = np.zeros(values.shape, dtype=np.float32)
+    if subpixel:
+        # Splat each peak at its sub-pixel centroid.  A hard 1.0 per peak
+        # quantises the map to whole pixels, which biases the correlation by
+        # up to 0.25 px (measured: true 0.35 px -> 0.20 px) and that bias is
+        # what blurred the stack.
+        cys, cxs = _centroids_maybe_batch(work, ys, xs)
+        for index, (y, x) in enumerate(zip(ys, xs)):
+            fy, fx = cys[index], cxs[index]
+            if not (np.isfinite(fy) and np.isfinite(fx)):
+                fy, fx = float(y), float(x)
+            y0, x0 = int(np.floor(fy)), int(np.floor(fx))
+            wy, wx = fy - y0, fx - x0
+            for dy, wy_ in ((0, 1.0 - wy), (1, wy)):
+                for dx, wx_ in ((0, 1.0 - wx), (1, wx)):
+                    yy, xx = y0 + dy, x0 + dx
+                    if 0 <= yy < star_map.shape[0] and 0 <= xx < star_map.shape[1]:
+                        star_map[yy, xx] += np.float32(wy_ * wx_)
+    else:
+        star_map[ys, xs] = 1.0
+    return star_map, int(ys.size)
+
+
+def _centroid(image: np.ndarray, y: int, x: int, radius: int = 2) -> tuple[float, float] | None:
+    """Flux-weighted centroid of one source inside its ``radius`` box."""
+    height, width = image.shape
+    y0, y1 = max(y - radius, 0), min(y + radius + 1, height)
+    x0, x1 = max(x - radius, 0), min(x + radius + 1, width)
+    cut = np.asarray(image[y0:y1, x0:x1], dtype=np.float64)
+    sky = float(np.median(cut))
+    weights = cut - sky
+    weights[weights < 0] = 0.0
+    total = weights.sum()
+    if total <= 0:
+        return None
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    return float((weights * yy).sum() / total), float((weights * xx).sum() / total)
+
+
+def _centroids_batch(
+    image: np.ndarray, ys: np.ndarray, xs: np.ndarray, radius: int = 2
+) -> tuple[np.ndarray, np.ndarray]:
+    """Batched ``_centroid`` for many sources; NaN rows mean no flux.
+
+    Interior sources use one gathered ``(N, 2r+1, 2r+1)`` window, which keeps
+    the same float64 median / C-order pairwise sums as the per-star path
+    (the windows are contiguous slices of the same array).  Sources within
+    ``radius`` of a border fall back to :func:`_centroid` so clipped windows
+    stay exact.
+    """
+    values = np.asarray(image)
+    ys = np.asarray(ys, dtype=np.int64).reshape(-1)
+    xs = np.asarray(xs, dtype=np.int64).reshape(-1)
+    out = np.full((ys.size, 2), np.nan, dtype=np.float64)
+    if ys.size == 0:
+        return out[:, 0], out[:, 1]
+    height, width = values.shape
+    interior = (
+        (ys >= radius) & (ys < height - radius)
+        & (xs >= radius) & (xs < width - radius)
+    )
+    if interior.any():
+        iy = ys[interior][:, None] + np.arange(-radius, radius + 1)
+        ix = xs[interior][:, None] + np.arange(-radius, radius + 1)
+        windows = values[iy[:, :, None], ix[:, None, :]].astype(np.float64)
+        count = windows.shape[0]
+        sky = np.median(windows.reshape(count, -1), axis=1)
+        weights = np.maximum(windows - sky[:, None, None], 0.0)
+        total = weights.sum(axis=(1, 2))
+        valid = total > 0.0
+        yy = iy[:, :, None].astype(np.float64)
+        xx = ix[:, None, :].astype(np.float64)
+        cy = np.full(count, np.nan)
+        cx = np.full(count, np.nan)
+        if valid.any():
+            cy[valid] = (
+                (weights[valid] * yy[valid]).sum(axis=(1, 2)) / total[valid]
+            )
+            cx[valid] = (
+                (weights[valid] * xx[valid]).sum(axis=(1, 2)) / total[valid]
+            )
+        out[interior, 0] = cy
+        out[interior, 1] = cx
+    for index in np.nonzero(~interior)[0]:
+        centroid = _centroid(values, int(ys[index]), int(xs[index]), radius)
+        if centroid is not None:
+            out[index] = centroid
+    return out[:, 0], out[:, 1]
+
+
+def _centroids_maybe_batch(
+    image: np.ndarray,
+    ys: np.ndarray,
+    xs: np.ndarray,
+    radius: int = 2,
+    *,
+    threshold: int = 512,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-star centroid for sparse fields, batched gather for dense ones.
+
+    Measured on a real 140-peak green plane: the batched 5x5 gather costs
+    0.054 s while 140 per-star slices cost 0.0056 s (advanced indexing and
+    per-row median dominate).  The batch only pays off for the dense star
+    maps (thousands of peaks), so the threshold keeps both regimes exact.
+    """
+    if len(ys) < int(threshold):
+        out = np.full((len(ys), 2), np.nan, dtype=np.float64)
+        for index, (y, x) in enumerate(zip(ys, xs)):
+            centroid = _centroid(image, int(y), int(x), radius)
+            if centroid is not None:
+                out[index] = centroid
+        return out[:, 0], out[:, 1]
+    return _centroids_batch(image, ys, xs, radius)
+
+
+def refine_shift_with_centroids(
+    reference: np.ndarray,
+    moving: np.ndarray,
+    dx: float,
+    dy: float,
+    *,
+    k_sigma: float = 8.0,
+    match_radius: float = 3.0,
+    min_matches: int = 8,
+) -> tuple[float, float, int]:
+    """Sub-pixel shift from matched star centroids (kills the 1-2 px slop).
+
+    Correlating sparse star maps fixes the static-pattern trap but the peak
+    position is quantised to the star positions, which left a residual blur
+    over a 60-frame stack (measured: 0.25x the single-frame star area).  Here
+    the coarse shift only pairs up stars; the shift itself comes from
+    flux-weighted centroids, which are accurate to ~0.05 px.
+    """
+    ref_map, _ = _cached_reference_star_map(reference, k_sigma=k_sigma)
+    mov_map, _ = star_map_image(moving, k_sigma=k_sigma)
+    ref_ys, ref_xs = np.nonzero(ref_map)
+    mov_ys, mov_xs = np.nonzero(mov_map)
+    if ref_ys.size < min_matches or mov_ys.size < min_matches:
+        return dx, dy, 0
+    pred_y = ref_ys + dy
+    pred_x = ref_xs + dx
+    tree = cKDTree(np.stack([mov_ys, mov_xs], axis=1))
+    dist, index = tree.query(np.stack([pred_y, pred_x], axis=1), k=1)
+    keep = dist <= match_radius
+    if keep.sum() < min_matches:
+        return dx, dy, 0
+    offs = []
+    keep_indices = np.nonzero(keep)[0]
+    matched = index[keep_indices]
+    ref_centroids = _centroids_maybe_batch(
+        reference, ref_ys[keep_indices], ref_xs[keep_indices]
+    )
+    mov_centroids = _centroids_maybe_batch(
+        moving, mov_ys[matched], mov_xs[matched]
+    )
+    for i in range(keep_indices.size):
+        rc = (ref_centroids[0][i], ref_centroids[1][i])
+        mc = (mov_centroids[0][i], mov_centroids[1][i])
+        if not (np.isfinite(rc).all() and np.isfinite(mc).all()):
+            continue
+        offs.append((mc[0] - rc[0], mc[1] - rc[1]))
+    if len(offs) < min_matches:
+        return dx, dy, 0
+    arr = np.asarray(offs)
+    # Trim the tails (mismatches) before taking the median.
+    med = np.median(arr, axis=0)
+    dev = np.abs(arr - med).max(axis=1)
+    keep2 = dev <= max(1.5, 3.0 * float(np.median(dev)))
+    if keep2.sum() >= min_matches:
+        arr = arr[keep2]
+    return float(np.median(arr[:, 1])), float(np.median(arr[:, 0])), int(arr.shape[0])
+
+
+def refine_shift_by_sharpness(
+    reference: np.ndarray,
+    moving: np.ndarray,
+    dx: float,
+    dy: float,
+    *,
+    radius: float = 0.75,
+    step: float = 0.25,
+    crop: int = 512,
+) -> tuple[float, float]:
+    """Pick the shift, inside ``radius``, that leaves the sharpest stars.
+
+    The sparse star map removes the static-pattern trap but still leaves
+    ~0.2-0.5 px of slop (crowded fields mis-pair stars), and that slop blurs
+    the master: a 60-frame Eagle stack kept only 0.25x the single-frame star
+    area at 0.64x the peak.  Here the residual itself decides: resample a
+    central crop at a small grid of sub-pixel shifts and keep the one whose
+    aligned sum has the largest high-frequency energy.
+    """
+    height, width = reference.shape
+    half = min(crop, height, width) // 2
+    cy, cx = height // 2, width // 2
+    ys = slice(max(cy - half, 0), min(cy + half, height))
+    xs = slice(max(cx - half, 0), min(cx + half, width))
+    ref_crop = np.asarray(reference[ys, xs], dtype=np.float32)
+    ref_crop = ref_crop - cv2.GaussianBlur(ref_crop, (0, 0), sigmaX=2.0)
+    offsets = np.arange(-radius, radius + step / 2, step)
+    best = (float(dx), float(dy), -np.inf)
+    for oy in offsets:
+        for ox in offsets:
+            shifted = cv2.warpAffine(
+                np.asarray(moving[ys, xs], dtype=np.float32),
+                np.array([[1.0, 0.0, ox], [0.0, 1.0, oy]]),
+                (ref_crop.shape[1], ref_crop.shape[0]),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            high = shifted - cv2.GaussianBlur(shifted, (0, 0), sigmaX=2.0)
+            # Aligning two crops must make the star cores coincide; any shift
+            # error splits them and the summed high-pass energy drops.
+            summed = np.clip(ref_crop + high, 0.0, None)
+            score = float(np.sum(summed ** 2))
+            if score > best[2]:
+                best = (float(dx + ox), float(dy + oy), score)
+    return best[0], best[1]
+
+
+def star_centroids(image: np.ndarray, *, k_sigma: float = 6.0,
+                   max_stars: int = 120, box: int = 5) -> np.ndarray:
+    """Sub-pixel centroids of the brightest compact sources, brightest first."""
+    values = np.asarray(image, dtype=np.float32)
+    finite = np.isfinite(values)
+    sky = float(np.median(values[finite])) if finite.any() else 0.0
+    spread = 1.4826 * float(np.median(np.abs(values[finite] - sky))) if finite.any() else 0.0
+    work = np.where(finite, values, sky).astype(np.float32)
+    peaks = (work >= cv2.dilate(work, np.ones((box, box), np.uint8))) & (
+        work > sky + k_sigma * max(spread, 1e-6)
+    )
+    ys, xs = np.nonzero(peaks)
+    if ys.size == 0:
+        return np.empty((0, 2), dtype=np.float64)
+    order = np.argsort(work[ys, xs])[::-1][:max_stars]
+    cys, cxs = _centroids_maybe_batch(work, ys[order], xs[order])
+    valid = np.isfinite(cys) & np.isfinite(cxs)
+    return np.column_stack((cys[valid], cxs[valid])).reshape(-1, 2)
+
+
+def centroid_mode_shift(
+    reference: np.ndarray,
+    moving: np.ndarray,
+    *,
+    max_shift: float = 90.0,
+    max_stars: int = 120,
+    min_votes: int = 3,
+) -> tuple[float, float, int, int, int] | None:
+    """Shift from the MODE of all pairwise centroid offsets.
+
+    Needs no prior and no dense field: measured on real Eagle/M16 frames it
+    recovers the true dither from only 2-3 matching stars, which is exactly
+    where the correlation surfaces fail (frames 300 and 325 gave (0, 0) from
+    PHASE and -529/-394 and +225/+934 from a sparse star map -- both wrong by
+    hundreds of pixels, system: 7/18 frames were off by >1 px).
+
+    Returns ``(dx, dy, votes, n_ref, n_mov)`` or ``None``.
+    """
+    ref_points = _cached_reference_centroids(reference, max_stars=max_stars)
+    mov_points = star_centroids(moving, max_stars=max_stars)
+    if ref_points.shape[0] < min_votes or mov_points.shape[0] < min_votes:
+        return None
+    offsets = (mov_points[None, :, :] - ref_points[:, None, :]).reshape(-1, 2)
+    keep = (np.abs(offsets[:, 0]) <= max_shift) & (np.abs(offsets[:, 1]) <= max_shift)
+    offsets = offsets[keep]
+    if offsets.shape[0] < min_votes:
+        return None
+    size = int(2 * np.ceil(max_shift) + 1)
+    bins = np.rint(offsets).astype(np.int64) + int(np.ceil(max_shift))
+    inside = (bins[:, 0] >= 0) & (bins[:, 0] < size) & (bins[:, 1] >= 0) & (bins[:, 1] < size)
+    if int(inside.sum()) < min_votes:
+        return None
+    histogram = np.zeros((size, size), dtype=np.float32)
+    np.add.at(histogram, (bins[inside, 0], bins[inside, 1]), 1.0)
+    smoothed = cv2.boxFilter(histogram, -1, (3, 3), normalize=False)
+    peak_y, peak_x = np.unravel_index(int(np.argmax(smoothed)), smoothed.shape)
+    votes = int(round(float(smoothed[peak_y, peak_x])))
+    if votes < min_votes:
+        return None
+    centre = np.array([peak_y - int(np.ceil(max_shift)),
+                       peak_x - int(np.ceil(max_shift))], dtype=np.float64)
+    near = np.abs(offsets - centre).max(axis=1) <= 2.0
+    if int(near.sum()) < min_votes:
+        return None
+    dy, dx = np.median(offsets[near], axis=0)
+    return float(dx), float(dy), int(near.sum()), int(ref_points.shape[0]), int(mov_points.shape[0])
+
+
+def match_fraction(
+    ref_points: np.ndarray,
+    mov_points: np.ndarray,
+    dx: float,
+    dy: float,
+    *,
+    tol: float = 1.5,
+) -> float:
+    """Fraction of reference stars that have a partner under the shift (dx, dy).
+
+    This is the discriminator the correlation score cannot provide: a wrong
+    shift has ~0 partners, the true one has most of them.  Measured on the
+    Eagle frames where PHASE returned (-529, -394) and a sparse star map
+    returned (+225, +934) for a real dither of (-39, -26) px.
+    """
+    if ref_points.shape[0] == 0 or mov_points.shape[0] == 0:
+        return 0.0
+    predicted = ref_points + np.array([[dy, dx]], dtype=np.float64)
+    tree = cKDTree(mov_points)
+    distances, _ = tree.query(predicted, k=1)
+    return float(np.count_nonzero(distances <= tol)) / float(ref_points.shape[0])
+
+
+def select_shift_by_star_match(
+    reference: np.ndarray,
+    moving: np.ndarray,
+    candidates: list[tuple[float, float]],
+    *,
+    tol: float = 2.0,
+    min_fraction: float = 0.30,
+    max_stars: int = 120,
+    dominance: float = 2.5,
+) -> tuple[float, float, float] | None:
+    """Pick the candidate shift that pairs up the most stars, then refine it.
+
+    Candidates come from independent estimators (phase correlation, sparse
+    star map, offset mode); the star-match fraction decides between them, so
+    no single estimator's peak has to be trusted.  Returns
+    ``(dx, dy, fraction)`` or ``None`` when nothing pairs up.
+    """
+    ref_points = _cached_reference_centroids(reference, max_stars=max_stars)
+    mov_points = star_centroids(moving, max_stars=max_stars)
+    if ref_points.shape[0] < 3 or mov_points.shape[0] < 3:
+        return None
+    best: tuple[float, float, float] | None = None
+    for dx, dy in candidates:
+        fraction = match_fraction(ref_points, mov_points, dx, dy, tol=tol)
+        if best is None or fraction > best[2]:
+            best = (float(dx), float(dy), fraction)
+    if best is None or best[2] < min_fraction:
+        return None
+    # Null distribution: on a dense field (or a synthetic grid) almost any
+    # shift pairs up "enough" stars, so the raw fraction is meaningless.  Only
+    # override when the winner stands far above what random shifts achieve.
+    rng = np.random.default_rng(12345)
+    null = [match_fraction(ref_points, mov_points, float(rng.uniform(-20, 20)),
+                           float(rng.uniform(-20, 20)), tol=tol)
+            for _ in range(12)]
+    null_level = float(np.median(null))
+    if best[2] < max(min_fraction, 3.0 * null_level + 0.05):
+        return None
+    # ... and clearly better than the estimator's own answer.
+    baseline = match_fraction(ref_points, mov_points, candidates[0][0],
+                              candidates[0][1], tol=tol)
+    if baseline > 0 and best[2] < dominance * baseline:
+        return None
+    refined = refine_shift_with_centroids(
+        reference, moving, best[0], best[1], match_radius=max(2.0, 2 * tol),
+        min_matches=3,
+    )
+    # Accept the centroid-refined shift only if it is better under a TIGHT
+    # tolerance: with a handful of stars a loose 2 px tolerance accepts almost
+    # any refinement (measured: it moved a correct 30 px answer to 1.4 px).
+    tight = 0.5
+    refined_tight = match_fraction(ref_points, mov_points, refined[0], refined[1],
+                                   tol=tight)
+    best_tight = match_fraction(ref_points, mov_points, best[0], best[1], tol=tight)
+    if refined_tight > best_tight:
+        return float(refined[0]), float(refined[1]), float(refined_tight)
+    return best
+    # NOTE: a residual-minimisation stage was tried here and made the median
+    # error worse (1.03 px vs 0.57 px) because median|high-pass difference| is
+    # dominated by the diffuse nebula gradient, not by the stars.  Frames with
+    # too few stars are rejected by the stacker's shift guard instead.
+    return best
+
+
+def refine_shift_by_residual(
+    reference: np.ndarray,
+    moving: np.ndarray,
+    dx: float,
+    dy: float,
+    *,
+    radius: float = 1.5,
+    step: float = 0.5,
+    crop: int = 512,
+) -> tuple[float, float]:
+    """Local search for the shift that minimises the high-pass residual.
+
+    Star matching fixes the static-pattern trap but still leaves frames where
+    a handful of mismatched stars pick a shift a few pixels off (measured:
+    10 px on one Eagle frame).  Aligning the same sky to itself cannot make
+    the residual smaller, so the true shift is the minimum of
+    ``median(|hp(ref) - hp(moving shifted)|)`` over the overlap.
+    """
+    height, width = reference.shape
+    half = min(crop, height, width) // 2
+    cy, cx = height // 2, width // 2
+    ys = slice(max(cy - half, 0), min(cy + half, height))
+    xs = slice(max(cx - half, 0), min(cx + half, width))
+    ref_hp = np.asarray(reference[ys, xs], dtype=np.float32)
+    ref_hp = ref_hp - cv2.GaussianBlur(ref_hp, (0, 0), sigmaX=2.0)
+    mov_crop = np.asarray(moving[ys, xs], dtype=np.float32)
+    offsets = np.arange(-radius, radius + step / 2, step)
+    best = (float(dx), float(dy), np.inf)
+    for oy in offsets:
+        for ox in offsets:
+            shifted = cv2.warpAffine(
+                mov_crop,
+                np.array([[1.0, 0.0, ox], [0.0, 1.0, oy]]),
+                (mov_crop.shape[1], mov_crop.shape[0]),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            shifted = shifted - cv2.GaussianBlur(shifted, (0, 0), sigmaX=2.0)
+            residual = float(np.median(np.abs(ref_hp - shifted)))
+            if residual < best[2]:
+                best = (float(dx + ox), float(dy + oy), residual)
+    return best[0], best[1]
+
+
+def star_map_translation(
+    reference: np.ndarray,
+    moving: np.ndarray,
+    *,
+    k_sigma: float = 8.0,
+    min_stars: int = 20,
+    min_score: float = 0.02,
+    refine_centroids: bool = False,
+    refine_sharpness: bool = False,
+) -> tuple[float, float, float, int, int] | None:
+    """Translation from correlating sparse star maps (static-pattern immune).
+
+    Returns ``(dx, dy, score, n_ref, n_mov)`` or ``None`` when either frame
+    carries too few compact sources to trust the estimate.
+    """
+    ref_map, n_ref = _cached_reference_star_map(reference, k_sigma=k_sigma)
+    mov_map, n_mov = star_map_image(moving, k_sigma=k_sigma)
+    if n_ref < min_stars or n_mov < min_stars:
+        # Too sparse for a map correlation: the pairwise-offset mode still
+        # works from a handful of stars, and it is prior-free.
+        fallback = centroid_mode_shift(reference, moving)
+        if fallback is None:
+            return None
+        dx, dy, _votes, n_ref, n_mov = fallback
+        return float(dx), float(dy), 1.0, n_ref, n_mov
+    height, width = ref_map.shape
+    a = ref_map - float(ref_map.mean())
+    b = mov_map - float(mov_map.mean())
+    spectrum = np.fft.rfft2(b) * np.conj(np.fft.rfft2(a))
+    surface = np.fft.irfft2(spectrum, s=a.shape)
+    norm = float(np.sqrt((a * a).sum() * (b * b).sum())) + 1e-12
+    surface = surface / norm
+    peak_y, peak_x = np.unravel_index(np.argmax(surface), surface.shape)
+    score = float(surface[peak_y, peak_x])
+    if score < min_score:
+        fallback = centroid_mode_shift(reference, moving)
+        if fallback is None:
+            return None
+        dx, dy, _votes, n_ref, n_mov = fallback
+        return float(dx), float(dy), 1.0, n_ref, n_mov
+
+    def parabolic(vm: float, v0: float, vp: float) -> float:
+        den = vm - 2.0 * v0 + vp
+        return 0.0 if den == 0 else 0.5 * (vm - vp) / den
+
+    ym, yp = (peak_y - 1) % height, (peak_y + 1) % height
+    xm, xp = (peak_x - 1) % width, (peak_x + 1) % width
+    dy = _wrap_signed(peak_y + parabolic(surface[ym, peak_x], score,
+                                        surface[yp, peak_x]), height)
+    dx = _wrap_signed(peak_x + parabolic(surface[peak_y, xm], score,
+                                         surface[peak_y, xp]), width)
+    # Guizar-Sicairos upsampling on the splatted star map is the accurate
+    # step: measured error 0.00 px on integer shifts and <= 0.10 px on
+    # fractional ones, versus 0.25 px for the coarse parabolic peak.  The
+    # centroid pass stays available for callers that prefer star pairing, and
+    # the sharpness search is off: its score is not monotonic in the shift.
+    try:
+        refined_px, refined_py = refine_subpixel_guizar_1d(
+            surface, peak_x, peak_y, order=64
+        )
+        if np.isfinite((refined_px, refined_py)).all():
+            dx = _wrap_signed(float(refined_px), width)
+            dy = _wrap_signed(float(refined_py), height)
+    except Exception:  # noqa: BLE001 - keep the parabolic estimate
+        pass
+    if refine_centroids:
+        dx, dy = refine_shift_with_centroids(
+            reference, moving, dx, dy, k_sigma=k_sigma
+        )[:2]
+    if refine_sharpness:
+        dx, dy = refine_shift_by_sharpness(reference, moving, dx, dy)
+    return float(dx), float(dy), score, n_ref, n_mov
 
 
 def _coarse_peak(

@@ -35,9 +35,10 @@ from typing import Optional, Tuple
 import numpy as np
 from scipy import ndimage
 
-from astrostack.errors import PCRegistrationError, WCSBootstrapError
+from astrostack.errors import PCRegistrationError, StackError, WCSBootstrapError
 from .phase import PCParams, estimate_pc_translation
 from .star_alignment import (
+    StarCandidate,
     detect_stars,
     build_triangle_patterns,
     match_triangles,
@@ -51,6 +52,20 @@ from .wcs_bootstrap import WCSBootstrapper, relative_wcs
 # A.5 — the ladder branches must see the same _apply_affine the star path
 # warps with).
 logger = logging.getLogger(__name__)
+
+_WARNED_KEYS: set[str] = set()
+
+
+def _warn_once(key: str, message: str, *args) -> None:
+    """Log one degraded-path warning per process.
+
+    Registration runs per frame, so a missing fast path would otherwise
+    emit hundreds of identical lines; the first one is the actionable one.
+    """
+    if key in _WARNED_KEYS:
+        return
+    _WARNED_KEYS.add(key)
+    logger.warning(message, *args)
 
 
 class RegistrationMethod(str, Enum):
@@ -241,6 +256,89 @@ def register_images(
         )
 
     raise ValueError(f"Unknown registration method: {method}")
+
+
+def correction_matrix_to_source_map(
+    matrix: np.ndarray, scale: float = 1.0
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    """Convert a mov->ref correction affine into the ref->mov sampling map.
+
+    The star rung (``compute_affine_transform``) fits moving points onto
+    reference points, so ``transform_matrix`` is the mov->ref CORRECTION:
+    for a measured displacement ``d`` its translation is ``t = -d``
+    (synthetic control 2026-11-13, ``scripts/diag_star_matrix_20261113.py``;
+    same convention as ``_register_phase``, pinned by
+    ``test_pc_wrap_sign_end_to_end``).  The tile and fused warps sample
+    ``source = source_map . output`` (output->source map, audit B-P1), i.e.
+    they need the INVERSE of the correction.
+
+    ``scale`` converts superpixel coordinates to full-resolution sensor
+    coordinates: with ``p_full = scale * p_sp`` an affine map transforms as
+    ``D M D^-1`` (translations multiplied by ``scale``, linear part kept),
+    so the inverse is taken in superpixel space and only its translation is
+    scaled afterwards.
+
+    Raises :class:`~astrostack.errors.StackError` on a degenerate linear
+    part instead of silently downgrading to translation-only.
+    """
+    m = np.asarray(matrix, dtype=np.float64)
+    if m.shape != (3, 3) or not np.isfinite(m).all():
+        raise StackError(
+            f"Star affine is not a finite 3x3 matrix (shape={m.shape}); "
+            "refusing to build a source map from it."
+        )
+    det = float(np.linalg.det(m[:2, :2]))
+    if abs(det) < 0.1:
+        raise StackError(
+            f"Degenerate star affine (det={det!r}): refusing to invert a "
+            "near-singular correction matrix into a source map."
+        )
+    inv = np.linalg.inv(m)
+    return (
+        (float(inv[0, 0]), float(inv[0, 1]), float(inv[0, 2]) * scale),
+        (float(inv[1, 0]), float(inv[1, 1]), float(inv[1, 2]) * scale),
+    )
+
+
+def affine_star_support(
+    ref_stars: List[StarCandidate],
+    mov_stars: List[StarCandidate],
+    source_map: np.ndarray,
+    tol: float = 1.0,
+) -> Tuple[int, float]:
+    """Count reference stars confirmed by the sampling map at sub-pixel accuracy.
+
+    ``source_map`` maps output (reference) coordinates to moving-frame
+    coordinates.  A transform is REAL when many independent reference stars
+    land within ``tol`` px of a detected moving star; a self-consistent
+    wrong solution (aliased sparse field) is confirmed by few stars no
+    matter how many triangle matches repeat them (the same reasoning as
+    ``_affine_inlier_stats`` but over ALL detected stars, not matched
+    pairs).  Measured on NGC7293 2026-11-13
+    (``scripts/diag_guard_reject_20261113.py``): real matrices show 53-54 %
+    support (>= 50 of 100 stars < 1 px) while the degenerate phase
+    translation (0, 0) shows 0-4 %.
+
+    Returns ``(n_confirmed, fraction)``.
+    """
+    if not ref_stars or not mov_stars:
+        return 0, 0.0
+    m = np.asarray(source_map, dtype=np.float64)
+    if m.shape != (2, 3) and m.shape != (3, 3):
+        return 0, 0.0
+    lin = np.asarray(m[:2, :2], dtype=np.float64)
+    tr = np.asarray(m[:2, 2], dtype=np.float64)
+    ref = np.array([(s.x, s.y) for s in ref_stars], dtype=np.float64)
+    mov = np.array([(s.x, s.y) for s in mov_stars], dtype=np.float64)
+    if len(ref) == 0 or len(mov) == 0:
+        return 0, 0.0
+    # Sample the moving frame where each reference star claims its content
+    # lives, then take the nearest detected moving star.
+    sampled = ref @ lin.T + tr
+    dist = np.linalg.norm(sampled[:, None, :] - mov[None, :, :], axis=2)
+    nearest = dist.min(axis=1)
+    n_confirmed = int(np.count_nonzero(nearest <= tol))
+    return n_confirmed, float(n_confirmed / len(ref))
 
 
 def _try_wcs_rung(
@@ -710,8 +808,16 @@ def _translate_image(img: np.ndarray, dx: float, dy: float) -> np.ndarray:
         # Same convention: pass the correction straight through (no second
         # negation here — the only negation is in _register_dft, A1).
         return _fast_translate(img, dx, dy)
-    except Exception:
-        pass
+    except ImportError:
+        pass  # Optional fast path absent on a CPU-only install.
+    except Exception as exc:
+        _warn_once(
+            "translate_fast",
+            "Fast translate failed (%s: %s); using the OpenCV Lanczos-4 "
+            "path for the remaining frames.",
+            type(exc).__name__,
+            exc,
+        )
     img = np.asarray(img)
     h, w = img.shape[:2]
     # Lanczos-4 via OpenCV for sharper sub-pixel translation
@@ -733,8 +839,16 @@ def _translate_image(img: np.ndarray, dx: float, dy: float) -> np.ndarray:
                 flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
             )
         return out.astype(img.dtype if img.dtype != np.float32 else np.float32)
-    except Exception:
-        pass
+    except ImportError:
+        pass  # OpenCV not installed: scipy fallback below.
+    except Exception as exc:
+        _warn_once(
+            "translate_cv2",
+            "cv2.warpAffine translate failed (%s: %s); falling back to "
+            "scipy spline order=3 (softer PSF).",
+            type(exc).__name__,
+            exc,
+        )
     yy, xx = np.mgrid[0:h, 0:w]
     # Backward resampling consistent with the cv2 branch: the correction
     # moves content by +(dx, dy).
@@ -772,10 +886,15 @@ def _apply_affine(img: np.ndarray, matrix: np.ndarray) -> np.ndarray:
     linear = matrix[:2, :2]
     translation = matrix[:2, 2]
 
-    # Guard against degenerate linear parts.
+    # Guard against degenerate linear parts: silently dropping rotation/scale
+    # would stack visibly rotated frames (doctrine 26 §5: no silent fallback).
     det = float(np.linalg.det(linear))
     if not np.isfinite(det) or abs(det) < 0.1:
-        return _translate_image(img, translation[0], translation[1])
+        raise StackError(
+            f"Degenerate registration affine (det={det!r}): refusing to "
+            "silently downgrade a similarity/affine transform to "
+            "translation-only."
+        )
 
     # Try Lanczos-4 via OpenCV for sharper results (Siril-grade interpolation)
     try:
@@ -795,8 +914,16 @@ def _apply_affine(img: np.ndarray, matrix: np.ndarray) -> np.ndarray:
                 flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
             )
         return out.astype(arr.dtype if arr.dtype != np.float32 else np.float32)
-    except Exception:
-        pass
+    except ImportError:
+        pass  # OpenCV not installed: scipy affine_transform below.
+    except Exception as exc:
+        _warn_once(
+            "affine_cv2",
+            "cv2.warpAffine affine failed (%s: %s); falling back to "
+            "scipy affine_transform order=3 (softer PSF).",
+            type(exc).__name__,
+            exc,
+        )
 
     if img.ndim == 2:
         return affine_transform(img, linear, offset=translation, order=3, mode='constant', cval=0.0)

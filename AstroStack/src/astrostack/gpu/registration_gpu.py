@@ -8,6 +8,13 @@ from typing import Sequence
 import numpy as np
 
 from astrostack.cfa import _parabolic_offset, _resample_1d
+from astrostack.errors import StackError
+from astrostack.gpu.select_kernels import (
+    argmax_lastaxis_device,
+    median_lastaxis_device,
+    sum_and_sq_lastaxis_device,
+    sum_lastaxis_device,
+)
 from astrostack.registration.phase import PC_HANN_MIN_SIDE_PX
 from . import get_cupy, gpu_available
 
@@ -99,7 +106,7 @@ frame by 2x the offset).
     )
 
 
-def _prepare_registration_batch(cp, reference: np.ndarray, moving: Sequence[np.ndarray]):
+def _prepare_phase_images(cp, values):
     """Device prep shared by the GPU registration entry points.
 
     NaN/Inf -> per-frame nanmedian fill, sigma=3 Gaussian high-pass,
@@ -111,19 +118,34 @@ def _prepare_registration_batch(cp, reference: np.ndarray, moving: Sequence[np.n
     """
     from cupyx.scipy import ndimage as cp_ndimage
 
-    def prepare(values):
-        image = cp.asarray(values, dtype=cp.float32)
-        finite = cp.isfinite(image)
-        med = cp.nanmedian(cp.where(finite, image, cp.nan), axis=(-2, -1))
-        image = cp.where(finite, image, med[..., None, None])
-        smooth = cp_ndimage.gaussian_filter(image, sigma=(0, 3.0, 3.0))
-        highpass = image - smooth
-        highpass -= cp.mean(highpass, axis=(-2, -1), keepdims=True)
-        return highpass
-
-    return prepare(np.asarray(reference)[None, ...])[0], prepare(
-        np.stack(moving, axis=0)
+    image = cp.asarray(values, dtype=cp.float32)
+    if image.ndim == 2:
+        image = image[None, ...]
+    finite = cp.isfinite(image)
+    # P6: per-frame NaN fill median via radix select instead of
+    # ``cp.nanmedian`` — the reduce sorts internally, and CuPy's sort is
+    # CUB-backed: 3.4 s of device-code build on the first call of every
+    # process.  ``nan_only=True`` keeps +-Inf as real values, exactly the
+    # nanmedian semantics this replaces (parity: test_select_parity.py).
+    med = median_lastaxis_device(
+        cp, image.reshape(int(image.shape[0]), -1), nan_only=True
     )
+    image = cp.where(finite, image, med[..., None, None])
+    smooth = cp_ndimage.gaussian_filter(image, sigma=(0, 3.0, 3.0))
+    highpass = image - smooth
+    # P7: zero-mean via our own row-sum instead of ``cp.mean`` — the first
+    # full reduction in a process goes through CUB and cost 2.2 s here.
+    mean = sum_lastaxis_device(
+        cp, highpass.reshape(int(highpass.shape[0]), -1)
+    ) / float(highpass.shape[-2] * highpass.shape[-1])
+    highpass -= mean.astype(cp.float32)[:, None, None]
+    return highpass
+
+
+def _prepare_registration_batch(cp, reference: np.ndarray, moving: Sequence[np.ndarray]):
+    """Prepared reference plane + moving batch (see ``_prepare_phase_images``)."""
+    return _prepare_phase_images(cp, np.asarray(reference)[None, ...])[0], \
+        _prepare_phase_images(cp, np.stack(moving, axis=0))
 
 
 def _apply_hann_window(cp, reference_gpu, moving_gpu):
@@ -142,6 +164,7 @@ def phase_translation_batch(
     moving: Sequence[np.ndarray],
     *,
     hann: bool = False,
+    prepared_reference=None,
 ) -> list[tuple[float, float, float]]:
     """Estimate translations for a bounded batch using cuFFT.
 
@@ -164,10 +187,90 @@ def phase_translation_batch(
         int(reference.shape[0]) * int(reference.shape[1]) * 4,
         len(moving) + 1,
     )
-    reference_gpu, moving_gpu = _prepare_registration_batch(cp, reference, moving)
     if hann:
-        reference_gpu, moving_gpu = _apply_hann_window(cp, reference_gpu, moving_gpu)
-    return _correlate_translations_hierarchical(cp, reference_gpu, moving_gpu)
+        raise StackError(
+            "hann window with a prepared phase reference is unsupported"
+        )
+    if prepared_reference is None:
+        reference_gpu, moving_gpu = _prepare_registration_batch(
+            cp, reference, moving
+        )
+        reference_spectra = None
+    else:
+        reference_gpu, reference_spectra = prepared_reference
+        moving_gpu = _prepare_phase_images(cp, np.stack(moving, axis=0))
+    return _correlate_translations_hierarchical(
+        cp,
+        reference_gpu,
+        moving_gpu,
+        reference_spectra=reference_spectra,
+    )
+
+
+def phase_translation_batch_device(
+    moving_gpu,
+    *,
+    prepared_reference,
+) -> list[tuple[float, float, float]]:
+    """Device-input twin of :func:`phase_translation_batch`.
+
+    Identical arithmetic, but the moving batch never leaves the device: the
+    host path costs one D2H copy of ``B*H*W*4`` bytes plus the matching
+    ``np.stack`` and H2D upload per batch, and a 4-frame 4K batch is 133 MB
+    each way.  ``prepared_reference`` is mandatory (build it once with
+    :func:`prepare_phase_reference`); the hann window stays unsupported on
+    the prepared-reference path exactly as in the host entry point.
+    """
+    if not gpu_available():
+        raise RuntimeError("GPU not available")
+    cp = get_cupy()
+    if prepared_reference is None:
+        raise StackError("device phase batch requires a prepared reference")
+    reference_gpu, reference_spectra = prepared_reference
+    _raise_pool_cap_if_small(
+        cp,
+        int(moving_gpu.shape[-2]) * int(moving_gpu.shape[-1]) * 4,
+        int(moving_gpu.shape[0]) + 1,
+    )
+    prepared = _prepare_phase_images(cp, moving_gpu)
+    return _correlate_translations_hierarchical(
+        cp,
+        reference_gpu,
+        prepared,
+        reference_spectra=reference_spectra,
+    )
+
+
+def prepare_phase_reference(cp, reference):
+    """Prepare the fixed phase reference once for a multi-batch registration.
+
+    Returns ``(prepared_reference, spectra)`` to feed back through
+    :func:`phase_translation_batch` (``prepared_reference=``) so the Gaussian
+    high-pass, the zero-mean and both reference FFTs are paid once instead of
+    once per batch.  Numbers are identical to the per-call path.  ``hann``
+    callers must build their own reference (the window is applied after this
+    preparation).
+    """
+    from cupyx.scipy import ndimage as cp_ndimage
+
+    image = cp.asarray(reference, dtype=cp.float32)
+    if image.ndim == 3:
+        image = image[0]
+    finite = cp.isfinite(image)
+    # P6: radix select, same nanmedian contract (see _prepare_phase_images).
+    med = median_lastaxis_device(
+        cp, image.reshape(1, -1), nan_only=True
+    )[0]
+    image = cp.where(finite, image, med)
+    smooth = cp_ndimage.gaussian_filter(image, sigma=3.0)
+    highpass = image - smooth
+    # P7: same CUB-free zero-mean as _prepare_phase_images.
+    highpass -= cp.float32(
+        float(cp.asnumpy(sum_lastaxis_device(cp, highpass.reshape(1, -1)))[0])
+        / float(highpass.size)
+    )
+    spectra = _reference_spectra(cp, highpass)
+    return highpass, spectra
 
 
 def pc_translation_batch(
@@ -321,24 +424,77 @@ def _raise_pool_cap_if_small(cp, frame_bytes: int, n_frames: int) -> None:
 
 
 def _prep_chunk_size(cp, shape: tuple[int, int]) -> int:
-    """Frames processed per cosmetic batch: bounded by ~40% of free VRAM
-    (cosmetic peak is ~34x one frame's float32 bytes, ``_SORT8`` network
-    intermediates), clamped to [1, 4]."""
+    """Frames processed per cosmetic batch: bounded by ~40% of free VRAM.
+
+    Since S3 P4 the cosmetic repair is one NVRTC kernel per frame
+    (``gpu.cosmetic_kernels``): peak is the source batch plus the output
+    batch plus the class-MAD reduction slices (~4 frame buffers), not the
+    ~34x of the retired sort-network twin, so the chunk can be larger.
+    Clamped to [1, 8] to keep the per-launch grid sane.
+    """
     try:
         frame_bytes = max(1, int(shape[0]) * int(shape[1]) * 4)
         free_bytes, _total = cp.cuda.runtime.memGetInfo()
         pool_limit = cp.get_default_memory_pool().get_limit() or free_bytes
         budget = min(free_bytes, pool_limit) * 0.40
-        workspace = frame_bytes * 34
+        workspace = frame_bytes * 4
         if budget <= workspace:
             return 1
-        return max(1, min(4, int(budget // workspace)))
+        return max(1, min(8, int(budget // workspace)))
     except Exception:
         return 1
 
 
+def _cosmetic_class_mads(cp, mosaics):
+    """``(B, 4)`` colour-class MAD floors for a ``(B, H, W)`` mosaic batch.
+
+    Shared by the reference twin and the fused kernel.  ``classes`` stacks
+    the four parity slices class-major over frames, so row ``c * batch + f``
+    is (class c, frame f) and the result must be read back with
+    ``reshape(4, batch).T`` (card 42 reshape fix).
+    """
+    from astrostack.cosmetic import _gpu_nanmedian_lastaxis
+
+    batch = mosaics.shape[0]
+    centre = cp.where(cp.isfinite(mosaics), mosaics, cp.nan)
+    classes = cp.stack(
+        [
+            centre[:, 0::2, 0::2],
+            centre[:, 0::2, 1::2],
+            centre[:, 1::2, 0::2],
+            centre[:, 1::2, 1::2],
+        ]
+    ).reshape(4 * batch, -1)
+    class_median = _gpu_nanmedian_lastaxis(classes)
+    class_mad = _gpu_nanmedian_lastaxis(
+        cp.abs(classes - class_median[:, None])
+    ) * 1.4826
+    return cp.nan_to_num(class_mad.reshape(4, batch).T, nan=cp.float32(0.0))
+
+
 def _cosmetic_mosaic_batch_device(cp, mosaics, warm_fraction: float):
     """Device hot/warm cosmetic repair of a ``(B, H, W)`` GRBG mosaic batch.
+
+    S3 P4 fast path: one NVRTC launch
+    (:func:`astrostack.gpu.cosmetic_kernels.cosmetic_mosaic_batch_device_fast`)
+    reproduces the reference twin's recipe bit-exactly — same sorting-network
+    order statistics, same colour-class MAD floors.  Measured on 4 x 4K
+    frames: 0.442 s -> 0.002 s (190x) with 0 differing pixels, because the
+    twin is a chain of ~30 full-frame temporaries and this is one pass.
+    ``_cosmetic_mosaic_batch_device_reference`` stays as the oracle pinned
+    by ``tests/test_cosmetic_kernel_parity.py``.  A kernel build failure
+    raises ``StackError`` (doctrine: no silent fallback).
+    """
+    from astrostack.gpu.cosmetic_kernels import (
+        cosmetic_mosaic_batch_device_fast,
+    )
+
+    floors = _cosmetic_class_mads(cp, mosaics)
+    return cosmetic_mosaic_batch_device_fast(cp, mosaics, warm_fraction, floors)
+
+
+def _cosmetic_mosaic_batch_device_reference(cp, mosaics, warm_fraction: float):
+    """Reference (pre-P4) twin of the cosmetic recipe; parity oracle only.
 
     Vectorised twin of the per-frame cosmetic recipe (``cosmetic.
     cosmetic_correction`` sigma fixed at 8.0, hot/cold thresholds unused on
@@ -348,7 +504,8 @@ def _cosmetic_mosaic_batch_device(cp, mosaics, warm_fraction: float):
     twin — including the per-frame colour-class MAD floors, whose stacked
     ``(4, batch)`` layout is read back class-major/frame-minor (card 42
     reshape fix; batch-repartition invariant per frame).  Returns the
-    repaired ``(B, H, W)`` device float32 batch.
+    repaired ``(B, H, W)`` device float32 batch.  Production calls go
+    through :func:`_cosmetic_mosaic_batch_device` (fused kernel).
     """
     sigma = 8.0
     batch, height, width = mosaics.shape
@@ -375,30 +532,9 @@ def _cosmetic_mosaic_batch_device(cp, mosaics, warm_fraction: float):
     )
 
     # Colour-class MAD floor (stride-2 subgrids), as in cosmetic_correction.
-    # ``classes`` stacks the four parity slices class-major over frames: row
-    # ``c * batch + f`` is (class c, frame f).  The floor must therefore be
-    # read back with ``reshape(4, batch).T`` so each frame keeps its OWN
-    # class floors (card 42: the pre-fix ``reshape(batch, 4)`` read the
-    # class-major flatten frame-major and scrambled the floors across frames
-    # for B > 1; batch-repartition invariance is pinned by
-    # ``test_cosmetic_mosaic_batch_bit_identity_across_batch_sizes``).
-    classes = cp.stack(
-        [
-            centre[:, 0::2, 0::2],
-            centre[:, 0::2, 1::2],
-            centre[:, 1::2, 0::2],
-            centre[:, 1::2, 1::2],
-        ]
-    ).reshape(4 * batch, -1)
-    from astrostack.cosmetic import _gpu_nanmedian_lastaxis
-
-    class_median = _gpu_nanmedian_lastaxis(classes)
-    class_mad = _gpu_nanmedian_lastaxis(
-        cp.abs(classes - class_median[:, None])
-    ) * 1.4826
-    class_mads = cp.nan_to_num(
-        class_mad.reshape(4, batch).T, nan=cp.float32(0.0)
-    )
+    # Shared helper keeps the batch-repartition contract in one place: each
+    # frame keeps its OWN class floors (card 42).
+    class_mads = _cosmetic_class_mads(cp, mosaics)
     row_grid = cp.arange(height)[:, None] % 2
     col_grid = cp.arange(width)[None, :] % 2
     class_floor = class_mads[:, row_grid * 2 + col_grid]
@@ -695,6 +831,21 @@ def _peak_secondary_ratio_batch(
     return ratios
 
 
+def _reference_spectra(cp, reference_gpu, *, coarse_scale: int = 4):
+    """Conjugated reference spectra for the two hierarchical stages.
+
+    The fused frame-major stack registers every batch against the same
+    reference frame, so the reference FFTs (8.3 MP rfft2 twice) are computed
+    once and reused.  Pure reuse: the returned values are exactly what
+    ``_correlate_translations_hierarchical`` would have computed inline.
+    """
+    ref_coarse = _area_downsample(cp, reference_gpu[None, ...], coarse_scale)
+    return (
+        cp.conj(cp.fft.rfft2(ref_coarse)),
+        cp.conj(cp.fft.rfft2(reference_gpu))[None, ...],
+    )
+
+
 def _correlate_translations_hierarchical(
     cp,
     reference_gpu,
@@ -704,6 +855,7 @@ def _correlate_translations_hierarchical(
     coarse_scale: int = 4,
     refine_order: int = 32,
     want_ratios: bool = False,
+    reference_spectra=None,
 ):
     """Batched hierarchical phase correlation of prepared luminance (device in).
 
@@ -725,7 +877,11 @@ def _correlate_translations_hierarchical(
     # Stage 1: coarse phase correlation on the downsampled luminance.
     ref_coarse = _area_downsample(cp, reference_gpu, coarse_scale)[None, ...]
     mov_coarse = _area_downsample(cp, moving_gpu, coarse_scale)
-    spectra_c = cp.conj(cp.fft.rfft2(ref_coarse)) * cp.fft.rfft2(
+    if reference_spectra is None:
+        ref_spectrum_coarse = cp.conj(cp.fft.rfft2(ref_coarse))
+    else:
+        ref_spectrum_coarse = reference_spectra[0]
+    spectra_c = ref_spectrum_coarse * cp.fft.rfft2(
         mov_coarse, axes=(-2, -1)
     )
     magnitude_c = cp.abs(spectra_c)
@@ -736,10 +892,20 @@ def _correlate_translations_hierarchical(
         spectra_c, s=ref_coarse.shape[-2:], axes=(-2, -1)
     )
     flat_c = surfaces_c.reshape(batch, -1)
-    indices_c = cp.argmax(flat_c, axis=1)
+    # P7: CUB-free argmax (cp.argmax(axis=1) was the next 2.5 s
+    # device-code build); ties still resolve to the first index.
+    indices_c = argmax_lastaxis_device(cp, flat_c)
     peaks_c = cp.take_along_axis(flat_c, indices_c[:, None], axis=1)[:, 0]
-    means_c = cp.mean(flat_c, axis=1)
-    spreads_c = cp.std(flat_c, axis=1)
+    # P7: CUB-free mean and spread (``cp.mean``/``cp.std`` are CUB reduces:
+    # 2.2 s and 2.6 s of device-code build on the first call of a process).
+    # Both moments come from one pass, so no full-size temporaries.
+    _sum_c, _sq_c = sum_and_sq_lastaxis_device(cp, flat_c)
+    _n_c = float(flat_c.shape[1])
+    means_c = cp.asarray(_sum_c / _n_c, dtype=cp.float32)
+    spreads_c = cp.asarray(
+        np.sqrt(np.maximum(_sq_c / _n_c - (_sum_c / _n_c) ** 2, 0.0)),
+        dtype=cp.float32,
+    )
     rows_c = indices_c // surfaces_c.shape[-1]
     columns_c = indices_c % surfaces_c.shape[-1]
     coarse = cp.asnumpy(
@@ -747,17 +913,28 @@ def _correlate_translations_hierarchical(
     )
 
     # Stage 2: full-resolution surfaces (shared with the legacy path).
-    spectra = cp.conj(cp.fft.rfft2(reference_gpu))[None, ...] * cp.fft.rfft2(
+    if reference_spectra is None:
+        ref_spectrum_fine = cp.conj(cp.fft.rfft2(reference_gpu))[None, ...]
+    else:
+        ref_spectrum_fine = reference_spectra[1]
+    spectra = ref_spectrum_fine * cp.fft.rfft2(
         moving_gpu, axes=(-2, -1)
     )
     magnitude = cp.abs(spectra)
     spectra = cp.where(magnitude > 0, spectra / cp.maximum(magnitude, 1e-12), 0)
     surfaces = cp.fft.irfft2(spectra, s=reference_gpu.shape, axes=(-2, -1))
     flat = surfaces.reshape(batch, -1)
-    indices = cp.argmax(flat, axis=1)
+    # P7: same CUB-free argmax as the coarse stage.
+    indices = argmax_lastaxis_device(cp, flat)
     peaks = cp.take_along_axis(flat, indices[:, None], axis=1)[:, 0]
-    means = cp.mean(flat, axis=1)
-    spreads = cp.std(flat, axis=1)
+    # P7: same one-pass moments as the coarse stage.
+    _sum, _sq = sum_and_sq_lastaxis_device(cp, flat)
+    _n = float(flat.shape[1])
+    means = cp.asarray(_sum / _n, dtype=cp.float32)
+    spreads = cp.asarray(
+        np.sqrt(np.maximum(_sq / _n - (_sum / _n) ** 2, 0.0)),
+        dtype=cp.float32,
+    )
     rows = indices // width
     columns = indices % width
     fine = cp.asnumpy(cp.stack((rows, columns, peaks, means, spreads), axis=1))
@@ -801,17 +978,22 @@ def _correlate_translations_hierarchical(
         ys = (np.arange(-window, window + 1) + y0) % height
         origin_in_window = 0 in xs and 0 in ys
         win = surfaces[index][ys][:, xs]
-        wy, wx = np.unravel_index(int(cp.argmax(win)), win.shape)
+        # P7: the window is (2*window+1)**2 (~1 KB).  Reducing it on the
+        # device went through CUB, whose first call builds device code for
+        # 2.4 s in every process; one 1 KB copy is free by comparison.
+        win_host = cp.asnumpy(win)
+        wy, wx = np.unravel_index(int(win_host.argmax()), win_host.shape)
         peak_value = float(win[wy, wx])
         use_origin = False
         if not origin_in_window:
             origin_window = surfaces[index][
                 (np.arange(-1, 2)) % height
             ][:, (np.arange(-1, 2)) % width]
-            if float(cp.max(origin_window)) > peak_value:
+            origin_host = cp.asnumpy(origin_window)
+            if float(origin_host.max()) > peak_value:
                 use_origin = True
         if use_origin:
-            chosen_value = float(cp.max(origin_window))
+            chosen_value = float(origin_host.max())
             integer_x = integer_y = 0
         else:
             chosen_value = peak_value
