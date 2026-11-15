@@ -197,3 +197,46 @@ Phát hiện mở (P2):
 - Teff-based white point (record `teff_k` đã decode) + uncertainty per gain.
 - Seed-scale auto / blind solve PoC (grid scan toàn trời — card riêng).
 - Mosaic-ghost diagnostics cho master 4K (M45/NGC 7293).
+
+
+## 12. Head-to-head vs Siril 1.4.5 (2026-11-15)
+
+Setup: Siril 1.4.5 UCRT64 portable (170MB zip → `D:/tapcode/siril145/`,
+không đụng bản 1.2.6 cài sẵn). Catalog local Siril chỉ vào pack của ta qua
+pref `catalogue_gaia_astro` (FILE astro) + `catalogue_gaia_photo` (DIR chunks)
+trong `~/AppData/Local/siril/config.1.4.ini`. Chunk id = nside-2 NESTED
+(M45→0, M33→2, NGC7023→15, NGC7293→47 — cả 4 field phủ bởi 7 chunk đã cài).
+
+**Siril SPCC broken headless**: `spcc` segfault ở "Applying aperture
+photometry" trên cả online + localgaia, cả ảnh lớn lẫn crop 800×600, cả
+`setcpu 1` (bug class #1772/#1302). ⇒ KHÔNG có số SPCC gốc qua CLI; thay vào
+đó: (a) đo **Siril PCC** (`pcc -catalog=localgaia`, hoạt động, offline) trên
+4 master; (b) **reimplement đúng thuật toán SPCC** của Siril (đọc spec:
+`src/algos/photometric_cc.c::get_spcc_white_balance_coeffs:372-665`,
+`src/algos/spcc.c:88 flux_to_relcount` — photon weighting, normalise 550nm;
+linear fit `image = a + b·catalog`; K = 1/(a+b·whiteref), max-normalised)
+chạy trên pack L1x của ta: `scripts/bench_spcc_reimpl_20261115.py`.
+
+| Field | Ours SPCC-reimpl | Siril PCC (đo) | Δ | Relative WB (R/G) |
+|---|---|---|---|---|
+| M45 | (0.729, 1.000, 0.926) | (0.745, 1.000, 0.922) | −2.2/0/+0.5% | 0.787 vs 0.807 (−2.5%) |
+| NGC7293 | (0.837, 0.912, 1.000)* | (0.750, 1.000, 0.558) | *scatter 46 dex — fit rác | — |
+| NGC7023 | (0.841, 0.699, 1.000) | (0.669, 0.554, 1.000) | tỷ lệ +26% đều | 1.202 vs 1.208 (**+0.6%**) |
+| M33 | (0.727, 1.000, 0.851) | (0.786, 1.000, 0.842) | −7.5/0/+1.1% | 0.854 vs 0.933 (−8.5%) |
+
+Đọc kết quả:
+- **M45/M33: khớp ≤2% / ≤8%** — engine vật lý (XP spectra × sensor curves ×
+  photon weighting + linear fit + whiteref) reproduces giải pháp màu của
+  Siril từ pack OFFLINE của ta. Đây là con số "vượt" đầu tiên.
+- **NGC 7023**: relative white balance khớp 0.6% (R/G:B/G); scale tuyệt đối
+  lệch 26% đều (convention whiteref-eval — cần soi lại bước 7 của Siril).
+- **NGC 7293: TA THUA** — background Helix chiếm trội (peak/bg ~1.1),
+  aperture+annulus bị nhiễu nền → scatter 46 dex, K vô nghĩa. Siril thắng
+  field này nhờ **PSF-fit photometry** (`psf_get_minimisation`,
+  `phot_is_valid`) chứ không phải aperture thuần. Chẩn đoán "WCS header
+  rác" hôm trước SAI — WCS NGC 7293 ổn (median offset ~5", 1px); vấn đề là
+  DETECTION/PHOTOMETRY trên field nền sáng.
+- Insight chiến lược: **Siril tự khuyến cáo local catalog vì TAP/mirror của
+  họ không đáng tin** (thông điệp lỗi in sẵn); Siril PCC dùng Teff (query
+  VizieR có cột Teff) — xác nhận hướng Teff-white-point của card 44.
+

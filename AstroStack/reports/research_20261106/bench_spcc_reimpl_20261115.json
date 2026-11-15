@@ -1,0 +1,162 @@
+{
+ "M45": {
+  "master": "M45_master_v3.fits",
+  "wcs_source": "header",
+  "cone": [
+   56.7984,
+   24.0812,
+   2.36
+  ],
+  "n_catalog_xp": 4001,
+  "n_phot": 1974,
+  "fit_rg": [
+   0.6998,
+   0.9068
+  ],
+  "fit_bg": [
+   -5.642,
+   9.9933
+  ],
+  "fit_scatter_rg": 0.5701,
+  "fit_scatter_bg": 1.2354,
+  "whiteref_rg_bg": [
+   0.741,
+   0.673
+  ],
+  "K_spcc_reimpl": [
+   0.729,
+   1.0,
+   0.926
+  ],
+  "K_siril_pcc_measured": [
+   0.745,
+   1.0,
+   0.922
+  ],
+  "delta_vs_siril_pct": [
+   -2.2,
+   0.0,
+   0.5
+  ]
+ },
+ "NGC7293": {
+  "master": "NGC7293_master_v3.fits",
+  "wcs_source": "header",
+  "cone": [
+   337.4194,
+   -20.8457,
+   2.36
+  ],
+  "n_catalog_xp": 2335,
+  "n_phot": 933,
+  "fit_rg": [
+   0.5276,
+   0.7583
+  ],
+  "fit_bg": [
+   4.8589,
+   -5.8682
+  ],
+  "fit_scatter_rg": 46.4602,
+  "fit_scatter_bg": 37.0393,
+  "whiteref_rg_bg": [
+   0.741,
+   0.673
+  ],
+  "K_spcc_reimpl": [
+   0.837,
+   0.912,
+   1.0
+  ],
+  "K_siril_pcc_measured": [
+   0.75,
+   1.0,
+   0.558
+  ],
+  "delta_vs_siril_pct": [
+   11.6,
+   -8.8,
+   79.2
+  ]
+ },
+ "NGC7023": {
+  "master": "ngc7023_821_fused_kappa_star.fits",
+  "wcs_source": "offline-solve",
+  "cone": [
+   315.3775,
+   68.1999,
+   0.76
+  ],
+  "n_catalog_xp": 564,
+  "n_phot": 202,
+  "fit_rg": [
+   0.509,
+   0.4336
+  ],
+  "fit_bg": [
+   -2.7863,
+   5.181
+  ],
+  "fit_scatter_rg": 0.0536,
+  "fit_scatter_bg": 0.0464,
+  "whiteref_rg_bg": [
+   0.741,
+   0.673
+  ],
+  "K_spcc_reimpl": [
+   0.841,
+   0.699,
+   1.0
+  ],
+  "K_siril_pcc_measured": [
+   0.669,
+   0.554,
+   1.0
+  ],
+  "delta_vs_siril_pct": [
+   25.7,
+   26.1,
+   0.0
+  ]
+ },
+ "M33": {
+  "master": "m33_987_fused_kappa_star.fits",
+  "wcs_source": "offline-solve",
+  "cone": [
+   23.8606,
+   30.7543,
+   2.36
+  ],
+  "n_catalog_xp": 3380,
+  "n_phot": 1629,
+  "fit_rg": [
+   0.8556,
+   0.7007
+  ],
+  "fit_bg": [
+   -7.7396,
+   13.2535
+  ],
+  "fit_scatter_rg": 2.9898,
+  "fit_scatter_bg": 2.4386,
+  "whiteref_rg_bg": [
+   0.741,
+   0.673
+  ],
+  "K_spcc_reimpl": [
+   0.727,
+   1.0,
+   0.851
+  ],
+  "K_siril_pcc_measured": [
+   0.786,
+   1.0,
+   0.842
+  ],
+  "delta_vs_siril_pct": [
+   -7.5,
+   0.0,
+   1.1
+  ]
+ }
+}
