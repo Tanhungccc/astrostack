@@ -22,6 +22,7 @@ Python astrophotography stacking app (CLI + PySide6 GUI). Source under `src/astr
 
 - `src/astrostack/fits_stack.py` — out-of-core FITS stacking (channels-first output `(3,H,W)`).
 - `src/astrostack/integration/pipeline.py` — in-memory GUI pipeline (channels-last output `(H,W,3)`).
+- `src/astrostack/celestial/calib/psf_photometry.py` — forced-PSF flux used by PCC v2 (see also `star_integrity.py`: peak/sky + MAD-peak check that gates a master before calibration).
 - `src/astrostack/cfa.py` — Bayer debayer (`debayer_any_pattern`, `convert_pattern_to_grbg`). Patterns: RGGB/GRBG/BGGR/GBRG.
 - `src/astrostack/fits_io.py` — FITS discovery, `detect_cfa_pattern`, tiled reads.
 - `src/astrostack/gui/main_window.py` — GUI, `_load_fits_preview`, `_fits_to_display_array`.
@@ -54,6 +55,8 @@ Full rules: `reports/research_20261106/26_clean_code_doctrine.md` (+ Red correct
 - Build output dir must be empty before rebuild.
 - `torch.onnx.export` prints "✅" — needs `PYTHONUTF8=1`; with `python -I` the env var is dropped → cp1252 UnicodeEncodeError.
 - Gaia TAP 500s on wide+faint queries: `query_gaia_field` retries then chunks hexagonally (7 cells R/2); offline cache lookup picks the DENSEST covering field (angular coverage + RA wrap).
+- Stale benchmark masters (2026-11-16, card 47): `astro_masters/NGC7293_master{,_v2,_v3}.fits` contain **no stars** (peak/sky 1.14–1.75, aperture retention 0.046) because they were stacked `--registration-model translation`, which returned (0,0) for 11/19 frames whose true dither was 58–79 px. Use `astro_masters/ngc7293_825_star_2key.fits` (peak/sky 13.55, PCC n_good 763). `pcc_v2` now refuses such input (`no_stellar_signal`); audit any master with `scripts/probe_psf_chromatic_20261116.py --master <file> --frames "<raw glob>"`.
+- Seestar blue channel is **not** broader than red: measured Δσ(B−R) = 0 ± 0.04 px on 4 fields; Δconc says RED is the extended one. PCC gains are instead dominated by estimator choice (10–25% in K, up to 2.9× in scatter), white reference (18% on K_R) and sample depth — not by chromatic aberration.
 - Job GPU/train dài (Alcyone, stack 800+ frame) phải launch **console-detached** (`DETACHED_PROCESS`, dùng `astro_models/_launch_detached.py` + `_supervise.sh`). Intel Fortran RTL (MKL) abort `forrtl: error (200) ... window-CLOSE event` khi console window bị đóng — đã mất 3 run vì lỗi này (2026-11-09). Không launch từ shell bạn sẽ đóng.
 - Sau `--resume`, `status.jsonl` có step đi ngược → guard/analyzer phải cắt tại resume boundary cuối, không trộn segment.
 - CUDA C++ policy (ADR 2026-11-07): default route = CuPy RawKernel/RawModule + NVRTC in-source (no SDK; C++17 patch in gpu/__init__.py); T2 gate = ≥2× canary + parity ≤1e-6 + loud fallback; nvcc 13.4 + MSVC 2022 installed (T3 deferred); "naive C slower than NumPy" (2026-11-05) was algorithmic (qsort vs introselect), not language.

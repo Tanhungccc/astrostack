@@ -1,8 +1,8 @@
 ---
 tags: [nghien-cuu, chien-luoc, siril]
 aliases: [Chiến lược vượt Siril, Overtake Siril, Scorecard Siril]
-cap-nhat: 2026-11-15
-nguon: [docs/03_PARITY/SIRIL_PARITY.md, reports/research_20261106/43_research_card_b2_triangle_matcher.md, reports/research_20261106/44_research_card_pcc_v2_xp_spectra_physics.md, reports/research_20261106/45_research_card_blind_solve_poc.md, reports/research_20261106/bench_pcc_offline_20261115.json, reports/research_20261106/bench_spcc_reimpl_20261115.json, siril_src (shallow clone 1.4.5)]
+cap-nhat: 2026-11-16
+nguon: [docs/03_PARITY/SIRIL_PARITY.md, reports/research_20261106/43_research_card_b2_triangle_matcher.md, reports/research_20261106/44_research_card_pcc_v2_xp_spectra_physics.md, reports/research_20261106/45_research_card_blind_solve_poc.md, reports/research_20261106/47_research_card_psf_chromatism_verdict.md, reports/research_20261106/bench_pcc_offline_20261115.json, reports/research_20261106/bench_spcc_reimpl_20261115.json, siril_src (shallow clone 1.4.5)]
 ---
 
 # Chiến lược vượt Siril — scorecard & lộ trình (2026-11-15)
@@ -20,7 +20,7 @@ nguon: [docs/03_PARITY/SIRIL_PARITY.md, reports/research_20261106/43_research_ca
 |---|---|---|---|
 | Catalog offline | SPCC CLI **crash** headless (aperture photometry, cả online lẫn local — #1772/#1302 class); PCC chạy nhưng TAP/mirror hay sập (VizieR timeout 28 hôm nay ngay trên máy này) | **L0→L3 zero-TAP e2e**: solve + PCC chạy hoàn toàn offline trên 4 master | `bench_pcc_offline_20261115.json`; log Siril hôm nay tự in "highly recommend using a local server... Siril team do not control it" |
 | PCC physics | PCC (Teff-based) đo được: M45 (0.745,1.0,0.922)… | Reimplement SPCC của họ trên pack L1x: **M45 lệch 2.2%, M33 7.5%, NGC 7023 relative-WB 0.6%** | `bench_spcc_reimpl_20261115.json`, card 43 §12 |
-| Photometry nền sáng | **SIRIL WIN** — PSF-fit forced photometry (NGC 7293: 545 sao tốt) | aperture+annulus bị nền Helix lấn (scatter 46 dex) → **ta đang thua field này** | card 43 §12; card 44 fix bằng PSF-fit + catalog-driven mask |
+| Photometry nền sáng | PSF-fit forced photometry (545 sao tốt) | ~~aperture+annulus bị nền Helix lấn (scatter 46 dex) → **ta đang thua field này**~~ **SỐ ĐÃ BỊ LOẠI (card 47 §3.4)**: master NGC7293 dùng để đo **không còn sao** (peak/sky 1.75, retention 0.046). Trên master sạch `ngc7293_825_star_2key.fits`: aperture r=6 cho dex 0.037/0.020, engine n_good 763 dex 0.083/0.062 ⇒ field không bệnh lý, chưa có thua | card 47 §3.1–3.4; `scripts/probe_psf_chromatic_20261116.py` |
 | Uncertainty / provenance | In K factors + deviation; **không có σ per gain, không có provenance** | PCCProvenance đầy đủ; v2 sẽ thêm σ_K + gate `gain_not_significant` | card 44 §2.8 |
 | Blind solve | **Không có** (cần seed near-search hoặc Astrometry.net local index) | Mảnh ghép đủ: even-density scale prior + grid vote + matcher card 43 (card 45, PoC pending) | card 45 |
 | Stacking core | buffer-in-memory, restart-from-zero | **out-of-core + `--resume` + auto-weight + MAD/median-sigma/percentile clipping + corrupt screening** | SIRIL_PARITY.md (➕ rows 33/8, P1.3 done) |
@@ -67,6 +67,7 @@ nguon: [docs/03_PARITY/SIRIL_PARITY.md, reports/research_20261106/43_research_ca
 
 | Ưu tiên | Việc | Gate chấp nhận | Trạng thái |
 |---|---|---|---|
+| P0 | **Star-integrity gate** (card 47 §3.4) — refuse master không còn sao trước khi calibration | peak/sky ≥ 2.0, typed reason, test ghim | **DONE 2026-11-16** (`star_integrity.py`, 8 tests) |
 | P0 | **Card 44: PCC v2** (PSF photometry + synphot + Teff WP + σ_K + gates) | NGC 7293 scatter < 0.3 dex; M45/M33 parity bench giữ ≤1% của §12 | card sẵn, code sau |
 | P0.5 | Sửa gain-gate false-positive (0.43–0.52 trên master thiên lam) theo K v2 | bench 4 master: 3/4 không còn fallback oan | phụ thuộc P0 |
 | P1 | **Card 45: blind solve PoC** | NGC 7023 + M33 solve không seed, tổng < 90s, cross-check PASS | card sẵn |
@@ -79,7 +80,11 @@ nguon: [docs/03_PARITY/SIRIL_PARITY.md, reports/research_20261106/43_research_ca
 
 - Mọi tuyên bố "vượt" phải có **A/B cùng máy, cùng input, cùng metric** — số hôm nay
   (≤2% / 0.6% relative) là hợp lệ vì cùng master, cùng máy, cùng quy ước K.
-- NGC 7293 là **acceptance test phản-biên**: field ta đang thua; không được bỏ qua khi báo cáo.
+- NGC 7293 **không còn** là acceptance test phản-biên: các số đo cũ lấy từ master đã bị registration
+  phá huỷ sao. Acceptance hiện tại = `ngc7293_825_star_2key.fits` (peak/sky 13.55) với
+  gate `no_stellar_signal` chạy trước (card 47 §3.4, §4).
+- Mọi tuyên bố về thuật toán chỉ có giá trị sau khi **input qua data-integrity gate**
+  (peak/sky, retention, registration audit) — xem [[Dữ liệu thật và quy trình kiểm chứng]].
 - Siril win ở đâu thì ghi ở đó (ecosystem, PSF photometry, livestacking…).
 
 ## Liên kết

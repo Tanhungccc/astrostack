@@ -30,7 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
-from astrostack.celestial.calib import psf_photometry, synphot
+from astrostack.celestial.calib import psf_photometry, star_integrity, synphot
 from astrostack.celestial.catalogs.siril_pack import SirilXpPackCollection
 
 logger = logging.getLogger(__name__)
@@ -54,6 +54,12 @@ class PCCv2Params:
     fail_scatter_dex: float = 0.35  # NGC 7293-class collapse is ≥ 1 dex
     gain_bounds: tuple[float, float] = (0.5, 2.0)  # card 40, unchanged
     white_ref: str = "teff:6500"  # card 44 §3 default
+    # Input-integrity gate (card 47 §3.4): masters whose registration collapsed to
+    # zero shift keep a clean sky but lose ~95% of their stellar flux (measured
+    # peak/sky 1.14–1.75 vs 10.5–17.8 for healthy stacks of the same sessions).
+    # Calibrating one produces confident, meaningless gains, so refuse the input.
+    min_peak_sky_ratio: float = 2.0  # midpoint of the two measured clusters
+    require_stellar_signal: bool = True  # False = diagnostics on a known-bad master
     psf_params: psf_photometry.PSFPhotParams = field(
         default_factory=psf_photometry.PSFPhotParams
     )
@@ -140,11 +146,27 @@ def compute_pcc_v2(
         PCCv2Result.
 
     Raises:
-        PCCv2Error: typed failures (L1x pack absent/empty for the field).
+        PCCv2Error: typed failures (no stellar signal in the master; L1x pack
+            absent/empty for the field).
     """
     p = params or PCCv2Params()
     if rgb.ndim != 3 or rgb.shape[2] != 3:
         raise ValueError("Expected RGB image (H, W, 3)")
+
+    if p.require_stellar_signal:
+        integrity = star_integrity.measure_star_integrity(
+            rgb, min_peak_sky_ratio=p.min_peak_sky_ratio
+        )
+        if not integrity.ok:
+            raise PCCv2Error(
+                "no_stellar_signal",
+                f"{integrity} — the master has no intact stellar PSF (registration or "
+                "combine destroyed the stars, card 47 §3.4). Re-stack with "
+                "--register-grbg --registration-model star and verify with "
+                "scripts/probe_psf_chromatic_20261116.py --frames <raw glob>; "
+                "params.require_stellar_signal=False bypasses this gate for diagnostics.",
+            )
+        logger.info("PCC v2 input: %s", integrity)
 
     from astrostack.photometric_calib import field_geometry_from_wcs
 
