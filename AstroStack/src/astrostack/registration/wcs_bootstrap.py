@@ -41,7 +41,7 @@ from astropy.wcs import WCS
 from astrostack.errors import WCSBootstrapError
 from astrostack.celestial.plate_solving import (
     QuadHashParams,
-    solve_plate_quadhash,
+    solve_plate_auto,
 )
 from astrostack.celestial.plate_solving.triangle import PlateSolution
 
@@ -300,11 +300,11 @@ class WCSBootstrapper:
             raise error
         started = time.perf_counter()
         try:
-            solution = solve_plate_quadhash(
+            solution = solve_plate_auto(
                 reference,
                 self._catalog.stars,
                 seed=self.seed,
-                params=self.params,
+                quad_params=self.params,
                 catalog_id=getattr(self._catalog, "catalog_id", "injected"),
             )
         except WCSBootstrapError as exc:
@@ -345,11 +345,11 @@ class WCSBootstrapper:
         falls through to PC.
         """
         ref_result = self.bootstrap_reference(ref)
-        mov_solution = solve_plate_quadhash(
+        mov_solution = solve_plate_auto(
             mov,
             self._catalog.stars,
             seed=self.seed,
-            params=self.params,
+            quad_params=self.params,
             catalog_id=getattr(self._catalog, "catalog_id", "injected"),
         )
         affine = affine_from_wcs_pair(

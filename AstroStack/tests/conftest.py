@@ -20,3 +20,6 @@ os.environ.setdefault(
 # tests that exercise vendored/CSV-cache behaviour.  Tests that verify pack
 # behaviour pass an explicit pack path, which overrides this kill-switch.
 os.environ["ASTROSTACK_SIRIL_PACK"] = ""
+# Same hermeticity for the xp_sampled chunk directory (L1x colour source):
+# real chunks installed on this machine would otherwise serve unit tests.
+os.environ["ASTROSTACK_SIRIL_XP_DIR"] = ""

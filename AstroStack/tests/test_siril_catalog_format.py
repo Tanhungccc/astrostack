@@ -413,3 +413,141 @@ def test_real_pack_provider_offline_query(tmp_path, monkeypatch):
     res = provider.query_cone(56.799, 24.0818, 2.3, mag_limit=14.0)
     assert res.provenance.source == "siril_pack"
     assert len(res.records) > 1000
+
+
+def _write_chunked_pair(tmp_path):
+    """Two synthetic xp_sampled chunks at healpix_level 2, chunk_level 1."""
+    import numpy as np
+    from astrostack.celestial.catalogs.siril_pack import (
+        SirilCatalogHeader, CAT_TYPE_XP_SAMPLED, GAIADR3, XP_SAMPLED_LEN,
+        write_siril_catalog,
+    )
+
+    # level 2 = 48 pixels; chunk level 1 = 12 chunks of 4 pixels each.
+    paths = []
+    rng = np.random.default_rng(17)
+    for chunk, first in ((0, 0), (1, 4)):
+        last = first + 3
+        # stars spread across the chunk's pixel range (rough sky coords):
+        n = 24
+        # nested level-2 pixels first..last map to specific sky tiles; just
+        # generate points and keep those landing inside [first, last]
+        ra = rng.uniform(0.0, 360.0, 4000)
+        dec = np.degrees(np.arcsin(rng.uniform(-1.0, 1.0, 4000)))
+        from astropy_healpix import HEALPix
+        import astropy.units as u
+        from astropy.coordinates import SkyCoord
+        hp = HEALPix(nside=4, order="nested", frame="icrs")
+        px = np.asarray(hp.lonlat_to_healpix(ra * u.deg, dec * u.deg))
+        keep = (px >= first) & (px <= last)
+        ra, dec = ra[keep][:n], dec[keep][:n]
+        g = rng.uniform(9.0, 15.0, ra.size)
+        flux = np.tile(np.linspace(1.0, 0.1, XP_SAMPLED_LEN), (ra.size, 1))
+        p = tmp_path / f"siril_cat1_healpix2_xpsamp_{chunk}.dat"
+        write_siril_catalog(
+            p,
+            header=SirilCatalogHeader(
+                title=f"test chunk {chunk}", gaia_version=GAIADR3,
+                healpix_level=2, catalog_type=CAT_TYPE_XP_SAMPLED,
+                chunked=1, chunk_healpix_level=1, chunk_pixel=chunk,
+                first_pixel=first, last_pixel=last,
+            ),
+            ra_deg=ra, dec_deg=dec, g_mag=g, xp_flux=flux,
+        )
+        paths.append((p, ra.size))
+    return paths
+
+
+def test_chunked_reader_layout(tmp_path):
+    import numpy as np
+    from astrostack.celestial.catalogs.siril_pack import SirilCatalogFile
+
+    paths = _write_chunked_pair(tmp_path)
+    cat = SirilCatalogFile(paths[0][0])
+    h = cat.header
+    assert h.is_chunked and h.first_pixel == 0 and h.last_pixel == 3
+    assert cat._index.size == 4  # last-first+1, NOT the full-sky 48
+    assert int(cat._index[-1]) == paths[0][1]  # cumulative == record count
+    # data offset: header + 4 index entries
+    assert cat._data_offset == 128 + 4 * 4
+
+
+def test_collection_cross_chunk_and_wavelengths(tmp_path):
+    import numpy as np
+    from astrostack.celestial.catalogs.siril_pack import (
+        SirilXpPackCollection, xp_sampled_to_bp_rp,
+    )
+
+    _write_chunked_pair(tmp_path)
+    col = SirilXpPackCollection(tmp_path)
+    assert col.chunks == (0, 1)
+    # cone centred inside chunk 0 with a wide radius touches chunk 1 too
+    import astropy.units as u
+    from astropy_healpix import HEALPix
+    hp1 = HEALPix(nside=2, order="nested", frame="icrs")
+    lonlat = hp1.healpix_to_lonlat(0)
+    cen_ra, cen_dec = float(lonlat[0].deg), float(lonlat[1].deg)
+    d = col.cone_search_decoded(cen_ra, cen_dec, 70.0)
+    assert d is not None and d["ra"].size > 0
+    # wavelengths carried once (never concatenated across chunks)
+    assert d["xp_wavelengths_nm"].shape == (343,)
+    assert d["xp_flux"].shape[1] == 343
+    assert d["xp_flux"].shape[0] == d["ra"].size
+    bprp = xp_sampled_to_bp_rp(d["xp_flux"], d["xp_wavelengths_nm"])
+    assert np.all(np.isfinite(bprp))
+
+
+def test_provider_serves_xp_pack_with_bp_rp(tmp_path, monkeypatch):
+    import numpy as np
+    from astrostack.celestial.catalog_provider import GaiaCatalogProvider
+
+    _write_chunked_pair(tmp_path)
+    monkeypatch.setenv("ASTROSTACK_SIRIL_PACK", "")  # disable astro pack
+    provider = GaiaCatalogProvider(
+        vendored_root=tmp_path / "no_vendored",
+        csv_cache_dir=tmp_path / "no_csv",
+        offline=True,
+        siril_pack_path=None,
+        siril_xp_dir=tmp_path,
+    )
+    import astropy.units as u
+    from astropy_healpix import HEALPix
+    hp1 = HEALPix(nside=2, order="nested", frame="icrs")
+    lonlat = hp1.healpix_to_lonlat(0)
+    res = provider.query_cone(float(lonlat[0].deg), float(lonlat[1].deg), 70.0)
+    assert res.provenance.source == "siril_pack"
+    assert res.provenance.patch_keys[0].startswith("siril_cat1_healpix2_xpsamp_")
+    with_bp = [r for r in res.records if r.bp_rp is not None]
+    assert len(with_bp) == len(res.records) > 0
+
+
+def test_xp_dir_empty_env_disables(tmp_path, monkeypatch):
+    from astrostack.celestial.catalog_provider import _default_siril_xp_dir
+
+    monkeypatch.setenv("ASTROSTACK_SIRIL_XP_DIR", "")
+    assert _default_siril_xp_dir().exists() is False
+
+
+@pytest.mark.skipif(
+    not (pathlib.Path(__file__).resolve().parents[1] / "data" / "catalogs" / "siril"
+         / "siril_cat1_healpix8_xpsamp_0.dat").exists(),
+    reason="real xp chunks not installed",
+)
+def test_real_xp_chunks_bp_rp_plausible():
+    import numpy as np
+    from astrostack.celestial.catalogs.siril_pack import (
+        SirilXpPackCollection, xp_sampled_to_bp_rp,
+    )
+
+    col = SirilXpPackCollection(
+        pathlib.Path(__file__).resolve().parents[1] / "data" / "catalogs" / "siril"
+    )
+    d = col.cone_search_decoded(56.799, 24.0818, 0.5, mag_limit=14.0)
+    assert d is not None and d["ra"].size > 100
+    assert d["xp_wavelengths_nm"].shape == (343,)
+    g = d["g_mag"]
+    ok = np.isfinite(g) & (g < 13.0)
+    bprp = xp_sampled_to_bp_rp(d["xp_flux"][ok], d["xp_wavelengths_nm"])
+    assert np.all(np.isfinite(bprp))
+    # Gaia main sequence sanity: colours within [-1.5, 4.5]
+    assert bprp.min() > -1.5 and bprp.max() < 4.5

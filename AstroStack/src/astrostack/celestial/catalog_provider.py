@@ -241,6 +241,24 @@ def _default_siril_pack_path() -> Path | None:
     return None
 
 
+def _default_siril_xp_dir() -> Path:
+    """Default directory holding installed Siril xp_sampled chunks (L1x)."""
+    import os
+
+    env = os.environ.get("ASTROSTACK_SIRIL_XP_DIR")
+    if env is not None:
+        # Empty string disables the xp pack (hermetic tests / opt-out).
+        return Path(env) if env.strip() else Path("/nonexistent")
+    candidates = [
+        Path(__file__).resolve().parents[3] / "data" / "catalogs" / "siril",
+        Path.home() / ".astrostack" / "siril_packs",
+    ]
+    for c in candidates:
+        if c.is_dir() and any(c.glob("siril_cat*_healpix*_xpsamp_*.dat")):
+            return c
+    return Path("/nonexistent")
+
+
 class GaiaCatalogProvider:
     """Offline-first Gaia catalog provider with explicit precedence."""
 
@@ -252,6 +270,7 @@ class GaiaCatalogProvider:
         offline: bool | None = None,
         allow_network: bool = False,
         siril_pack_path: str | Path | None = None,
+        siril_xp_dir: str | Path | None = None,
     ) -> None:
         self.vendored_root = Path(vendored_root) if vendored_root is not None else None
         self.csv_cache_dir = (
@@ -262,6 +281,9 @@ class GaiaCatalogProvider:
             if siril_pack_path is not None
             else _default_siril_pack_path()
         )
+        self.siril_xp_dir = (
+            Path(siril_xp_dir) if siril_xp_dir is not None else _default_siril_xp_dir()
+        )
         self._offline = offline
         self.allow_network = bool(allow_network)
 
@@ -269,15 +291,91 @@ class GaiaCatalogProvider:
     def offline(self) -> bool:
         return bool(self._offline) if self._offline is not None else is_gaia_offline()
 
+    def _siril_xp_collection(self):
+        from astrostack.celestial.catalogs.siril_pack import SirilXpPackCollection
+
+        if getattr(self, "_siril_xp_cache", None) is None:
+            self._siril_xp_cache = SirilXpPackCollection(self.siril_xp_dir)
+        return self._siril_xp_cache
+
+    def _query_siril_xp(
+        self, ra_deg: float, dec_deg: float, radius_deg: float, mag_limit: float | None
+    ) -> CatalogQueryResult | None:
+        """L1x source: Siril xp_sampled chunks — positions + BP-RP colour."""
+        if self.siril_xp_dir is None:
+            return None
+        try:
+            col = self._siril_xp_collection()
+            if not col:
+                return None
+            decoded = col.cone_search_decoded(
+                ra_deg, dec_deg, radius_deg, mag_limit=mag_limit
+            )
+        except Exception as exc:
+            logger.warning("Siril xp pack unreadable %s: %s", self.siril_xp_dir, exc)
+            return None
+        if decoded is None or decoded["ra"].size == 0:
+            return None
+        from astrostack.celestial.catalogs.siril_pack import xp_sampled_to_bp_rp
+
+        g = np.asarray(decoded["g_mag"], dtype=np.float64)
+        xp_flux = decoded.get("xp_flux")
+        if xp_flux is not None and xp_flux.size:
+            bp_rp = xp_sampled_to_bp_rp(
+                xp_flux, np.asarray(decoded["xp_wavelengths_nm"], dtype=np.float64)
+            )
+        else:
+            bp_rp = np.full(decoded["ra"].size, np.nan)
+        records = [
+            CatalogRecord(
+                ra=float(r),
+                dec=float(d),
+                phot_g_mean_mag=float(g[i]) if math.isfinite(g[i]) else None,
+                pmra=float(pm_r) if math.isfinite(pm_r) else None,
+                pmdec=float(pm_d) if math.isfinite(pm_d) else None,
+                bp_rp=float(bprp) if math.isfinite(bprp) else None,
+            )
+            for i, (r, d, pm_r, pm_d, bprp) in enumerate(
+                zip(
+                    decoded["ra"], decoded["dec"],
+                    decoded["pm_ra_mas_yr"], decoded["pm_dec_mas_yr"], bp_rp,
+                )
+            )
+        ]
+        col2 = self._siril_xp_collection()
+        chunks = [str(col2._files[c]) for c in col2._touching_chunks(
+            ra_deg, dec_deg, radius_deg
+        )]
+        prov = CatalogProvenance(
+            source="siril_pack",
+            patch_keys=tuple(Path(c).name for c in chunks),
+            paths=tuple(chunks),
+            epoch="J2016.0",
+            pm_applied=False,
+            row_count=len(records),
+            query=self._query_params(ra_deg, dec_deg, radius_deg, mag_limit, None),
+        )
+        logger.info(
+            "Siril xp pack: %d stars (BP-RP decoded) from %d chunks",
+            len(records), len(chunks),
+        )
+        return CatalogQueryResult(records=records, provenance=prov)
+
     def _query_siril_pack(
         self, ra_deg: float, dec_deg: float, radius_deg: float, mag_limit: float | None
     ) -> CatalogQueryResult | None:
-        """L1 source: Siril HEALpixel catalog pack (card 42 §3 ladder).
+        """L1 source: Siril HEALpixel catalog packs (card 42 §3 ladder).
 
-        The astrometric extract carries no BP-RP (16-byte records), so it
-        serves solve/coverage; PCC colour data needs the xp_sampled chunks
-        or an L0/L2 source.
+        Two pack flavours (both user-installed, spec arXiv 2501.12466):
+        the xp_sampled chunks carry spectra decoded to BP-RP (serves PCC
+        colour AND solve), the astrometric extract has positions only
+        (16-byte records, mag <= 20 — serves solve/coverage).  The xp pack
+        is queried first when its installed chunks cover the cone; the
+        astro pack is the fallback for the denser bright limit.
         """
+        xp_res = self._query_siril_xp(ra_deg, dec_deg, radius_deg, mag_limit)
+        if xp_res is not None:
+            return xp_res
         if self.siril_pack_path is None or not Path(self.siril_pack_path).exists():
             return None
         try:

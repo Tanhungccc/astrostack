@@ -48,6 +48,7 @@ __all__ = [
     "decode_astro_records",
     "decode_xp_sampled_records",
     "xp_sampled_to_bp_rp",
+    "SirilXpPackCollection",
 ]
 
 HEADER_SIZE = 128
@@ -261,17 +262,34 @@ class SirilCatalogFile:
             self._dtype = np.dtype(record_dtype)
         else:
             self._dtype = _record_dtype_for(self.header.catalog_type)
-        n_pixels = self.header.n_index_pixels
+        if self.header.is_chunked:
+            # Chunked files store the index ONLY for their own pixel range
+            # (first_pixel..last_pixel), cumulative within the file:
+            # count(first) = index[0] (verified on real chunk 0: idx[16383]
+            # == 212649 == record count — the spec's full-sky index size
+            # describes monolithic files; card 42 §7).
+            if self.header.last_pixel < self.header.first_pixel:
+                raise SirilCatalogHeaderError(
+                    f"chunked file {self.path.name}: last_pixel "
+                    f"{self.header.last_pixel} < first_pixel {self.header.first_pixel}"
+                )
+            n_entries = int(self.header.last_pixel) - int(self.header.first_pixel) + 1
+            self._index_base = int(self.header.first_pixel)
+        else:
+            n_entries = self.header.n_index_pixels
+            self._index_base = 0
         self._index = np.memmap(
             self.path, dtype="<u4", mode="r",
-            offset=HEADER_SIZE, shape=(n_pixels,),
+            offset=HEADER_SIZE, shape=(n_entries,),
         )
-        self._data_offset = HEADER_SIZE + n_pixels * 4
+        self._data_offset = HEADER_SIZE + n_entries * 4
 
     def _pixel_range_records(self, first: int, last: int) -> np.ndarray:
-        cumulative = self._index
-        start = int(cumulative[first - 1]) if first > 0 else 0
-        end = int(cumulative[last])
+        # File-local cumulative index (chunked) or full-sky (monolithic).
+        j_first = first - self._index_base
+        j_last = last - self._index_base
+        start = int(self._index[j_first - 1]) if j_first > 0 else 0
+        end = int(self._index[j_last])
         n = end - start
         if n <= 0:
             return np.empty(0, dtype=self._dtype)
@@ -301,6 +319,14 @@ class SirilCatalogFile:
         )
         if touching.size == 0:
             return np.empty(0, dtype=self._dtype)
+        if self.header.is_chunked:
+            # A chunk file only holds its own pixel range — clamp the touching
+            # set to [first_pixel, last_pixel] (card 42 §7).
+            lo_px = int(self.header.first_pixel)
+            hi_px = int(self.header.last_pixel)
+            touching = touching[(touching >= lo_px) & (touching <= hi_px)]
+            if touching.size == 0:
+                return np.empty(0, dtype=self._dtype)
         # Reduce the pixel list to consecutive ranges (spec §7).
         out = []
         lo = prev = int(touching[0])
@@ -370,10 +396,34 @@ def write_siril_catalog(
     g_mag = np.asarray(g_mag, dtype=np.float64)
     hp = HEALPix(nside=2 ** header.healpix_level, order="nested", frame="icrs")
     pixels = np.asarray(hp.lonlat_to_healpix(ra_deg * u.deg, dec_deg * u.deg))
-    order = np.argsort(pixels, kind="stable")
-    pixels_sorted = pixels[order]
-    n_pixels = header.n_index_pixels
-    counts = np.bincount(pixels_sorted, minlength=n_pixels).astype(np.int64)
+    if header.is_chunked:
+        # Chunked files hold only their own pixel range (verified on real
+        # Siril chunk 0: index entries = last-first+1, cumulative within
+        # file, records exact fit — card 42 §7).
+        first_px = int(header.first_pixel)
+        last_px = int(header.last_pixel)
+        keep = (pixels >= first_px) & (pixels <= last_px)
+        if not np.all(keep):
+            ra_deg, dec_deg, g_mag = (
+                ra_deg[keep], dec_deg[keep], g_mag[keep]
+            )
+            if xp_flux is not None:
+                xp_flux = np.asarray(xp_flux)[keep]
+            pixels = pixels[keep]
+            if ra_deg.size == 0:
+                index = np.zeros(last_px - first_px + 1, dtype="<u4")
+                with open(path, "wb") as f:
+                    f.write(header.to_bytes())
+                    f.write(index.tobytes())
+                return 0
+        n_pixels = int(last_px) - int(first_px) + 1
+        local = pixels - first_px
+    else:
+        n_pixels = header.n_index_pixels
+        local = pixels
+    order = np.argsort(local, kind="stable")
+    local_sorted = local[order]
+    counts = np.bincount(local_sorted, minlength=n_pixels).astype(np.int64)
     index = np.cumsum(counts).astype("<u4")
     if header.catalog_type == CAT_TYPE_XP_SAMPLED:
         if xp_flux is None:
@@ -442,3 +492,81 @@ def _fill_common_fields(
     ddec = np.zeros(ra_deg.size) if d_dec_mas_yr is None else np.asarray(d_dec_mas_yr)[order]
     rec["d_ra_mas_yr"] = np.rint(dra).astype("<i2")
     rec["d_dec_mas_yr"] = np.rint(ddec).astype("<i2")
+
+class SirilXpPackCollection:
+    """Multi-chunk xp_sampled pack reader (card 42 §3 L1x, spec §7 chunked).
+
+    The Siril SPCC catalog ships as 48 bz2-compressed chunk files, one per
+    level-1 HEALpixel (``siril_cat1_healpix8_xpsamp_<chunk>.dat`` after
+    decompression).  A conesearch opens ONLY the chunks whose level-1 pixel
+    touches the cone, so per-user installs of a few chunks still serve their
+    fields offline.  Records decode through
+    :func:`decode_xp_sampled_records`; :func:`xp_sampled_to_bp_rp` turns the
+    sampled spectra into the BP-RP colour PCC needs.
+    """
+
+    def __init__(self, directory: str | Path = "data/catalogs/siril") -> None:
+        import re
+
+        self.directory = Path(directory)
+        self._files: dict[int, Path] = {}
+        if self.directory.is_dir():
+            pat = re.compile(r"siril_cat\d+_healpix\d+_xpsamp_(\d+)\.dat$")
+            for f in sorted(self.directory.glob("siril_cat*_healpix*_xpsamp_*.dat")):
+                m = pat.match(f.name)
+                if m:
+                    self._files[int(m.group(1))] = f
+
+    def __bool__(self) -> bool:
+        return bool(self._files)
+
+    @property
+    def chunks(self) -> tuple[int, ...]:
+        return tuple(sorted(self._files))
+
+    def _touching_chunks(self, ra_deg: float, dec_deg: float, radius_deg: float) -> list[int]:
+        """Level-1 pixels touching the cone, restricted to installed chunks."""
+        import astropy.units as u
+        from astropy.coordinates import SkyCoord
+        from astropy_healpix import HEALPix
+
+        if not self._files:
+            return []
+        # Chunk level comes from the files themselves; all installed chunks
+        # share one level (verified 1 for the Siril SPCC catalog).
+        sample = SirilCatalogFile(next(iter(self._files.values())))
+        level = int(sample.header.chunk_healpix_level) or 1
+        hp = HEALPix(nside=2 ** level, order="nested", frame="icrs")
+        center = SkyCoord(float(ra_deg) * u.deg, float(dec_deg) * u.deg, frame="icrs")
+        touching = {int(p) for p in hp.cone_search_skycoord(center, radius=float(radius_deg) * u.deg)}
+        return sorted(touching & set(self._files))
+
+    def cone_search_decoded(
+        self, ra_deg: float, dec_deg: float, radius_deg: float,
+        *, mag_limit: float | None = None,
+    ) -> dict[str, np.ndarray] | None:
+        """Conesearch across installed chunks; None when nothing covers it."""
+        chunks = self._touching_chunks(ra_deg, dec_deg, radius_deg)
+        parts: list[dict[str, np.ndarray]] = []
+        for chunk in chunks:
+            cat = SirilCatalogFile(self._files[chunk])
+            decoded = cat.cone_search_decoded(
+                ra_deg, dec_deg, radius_deg, mag_limit=mag_limit
+            )
+            if decoded is not None and decoded["ra"].size:
+                if cat.header.catalog_type == CAT_TYPE_XP_SAMPLED:
+                    recs = cat.cone_search(ra_deg, dec_deg, radius_deg, mag_limit=mag_limit)
+                    if recs.size:
+                        xp = decode_xp_sampled_records(recs)
+                        decoded["xp_flux"] = xp["xp_flux"]
+                        decoded["xp_wavelengths_nm"] = xp["xp_wavelengths_nm"]
+                parts.append(decoded)
+        if not parts:
+            return None
+        keys = [k for k in parts[0].keys() if k != "xp_wavelengths_nm"]
+        out = {k: np.concatenate([p[k] for p in parts]) for k in keys}
+        # The wavelength grid is identical for every record — carry one copy,
+        # never concatenate it (it would double with each chunk, card 42 §7).
+        if "xp_wavelengths_nm" in parts[0]:
+            out["xp_wavelengths_nm"] = parts[0]["xp_wavelengths_nm"]
+        return out

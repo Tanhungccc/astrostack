@@ -60,6 +60,7 @@ class TriangleMatchParams:
     refine_iters: int = 3  # LSQ + re-match rounds on the inlier set
     max_candidates: int = 200  # cap on grid-hash candidate pairs (card §6)
     min_side_frac: float = 0.05  # drop triangles with shortest side < frac×diag
+    pool_order: str = "brightest"  # or "raw" (pack rows = spatial level-8 tiles)
     max_stars: int = 500  # detection budget for solve_plate_triangle
 
 
@@ -593,13 +594,21 @@ def solve_from_pixels_triangle(
     img_xy = pixels
     cat_xy = _tangent_arcsec(catalog[:, 0], catalog[:, 1], seed[0], seed[1])
 
-    # Top-N brightest on each side (card 43 §1.1; AT_MATCH_CATALOG_NBRIGHT).
+    # Top-N hypothesis pool (card 43 §1.1; AT_MATCH_CATALOG_NBRIGHT).
     n_img = min(len(img_xy), params.n_bright)
-    if catalog.shape[1] >= 3:
+    if params.pool_order == "raw":
+        # Pack rows are level-8 pixel-grouped: consecutive rows are spatial
+        # tiles.  When the frame is SMALLER than the cone (e.g. a 1.1°×2.0°
+        # Seestar frame inside a r=1.3° cone), the brightest-N pool is mostly
+        # outside the frame and every hypothesis starves (measured: NGC
+        # 7023, card 43 §7) — a spatial pool keeps the tiles the frame can
+        # actually contain.  The cross-check still sees the FULL cone list.
+        cat_top = np.arange(min(len(catalog), params.n_bright))
+    elif catalog.shape[1] >= 3:
         order = np.argsort(catalog[:, 2])  # ascending mag = brightest first
+        cat_top = order[: min(len(catalog), params.n_bright)]
     else:
-        order = np.arange(len(catalog))
-    cat_top = order[: min(len(catalog), params.n_bright)]
+        cat_top = np.arange(min(len(catalog), params.n_bright))
 
     transform, hyp_count, hyp_rms = _best_hypothesis(
         img_xy[:n_img], cat_xy[cat_top], params=params, radius=radius
