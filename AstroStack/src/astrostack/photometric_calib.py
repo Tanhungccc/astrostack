@@ -411,6 +411,11 @@ def query_gaia_field(
                 len(local_res.records), local_res.provenance.patch_keys,
             )
             return local_res.to_gaia_stars()
+        if src == "siril_pack":
+            # L1 pack (card 42): even-density local extract — always a hit.
+            stars = local_res.to_gaia_stars()
+            logger.info("Gaia query served from Siril pack (%d stars)", len(stars))
+            return stars
         if src in ("csv_cache", "local_csv_cache"):
             stars = local_res.to_gaia_stars()
             cache_name = "cache"

@@ -14,3 +14,9 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault(
     "NUMBA_NUM_THREADS", str(min(8, max(1, (os.cpu_count() or 2) - 1)))
 )
+
+# Hermeticity: the real Siril astrometric pack (card 42 L1) may be installed
+# on this machine and would otherwise hijack catalog precedence in unit
+# tests that exercise vendored/CSV-cache behaviour.  Tests that verify pack
+# behaviour pass an explicit pack path, which overrides this kill-switch.
+os.environ["ASTROSTACK_SIRIL_PACK"] = ""

@@ -48,7 +48,8 @@ Quy tắc precedence giữ nguyên (L0 → L1 → L2 → L3); `coverage()`/prefl
 ## 4. Work items
 
 1. **`SirilCatalogReader` (L1) — DONE 2026-11-15**: `celestial/catalogs/siril_pack.py` — header 128B parse/serialize (spec byte-golden test §6), index cumulative uint32, conesearch theo §7 (pixel touching → consecutive ranges → read → **post-filter angular per spec**), record 16B astro + 701B xpsamp, decode contract khớp Siril (`value = half / 10**fexpo`, verified từ `io/remote_catalogues.c:743`), writer cho golden roundtrip (dùng được cho type ≥128 của ta), `xp_sampled_to_bp_rp` prototype tam giác BP/RP (cần calibration về sau), third-party dtype injection. 11 tests (`tests/test_siril_catalog_format.py`); `astropy-healpix` thêm vào dependencies (BSD). Attribution: `data/catalogs/ATTRIBUTION.md`.
-2. **(tiếp) Tải pack thật + integration offline**: Siril astrometric extract (Zenodo 14692304, 1.5 GB) + SPCC xp_sampled chunks; wire vào `GaiaCatalogProvider` như nguồn L1; test solve+PCC offline parity với run online.
+2. **(tiếp) Tải pack thật + integration offline — DONE 2026-11-15**: pack Zenodo 14692304 (sha256 OK, 1.52 GB decompressed) tại `data/catalogs/siril/`; **NESTED numbering xác nhận trên dữ liệu thật** (ang2pix(decoded) == grouping); conesearch M45 40k / NGC7293 40k / NGC7023 12.8k sao **23–78 ms, zero network**; `GaiaCatalogProvider` precedence vendored → pack → CSV → network; `ASTROSTACK_SIRIL_PACK` (unset=default, non-empty=explicit, empty=disable + conftest kill-switch hermetic); wrapper `query_gaia_field` nhận nhãn `siril_pack` (bug: rơi xuống network khi offline). Full suite 1538/0.
+   - **B1 retest**: solve NGC 7023 với pack 1892 sao vẫn `wcs_no_match` ⇒ xác nhận blocker là matcher (B2), đúng card 41.
 3. Patch builder v2 — density cap (≤127/px).  
 4. Mag-paging cho L2 fetch.  
 5. GUI Catalog Installer (P5).

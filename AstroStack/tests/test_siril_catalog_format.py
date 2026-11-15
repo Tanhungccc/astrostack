@@ -4,6 +4,7 @@ Spec: "Specification for the Siril HEALpixel Catalog Format" 1.0.0,
 arXiv:2501.12466 (DOI 10.5281/zenodo.14697486), CC-BY-4.0.
 """
 import numpy as np
+import pathlib
 import pytest
 
 from astrostack.celestial.catalogs.siril_pack import (
@@ -259,3 +260,156 @@ def test_third_party_catalog_type_allowed(tmp_path):
     cat = SirilCatalogFile(p2, record_dtype=ASTRO_RECORD_DTYPE)
     assert cat.header.catalog_type == CAT_TYPE_THIRD_PARTY_BASE
     assert cat.cone_search(175.0, 0.0, 30.0).size > 0
+
+
+def _pack(tmp_path, level=2, n=30):
+    path, ra, dec, g, _f, _n = _synthetic_xpsamp(tmp_path, level=level, n=n)
+    return path, ra, dec, g
+
+
+def test_provider_serves_siril_pack(tmp_path, monkeypatch):
+    """Precedence: vendored -> Siril pack -> CSV cache -> network (card 42 §3)."""
+    from astrostack.celestial.catalog_provider import GaiaCatalogProvider
+    from astrostack.celestial.catalogs.siril_pack import (
+        SirilCatalogHeader, CAT_TYPE_ASTROMETRIC, GAIADR3,
+    )
+    import numpy as np
+    pack = tmp_path / "siril_cat_healpix3_astro.dat"
+    rng = np.random.default_rng(5)
+    ra = np.linspace(150.0, 151.0, 25)
+    dec = np.linspace(9.9, 10.1, 25)
+    g = np.linspace(8.0, 15.0, 25)
+    write_siril_catalog(
+        pack,
+        header=SirilCatalogHeader(
+            title="test pack", gaia_version=GAIADR3, healpix_level=3,
+            catalog_type=CAT_TYPE_ASTROMETRIC,
+        ),
+        ra_deg=ra, dec_deg=dec, g_mag=g,
+    )
+    provider = GaiaCatalogProvider(
+        vendored_root=tmp_path / "no_vendored",
+        csv_cache_dir=tmp_path / "no_csv",
+        offline=True,
+        siril_pack_path=pack,
+    )
+    cov = provider.coverage(150.5, 10.0, 0.5, mag_limit=14.0)
+    assert cov.covered is True and cov.source == "siril_pack"
+
+    res = provider.query_cone(150.5, 10.0, 0.5, mag_limit=14.0)
+    assert res.provenance.source == "siril_pack"
+    assert 0 < len(res.records) <= 25
+    assert all(r.phot_g_mean_mag is not None and r.phot_g_mean_mag < 14.0 for r in res.records)
+    # Astrometric pack has no BP-RP: solve/coverage yes, PCC colour needs xpsamp.
+    assert all(r.bp_rp is None for r in res.records)
+
+
+def test_preflight_counts_siril_pack(tmp_path):
+    from astrostack.celestial.catalog_provider import (
+        GaiaCatalogProvider, assess_catalog_readiness,
+    )
+    from astrostack.celestial.catalogs.siril_pack import (
+        SirilCatalogHeader, CAT_TYPE_ASTROMETRIC, GAIADR3,
+    )
+    import numpy as np
+    pack = tmp_path / "siril_cat_healpix3_astro.dat"
+    ra = np.linspace(150.0, 151.0, 25)
+    dec = np.linspace(9.9, 10.1, 25)
+    g = np.linspace(8.0, 15.0, 25)
+    write_siril_catalog(
+        pack,
+        header=SirilCatalogHeader(
+            title="test pack", gaia_version=GAIADR3, healpix_level=3,
+            catalog_type=CAT_TYPE_ASTROMETRIC,
+        ),
+        ra_deg=ra, dec_deg=dec, g_mag=g,
+    )
+    provider = GaiaCatalogProvider(
+        vendored_root=tmp_path / "no_vendored",
+        csv_cache_dir=tmp_path / "no_csv",
+        offline=True,
+        siril_pack_path=pack,
+    )
+    pre = assess_catalog_readiness(provider, 150.5, 10.0, 0.5, mag_limit=14.0, min_stars=20)
+    assert pre.ok and pre.source == "siril_pack" and pre.n_stars >= 20
+
+
+def test_provider_without_pack_still_offline_loud(tmp_path):
+    from astrostack.celestial.catalog_provider import (
+        CatalogCoverageError, GaiaCatalogProvider,
+    )
+    provider = GaiaCatalogProvider(
+        vendored_root=tmp_path / "no_vendored",
+        csv_cache_dir=tmp_path / "no_csv",
+        offline=True,
+        siril_pack_path=tmp_path / "missing.dat",
+    )
+    with pytest.raises(CatalogCoverageError):
+        provider.query_cone(10.0, 20.0, 0.5, mag_limit=14.0)
+
+
+REAL_PACK = None
+for _c in (
+    pathlib.Path(__file__).resolve().parents[1] / "data" / "catalogs" / "siril" / "siril_cat_healpix8_astro.dat",
+    pathlib.Path.home() / ".astrostack" / "siril_packs" / "siril_cat_healpix8_astro.dat",
+):
+    if _c.exists():
+        REAL_PACK = _c
+        break
+
+
+@pytest.mark.skipif(REAL_PACK is None, reason="real Siril pack not installed")
+def test_real_pack_header_and_cone():
+    import time
+    cat = SirilCatalogFile(REAL_PACK)
+    assert cat.header.title == "Siril Gaia DR3 astrometric extract"
+    assert cat.header.healpix_level == 8 and cat.header.catalog_type == CAT_TYPE_ASTROMETRIC
+    t0 = time.perf_counter()
+    recs = cat.cone_search(56.799, 24.0818, 2.3, mag_limit=14.0)
+    dt = time.perf_counter() - t0
+    assert recs.size > 1000
+    assert dt < 2.0  # memmap slice + filter, no full scan
+    mags = recs["g_mag_raw"] / 1000.0
+    assert np.all(mags < 14.0)
+
+
+@pytest.mark.skipif(REAL_PACK is None, reason="real Siril pack not installed")
+def test_real_pack_nested_pixel_consistency():
+    """NESTED validation on real data: ang2pix(decoded ra,dec) == pack grouping."""
+    from astropy_healpix import HEALPix
+    import astropy.units as u
+    from astrostack.celestial.catalogs.siril_pack import decode_astro_records
+
+    cat = SirilCatalogFile(REAL_PACK)
+    hp = HEALPix(nside=2**8, order="nested", frame="icrs")
+    rng = np.random.default_rng(3)
+    n_pixels = cat.header.n_index_pixels
+    checked = 0
+    for _ in range(10):
+        pix = int(rng.integers(0, n_pixels))
+        start = int(cat._index[pix - 1]) if pix > 0 else 0
+        end = int(cat._index[pix])
+        if end - start < 2:
+            continue
+        recs = cat._pixel_range_records(pix, pix)[:3]
+        d = decode_astro_records(recs)
+        re = np.asarray(hp.lonlat_to_healpix(d["ra"] * u.deg, d["dec"] * u.deg))
+        assert np.all(re == pix), f"pixel {pix}: recomputed {re}"
+        checked += recs.size
+    assert checked >= 10
+
+
+@pytest.mark.skipif(REAL_PACK is None, reason="real Siril pack not installed")
+def test_real_pack_provider_offline_query(tmp_path, monkeypatch):
+    from astrostack.celestial.catalog_provider import GaiaCatalogProvider
+
+    monkeypatch.setenv("ASTROSTACK_GAIA_OFFLINE", "1")
+    provider = GaiaCatalogProvider(
+        vendored_root=tmp_path / "no_vendored",
+        csv_cache_dir=tmp_path / "no_csv",
+        offline=True,
+        siril_pack_path=REAL_PACK,
+    )
+    res = provider.query_cone(56.799, 24.0818, 2.3, mag_limit=14.0)
+    assert res.provenance.source == "siril_pack"
+    assert len(res.records) > 1000

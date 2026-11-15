@@ -18,6 +18,10 @@ the requested cone, :class:`CatalogCoverageError` is raised (no silent empty
 success) unless the caller explicitly requests ``allow_empty=True``.
 """
 
+# CAP-EXCEED(file>400): the precedence ladder (vendored/Siril-pack/CSV/
+# network) plus coverage/preflight are one contract per plan card 42 §3 —
+# splitting sources into separate modules would fork the precedence logic.
+
 from __future__ import annotations
 
 import csv as _csv
@@ -218,6 +222,25 @@ def _safe_int(v: Any) -> int | None:
         return None
 
 
+def _default_siril_pack_path() -> Path | None:
+    """Default Siril astrometric pack location (env > repo data > user dir)."""
+    import os
+
+    env = os.environ.get("ASTROSTACK_SIRIL_PACK")
+    if env is not None:
+        # Empty string explicitly disables the pack (hermetic tests /
+        # opt-out); a non-empty value pins an explicit pack location.
+        return Path(env) if env.strip() else None
+    candidates = [
+        Path(__file__).resolve().parents[3] / "data" / "catalogs" / "siril" / "siril_cat_healpix8_astro.dat",
+        Path.home() / ".astrostack" / "siril_packs" / "siril_cat_healpix8_astro.dat",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
 class GaiaCatalogProvider:
     """Offline-first Gaia catalog provider with explicit precedence."""
 
@@ -228,10 +251,16 @@ class GaiaCatalogProvider:
         csv_cache_dir: str | Path | None = None,
         offline: bool | None = None,
         allow_network: bool = False,
+        siril_pack_path: str | Path | None = None,
     ) -> None:
         self.vendored_root = Path(vendored_root) if vendored_root is not None else None
         self.csv_cache_dir = (
             Path(csv_cache_dir) if csv_cache_dir is not None else (Path.home() / ".astrostack" / "gaia_cache")
+        )
+        self.siril_pack_path = (
+            Path(siril_pack_path)
+            if siril_pack_path is not None
+            else _default_siril_pack_path()
         )
         self._offline = offline
         self.allow_network = bool(allow_network)
@@ -239,6 +268,50 @@ class GaiaCatalogProvider:
     @property
     def offline(self) -> bool:
         return bool(self._offline) if self._offline is not None else is_gaia_offline()
+
+    def _query_siril_pack(
+        self, ra_deg: float, dec_deg: float, radius_deg: float, mag_limit: float | None
+    ) -> CatalogQueryResult | None:
+        """L1 source: Siril HEALpixel catalog pack (card 42 §3 ladder).
+
+        The astrometric extract carries no BP-RP (16-byte records), so it
+        serves solve/coverage; PCC colour data needs the xp_sampled chunks
+        or an L0/L2 source.
+        """
+        if self.siril_pack_path is None or not Path(self.siril_pack_path).exists():
+            return None
+        try:
+            from astrostack.celestial.catalogs.siril_pack import SirilCatalogFile
+
+            cat = SirilCatalogFile(self.siril_pack_path)
+            recs = cat.cone_search(ra_deg, dec_deg, radius_deg, mag_limit=mag_limit)
+        except Exception as exc:
+            logger.warning("Siril pack unreadable %s: %s", self.siril_pack_path, exc)
+            return None
+        decoded = cat.cone_search_decoded(ra_deg, dec_deg, radius_deg, mag_limit=mag_limit)
+        records = [
+            CatalogRecord(
+                ra=float(r),
+                dec=float(d),
+                phot_g_mean_mag=float(g) if math.isfinite(g) else None,
+                pmra=float(pm_r) if math.isfinite(pm_r) else None,
+                pmdec=float(pm_d) if math.isfinite(pm_d) else None,
+            )
+            for r, d, g, pm_r, pm_d in zip(
+                decoded["ra"], decoded["dec"], decoded["g_mag"],
+                decoded["pm_ra_mas_yr"], decoded["pm_dec_mas_yr"],
+            )
+        ]
+        prov = CatalogProvenance(
+            source="siril_pack",
+            patch_keys=(Path(self.siril_pack_path).name,),
+            paths=(str(self.siril_pack_path),),
+            epoch="J2016.0" if cat.header.gaia_version == 3 else None,
+            pm_applied=False,
+            row_count=len(records),
+            query=self._query_params(ra_deg, dec_deg, radius_deg, mag_limit, None),
+        )
+        return CatalogQueryResult(records=records, provenance=prov)
 
     def _query_params(self, ra_deg, dec_deg, radius_deg, mag_limit, fields) -> dict[str, Any]:
         return {
@@ -498,6 +571,17 @@ class GaiaCatalogProvider:
                 paths=paths,
             )
 
+        # Siril HEALpixel pack (L1, card 42): covers the whole sky by design
+        # (<=127 brightest per level-8 pixel, mag <= 20).
+        if self.siril_pack_path is not None and Path(self.siril_pack_path).exists():
+            return CoverageInfo(
+                covered=True,
+                source="siril_pack",
+                detail=f"Siril Gaia DR3 astrometric pack ({Path(self.siril_pack_path).name})",
+                patch_keys=(Path(self.siril_pack_path).name,),
+                paths=(str(self.siril_pack_path),),
+            )
+
         # Local CSV cache
         cache_dir = Path(self.csv_cache_dir) if self.csv_cache_dir is not None else (Path.home() / ".astrostack" / "gaia_cache")
         chosen: Path | None = None
@@ -552,6 +636,10 @@ class GaiaCatalogProvider:
         if vend is not None:
             logger.info("catalog query served from vendored patches: %d stars", len(vend.records))
             return vend
+        pack_res = self._query_siril_pack(ra_deg, dec_deg, radius_deg, mag_limit)
+        if pack_res is not None:
+            logger.info("catalog query served from Siril pack: %d stars", len(pack_res.records))
+            return pack_res
         csv_res = self._query_csv_cache(ra_deg, dec_deg, radius_deg, mag_limit)
         if csv_res is not None:
             logger.info("catalog query served from local CSV cache: %d stars", len(csv_res.records))
@@ -624,6 +712,8 @@ def assess_catalog_readiness(
         )
     # Local-only count (never networked; preflight must stay cheap/offline).
     result = provider._query_vendored(ra_deg, dec_deg, radius_deg, mag_limit)
+    if result is None:
+        result = provider._query_siril_pack(ra_deg, dec_deg, radius_deg, mag_limit)
     if result is None:
         result = provider._query_csv_cache(ra_deg, dec_deg, radius_deg, mag_limit)
     if result is None:
