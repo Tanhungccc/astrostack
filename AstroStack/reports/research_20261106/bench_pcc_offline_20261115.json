@@ -1,0 +1,126 @@
+{
+ "M45": {
+  "master": "M45_master_v3.fits",
+  "shape": [
+   3840,
+   2160,
+   3
+  ],
+  "pcc_method": "star_wb",
+  "pcc_seconds": 2.0,
+  "catalog_source": "siril_pack",
+  "n_detected": 200,
+  "n_catalog": 6917,
+  "n_pairs": 88,
+  "n_usable": 88,
+  "outlier_ratio": 0.159,
+  "r_squared": [
+   0.823,
+   0.712
+  ],
+  "gains": [
+   0.748,
+   1.0,
+   1.1017
+  ],
+  "fallback_reason": "gain_outside_sanity_bounds (0.432, 0.693, 1.0) not within [0.5, 2.0]",
+  "gates_pass": false
+ },
+ "NGC7293": {
+  "master": "NGC7293_master_v3.fits",
+  "shape": [
+   3840,
+   2160,
+   3
+  ],
+  "pcc_method": "star_wb",
+  "pcc_seconds": 1.2,
+  "catalog_source": "siril_pack",
+  "n_detected": 200,
+  "n_catalog": 3963,
+  "n_pairs": 7,
+  "n_usable": 0,
+  "outlier_ratio": null,
+  "r_squared": [
+   0.0,
+   0.0
+  ],
+  "gains": [
+   1.2538,
+   1.0,
+   1.4665
+  ],
+  "fallback_reason": "too_few_matches (7 < 10)",
+  "gates_pass": false
+ },
+ "NGC7023": {
+  "master": "ngc7023_821_fused_kappa_star.fits",
+  "shape": [
+   1920,
+   1080,
+   3
+  ],
+  "solve_method": "triangle-bounded(raw-pool)",
+  "solve_matches": 35,
+  "solve_rms_arcsec": 5.28,
+  "solve_crval": [
+   315.3783,
+   68.2002
+  ],
+  "solve_seconds": 29.5,
+  "pcc_method": "star_wb",
+  "pcc_seconds": 0.4,
+  "catalog_source": "siril_pack",
+  "n_detected": 200,
+  "n_catalog": 1015,
+  "n_pairs": 59,
+  "n_usable": 58,
+  "outlier_ratio": 0.069,
+  "r_squared": [
+   0.868,
+   0.874
+  ],
+  "gains": [
+   1.0655,
+   1.0,
+   1.9063
+  ],
+  "fallback_reason": "gain_outside_sanity_bounds (0.517, 0.493, 1.0) not within [0.5, 2.0]",
+  "gates_pass": false
+ },
+ "M33": {
+  "master": "m33_987_fused_kappa_star.fits",
+  "shape": [
+   3840,
+   2160,
+   3
+  ],
+  "solve_method": "quadhash",
+  "solve_matches": 179,
+  "solve_rms_arcsec": 7.86,
+  "solve_crval": [
+   23.8612,
+   30.7549
+  ],
+  "solve_seconds": 0.4,
+  "pcc_method": "star_wb",
+  "pcc_seconds": 1.2,
+  "catalog_source": "siril_pack",
+  "n_detected": 200,
+  "n_catalog": 5814,
+  "n_pairs": 60,
+  "n_usable": 59,
+  "outlier_ratio": 0.136,
+  "r_squared": [
+   0.906,
+   0.671
+  ],
+  "gains": [
+   0.6976,
+   1.0,
+   1.0768
+  ],
+  "fallback_reason": "gain_outside_sanity_bounds (0.476, 0.763, 1.0) not within [0.5, 2.0]",
+  "gates_pass": false
+ }
+}

@@ -343,20 +343,35 @@ def _cross_check(
     *,
     params: TriangleMatchParams,
 ) -> tuple[int, float]:
+    # CAP-EXCEED(function>80): the gate keeps full-list counting, the
+    # bright-subset median and the three-way decision in ONE function so
+    # the anti-false-solution contract (card 43 §1.7) stays auditable.
     """Mandatory full-list cross-check gate (card 43 §1.7).
 
-    Applies the transform to ALL detected stars against the FULL cone
-    catalog.  Raises ``wcs_cross_check_failed`` when the hypothesis cannot
-    be trusted (count, ratio, or median residual below the gates).
+    Count/ratio gates run over ALL detected stars (a chance cluster cannot
+    reach them); the median-residual gate runs over the TOP ``n_bright``
+    detections only — measured 2026-11-15: the full-list median on a
+    nebula master is inflated by the noisy faint tail (NGC 7023: median
+    8.05" with 121 TRUE matches at ~3.4 px centroid error) and would
+    reject correct solutions, while the bright subset that defined the
+    fit is where centroids are trustworthy.  The count/ratio gates stay
+    on the full list, so a false solution with a clean bright subset
+    still cannot pass (it needs >= 8 full-list matches at ratio >= 0.10).
     """
     img_idx, cat_idx = _inlier_matches(transform, all_img_xy, cat_xy, radius)
     n_cross = int(len(img_idx))
     ratio = n_cross / max(len(all_img_xy), 1)
-    if n_cross > 0:
-        residuals = np.linalg.norm(
-            _apply_similarity(transform, all_img_xy[img_idx]) - cat_xy[cat_idx], axis=1
+    median_subset = min(params.n_bright, len(all_img_xy))
+    sub_idx = img_idx[img_idx < median_subset] if len(img_idx) else img_idx
+    if len(sub_idx) > 0:
+        # map subset indices back to their catalog partners
+        mask = np.isin(img_idx, sub_idx)
+        sub_res = np.linalg.norm(
+            _apply_similarity(transform, all_img_xy[img_idx[mask]])
+            - cat_xy[cat_idx[mask]],
+            axis=1,
         )
-        median_res = float(np.median(residuals))
+        median_res = float(np.median(sub_res))
     else:
         median_res = float("inf")
     if (

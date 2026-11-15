@@ -20,6 +20,7 @@ References:
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -447,6 +448,25 @@ def query_gaia_field(
     )
 
 
+def _auto_match_radius_arcsec(wcs) -> float:
+    """3x the mean pixel scale of ``wcs``, floored at the legacy 3.0".
+
+    The match tolerance must cover centroid + WCS error (~1 px typical);
+    a fixed 3.0" is sub-pixel at 3.74"/px and starves the pair fit
+    (measured 2026-11-15, card 43 §9).
+    """
+    try:
+        from astropy.wcs.utils import proj_plane_pixel_scales
+
+        scales_deg = np.asarray(proj_plane_pixel_scales(wcs), dtype=np.float64)
+        scale_arcsec = float(np.mean(scales_deg)) * 3600.0
+    except Exception:
+        return 3.0
+    if not math.isfinite(scale_arcsec) or scale_arcsec <= 0:
+        return 3.0
+    return max(3.0, 3.0 * scale_arcsec)
+
+
 def match_stars_to_catalog(
     detected_stars: list[tuple[float, float]],  # (x, y) image coords
     gaia_stars: list[GaiaStar],
@@ -685,7 +705,7 @@ def photometric_color_calibration(
     wcs,  # astropy.wcs.WCS object
     detected_stars: Optional[list[tuple[float, float]]] = None,
     gaia_mag_limit: float = 18.0,
-    match_radius_arcsec: float = 3.0,
+    match_radius_arcsec: Optional[float] = None,
     fallback_method: str = "star_wb",  # "star_wb" or "gray_world"
     *,
     gates: Optional[PCCGateConfig] = None,
@@ -708,7 +728,11 @@ def photometric_color_calibration(
         wcs: WCS transformation (from plate solving)
         detected_stars: Pre-detected star list (x, y). If None, auto-detect.
         gaia_mag_limit: Maximum G magnitude for catalog query
-        match_radius_arcsec: Matching tolerance in arcseconds
+        match_radius_arcsec: Matching tolerance in arcseconds; ``None``
+            (default) auto-derives 3× the WCS pixel scale (≈11" at Seestar
+            3.74"/px — measured: the fixed 3.0" default caught only 0-5 of
+            126 solver matches on the canon masters whose WCS rms is
+            6-8", card 43 §9).  An explicit value is used as-is.
         fallback_method: Method if Gaia fails ("star_wb", "gray_world" or
             "none" — "none" raises a typed :class:`StackError` instead of
             silently degrading, for ``--no-fallback`` CLI callers)
@@ -775,7 +799,10 @@ def photometric_color_calibration(
             n_detected=n_detected, catalog_source=catalog_source,
         )
 
-    # Step 3: Match stars
+    # Step 3: Match stars (radius auto = 3x pixel scale when not given).
+    if match_radius_arcsec is None:
+        match_radius_arcsec = _auto_match_radius_arcsec(wcs)
+        logger.info("PCC match radius auto = %.1f arcsec (3x pixel scale)", match_radius_arcsec)
     matches_idx = match_stars_to_catalog(detected_stars, gaia_stars, wcs, match_radius_arcsec)
 
     if len(matches_idx) < gates.min_matches:

@@ -124,9 +124,76 @@ Pipeline (một chiều ảnh→catalog, tangent plane quanh seed):
 - Perf: default config (60×60) 1 s ✓ gate 2 s; n_bright=120 exploratory ~30 s
   (không dùng production).
 
-## 8. Next
+## 8. Kết quả bổ sung (cùng phiên, sau §7)
 
-- Dispatcher method auto (quadhash nhanh cho case dễ → triangle-bounded fallback
-  tolerant) — sau khi có bench so sánh 3 field canon.
-- Overlay detections↔catalog cho master NGC 7023 để tìm nguyên nhân gốc
-  (nebula? artifacts? framing khác expectation?).
+- **Dispatcher `solve_plate_auto`** (package `__init__.py`): quadhash trước
+  (nhanh), fallback triangle-bounded CHỈ trên fail matcher-capability
+  (`wcs_no_match/clip/sanity/scale/cross_check` + `wcs_no_catalog` vì seed lệch
+  làm cone rỗng); fail đầu-vào (`wcs_few_stars`, `wcs_seed_missing`) propagate
+  nguyên reason — không launder. Combined typed `wcs_no_match` khi cả hai fail.
+  `wcs_bootstrap` đã wire auto (bootstrap_reference + register_pair).
+  Real: M45/M33 giải bằng quadhash fast-path (0–1 s); NGC 7023 combined typed.
+- **NGC 7023 ĐÃ GIẢI ĐƯỢC — verdict §7 sửa lại**: root cause KHÔNG phải
+  detections (crops cho thấy PSF sao sạch) mà là (a) **seed sai ~1.4°**:
+  (314.0258, 68.1617) ≠ published NGC 7023 (315.496, 68.162) và ≠ frame centre
+  (solved CRVAL = **315.3783, 68.2002** — cách published 0.12°, hợp lệ framing
+  Seestar); (b) **scale thật 2.370"/px** ≠ seed 3.74 giả định (mọi solve trước
+  bị scale gate chặn đúng); (c) frame nhỏ (1.1°×2.0°) ⊂ cone r=1.3° ⇒ pool
+  brightest-N đa số ngoài frame → hypothesis starve. Fix: `pool_order="raw"`
+  (pack rows là spatial level-8 tiles — pool thập phân không gian trong frame)
+  + bỏ seed scale (absolute bounds). Kết quả: **SOLVED 36 matches, rms 5.24",
+  scale 2.370"/px, 19 s**, cross-check 34/60; overlay WCS-solved xác nhận sao
+  Gaia rơi đúng nguồn khắp frame (render `ngc7023_solved_overlay.png`).
+- Số liệu kiểm chứng: `_best_hypothesis` với n_bright=200 mag-sorted = 657 s
+  (quá chậm, không dùng); raw pool 19 s ✓.
+- Sản phẩm phụ (L1x, card 42 §4): xp_sampled chunks reader HOÀN CHỈNH — chunk
+  layout xác thực trên dữ liệu thật (index = last−first+1 entries, cumulative
+  trong file, data offset exact, tail 0); `SirilXpPackCollection` conesearch
+  đa-chunk (chỉ mở chunk chạm cone), `xp_sampled_to_bp_rp` decode thật: M45
+  median BP-RP 0.00 / NGC7023 −0.01 / NGC7293 −0.32 (biên độ −1.3..4.0 — hợp
+  lý vật lý); `GaiaCatalogProvider` L1x-first (bp_rp đầy đủ) → astro pack
+  fallback; writer hỗ trợ chunked; kill-switch `ASTROSTACK_SIRIL_XP_DIR`.
+  7 chunks field canon cài đặt + verify (Zenodo 14738271, MD5 OK).
+
+## 10. PCC end-to-end offline (2026-11-15, bench `scripts/bench_pcc_offline_20261115.py`)
+
+Solve → PCC zero-network trên 4 master (kết quả JSON kèm):
+
+| Field | Solve | Pairs/usable | outlier | r² | Gains (R,G,B) | Gate |
+|---|---|---|---|---|---|---|
+| M45 | header WCS | 88/88 | 0.159 | 0.82/0.71 | (0.432, 0.693, 1.0) | FAIL gain bounds |
+| NGC 7023 | triangle raw-pool 29.5s (CRVAL đúng published 0.12°) | 59/58 | 0.069 | 0.87/0.87 | (0.517, 0.493, 1.0) | FAIL gain (cận) |
+| M33 | quadhash 0.4s | 60/59 | 0.136 | 0.91/0.67 | (0.476, 0.763, 1.0) | FAIL gain (cận) |
+| NGC 7293 | header WCS RÁC (median nearest-cat 176") | 7/0 | — | — | — | FAIL few |
+
+Sửa trên đường:
+1. **PCC match radius auto** (`match_radius_arcsec=None` → 3×pixel scale từ WCS,
+   floor 3.0"): fixed 3.0" là 0.8px tại 3.74"/px — bắt 0-5/126 solver matches;
+   auto 11.2" → 88/59/60 pairs. Explicit param vẫn được tôn trọng.
+2. **Cross-check median trên top-n_bright detections** (count/ratio giữ trên
+   full list): median full-list bị đuôi detections nhiễu bóp — NGC 7023
+   121 matches THẬT median 8.05" (3.4px) bị từ chối oan; subset bright
+   (centroids tin được) giữ đúng chức năng anti-nghiệm-giả (nghiệm giả vẫn
+   cần ≥8 matches full-list + ratio ≥0.10).
+
+Phát hiện mở (P2):
+- **Gain gate [0.5, 2.0] chặn fit CHẤT LƯỢNG cao** trên 3 master thiên lam
+  (Pleiades/NGC 7023/M33): r² 0.71–0.91, outlier ≤0.16 — nghi (a) master thật
+  sự lệch màu mạnh, hoặc (b) expectation model cho sao nóng thiên lệch. Cần
+  head-to-head Siril 1.4 SPCC (cài chunks của ta vào Siril) + kiểm tra
+  transformation catalog→expected flux. KHÔNG nới gate im lặng.
+- **M45 detections 74–149" lệch catalog** (ghost sao ở seam mosaic 4K?);
+  NGC 7293 header WCS sai sâu (không phải flip — 4 biến thể đều ~130-175")
+  và re-solve chưa khóa (best hypothesis scale 0.62"/px vô lý). Nghi cả hai
+  master 4K là mosaic đa-tile có ghost — cần card riêng (star-mask/mosaic
+  diagnostics), không block 2 field còn lại.
+- **Auto dispatcher chậm** khi quad leg không có seed scale trên cone dày
+  (NGC 7023 656s với 500 detections) — cần scale-aware budget (P2, card §9).
+
+## 11. Next
+
+- Head-to-head SPCC: tải Siril 1.4 portable + cài 7 chunk xp vào catalog dir
+  của Siril → so gains trên cùng 4 master (đối chứng "vượt" bằng số).
+- Teff-based white point (record `teff_k` đã decode) + uncertainty per gain.
+- Seed-scale auto / blind solve PoC (grid scan toàn trời — card riêng).
+- Mosaic-ghost diagnostics cho master 4K (M45/NGC 7293).
