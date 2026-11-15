@@ -1,0 +1,70 @@
+# Research Card — Offline-first Gaia: pack-based strategy (papers + Siril/ASTAP evidence)
+
+- Date: 2026-11-15 · Status: approved for implementation
+- Target: catalog access layer (`celestial/catalog_provider.py`, `catalogs/`, `gaia_patch.py`) + PCC/solve offline operation
+- Build-on: card 41 (REA Siril), digests `07_astap_algorithms.md` (H18/tile format verified), `13_registration_astrometry.md`, `20_licensing_matrix.md` (Gaia license verified)
+
+## 1. Goal
+
+Toàn bộ plate solve + PCC chạy **offline sau một lần cài dữ liệu**; TAP không còn là dependency của vận hành (chỉ còn là công cụ build-once). Người dùng zero-network vẫn solve + color-calibrate được.
+
+## 2. Nghiên cứu ngoài (verified)
+
+### 2.1 Siril HEALpixel Catalog Format — spec mở, mời bên thứ ba dùng
+- **Spec**: arXiv **2501.12466** *"Specification for the Siril HEALpixel Catalog Format"* (Zenodo 14697486). Header cố định **128 bytes**: title 48B; Gaia version enum (DR1..DR5); `uint8` HEALpix indexing level (Siril dùng 8); `uint8` **catalog type: 1=astrometric, 2=xp_sampled, 3=xp_continuous**; chunking bytes (chunked level, ví dụ 48 file = chunk level 1); `uint32`… Spec ghi rõ *"applications other than Siril use local values ≥128"* — tức format được thiết kế cho bên thứ ba đọc/viết.
+- **Astrometric extract** (Zenodo **14692304**, 1.1 GB bz2 / ~1.5 GB installed): HEALpix level-8, **≤127 brightest per level-8 pixel, mag ≤ 20** — thiết kế **even-density** thay vì mag-limit toàn trời; đủ solve mọi field trừ ultra-deep, dùng được cho PCC.
+- **Offline SPCC catalog** (Siril ≥1.4): Gaia DR3 `xp_sampled` extract, **chunked 48 file (HEALpix level 1)** — có phổ XP ⇒ BP-RP ⇒ PCC offline (readthedocs spcc.html).
+- Installer: `Siril_Catalog_Installer.py` — cài theo toàn trời / theo latitude / theo theme; local catalog được **ưu tiên hơn remote** khi có (platesolving.rst).
+
+### 2.2 ASTAP star databases — density-limited, có photometry
+- D05/D20/D50/D80: **giới hạn theo mật độ** (500/2000/5000/8000 sao/deg²), epoch 2025, **sâu tới mag 21 ở vùng thưa**; D50 ≈ 951 MB (1476 tiles 0.5–1°); "Should be always enough database stars for navigation" (hnsky.org/astap.htm). Nguồn: SourceForge `astap-program/star_databases` (+ repack `open-astro/sky-data` GitHub releases).
+- **V50/V05 photometry databases**: Johnson-V + **Gaia BP-RP**, density 5000/500 sao/deg² — bộ màu cho PCC-analog offline.
+- Format record 5/6-byte (RA 3B, DEC 2B, +B−V byte), sort bright→faint theo nhóm 0.1 mag, block cache — verified trong digest 07 từ source ASTAP; parse được bằng numpy.
+
+### 2.3 Papers (matcher + blind solve)
+- **Groth 1986, AJ 91, 1244** — pattern-matching đầu tiên scale-invariant (triangles); scaling O(n³·m³) xấu nhưng đúng spirit (astrometry.net/biblio).
+- **Valdes et al. 1995, PASP 107, 1119 (FOCAS)** — matching chịu **rotation + scale + inversion (flip!)** + magnitude passband khác nhau — bao phủ cả nghi vấn mirror của ta.
+- **Pál & Bakos 2006, PASP 118, 1474** — biến thể thực dụng đã test real-world.
+- **Lang et al. 2010, AJ 139, 1782 (Astrometry.net)** — blind solve bằng index files; nhiều trăm sources, dùng 50–300 brightest (digest 13).
+- Tabur 2007 (PASA 24, 189) — tối ưu tốc độ triangle matching.
+- KStars/HTM: Kunszt–Szalay–Thakar 2001 (HTM); Siril dùng KStars binfile + htmesh (card 41).
+
+### 2.4 License (verified, digest 20:53)
+- Gaia DR3: **CC BY-SA 4.0**; credit ESA/Gaia/DPAC bắt buộc khi công bố.
+- **Cache/pack per-user ⇒ không phải redistribution** ⇒ không rơi share-alike. **Bundling vào exe ⇒ phải CC BY-SA + credit** → giữ packs là *user-installed* (như Siril installer), không đóng gói.
+- Siril catalog: cite Zenodo record; ASTAP databases: "free if credit is given" (ESA data, compiled Han Kleijn) → ghi credit.
+
+## 3. Thiết kế: bậc thang catalog offline cho AstroStack
+
+| Bậc | Nguồn | Cơ chế | Trạng thái |
+|---|---|---|---|
+| **L0** | Vendored per-field patches (`data/catalogs/gaia_dr3/v1` parquet) | `GaiaCatalogProvider._query_vendored` | có |
+| **L1 (mới)** | **Packs bên thứ ba**: Siril astrometric extract; Siril SPCC xp_sampled chunks; ASTAP D50/V50 | **Reader adapter** đọc trực tiếp format pack (spec arXiv 2501.12466; tile recipe digest 07) hoặc import một lần vào patch store | cần làm |
+| **L2** | Per-user TAP-built cache (CSV) | `query_gaia_field` + mag-paged, resumable, detached | có, cần mag-paging |
+| **L3** | Network TAP | `_fetch_gaia_field_network` | có |
+
+Quy tắc precedence giữ nguyên (L0 → L1 → L2 → L3); `coverage()`/preflight nhìn thấy cả L1. **Không dùng TAP trong vận hành**: solve/PCC chỉ chạm L0/L1/L2.
+
+## 4. Work items
+
+1. **`SirilCatalogReader`** (L1): đọc header 128B theo arXiv 2501.12466; trixels HEALpix-8 cone query; trả typed `CatalogRecord`; XP chunks (level-1) cho BP-RP. Golden test: synthetic pack nhỏ theo spec (ta là writer value ≥128) → roundtrip.
+2. **`AstapTileReader`** (L1, optional): tile 0.5–1°, record 5/6-byte theo digest 07 §1.7; dùng cho solve nếu người dùng đã cài ASTAP DB.
+3. **Patch builder v2 — density cap**: build patch theo **HEALpix pixel cap (≤127/px, theo Siril)** thay vì mag-limit toàn field ⇒ query TAP per-pixel bounded, resumable, không vấp row-limit 500 — dùng L0 tự build khi có mạng tốt.
+4. **Mag-paging cho L2 fetch** (card 41 A2).
+5. **Attribution**: `data/catalogs/ATTRIBUTION.md` (ESA/Gaia/DPAC CC BY-SA; Siril Zenodo cite; Han Kleijn credit) + provenance `source` ghi pack gốc.
+6. GUI: Catalog Installer kiểu Siril (download pack qua HTTPS — không TAP; Zenodo/SourceForge/GitHub đều là file-host bền hơn TAP) — P5.
+
+## 5. Ảnh hưởng tới 2 blocker P1
+- **NGC 7293 / NGC 7023 bench**: chạy qua **L1 packs ⇒ zero TAP**. NGC 7023 còn cần solve (card 41 B2 tolerant matcher) — pack chỉ bỏ blocker fetch, matcher là blocker riêng.
+- Sau L1: bench 3 field chay offline; siết ngưỡng gate bằng số thật.
+
+## 6. Verification plan
+- Reader golden tests (spec-header byte-level).
+- Roundtrip writer (value ≥128) → reader parity.
+- Integration: solve + PCC trên M45 với packs, **tắt env mạng** ⇒ kết quả khớp run online (tolerance float32).
+- License review trước khi thêm bất kỳ pack download tự động nào.
+
+## 7. Open questions
+1. Siril SPCC xp_sampled chunk format chi tiết (sau header 128B) — cần đọc spec PDF 14697486 + test pack thật.
+2. Giữ packs ở format gốc (adapter) hay import vào parquet (consolidate)? — đề nghị: adapter-first (không nhân bản dữ liệu 1.5GB), import chỉ cho subset theo theme.
+3. TAP flaky hiện tại: có nên build L0 patches theo theme (Milky Way, M45/7023/7293 fields) ngay khi mạng sống, thay vì per-field on-demand?
