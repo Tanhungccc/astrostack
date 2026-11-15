@@ -1,0 +1,80 @@
+[
+  {
+    "field": "NGC7293",
+    "path": "D:\\tapcode\\astro_masters\\NGC7293_master_v3.fits",
+    "runs": [
+      {
+        "mag_limit": 12.0,
+        "method": "star_wb",
+        "gains": [
+          1.2538,
+          1.0,
+          1.4665
+        ],
+        "n_matches": 105,
+        "n_outliers_removed": 0,
+        "r_squared": [
+          0.0,
+          0.0
+        ],
+        "n_detected": 200,
+        "n_catalog": 513,
+        "n_pairs": 0,
+        "n_usable": 0,
+        "flags_rejected": {},
+        "outlier_ratio": null,
+        "catalog_source": null,
+        "wall_s": 39.2,
+        "fallback_reason": "too_few_matches (0 < 10)"
+      },
+      {
+        "mag_limit": 14.0,
+        "method": "star_wb",
+        "gains": [
+          1.2538,
+          1.0,
+          1.4665
+        ],
+        "n_matches": 105,
+        "n_outliers_removed": 0,
+        "r_squared": [
+          0.0,
+          0.0
+        ],
+        "n_detected": 200,
+        "n_catalog": 2130,
+        "n_pairs": 0,
+        "n_usable": 0,
+        "flags_rejected": {},
+        "outlier_ratio": null,
+        "catalog_source": null,
+        "wall_s": 21.7,
+        "fallback_reason": "too_few_matches (0 < 10)"
+      },
+      {
+        "mag_limit": 16.0,
+        "method": "star_wb",
+        "gains": [
+          1.2538,
+          1.0,
+          1.4665
+        ],
+        "n_matches": 105,
+        "n_outliers_removed": 0,
+        "r_squared": [
+          0.0,
+          0.0
+        ],
+        "n_detected": 200,
+        "n_catalog": 7092,
+        "n_pairs": 0,
+        "n_usable": 0,
+        "flags_rejected": {},
+        "outlier_ratio": null,
+        "catalog_source": null,
+        "wall_s": 109.9,
+        "fallback_reason": "too_few_matches (0 < 10)"
+      }
+    ]
+  }
+]

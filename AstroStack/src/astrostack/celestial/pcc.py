@@ -1,5 +1,16 @@
 """Photometric Color Calibration (PCC) using a local/offline catalog.
 
+.. deprecated:: 2026-11-15
+    LEGACY path (plan "Kế hoạch PCC, WCS và plate solving" §P1 decision):
+    the production flows are ``photometric_calib.photometric_color_calibration``
+    (CLI ``color-calibrate`` / ``spcc``, GUI) which share the gate contract
+    (``PCCGateConfig``), provenance (``PCCProvenance``) and the shared
+    aperture-photometry core.  This triangle-solver variant has no caller
+    outside ``celestial.__init__`` exports; it is kept as an independent
+    module for reference/parity experiments and is NOT hardened against the
+    new gates (doctrine 26 §7: one-algorithm-one-implementation).  Do not
+    wire it into auto-calibration flows.
+
 Mirrors Siril's PCC: plate-solve the image, match detected stars to
 catalog stars, and derive a per-channel gain so the measured star colours
 match the catalog (B-V) colours.
