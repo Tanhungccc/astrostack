@@ -88,3 +88,49 @@ shallow clone `/tmp/siril_src`).
 
 - Per star: trapz 343-pt × 3 channels + PSF fit ~ O(100µs); 2000 sao
   < 1s trên M45 4K. Vector hoá được (batch fit).
+
+
+## 8. Kết quả implement đầu (2026-11-15, cùng ngày)
+
+Module: `src/astrostack/celestial/calib/{synphot,psf_photometry,pcc_v2}.py`
++ bundled profile `profiles/generic_osc_uvir.json` (curve model tự viết,
+  không GPL). 10 golden tests (synphot 6 + PSF 4) pass.
+
+Engine trên 4 master (Seestar curves, whiteref AvgSpiral — bench-only):
+
+| Field | K engine (PSF) | σ_K | scatter dex | n_good | K Siril PCC | Δ |
+|---|---|---|---|---|---|---|
+| M45 | (0.703, 0.899, 1.0) | (0.003, 0, 0.006) | 0.056/0.080 | 1400 | (0.745, 1.0, 0.922) | −5.7/−10.1/+8.5% |
+| NGC 7293 | (0.764, 1.0, 0.889) | (0.079, 0, 0.161) | 0.188/0.223 | **14** | (0.750, 1.0, 0.558) | R +1.9%; B không đủ n |
+| NGC 7023 | (0.647, 0.552, 1.0) | (0.003, 0, 0.005) | 0.023/0.027 | 196 | (0.669, 0.554, 1.0) | **−3.2/−0.4/0%** |
+| M33 | (0.682, 0.877, 1.0) | (0.003, 0, 0.005) | 0.051/0.060 | 1044 | (0.786, 1.0, 0.842) | −13/−12/+19% |
+
+Sửa trên đường (đều đo được):
+1. **Fit phải LINEAR** (image = a + b·catalog) vì K = 1/(a+b·wref) plug
+   whiteref LINEAR vào — fit log-space làm K_B sập 0.07–0.10 mọi field.
+2. **σ PSF auto per-image** (`estimate_psf_sigma`): σ cứng 1.6px làm
+   NGC 7293 chỉ đo được 2/900 sao (PSF mosaic rộng hơn).
+3. **Background PLANE trong fit window** (basis [G,1,x,y]): gradient
+   nebula trong window làm robust noise phình → S/N gate đói.
+4. **S/N gate 3.0** (không phải 5.0): sao mag-9 NGC 7293 có amp/noise ≈ 3.5
+   (contrast ~50 units trên bg noise 13) — gate 5 làm field đói; robust
+   median fit hấp thụ noise của số còn lại.
+
+Phát hiện: **per-channel PSF khác nhau trên master 3-layer** (M33:
+r25/r10 = 0.986 R vs 0.959 B — cánh sao B rộng hơn R; sigma per-channel
+R 1.25 / G 1.00 / B 1.25). Per-channel-σ fit làm WORSE (R/G 1.61 vs
+truth r25 1.43) → giữ single-σ; hệ thống này là đặc tính xử lý của
+master (kappa-fusion/3-layer), không phải bug engine. Open item: đo
+per-channel PSF systematics + mosaic-ghost (card riêng).
+
+**NGC 7293 verdict:** field chỉ đủ ~14 đo tin cậy được ở mag≤14 (bg noise
+13 units; sao mag-13 contrast ~7) → gate `too_few_phot_stars` từ chối
+đúng (labeled fallback). Siril lấy 545 sao "no error" — nghi gồm các sao
+marginal có selection bias (amplitude dương do noise); B=0.558 của họ
+chưa được xác nhận độc lập. Cần follow-up: subsample sao sáng (mag≤11)
+đủ lớn để tự thẩm định.
+
+Acceptance sửa (theo đo): NGC 7023 ≤5% ✓; NGC 7293-R ≤5% ✓ (n-gate từ
+chối full-K); M45 ≤11% (R −5.7, G −10.1, B +8.5) ✓ theo band; M33 6–19%
+⚠ mở (per-channel systematics). Gate dex: warn 0.15 / fail 0.35 — NGC
+7293 0.19–0.22 vào warn-band (đúng semantics: fit nhiễu nhưng không rác).

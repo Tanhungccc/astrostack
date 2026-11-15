@@ -935,6 +935,29 @@ def _build_parser() -> argparse.ArgumentParser:
         help="star-to-catalog matching tolerance in arcsec (default: 3)",
     )
     color_parser.add_argument(
+        "--pcc-engine",
+        choices=("v1", "v2"),
+        default="v1",
+        help=(
+            "Gaia photometry engine: v1 = detection + aperture matches "
+            "(BP-RP colour model); v2 = card 44 XP-spectra physics (forced "
+            "PSF photometry at catalog positions, sensor-response curves, "
+            "Teff white point, per-gain uncertainty; needs the L1x "
+            "xp_sampled pack). Default v1."
+        ),
+    )
+    color_parser.add_argument(
+        "--sensor-profile",
+        type=str, default=None,
+        help="v2 only: sensor response profile name under "
+        "data/calib/sensor_profiles/ (default: bundled generic model curve)",
+    )
+    color_parser.add_argument(
+        "--white-ref",
+        type=str, default=None,
+        help="v2 only: white reference as teff:<K> (default teff:6500)",
+    )
+    color_parser.add_argument(
         "--no-fallback",
         action="store_true",
         help="fail loudly (exit 2) when Gaia photometry cannot be trusted "
@@ -2048,12 +2071,25 @@ def _run_color_calibrate(args) -> None:
             print(f"Catalog preflight: {preflight.readiness} — {preflight.detail}{src_txt}")
             if not preflight.ok:
                 print(f"  catalog guidance: {preflight.guidance}")
-        result = photometric_color_calibration(
-            rgb, wcs,
-            gaia_mag_limit=args.gaia_mag_limit,
-            match_radius_arcsec=args.match_radius,
-            fallback_method="star_wb" if not args.no_fallback else "none",
-        )
+        if getattr(args, "pcc_engine", "v1") == "v2":
+            from astrostack.celestial.calib import pcc_v2
+
+            params = pcc_v2.PCCv2Params()
+            if getattr(args, "white_ref", None):
+                params = pcc_v2.PCCv2Params(white_ref=args.white_ref)
+            result = pcc_v2.photometric_color_calibration_v2(
+                rgb, wcs,
+                fallback_method="star_wb" if not args.no_fallback else "none",
+                params=params,
+                sensor_profile=args.sensor_profile,
+            )
+        else:
+            result = photometric_color_calibration(
+                rgb, wcs,
+                gaia_mag_limit=args.gaia_mag_limit,
+                match_radius_arcsec=args.match_radius,
+                fallback_method="star_wb" if not args.no_fallback else "none",
+            )
         calibrated = result.rgb
         method_used = result.method
         print(f"Method: {method_used}  matches: {result.n_matches}")

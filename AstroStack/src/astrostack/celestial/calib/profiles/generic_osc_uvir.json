@@ -1,0 +1,50 @@
+[
+  {
+    "model": "generic_osc_uvir",
+    "name": "Generic OSC Red",
+    "type": "OSC_SENSOR",
+    "dataQualityMarker": 1,
+    "dataSource": "AstroStack generic model curve (analytic raised-cosine bands, authored 2026-11-15, not measured) — install a vendor profile JSON for real sensor response",
+    "manufacturer": "AstroStack",
+    "version": 1,
+    "channel": "RED",
+    "wavelength": {"value": [360, 400, 480, 560, 600, 640, 680, 720, 760, 800, 1000], "units": "nm"},
+    "values": {"value": [0, 0.05, 0.5, 0.95, 1.0, 0.95, 0.8, 0.5, 0.2, 0.05, 0]}
+  },
+  {
+    "model": "generic_osc_uvir",
+    "name": "Generic OSC Green",
+    "type": "OSC_SENSOR",
+    "dataQualityMarker": 1,
+    "dataSource": "AstroStack generic model curve (analytic raised-cosine bands, authored 2026-11-15, not measured) — install a vendor profile JSON for real sensor response",
+    "manufacturer": "AstroStack",
+    "version": 1,
+    "channel": "GREEN",
+    "wavelength": {"value": [360, 400, 440, 480, 520, 560, 600, 640, 680, 1000], "units": "nm"},
+    "values": {"value": [0, 0.05, 0.5, 0.95, 1.0, 1.0, 0.9, 0.4, 0.05, 0]}
+  },
+  {
+    "model": "generic_osc_uvir",
+    "name": "Generic OSC Blue",
+    "type": "OSC_SENSOR",
+    "dataQualityMarker": 1,
+    "dataSource": "AstroStack generic model curve (analytic raised-cosine bands, authored 2026-11-15, not measured) — install a vendor profile JSON for real sensor response",
+    "manufacturer": "AstroStack",
+    "version": 1,
+    "channel": "BLUE",
+    "wavelength": {"value": [360, 380, 400, 440, 480, 520, 560, 600, 640, 1000], "units": "nm"},
+    "values": {"value": [0, 0.3, 0.7, 0.95, 1.0, 0.9, 0.5, 0.1, 0.0, 0]}
+  },
+  {
+    "model": "generic_uvir_cut",
+    "name": "Generic UV/IR Cut",
+    "type": "OSC_FILTER",
+    "dataQualityMarker": 1,
+    "dataSource": "AstroStack generic model curve (UV/IR-cut window, authored 2026-11-15, not measured)",
+    "manufacturer": "AstroStack",
+    "version": 1,
+    "channel": "LUM",
+    "wavelength": {"value": [360, 380, 400, 660, 690, 720, 1000], "units": "nm"},
+    "values": {"value": [0, 0.5, 0.95, 0.95, 0.5, 0.05, 0]}
+  }
+]

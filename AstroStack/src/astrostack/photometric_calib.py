@@ -139,6 +139,13 @@ class PCCProvenance:
     gains: tuple[float, float, float] = (1.0, 1.0, 1.0)
     fallback_reason: Optional[str] = None
     linear_input: bool = True  # assumption recorded per plan R-PCC-4
+    # v2 engine (card 44): detection-free forced PSF photometry + XP-spectra
+    # physics.  All optional with defaults so v1 constructors stay valid.
+    engine: Optional[str] = None  # "spcc_v2"
+    scatter_dex: Optional[tuple[float, float]] = None  # robust log10 scatter
+    sigma_gains: Optional[tuple[float, float, float]] = None
+    sensor_profile: Optional[str] = None  # e.g. "generic_osc_uvir"
+    white_ref: Optional[str] = None  # e.g. "teff:6500"
 
 
 def bp_rp_to_temperature(bp_rp: float) -> float:

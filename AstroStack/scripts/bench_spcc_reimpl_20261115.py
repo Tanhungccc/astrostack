@@ -233,6 +233,48 @@ def run_field(name: str, fits_name: str, wcs_file: Path) -> dict:
     return out
 
 
+def run_engine() -> dict:
+    """Card 44 v2 ENGINE on the same masters (forced PSF photometry)."""
+    os.environ.setdefault("ASTROSTACK_GAIA_OFFLINE", "1")
+    from astropy.wcs import WCS
+
+    from astrostack.celestial.calib import pcc_v2, synphot
+    from astrostack.photometric_calib import field_geometry_from_wcs
+
+    seestar = str(RESP_DIR / "seestar.json")
+    lpf = synphot.load_curve_json(RESP_DIR / "seestar_lp.json")
+    out = {}
+    for name, (fits_name, wcs_name) in FIELDS.items():
+        wcs_path = MASTERS / wcs_name
+        if not wcs_path.exists():
+            wcs_path = SOLVED_WCS_DIR / wcs_name
+        with fits.open(MASTERS / fits_name) as h:
+            data = np.asarray(h[0].data, dtype=np.float32)
+        with fits.open(wcs_path) as h2:
+            hdr = h2[0].header.copy()
+        w = WCS(hdr)
+        w = w.sub([1, 2]) if w.pixel_n_dim > 2 else w
+        rgb = np.moveaxis(data, 0, -1) if data.shape[0] == 3 else data
+        try:
+            r = pcc_v2.compute_pcc_v2(
+                rgb, w,
+                params=pcc_v2.PCCv2Params(
+                    white_ref=f"sed:{RESP_DIR / 'wb_avg_spiral.json'}"
+                ),
+                sensor_profile=seestar, filter_curves=lpf,
+            )
+            out[name] = {
+                "K_engine": [round(v, 3) for v in r.gains],
+                "sigma_K": [round(float(v), 4) for v in r.sigma_gains],
+                "scatter_dex": [round(v, 3) for v in r.scatter_dex],
+                "n_good": r.n_good,
+            }
+        except pcc_v2.PCCv2Error as e:
+            out[name] = {"error": str(e)}
+        print("engine", name, out[name])
+    return out
+
+
 def main() -> None:
     results = {}
     for name, (fits_name, wcs_name) in FIELDS.items():
@@ -240,6 +282,7 @@ def main() -> None:
         if not wcs_path.exists():
             wcs_path = SOLVED_WCS_DIR / wcs_name
         results[name] = run_field(name, fits_name, wcs_path)
+    results["_engine_v2"] = run_engine()
     OUT.write_text(json.dumps(results, indent=1), encoding="utf-8")
     print("saved", OUT)
 
