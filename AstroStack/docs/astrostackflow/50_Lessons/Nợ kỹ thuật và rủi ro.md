@@ -1,8 +1,8 @@
 ---
 tags: [bai-hoc, rui-ro]
 aliases: [Tech debt, Rủi ro, Open items]
-cap-nhat: 2026-11-13
-nguon: [docs/00_OVERVIEW/REPO_MAP.md, docs/08_PROGRESS.md, AGENTS.md]
+cap-nhat: 2026-11-16
+nguon: [docs/00_OVERVIEW/REPO_MAP.md, docs/08_PROGRESS.md, AGENTS.md, reports/research_20261106/47_research_card_psf_chromatism_verdict.md]
 ---
 
 # Nợ kỹ thuật và rủi ro
@@ -43,6 +43,10 @@ nguon: [docs/00_OVERVIEW/REPO_MAP.md, docs/08_PROGRESS.md, AGENTS.md]
 | Alcyone seed 11 | battery **FAIL G1/G2/G3/G6** (flux 1.045, completeness 1.0; FPR 0.0042, null σ 14.1, whiteness ρ1 0.597, FWHM 1.33) → chưa đạt gate |
 | ~~Fused thiếu normalize frame~~ | **ĐÃ ĐÓNG (F31, 2026-11-12):** fused có IKSS normalize cùng hệ số tiled; đo 50 frame — fused-mean ≡ tiled-mean median/p99 **0,000** (trước: 2,882); sigma p99 2,95 = khác biệt estimator (F32) |
 | Gate flux Eagle | aperture r=7 báo 0.756 nhưng model flux 0.807 và PSF giãn 1.7×; sharp25 không cải thiện → xem [[Đo flux sao]] |
+| **PCC estimator chưa A/B trong production** (N-47a, 2026-11-16) | Card 47 đo: trên M45 (60 sao sáng) đổi từ PSF-σ-chung → per-channel σ hoặc aperture r=6 giảm scatter B/G ~2.9× và đổi K 10–25%, nhưng **engine nào được mặc định vẫn là quyết định cũ**. Path v2 (`calib/psf_photometry.py`) chỉ flag `near_edge` — **chưa loại sao bão hoà/crowding** dù `photometry.py` đã có `saturation_adu`/`crowd_sep_px`. Gate mở: scatter giảm ≥1.5× và \|ΔK\| ≤5%; chưa parity thì không merge (doctrine #7) |
+| **White reference là hệ số ẩn** (N-47b, 2026-11-16) | `teff:6500` ↔ `sed:wb_avg_spiral` làm K_R của Helix chạy ~18% (0.920 → 0.776) trong khi K_B ổn định ~0.93. Chưa đưa spread vào `sigma_gains`/provenance/UI ⇒ người dùng không biết độ bất định hệ thống này |
+| **Master stale trên đĩa** (thủ tục, 2026-11-16) | `NGC7293_master{,_v2,_v3}.fits` (kể cả bản ở `D:/astro_masters`, `%TEMP%/siril_h2h`) **không còn sao** (peak/sky 1.14–1.75, retention 0.046, PCC `n_good=14/2335`). Engine giờ từ chối (`star_integrity`, commit `937b7ce`) nhưng file vẫn nằm trong inventory/bench script cũ ⇒ dễ bị lấy lại làm benchmark. Benchmark đúng: `ngc7293_825_star_2key.fits` (peak/sky 13.55, `n_good=763`) |
+| **Profile/whiteref short-name chưa có chỗ cài** (N-47e, 2026-11-16) | `synphot.PROFILES_DIR` mặc định `data/calib/sensor_profiles` **không tồn tại trong repo** ⇒ `sed:<short-name>` và sensor profile người dùng cài fail loud (bench phải dẫn đường dẫn đầy đủ). Bundled `calib/profiles/generic_osc_uvir.json` thì chạy được. Thêm: `load_sensor_profile()` trả key `RED/GREEN/BLUE` (không phải `R/G/B` — đã gây `KeyError: 'R'`) và docstring nói "sensor × filter" |
 | Speed S2 | **Chốt 2026-11-11: KHÔNG ĐẠT.** CPU 50 frame **344 s** (baseline 346 → gate 173 fail); GPU auto **52 s** nhưng **parity fail** (lệch 0,13 px, 11% pixel >1%, mean 5,9 ADU) → không tính; Siril cùng script **9,7 s** ⇒ còn **5,4×**. A8 GPU WSC chậm hơn host 2,17×; A4 cosmetic còn mở. Đã sửa virtual dither: CPU áp offset vào map toàn cục + mở bbox; 1 frame mean 0,009 ADU, 50 frame dither ON mean 0,107 ADU; CPU reg + GPU stack **40,8 s**; còn GPU registration sai peak (đã sửa: guard override; GPU shift khớp CPU max 0,0, GPU auto **28,8 s** (tiled, sau S3 P4 cosmetic kernel; trước 37,8 s) — S3 fused frame-major **16,3–16,8 s**, parity 5,7e-5 ADU, batch>4 OOM — Siril 9,7 s → **1,7×**; cần P5 stream overlap trước khi wire CLI. **Bước 2+3 (2026-11-12):** P5–P8 xong (steady 1,80–1,90 s); fused có masters + kappa-sigma + normalize IKSS + `--fused-engine` wired CLI (loud-flag). Đo lại 50 frame: gap 2,882 → **0,000 ADU** (fused-mean ≡ tiled-mean, p99 0,000); fused-sigma vs tiled-sclip p99 2,95 (estimator, F32); wall 8,5/10,2 s vs tiled 21,0/42,3 s. |
 | ~~Speed W1~~ | **ĐÃ SỬA (F33, 2026-11-12):** root cause = nanpercentile/nanmedian Python-call/pixel (357 s/call ở 4K) + vòng sigma full-tile ~100 vòng; sort-select bit-exact + active-set carry + scratch pixel-major; 50×4K **7m26s xong** (trước: không bao giờ xong); mask bit-equal, master ≤4 ULP float32; test ghim `test_winsorized_guard_parity.py`; còn mở: share sort, partition fast-path |
 
@@ -51,7 +55,7 @@ nguon: [docs/00_OVERVIEW/REPO_MAP.md, docs/08_PROGRESS.md, AGENTS.md]
 - **Nợ thuật toán:** 6 nhóm SOTA (P0.0/0.0b double-warp `--drizzle + similarity` đã sửa 2026-11-12) — xem [[Kiểm kê thuật toán và kế hoạch vượt Siril]].
 - **3 engine stacking** không parity ([[Ba engine xếp chồng]]).
 - `fits_stack.py` 7.766 dòng — CAP-EXCEED có lý do, nhưng là điểm nghẽn hiểu biết.
-- 3 đường stacking + 2 PCC + 4 quality path trùng chức năng (audit).
+- 3 đường stacking + 2 PCC + 4 quality path trùng chức năng (audit) — chi tiết rủi ro/khoảng trống PCC, catalog offline, detector/photometry, WCS propagation và lộ trình ưu tiên: [[Kế hoạch PCC, WCS và plate solving]] (reconcile trạng thái 2026-11-16, §2.0). **Cập nhật 2026-11-16:** catalog đã về một cổng (`GaiaCatalogProvider`), photometry aperture đã về một contract (`photometry.py`), PCC v2 (card 44) là engine thứ hai **song song**, chưa merge — và **chỉ CLI mới chọn được v2** (`--pcc-engine v2`); GUI (`color_calib.apply_post_colour`) và `cli_advanced.cmd_spcc` vẫn v1. P2 (detector chung `DetectedSource`) vẫn chưa làm.
 - `integration/pipeline.py` và `fits_stack.py` chia sẻ khái niệm nhưng không code.
 
 ## Silent bug backlog (2026-11-11)
@@ -62,6 +66,7 @@ S1–S13, S15–S17, S19/S20 đã fix + test (13 test mới, full suite 1344 pas
 |---|---|---|
 | S14 | ~~`stretch.stretch_to_8bit` default SP `0.05` vs `export` `None`~~ **đã chốt+sửa 2026-11-13 (P1):** `stretch.stretch_to_8bit` mặc định `symmetry_point=None` và tự ước lượng từ sky (GHS) như `export.stretch_to_8bit`; truyền float để giữ điểm cố định legacy. API phụ, in-tree không hồi quy (`test_export_*` xanh) |
 | S18 | ~~`cosmetic.py` chọn kernel theo `shape[0] <= 16`~~ **đã đo+ghim 2026-11-13 (P1):** cosmetic chỉ dựng K=4 (cross) và K=8 (same-colour) float32 — trong buffer/verified của kernel; wrapper từ chối K>16 (nới gate phải đổi buffer); parity bit-identical ghim `test_fast_kernels.TestFastNanmedianAxis0` (K=1..16 + fallback K=17) |
+| **S21** (mới 2026-11-16) | `estimate_translation_hierarchical` — **định vị bất thường: nằm trong `src/astrostack/cfa.py:325`** (module debayer), không phải `registration/` — đường CPU production trả ~(0,0) cho frame dịch thật 60–80 px; **còn mở, chưa sửa** | Đo thật 20 frame LP NGC 7293, truth là star-map: 11/19 misregistered, median err **59.4 px**, max **78.6 px** (vd. thật `(-78.2, 7.9)` ↔ đo `(0,0)`). Cơ chế: pattern tĩnh/thắng tương quan pha ở lag 0 (zero-lag collapse). Vi phạm doctrine #5 (silent wrong answer). **Chưa sửa vì** cần thiết kế gate: so peak tương quan với lag-0 và/ với sao-k-map, rồi raise/tuần tự model chứ không đổi default bừa (đổi default ảnh hưởng mọi stack). Việc mở = N-47g: golden test "frame dịch 60 px không được im lặng nhận (0,0)". Hệ quả lan: master xếp chồng từ các frame này mất sao (xem mục stale master ở bảng trên) |
 
 ## Nợ tài liệu
 

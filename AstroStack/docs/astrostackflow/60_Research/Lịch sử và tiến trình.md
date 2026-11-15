@@ -1,7 +1,7 @@
 ---
 tags: [nghien-cuu, lich-su]
 aliases: [Timeline, Lịch sử, Progress]
-cap-nhat: 2026-11-13
+cap-nhat: 2026-11-16
 nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 ---
 
@@ -52,28 +52,40 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 | 2026-11-13 | **P0 tự sửa** | tilt `_estimate_fwhm` → moment FWHM trừ nền (fix công thức 2.355·std/Moffat, test pin); sentinel repair test xác nhận pass; không có `QThread.terminate()` trong src — vault Nợ cập nhật (F45) |
 | 2026-11-13 | **P1 sửa (S14,S18)** | stretch SP default None khớp export; cosmetic nanmedian K≤16 parity ghim `TestFastNanmedianAxis0` + comment đo (F46) |
 | 2026-11-13 | **P2 R2/R3 + S10** | postprocess+calibration AtomicMemmap; fits_stack repair/finally harden; FD-capped pools + ownership re-assert; postprocess telemetry S10 (đếm+warn 1 lần) — commits `268b220`,`ca0b8a1`,`76db345`,`eb21fcc`,`d0fdb27`; full suite 1506 pass + S10 fix → 1517/0 target; (F47) |
+| 2026-11-14 | **PCC nền tảng**: `0ffb34c unify offline semantics and photometry measurement core` | đưa `astrostack/photometry.py` thành contract đo sao dùng chung (aperture + annulus + flags saturated/crowded/edge); `ASTROSTACK_GAIA_OFFLINE` thống nhất nghĩa |
+| 2026-11-15 | **P1 closure** (3 commit): `7c0ee70` catalog preflight + schema parity + PCC gates + provenance; `71bd774` CLI/GUI typed surface; `d8b9267` `celestial/pcc.py` → legacy | PCC có gate định lượng + provenance + fallback có nhãn; M45 đo thực địa đầu tiên (outlier 0.286, r² 0.883); 7293/7023 khi đó BLOCKED (nguyên nhân thật → card 47) |
+| 2026-11-15 | **Catalogs offline-first**: `4f9c96f` RE Siril (card 41) → `01e41a0` chiến lược pack (card 42) → `bff41a1` HEALpix reader/writer → `263206e` L1 Siril pack vào `GaiaCatalogProvider` | solve/PCC chạy offline hoàn toàn sau khi cài pack (L0 vendored → L1 pack → L2 cache → L3 network) |
+| 2026-11-15 | **Plate solve**: `f1c5030` B2 bounded similar-triangle matcher; `a9c1498` `solve_plate_auto` + NGC 7023 solved + L1x `xp_sampled` | có đường solve-blind dự phòng cho quad-hash; field khó mở được |
+| 2026-11-15 | **Card 44 — PCC v2 engine** (`c3d4bee`) | clean-room SPCC physics: `calib/synphot.py` (XP × sensor × white point) + `calib/psf_photometry.py` + `sigma_gains` (độ bất định Siril không có); parity M45 2.2% / NGC 7023 0.6% / M33 7.5%; CLI `--pcc-engine v2` |
+| 2026-11-15 | **Bench head-to-head Siril 1.4.5** (`5de51f6`, `d0b2b84`) + **card 46 scorecard** (`cf29daf`) | bằng chứng Siril SPCC crash CLI; scorecard chỗ thắng/chỗ thua |
+| 2026-11-16 | **Card 47 — phán quyết PSF/sắc sai + gate toàn vẹn sao** (`937b7ce`) | Δσ(B−R)=0.000–0.040 px trên 4 field → **bác blue-bloat**; nhân tố thật = estimator (scatter giảm tới 2.9×) + white reference (swing 18% K_R); phát hiện master `NGC7293_master{,_v2,_v3}` **mất sao** (peak/sky 1.14–1.75) → `calib/star_integrity.py` gate `no_stellar_signal` + 8 test; suite **1589 passed / 23 skipped** |
 
-## Trạng thái hiện tại (2026-11-13, vault maintenance)
+## Trạng thái hiện tại (2026-11-16)
 
 | Hạng mục | Giá trị |
 |---|---|
-| HEAD commit | `14a75b6` — `fix(pcc): ASTROSTACK_GAIA_OFFLINE — sparse cache is the offline answer` |
-| Working tree | **Dirty** — ~32 tracked file sửa + untracked (`.archify/`, `AstroStackCli.spec`, probe scripts...). Vùng chính: registration (phase/pipeline/gpu), drizzle, cfa, sentinel, fits_stack, star_recovery, ai/n2v, ai/onnx_denoise, tests, docs, vault obsidian |
-| Test (committed, theo canon/progress 2026-11-13) | Mốc F41/F42/F46-p2/F47: 1474→1478→1507 passed / 0 failed / 23 skipped (chi tiết `docs/08_PROGRESS.md`, [[Canon — Đã chốt]]) |
-| Smoke dirty tree (phiên này) | **52 passed**: `test_registration_phase`, `test_drizzle_similarity_geometry`, `test_p111_normalize`, `test_sentinel_repair`, `test_firststep_drizzle_denoise` (21.94s) |
-| Canon đầy đủ | `reports/beauty_20261111/08_CANON.md` cần reconcile với F41–F47/P1/P2/S14/S18 |
+| HEAD commit | `937b7ce` — `feat(pcc): card 47 — star-integrity gate refuses starless masters` |
+| Working tree | 23 M + 45 untracked, **không còn sửa trong `src/` `tests/` `scripts/`** (toàn bộ mã phiên này đã commit); dirty chủ yếu `test/` sandbox, `.obsidian/`, vault pages đang sửa |
+| Test (full suite `py -3.13 -q`) | **1589 passed, 23 skipped, 1 xfailed, 12 xpassed** trong 624 s (2026-11-16) |
+| Plan đang theo | [[Kế hoạch PCC, WCS và plate solving]] §2.0 — P1 ≈ 3/4 (còn GUI/`cmd_spcc` v2), P4 thuật toán xong / dữ liệu chưa, P2 chưa làm |
+| Benchmark hợp lệ cho photometry | `D:/tapcode/astro_masters/ngc7293_825_star_2key.fits` (peak/sky 13.55, `n_good=763`), `M45_master_v3.fits` (39.26). **Cấm** `NGC7293_master{,_v2,_v3}.fits` (1.14–1.75) |
 | Runtime | `py -3.13` |
+
+> [!note] Mốc cũ (2026-11-13, vault maintenance)
+> HEAD khi đó `14a75b6`, suite 1474→1507, tree dirty ~32 file (registration/drizzle/cfa/sentinel/fits_stack/star_recovery/ai). Toàn bộ đã được commit trong các wave 11-14→11-16.
 
 > [!warning] Dirty tree
 > Phân biệt commit state vs working tree. Trước khi hứa "đã fix/xong", luôn `git status` + test mục tiêu/full suite phù hợp.
 
 ## Bước kế tiếp khả thi
 
-1. **Regression mục tiêu trên dirty tree**: mở rộng smoke sang nhóm registration/stacking/fits_stack/gpu/cfa/drizzle liên quan diff; ghi pass/fail + môi trường.
-2. **Triage & commit theo chủ đề**: gom registration+tests, stacking/resource/provenance, drizzle/cfa/AI, docs/vault thành commit rõ ràng sau khi có tín hiệu test đủ.
-3. **Cập nhật `docs/09_HANDOFF.md`**: thay handoff stale 2026-11-07 bằng trạng thái hiện tại (HEAD, dirty tree, test gần nhất, blocker F44 exposure production probe-only, reconcile canon).
-4. **Reconcile canon đầy đủ**: đồng bộ `reports/beauty_20261111/08_CANON.md` với F41–F47/P1/P2/S14/S18 (nguồn: `docs/08_PROGRESS.md`, [[2026-11-13]]).
-5. **Chờ quyết định user (không tự đổi production)**: exposure strategy CLI/weighting (F44) và mọi thay đổi default behavior cần evidence + quyết định. ADR 33 amendment sigma auto-route đã ACCEPTED.
+1. **Đóng nốt P1.4** (N-47d): GUI + `cli_advanced.cmd_spcc` chọn engine v1/v2 và hiển thị `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` đi tới v2.
+2. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ aperture r=kσ ↔ hybrid; gate scatter giảm ≥1.5× và \|ΔK\| ≤5%; chưa chứng minh parity thì không merge engine (doctrine #7).
+3. **White reference thành output** (N-47b) + **chromatism guardrail** (N-47c): ghi spread `teff:6500` vs SED galaxy vào `sigma_gains`/provenance; flag khi \|Δσ\|>0.15 px.
+4. **Registration golden test** (N-47g): 20 frame LP NGC 7293 đo được 11/19 misregistered (median 59.4 px, max 78.6 px) mà `estimate_translation_hierarchical` trả ~(0,0) → phải fail loud, không silent-wrong.
+5. **P2 detector chung** (kế hoạch gốc, chưa làm): `DetectedSource` contract + adapters cho `quality.star_detection` / `registration.star_alignment` / `detection.source_extraction`.
+6. **Vệ sinh dữ liệu/API** (N-47e, N-47f): làm hợp đồng `PROFILES_DIR`/`ASTROSTACK_SENSOR_PROFILES` cho profile & whiteref short-name (thư mục mặc định `data/calib/sensor_profiles` chưa tồn tại — bench đang phải dẫn đường dẫn đầy đủ); sửa `synphot.load_sensor_profile` (key `RED/GREEN/BLUE`, tên "sensor×filter" vs giá trị); chạy lại Siril head-to-head trên master sạch Helix.
+7. Reconcile `reports/beauty_20261111/08_CANON.md` với F41–F47 + các mục 11-14→11-16.
 
 ## Liên kết
 

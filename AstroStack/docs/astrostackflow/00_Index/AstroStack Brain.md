@@ -1,8 +1,8 @@
 ---
 tags: [hub]
 aliases: [AstroStack Brain, MOC AstroStack, Bộ não AstroStack]
-cap-nhat: 2026-11-13
-nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELINE_STAGES.md, docs/08_PROGRESS.md, docs/astrostackflow/2026-11-13.md]
+cap-nhat: 2026-11-16
+nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELINE_STAGES.md, docs/08_PROGRESS.md, docs/astrostackflow/2026-11-16.md]
 ---
 
 # AstroStack Brain
@@ -10,28 +10,34 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > [!summary] Một câu để nhớ
 > AstroStack là pipeline stack ảnh thiên văn bằng Python 3.13: đọc FITS → calibrate → register → tile-stack/reject → mosaic → post-process. Hiện có **3 engine stacking song song** (gốc, tiled-GPU, fused frame-major) — đây là cả sức mạnh lẫn nợ.
 
-> [!info] Trạng thái (cập nhật 2026-11-13, vault maintenance)
-> - **HEAD commit**: `14a75b6 fix(pcc): ASTROSTACK_GAIA_OFFLINE — sparse cache is the offline answer` (repo `AstroStack/`).
-> - **Working tree dirty**: nhiều thay đổi chưa commit (registration/phase + pipeline, gpu/registration_gpu, drizzle, cfa, sentinel, fits_stack, star_recovery, AI denoise paths, tests, docs/vault, scripts) — **không coi là trạng thái đã verify toàn bộ**.
-> - **Test (committed, theo canon/progress gần nhất)**: F47/R2 tail ghi `1507 passed / 0 failed / 23 skipped` tại thời điểm commit tương ứng; `docs/08_PROGRESS.md` ghi các mốc 1478–1507/0 trong phiên 2026-11-13.
-> - **Smoke có mục tiêu trên dirty tree (phiên này, 2026-11-13)**: `tests/test_registration_phase.py tests/test_drizzle_similarity_geometry.py tests/test_p111_normalize.py tests/test_sentinel_repair.py tests/test_firststep_drizzle_denoise.py` → **52 passed**.
-> - Xem [[Lịch sử và tiến trình]] và "Bước kế tiếp khả thi" bên dưới.
+> [!info] Trạng thái (cập nhật 2026-11-16)
+> - **HEAD commit**: `937b7ce feat(pcc): card 47 — star-integrity gate refuses starless masters` (repo `AstroStack/`).
+> - **Full suite** (`py -3.13 -q`, 2026-11-16): **1589 passed / 23 skipped / 1 xfailed / 12 xpassed** trong 624 s. Mã PCC/astrometry của các phiên 11-14→11-16 đã commit sạch (`src/`, `tests/`, `scripts/` không còn sửa dở).
+> - **Working tree**: vẫn dirty (~45 untracked: `reports/` được gitignore, `test/` sandbox, `.obsidian/`) — phân biệt commit state vs working tree trước khi hứa "đã verify".
+> - **Hướng đi đang theo**: [[Kế hoạch PCC, WCS và plate solving]] — **§2.0 (reconcile 2026-11-16)** là trạng thái thật: P1 ≈ 3/4 (còn GUI/`cmd_spcc` nối engine v2), P4 thuật toán xong/dữ liệu chưa, P2 detector chung **chưa làm**, P3/P5 một phần. Backlog mới: N-47a…g.
+> - **Cảnh báo dữ liệu**: `astro_masters/NGC7293_master{,_v2,_v3}.fits` **không còn sao** — mọi benchmark cũ trên file đó đã rút lại; dùng `ngc7293_825_star_2key.fits`. Xem [[Dữ liệu thật và quy trình kiểm chứng]] · [[2026-11-16]].
+> - Mốc cũ (11-13): HEAD `14a75b6`, suite mốc 1474→1507, smoke 52 passed dirty tree. Xem [[Lịch sử và tiến trình]].
 
 ## Bắt đầu nhanh
 
 1. [[Welcome]] → [[Kiến trúc tổng quan]] → [[Các lệnh thường dùng]]
 2. Muốn hiểu một quyết định? → [[Canon — Đã chốt]] và `docs/08_PROGRESS.md`
-3. Muốn biết lịch sử? → [[Lịch sử và tiến trình]] và daily notes [[2026-11-13]], [[2026-11-12]]
+3. Muốn biết lịch sử? → [[Lịch sử và tiến trình]] và daily notes [[2026-11-16]], [[2026-11-15]], [[2026-11-13]]
 4. Muốn sửa bug? → [[Coding doctrine]] → [[Bài học điều tra]]
 5. Muốn biết đang thiếu gì? → [[Nợ kỹ thuật và rủi ro]] → [[Kiểm kê thuật toán và kế hoạch vượt Siril]]
 
-## Bước kế tiếp khả thi (2026-11-13)
+## Bước kế tiếp khả thi (2026-11-16)
 
 > [!todo] Ưu tiên để tiếp tục nhanh, an toàn
-> 1. **Ổn định dirty tree**: chạy regression rộng hơn cho vùng đã sửa (registration/stacking/gpu/drizzle/cfa/sentinel/fits_stack/tests liên quan) và ghi kết quả; sau đó tách commit theo chủ đề thay vì một commit lớn mù mờ.
-> 2. **Làm mới handoff thực thi**: cập nhật `AstroStack/docs/09_HANDOFF.md` (đang stale từ 2026-11-07) với HEAD, dirty tree, smoke/test gần nhất, và blocker/decision points.
-> 3. **Đồng bộ canon đầy đủ**: `AstroStack/reports/beauty_20261111/08_CANON.md` chưa phản ánh đầy đủ F41–F47/P1/P2/S14/S18 như vault canon/progress — cần reconcile khi chốt phiên.
-> 4. **Quyết định cần user (không tự đổi production)**: F44 exposure-strategy CLI/weighting vẫn probe-only; mọi thay đổi default/CLI cần evidence + quyết định. (ADR 33 amendment sigma auto-route đã ACCEPTED trong `docs/21_ADR_ENGINE_DEFAULT.md`.)
+> 1. **Đóng nốt P1.4** (N-47d): GUI (`color_calib.apply_post_colour`) và `cli_advanced.cmd_spcc` chọn engine PCC v1/v2 + hiện `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` tới được v2.
+> 2. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ per-channel σ ↔ aperture r=kσ; gate scatter giảm ≥1.5× và |ΔK| ≤5%; thêm flag saturation/crowding cho path v2.
+> 3. **White reference thành output** (N-47b): spread `teff:6500` ↔ SED galaxy (đo 18% trên K_R) vào `sigma_gains`/provenance/UI.
+> 4. **S21 — registration silent zero-shift** (N-47g): frame dịch thật 60–80 px không được im lặng nhận (0,0); golden test + gate, không đổi default khi chưa có evidence.
+> 5. **P2 detector chung** (`DetectedSource` + adapters) — chưa động.
+> 6. **Reconcile canon + handoff**: `reports/beauty_20261111/08_CANON.md` với F41–F47 + chuỗi PCC cards 40–47; `docs/09_HANDOFF.md` (còn ghi từ 2026-11-07) cập nhật HEAD `937b7ce`, suite, blocker.
+> 7. **Quyết định cần user (không tự đổi production)**: F44 exposure-strategy CLI/weighting vẫn probe-only; mọi default/CLI mới (kể cả mặc định engine PCC v2, estimator mới) cần evidence + quyết định. (ADR 33 amendment sigma auto-route đã ACCEPTED trong `docs/21_ADR_ENGINE_DEFAULT.md`.)
+>
+> Mốc cũ (11-13): "ổn định dirty tree" + "làm mới handoff" — phần lớn đã xong qua các commit 11-14→11-16.
 
 ## Bản đồ tri thức
 
@@ -56,7 +62,7 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 - [[Coding doctrine]] · [[Silent bugs và fallback]] · [[Bài học điều tra]] · [[Nợ kỹ thuật và rủi ro]]
 
 ### 60 — Nghiên cứu
-- [[Lịch sử và tiến trình]] · [[Chương trình 2026-11]] · [[Chương trình ảnh đẹp 2026-11]] · [[Sentinel v2]] · [[Beat Siril — tham vọng]] · [[Kiểm kê thuật toán và kế hoạch vượt Siril]]
+- [[Lịch sử và tiến trình]] · [[Chương trình 2026-11]] · [[Chương trình ảnh đẹp 2026-11]] · [[Sentinel v2]] · [[Beat Siril — tham vọng]] · [[Kiểm kê thuật toán và kế hoạch vượt Siril]] · [[Kế hoạch PCC, WCS và plate solving]]
 
 ### 00 — Nguồn chuẩn
 - [[Canon — Đã chốt]] — **nguồn duy nhất** cho số liệu, quyết định, tiêu chí
@@ -68,7 +74,7 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 - Gom [[Canon — Đã chốt]] từ `reports/beauty_20261111/08_CANON.md` làm hub quyết định.
 - Chạy `pytest --collect-only`: 1287 test collect (5,1 s).
 
-## Trạng thái tri thức (2026-11-13)
+## Trạng thái tri thức (2026-11-16)
 
 | Vùng | Mức tin cậy | Ghi chú |
 |---|---|---|
@@ -78,10 +84,12 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 | Registration | Cao vừa (đang biến động) | 2026-11-13: P0.2c star-triangle affine out-of-core, star-sign/two-key guard, vector hoá P0; working tree dirty có thêm thay đổi `phase.py`/`pipeline.py`/`registration_gpu.py` — cần regression/commit rõ |
 | Drizzle v2 CPU/GPU | Trung bình–cao | similarity fixed, CUDA scatter, CPU kernel mean/median/`--drizzle-kernel`, acceptance 825 NGC7293; A/B data thật rộng hơn vẫn hữu ích |
 | Post-process | Cao | nhiều fix + S14/S18 + telemetry loud (S10) |
+| **Catalog / PCC / photometry** | **Trung bình — vừa bị hạ một bậc rồi dựng lại** | Catalog đã về một cổng (`GaiaCatalogProvider`, offline-first, preflight) + schema parity ⇒ cao. Photometry: gate đã chặn input rác (`no_stellar_signal`, card 47), nhưng **giá trị gain vẫn chưa ổn định**: estimator đổi K 10–25%, white reference đổi K_R ~18%, sample nông/sâu đổi K_B 1.12↔1.41 ⇒ chưa đạt "cao" cho tới N-47a/b |
+| **Registration (kết luận 2026-11-16)** | Trung bình–thấp cho **translation model trên field nền sáng** | S21 mở: `estimate_translation_hierarchical` (`cfa.py:325`) trả ~(0,0) cho 11/19 frame LP NGC 7293 có dither thật 58–79 px ⇒ master mất sao (peak/sky 1.14–1.75). Hệ quả: **mọi số photometry/benchmark cũ lấy từ các master đó đã rút lại** |
 | Sentinel / Alcyone | Trung bình–thấp | nhiều WIP, xem [[Nợ kỹ thuật và rủi ro]] |
 
 > [!tip] Cập nhật lần cuối
-> Vault tạo 2026-11-11. 2026-11-12: drizzle/canvas, audit + [[Kiểm kê thuật toán và kế hoạch vượt Siril]], canon/fused/registration updates. 2026-11-13: P0.2c/F41–F45, R6/F43, P2 R1/R2/R3/S10 + F47, S14/S18, ADR33 sigma auto-route accepted; corpus P0.5 artifacts + ADR 32/33 context. **Bảo trì vault (các phiên)**: Brain/Canon/Lịch sử/Fused/Kiểm kê/Nợ kỹ thuật đã được cập nhật theo HEAD `14a75b6` + dirty working tree + smoke 52-test; phiên bảo trì tiếp theo đã rà soát `nguon`/phân loại các file hiện tại và cập nhật [[Bản đồ báo cáo và research]], [[Bản đồ module]] để nối rõ `reports/` (beauty/program/audit/acceptance/validation/cards), docs hiện hành (`08_PROGRESS`, `09_HANDOFF`, ADR/gates) và module stacking/drizzle/fused vào bộ não. Full suite dirty-tree gần nhất: `1510 passed, 3 failed, 23 skipped` (`tests/test_sigma_clip_global_parity.py`, CUDA parity/determinism) — cần triage trước claim commit-ready.
+> Vault tạo 2026-11-11. 2026-11-12: drizzle/canvas, audit + [[Kiểm kê thuật toán và kế hoạch vượt Siril]], canon/fused/registration updates. 2026-11-13: P0.2c/F41–F45, R6/F43, P2 R1/R2/R3/S10 + F47, S14/S18, ADR33 sigma auto-route accepted; corpus P0.5 artifacts + ADR 32/33 context. **Bảo trì vault (các phiên)**: Brain/Canon/Lịch sử/Fused/Kiểm kê/Nợ kỹ thuật đã được cập nhật theo HEAD `14a75b6` + dirty working tree + smoke 52-test; phiên bảo trì tiếp theo đã rà soát `nguon`/phân loại các file hiện tại và cập nhật [[Bản đồ báo cáo và research]], [[Bản đồ module]] để nối rõ `reports/` (beauty/program/audit/acceptance/validation/cards), docs hiện hành (`08_PROGRESS`, `09_HANDOFF`, ADR/gates) và module stacking/drizzle/fused vào bộ não. Full suite dirty-tree gần nhất (11-13): `1510 passed, 3 failed, 23 skipped` (`tests/test_sigma_clip_global_parity.py`, CUDA parity/determinism) — cần triage trước claim commit-ready. **2026-11-14→11-16:** P1 closure (`7c0ee70`, `71bd774`, `d8b9267`) → chuỗi card 41–47 (catalog offline-first, B2 triangle matcher, PCC v2 synphot, head-to-head Siril, scorecard, phán quyết PSF/sắc sai) → `star_integrity` gate (`937b7ce`). Brain/Lịch sử/celestial/Nợ kỹ thuật/Bản đồ/[[Kế hoạch PCC, WCS và plate solving]] đã reconcile theo §2.0 + backlog N-47a…g; nhật ký: [[2026-11-16]]. Full suite hiện tại **1589 passed / 23 skipped / 1 xfailed / 12 xpassed, 0 failed** — 3 fail sigma-clip CUDA parity của 11-13 không còn xuất hiện.
 
 > [!warning] Đừng tin trí nhớ, hãy tin mã
 > Mọi note ở đây là bản đồ, không phải bản sao. Trước khi sửa code, mở đúng file và đọc lại — trạng thái có thể đã trôi so với note.

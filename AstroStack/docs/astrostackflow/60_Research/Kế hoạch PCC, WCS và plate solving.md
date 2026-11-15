@@ -1,8 +1,16 @@
 ---
 tags: [nghien-cuu, ke-hoach, thien-van, mau-sac, astrometry]
 aliases: [Kế hoạch PCC WCS, PCC WCS plate solving plan, Rủi ro PCC WCS]
-cap-nhat: 2026-11-14
+cap-nhat: 2026-11-16
 nguon:
+  - reports/research_20261106/44_research_card_pcc_v2_xp_spectra_physics.md
+  - reports/research_20261106/47_research_card_psf_chromatism_verdict.md
+  - src/astrostack/celestial/calib/pcc_v2.py
+  - src/astrostack/celestial/calib/star_integrity.py
+  - src/astrostack/celestial/catalog_provider.py
+  - src/astrostack/photometry.py
+  - src/astrostack/cli.py
+  - git log 0ffb34c..937b7ce
   - src/astrostack/celestial/pcc.py
   - src/astrostack/photometric_calib.py
   - src/astrostack/color_calib.py
@@ -32,6 +40,9 @@ nguon:
 
 > - **Offline-first Gaia (phiên 4, card 42)** — hướng đi đã chốt: bậc thang L0 vendored → **L1 packs bên thứ ba (mới: Siril astrometric extract Zenodo 14692304 + SPCC xp_sampled chunks; ASTAP D50/V50)** → L2 per-user cache (mag-paged) → L3 network. Spec Siril mở (arXiv 2501.12466, 128B header, mời bên thứ ba dùng); giải pháp **density-cap per HEALpix** (≤127/px thay mag-limit) cho patch builder v2 — hết vấp TAP row-limit. Solve/PCC chạy offline hoàn toàn sau khi cài pack; TAP chỉ là build-once. License: per-user pack = không redistribution (an toàn CC BY-SA); bundling sau này phải kèm credit.
 
+> - **Card 44 — PCC v2 engine (2026-11-15, `c3d4bee`)** — clean-room reimplement phần vật lý của Siril SPCC: `celestial/calib/synphot.py` (XP spectra × sensor response × white point) + `calib/psf_photometry.py` (forced-PSF, σ dùng chung 3 kênh) + `PCCv2Params`/`PCCProvenance` có `engine`, `scatter_dex`, **`sigma_gains`** (Siril không trả độ bất định). Parity head-to-head: M45 2.2%, NGC 7023 0.6%, M33 7.5%. Surface: CLI `color-calibrate --pcc-engine v2` (opt-in, mặc định v1). Card: `reports/research_20261106/44_...md`.
+> - **Card 47 — nghiệm vụ PSF/sắc sai (2026-11-16, `937b7ce`)** — đo 4 field (M45, NGC 7023, M33, Helix sạch) với estimator ghim cửa sổ: **Δσ(B−R) = 0.000–0.040 px**, không field nào có bằng chứng "blue bloat" → **bác** đề mục chromatic COG. Việc "PSF" thật là **chọn estimator** (aperture r=6 / per-channel σ giảm scatter tới 2.9× trên M45) và **white reference** (swing 18% trên K_R Helix). P0 đi kèm: `calib/star_integrity.py` gate `no_stellar_signal` (peak/sky ≥ 2.0) chặn PCC chạy trên master mất sao.
+
 > [!summary] Mục tiêu
 > Đưa PCC/WCS/plate solving từ "dùng được từng phần" thành pipeline có **độ tin cậy đo được, offline-first, provenance rõ, và contract thống nhất** giữa CLI/GUI/stack. Kế hoạch này ưu tiên: **(P1) PCC offline + nền tảng photometry/catalog**, **(P2) hạ tầng detector chung**, **(P3) WCS propagation end-to-end**, **(P4) SPCC**, **(P5) annotation/reporting**. Không làm ngược thứ tự trừ khi có blocker có bằng chứng.
 
@@ -58,6 +69,11 @@ nguon:
 > Gaia TAP rộng+mờ có thể 500 → retry/chia hexagonal 7 ô R/2; chọn cache offline theo phủ dày nhất + RA wrap (xem [[celestial]], commit `14a75b6` `ASTROSTACK_GAIA_OFFLINE` nêu "sparse cache is the offline answer" — cần thống nhất chiến lược cache/offline trong plan này).
 
 ## 1. Rủi ro và khoảng trống cần theo dõi
+
+> [!info] Trạng thái từng R-ID (reconcile 2026-11-16, xem §2.0 cho bằng chứng commit)
+> | Đã đóng | Một phần / còn mở |
+> |---|---|
+> | R-CAT-1 (provider + precedence), R-CAT-2 (`assess_catalog_readiness`/`coverage()`), R-CAT-3 (`test_catalog_schema_parity.py`), R-PCC-3 (gates `min_phot_stars`/scatter dex/gain bounds + `no_stellar_signal`), R-PCC-4 (`assume_linear` + `PCCProvenance.linear_input`) | **R-PCC-1**: contract aperture xong (`photometry.py`: annulus cấu hình, nền median+MAD, flags `saturated`/`crowded`/`edge`/`bad_background`), nhưng **path v2 dùng `psf_photometry.py` chỉ có flag `near_edge`** — chưa saturation/crowding trong PCC v2 · **R-PCC-2**: mới ở `photometry.py` (`saturation_adu` param tường minh, không default ẩn) · **R-PCC-5**: model + σ_K có, thiếu QE/filter data + extinction + model-version · **R-WCS-1/2/3/4**: có wiring test + fail-loud, thiếu ma trận propagation + RMS/SIP gate · **R-INFRA-1**: chưa làm (P2) · **R-INFRA-2**: `PCCProvenance` đã có n_detected/n_catalog/scatter_dex/sigma_gains, chưa có n_rejected theo lý do · **R-INFRA-3**: đóng cho catalog, còn mở cho solve/detect · **R-INFRA-4**: CPU-only, chưa có GPU photometry |
 
 ### R-PCC (Photometry / Color)
 | ID | Rủi ro / khoảng trống | Ảnh hưởng | Trạng thái cần đạt |
@@ -92,6 +108,41 @@ nguon:
 | R-INFRA-4 | **Parity CPU/GPU và determinism** cho bước astrometry/photometry mới | Khác số giữa backend | Math cores pure + golden/parity tests khi thêm đường GPU/fast-path (sau CPU reference) |
 
 ## 2. Kế hoạch thực thi (theo thứ tự ưu tiên)
+
+### 2.0 Trạng thái thực thi (reconcile 2026-11-16 — bảng này thắng các mô tả cũ bên dưới)
+
+| Pha | Hạng mục | Trạng thái | Bằng chứng |
+|---|---|---|---|
+| P1.1 | Catalog abstraction offline-first | **ĐÓNG** | `celestial/catalog_provider.py::GaiaCatalogProvider` — bật thang vendored parquet → Siril L1 pack → CSV cache → network chỉ khi opt-in; `assess_catalog_readiness` preflight + `coverage()`; `query_gaia_field` còn là wrapper. Commits `0ffb34c`, `bff41a1`, `263206e`, `7c0ee70`; nhóm test catalog/Gaia/WCS bootstrap 34 pass (2026-11-16) |
+| P1.2 | Photometry contract | **ĐÓNG (aperture)** — PSF path riêng, chưa A/B | `src/astrostack/photometry.py::measure_star_photometry(image_linear, detections, params)` dùng chung `celestial/pcc.py` / `color_calib.py` / `photometric_calib.py`; `calib/psf_photometry.py` (forced-PSF + flags) là path của PCC v2. Hai estimator song song → N-47a |
+| P1.3 | PCC gates + provenance | **ĐÓNG + mở rộng** | `PCCv2Params` (min_phot_stars, warn/fail scatter dex, gain bounds, `gain_not_significant`); `PCCProvenance.engine/scatter_dex/sigma_gains/sensor_profile/white_ref/linear_input`; gate mới `no_stellar_signal` (`calib/star_integrity.py`, `tests/test_star_integrity.py` 8 test, commit `937b7ce`) |
+| P1.4 | CLI/GUI surface | **MỞ — còn GUI + `cmd_spcc`** | CLI v2 opt-in tại `cli.py:2075-2085` (`--pcc-engine v2`, `--white-ref`). **GUI và `cli_advanced.cmd_spcc` vẫn gọi v1** `photometric_color_calibration`; GUI chỉ dùng provider cho annotation (`main_window.py:1938-1943`) → N-47d |
+| — | `celestial/pcc.py` → legacy | ĐÓNG | `d8b9267 chore(pcc): P1 closure — pcc.py deprecated to legacy` |
+| P2 | Detector chung (`DetectedSource`) | **CHƯA LÀM** | không có `DetectedSource`/`StarDetection` trong `src/`; detector vẫn rải: `quality/star_detection.detect_stars_log`, `registration/star_alignment.detect_stars`, `ai/real_holdout.detect_stars`, `detection/source_extraction` |
+| P3 | WCS propagation end-to-end | **MỘT PHẦN** | `test_wcs_wire.py` (production wiring bootstrap→`stack_fits(wcs_header=...)`), `test_wcs_bootstrap.py`, `test_fused_wcs.py` (N5), `test_wcs_loud.py` (S7); `solve_plate_auto` (`a9c1498`). **Chưa**: ma trận write→reopen→GUI annotate/PCC/reproject + audit SIP-vs-TAN ở consumer |
+| P4 | SPCC | **ĐẾN SỚM, ĐỔI ĐƯỜNG** (thuật toán xong, dữ liệu chưa) | card 44: `calib/synphot.py` XP spectra × sensor + white point + σ per gain; parity 0.6–7.5%. Sensor profile dạng short-name **đã chạy** nhờ bundled `calib/profiles/generic_osc_uvir.json`; **thiếu để đóng P4**: thư mục user-install `data/calib/sensor_profiles/` (mặc định của `PROFILES_DIR`) **chưa tồn tại trong repo** ⇒ `sed:<short-name>` và profile người dùng cài fail loud (phải dùng dạng đường dẫn, như bench đang làm: `sed:<path>/wb_avg_spiral.json`); chưa có model-version trong provenance; chưa có extinction |
+| P5 | Annotation CLI/report | **MỘT PHẦN** | `d530922 feat(annotate): P1 CLI/report path + fix silent-empty projection bug` (đóng nợ "annotation chỉ có GUI"); GUI đã dùng provider; chưa nối PCC-v2 provenance/gates |
+
+**Tiến độ tổng thể:** P1 ≈ 3/4 (chỉ còn surface), P4 đã xong thuật toán nhưng chưa xong format/dữ liệu, P3/P5 có khung + test từng mảng, **P2 chưa động**.
+Suite 2026-11-16: **1589 passed, 23 skipped, 1 xfailed, 12 xpassed** (`py -3.13`).
+
+> [!warning] Card 47 bác một động lực từng có của kế hoạch này
+> "NGC 7293 là field bệnh lý (nền sáng, aperture flood, scatter ~4.6 dex)" — các số đó đo trên master
+> **không còn sao** (peak/sky 1.75, star retention 0.046, `n_good=14/2335`). Trên master sạch
+> `ngc7293_825_star_2key.fits`: engine `n_good=763`, dex `0.083/0.062`; aperture r=6 dex `0.037/0.020`.
+> Kết luận cũ đã rút; benchmark cũ của field này phải chạy lại (N-47f).
+
+### 2.0.1 Backlog mới từ card 47 (chưa có trong P1–P5 bên dưới)
+
+| ID | Việc | Gate chấp nhận | Ưu tiên |
+|---|---|---|---|
+| N-47a | A/B estimator trong production: PSF (σ chung) ↔ aperture r=kσ ↔ hybrid (aperture + nền model + COG tie-out) | scatter giảm ≥1.5× **và** \|ΔK\| ≤5% trên field reference; không merge engine khi chưa chứng minh parity (doctrine #7) | P1 (nối P1.2) |
+| N-47b | White reference thành **output**: K cho `teff:6500` + ≥1 galaxy SED, đưa spread vào `sigma_gains`/provenance/UI | đo 18% swing K_R (Helix) ⇒ không được là ẩn số người dùng phải tự đoán | P2 |
+| N-47c | Guardrail sắc sai: ghi `sigma_rgb` + `dconc_BR` vào provenance, flag khi \|Δσ\|>0.15 px hoặc \|Δconc\|>0.05 dex | **không** làm "blue-bloat correction" (đã bác: Δσ(B−R)=0.000±0.032…0.040 px, 4 field) | P3 |
+| N-47d | GUI + `cmd_spcc` chọn engine v1/v2, hiển thị `fallback_reason` (đóng nốt P1.4) | parity CLI surface; test headless ghim reason | P1 |
+| N-47e | Vệ sinh API: (a) format profile người dùng — short-name `sed:<name>` sensor/whiteref phải resolve, hoặc doc/env contract cho `PROFILES_DIR` (`ASTROSTACK_SENSOR_PROFILES`) + tạo thư mục mặc định; (b) `synphot.load_sensor_profile` trả key **`RED/GREEN/BLUE`** (không phải `R/G/B` — đã gây `KeyError: 'R'` khi probe) và docstring nói "sensor × filter" nhưng `values` có thật sự đã nhân filter? | short-name fail loud **có hướng dẫn**; tên khớp giá trị (nhân sẵn hoặc đổi tên + test) | P4 |
+| N-47f | Chạy lại head-to-head Siril trên `ngc7293_825_star_2key.fits` thay số đã rút | số mới + lệnh tái lập ghi trong card 47 §5 | P2 |
+| N-47g | Golden test registration: frame dịch thật ~60 px **không** được im lặng trả `(0,0)` (đo trên 20 frame LP NGC 7293: 11/19 misregistered, median err 59.4 px, max 78.6 px) | raise/flag loud, không silent-wrong | P1 (data integrity, doctrine #5) |
 
 ### P1 — PCC offline + nền tảng photometry/catalog (ưu tiên cao nhất)
 
@@ -179,10 +230,10 @@ nguon:
 
 ## 4. Acceptance / Definition of Done (cho từng pha)
 
-- **P1:** offline PCC chạy trên field có catalog local; không network khi offline; provenance đầy đủ; gate match/photometry hoạt động; tests synthetic + integration pass; fallback có nhãn.
+- **P1:** offline PCC chạy trên field có catalog local; không network khi offline; provenance đầy đủ; gate match/photometry hoạt động; tests synthetic + integration pass; fallback có nhãn. → *Đạt cho engine + CLI (P1.1–P1.3, preflight, typed fallback); **chưa đạt P1.4**: GUI/`cmd_spcc` chưa nối v2 (N-47d).*
 - **P2:** contract `DetectedSource` + adapters; PCC/ít nhất một solve path dùng contract; không regress metric đã benchmark.
 - **P3:** ma trận propagation xanh; WCS quality được ghi/đọc; SIP roundtrip đúng ở biên; consumers dùng helper chung.
-- **P4:** có dữ liệu QE/filter + model + provenance; SPCC chỉ bật khi đủ dữ liệu; fallback rõ.
+- **P4:** có dữ liệu QE/filter + model + provenance; SPCC chỉ bật khi đủ dữ liệu; fallback rõ. → *Model + σ_K đã có (card 44); điều kiện "đủ dữ liệu" **chưa đóng**: thiếu `data/calib/sensor_profiles/` và model-version trong provenance (N-47e).*
 - **P5:** annotation/report dùng cùng nguồn WCS/catalog/match; không nhãn khi dưới gate.
 
 ## 5. Liên kết

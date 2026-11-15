@@ -1,7 +1,7 @@
 ---
 tags: [nghien-cuu]
 aliases: [Reports, Research map, Báo cáo]
-cap-nhat: 2026-11-13
+cap-nhat: 2026-11-16
 nguon: [reports/, docs/, docs/astrostackflow/00_Index/Canon — Đã chốt.md, docs/08_PROGRESS.md, docs/09_HANDOFF.md]
 ---
 
@@ -58,6 +58,24 @@ Card phải có 11 mục: domain contract, algorithm, công thức, refs, params
 
 Card đã viết/được nhắc tới (ví dụ): 44 HFR core, 45 tilt/aberration, 46 simplexy annotation; các card 29–34 (2026-11-07, untracked tại thời điểm cập nhật) cần được mở và link khi đưa vào kế hoạch/implementation.
 
+> [!warning] Số card bị **trùng** trong `reports/research_20261106/`
+> Cùng một số có thể là hai file khác dòng (ví dụ `40_p0_harness_perf_spec.md` và `40_research_card_p1_pcc_gates_preflight.md`; tương tự 41/42). Khi dẫn chiếu card, luôn ghi **tên file**, không chỉ số.
+
+### Chuỗi PCC / astrometry 2026-11-15→16 (index hiện hành)
+
+| Card | Tệp | Phán quyết / deliverable |
+|---|---|---|
+| 40 | `40_research_card_p1_pcc_gates_preflight.md` | gates PCC (min_matches, outlier 1/3, gain bounds) + `assess_catalog_readiness` preflight → commit `7c0ee70` |
+| 41 | `41_research_card_siril_rea_catalog_platesolve.md` | RE Siril: chiến lược fetch catalog + plate-solve matching → dẫn tới card 42/43 |
+| 42 | `42_research_card_offline_first_gaia_packs.md` | bậc thang L0 vendored → L1 Siril HEALpix pack → L2 cache → L3 network; density-cap per HEALpix → `bff41a1`, `263206e` |
+| 43 | `43_research_card_b2_triangle_matcher.md` | B2 bounded similar-triangle matcher (`f1c5030`), `solve_plate_auto` + offline PCC bench (`5de51f6`, §12 head-to-head Siril `d0b2b84`) |
+| 44 | `44_research_card_pcc_v2_xp_spectra_physics.md` | **PCC v2**: `calib/synphot.py` (XP spectra × sensor × white point) + `calib/psf_photometry.py` + `sigma_gains`; parity M45 2.2% / NGC 7023 0.6% / M33 7.5% → `c3d4bee` |
+| 45 | `45_research_card_blind_solve_poc.md` | PoC blind solve (không seed) — phạm vi/điều kiện bật |
+| 46 | `46_research_overtake_siril_scorecard.md` | scorecard chỗ thắng/chỗ thua so với Siril 1.4.5 |
+| 47 | `47_research_card_psf_chromatism_verdict.md` | **bác blue-bloat** (Δσ(B−R)=0.000–0.040 px, 4 field); nhân tố thật = estimator + white reference; **P0**: `calib/star_integrity.py` gate `no_stellar_signal` (peak/sky ≥ 2.0) + rút kết luận "NGC 7293 field bệnh lý" → `937b7ce` |
+
+Card 47 là card **đo đạc** đầu tiên rút lại kết luận của chính mình; xem [[Chiến lược vượt Siril]] (mục rút lại) và [[Dữ liệu thật và quy trình kiểm chứng]] (gate toàn vẹn sao).
+
 ## Cách đọc report đúng
 
 1. Xem **ngày** và **commit/HEAD** trong report hoặc ngữ cảnh tạo.
@@ -67,7 +85,7 @@ Card đã viết/được nhắc tới (ví dụ): 44 HFR core, 45 tilt/aberrati
 
 ## Liên kết
 
-- [[Lịch sử và tiến trình]] · [[Coding doctrine]] · [[Dữ liệu thật và quy trình kiểm chứng]]
+- [[Lịch sử và tiến trình]] · [[Coding doctrine]] · [[Dữ liệu thật và quy trình kiểm chứng]] · [[Kế hoạch PCC, WCS và plate solving]]
 
 > [!question]- Tự kiểm tra
 > 1. Khi nào đọc `reports/` thay vì `docs/`?
