@@ -47,12 +47,11 @@ Quy tắc precedence giữ nguyên (L0 → L1 → L2 → L3); `coverage()`/prefl
 
 ## 4. Work items
 
-1. **`SirilCatalogReader`** (L1): đọc header 128B theo arXiv 2501.12466; trixels HEALpix-8 cone query; trả typed `CatalogRecord`; XP chunks (level-1) cho BP-RP. Golden test: synthetic pack nhỏ theo spec (ta là writer value ≥128) → roundtrip.
-2. **`AstapTileReader`** (L1, optional): tile 0.5–1°, record 5/6-byte theo digest 07 §1.7; dùng cho solve nếu người dùng đã cài ASTAP DB.
-3. **Patch builder v2 — density cap**: build patch theo **HEALpix pixel cap (≤127/px, theo Siril)** thay vì mag-limit toàn field ⇒ query TAP per-pixel bounded, resumable, không vấp row-limit 500 — dùng L0 tự build khi có mạng tốt.
-4. **Mag-paging cho L2 fetch** (card 41 A2).
-5. **Attribution**: `data/catalogs/ATTRIBUTION.md` (ESA/Gaia/DPAC CC BY-SA; Siril Zenodo cite; Han Kleijn credit) + provenance `source` ghi pack gốc.
-6. GUI: Catalog Installer kiểu Siril (download pack qua HTTPS — không TAP; Zenodo/SourceForge/GitHub đều là file-host bền hơn TAP) — P5.
+1. **`SirilCatalogReader` (L1) — DONE 2026-11-15**: `celestial/catalogs/siril_pack.py` — header 128B parse/serialize (spec byte-golden test §6), index cumulative uint32, conesearch theo §7 (pixel touching → consecutive ranges → read → **post-filter angular per spec**), record 16B astro + 701B xpsamp, decode contract khớp Siril (`value = half / 10**fexpo`, verified từ `io/remote_catalogues.c:743`), writer cho golden roundtrip (dùng được cho type ≥128 của ta), `xp_sampled_to_bp_rp` prototype tam giác BP/RP (cần calibration về sau), third-party dtype injection. 11 tests (`tests/test_siril_catalog_format.py`); `astropy-healpix` thêm vào dependencies (BSD). Attribution: `data/catalogs/ATTRIBUTION.md`.
+2. **(tiếp) Tải pack thật + integration offline**: Siril astrometric extract (Zenodo 14692304, 1.5 GB) + SPCC xp_sampled chunks; wire vào `GaiaCatalogProvider` như nguồn L1; test solve+PCC offline parity với run online.
+3. Patch builder v2 — density cap (≤127/px).  
+4. Mag-paging cho L2 fetch.  
+5. GUI Catalog Installer (P5).
 
 ## 5. Ảnh hưởng tới 2 blocker P1
 - **NGC 7293 / NGC 7023 bench**: chạy qua **L1 packs ⇒ zero TAP**. NGC 7023 còn cần solve (card 41 B2 tolerant matcher) — pack chỉ bỏ blocker fetch, matcher là blocker riêng.
