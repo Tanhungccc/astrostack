@@ -60,7 +60,7 @@ nguon: [reports/audit_20261112/01_stacking_audit.md, reports/audit_20261112/02_p
 
 | # | Việc | Trạng thái | Ghi chú |
 |---|---|---|---|
-| 1.1 | WCS→pixel distortion pipeline | ⏳ Open/WIP | cần chain SIP+distortion→pixel + validation |
+| 1.1 | WCS→pixel distortion pipeline | ⏳ Open/WIP | cần chain SIP+distortion→pixel + validation; xem [[Kế hoạch PCC, WCS và plate solving]] (P3, R-WCS-3). |
 | 1.2 | Tích hợp distortion vào transform/warping | ⏳ Open/WIP | phụ thuộc 1.1 và acceptance data thật |
 | 1.3 | Bench ECC vs general homography/robust global reg | ⏳ Open | dùng làm quyết định, không kết luận sớm |
 
@@ -70,7 +70,7 @@ nguon: [reports/audit_20261112/01_stacking_audit.md, reports/audit_20261112/02_p
 |---|---|---|---|
 | 2.1 | Manual sample DBE/mask UX parity | ⏳ Open | backend pieces có phần, UX parity chưa đủ |
 | 2.2 | GHS UI+engine parity (nếu chọn mục tiêu parity) | ⏳ Open | stretch/asinh-reinhard khác hướng |
-| 2.3 | PCC UX parity (catalog/SPF/provenance rõ) | 🟡 Partial | core/provenance có tiến triển; UX parity còn |
+| 2.3 | PCC UX parity (catalog/SPF/provenance rõ) | 🟡 Partial | core/provenance có tiến triển; UX parity còn; xem [[Kế hoạch PCC, WCS và plate solving]] (P1/P3/P5). |
 | 2.4 | Background manual sample/mask + DIVIDE + banding handling | ⏳ Open | không silent fallback |
 
 ### P3 — AI/denoise/deconv + hygiene
@@ -91,7 +91,12 @@ nguon: [reports/audit_20261112/01_stacking_audit.md, reports/audit_20261112/02_p
 
 ## Liên kết
 
-- [[AstroStack Brain]] · [[Canon — Đã chốt]] · [[Drizzle]] · [[Drizzle integration]] · [[BGE và photometric]] · [[DBE]] · [[SPCC]] · [[PCC]] · [[Deconvolution]] · [[Registration]] · [[Nợ kỹ thuật và rủi ro]] · [[Lịch sử và tiến trình]] · [[2026-11-13]]
+- [[AstroStack Brain]] · [[Canon — Đã chốt]] · [[Drizzle]] · [[Drizzle integration]] · [[BGE và photometric]] · [[DBE]] · [[SPCC]] · [[PCC]] · [[Deconvolution]] · [[Registration]] · [[Nợ kỹ thuật và rủi ro]] · [[Lịch sử và tiến trình]] · [[2026-11-13]] · [[Kế hoạch PCC, WCS và plate solving]]
+
+> [!tip] Cập nhật 2026-11-15
+> Mở research chiến lược riêng: **[[Chiến lược vượt Siril]]** — scorecard có số đo
+> (PCC parity ≤2% M45; NGC 7293 thua — PSF-fit photometry; Siril SPCC CLI crash headless),
+> 4 trục cấu trúc, 5 lối đi, lộ trình P0→P3. Cards 43 §12 / 44 / 45 / 46.
 
 > [!question]- Tự kiểm tra
 > 1. P0.0/P0.0b/P0.1/P0.3 đã "done" ở mức nào, và bằng chứng nằm ở đâu (`docs/08_PROGRESS.md`, tests, artifacts)?

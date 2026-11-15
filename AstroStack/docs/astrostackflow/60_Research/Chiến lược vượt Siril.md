@@ -1,0 +1,89 @@
+---
+tags: [nghien-cuu, chien-luoc, siril]
+aliases: [Chiến lược vượt Siril, Overtake Siril, Scorecard Siril]
+cap-nhat: 2026-11-15
+nguon: [docs/03_PARITY/SIRIL_PARITY.md, reports/research_20261106/43_research_card_b2_triangle_matcher.md, reports/research_20261106/44_research_card_pcc_v2_xp_spectra_physics.md, reports/research_20261106/45_research_card_blind_solve_poc.md, reports/research_20261106/bench_pcc_offline_20261115.json, reports/research_20261106/bench_spcc_reimpl_20261115.json, siril_src (shallow clone 1.4.5)]
+---
+
+# Chiến lược vượt Siril — scorecard & lộ trình (2026-11-15)
+
+> [!abstract] Trả lời một câu
+> Vượt Siril **không phải ở việc clone feature list** (87 dòng parity: 25✅/25🟡/20❌/17➕) mà ở
+> **4 trục cấu trúc mà Siril không dễ vá**: (1) offline-first — catalog không phụ thuộc TAP/mirror,
+> (2) headless-robust + telemetry (Siril CLI đang crash SPCC), (3) calibration có uncertainty +
+> provenance (Siril in số, không nói tin cậy bao nhiêu), (4) solve không cần seed (blind solve —
+> Siril không có). Stack: GPU + out-of-core + resume + typed gates đã có sẵn là nền.
+
+## 1. Scorecard có số đo (2026-11-15, cùng máy, cùng master)
+
+| Trục | Siril 1.4.5 | AstroStack | Bằng chứng |
+|---|---|---|---|
+| Catalog offline | SPCC CLI **crash** headless (aperture photometry, cả online lẫn local — #1772/#1302 class); PCC chạy nhưng TAP/mirror hay sập (VizieR timeout 28 hôm nay ngay trên máy này) | **L0→L3 zero-TAP e2e**: solve + PCC chạy hoàn toàn offline trên 4 master | `bench_pcc_offline_20261115.json`; log Siril hôm nay tự in "highly recommend using a local server... Siril team do not control it" |
+| PCC physics | PCC (Teff-based) đo được: M45 (0.745,1.0,0.922)… | Reimplement SPCC của họ trên pack L1x: **M45 lệch 2.2%, M33 7.5%, NGC 7023 relative-WB 0.6%** | `bench_spcc_reimpl_20261115.json`, card 43 §12 |
+| Photometry nền sáng | **SIRIL WIN** — PSF-fit forced photometry (NGC 7293: 545 sao tốt) | aperture+annulus bị nền Helix lấn (scatter 46 dex) → **ta đang thua field này** | card 43 §12; card 44 fix bằng PSF-fit + catalog-driven mask |
+| Uncertainty / provenance | In K factors + deviation; **không có σ per gain, không có provenance** | PCCProvenance đầy đủ; v2 sẽ thêm σ_K + gate `gain_not_significant` | card 44 §2.8 |
+| Blind solve | **Không có** (cần seed near-search hoặc Astrometry.net local index) | Mảnh ghép đủ: even-density scale prior + grid vote + matcher card 43 (card 45, PoC pending) | card 45 |
+| Stacking core | buffer-in-memory, restart-from-zero | **out-of-core + `--resume` + auto-weight + MAD/median-sigma/percentile clipping + corrupt screening** | SIRIL_PARITY.md (➕ rows 33/8, P1.3 done) |
+| AI denoise/removal | classical only | N2V on-device, ghost/transient detect, agent | ➕ rows 73–76 |
+| Ecosystem | **SIRIL WIN** — GUI mature, scripts repo, SPCC-database cộng đồng, python module, livestacking, RAW/SER, planetary, comet, photometry suite | CLI-first + GUI trẻ | parity doc Section 2/3 |
+
+**Kết luận scorecard:** 2 thắng đậm (offline stack, AI), 1 gần-parity có số (PCC physics),
+1 thua có nguyên nhân + fix đã card (NGC 7293 photometry), 1 potential-win chưa PoC (blind solve),
+1 thua dài hạn (ecosystem breadth — không đuổi, chọn lọc).
+
+## 2. Điểm yếu cấu trúc của Siril (khó vá — không phải bug lẻ)
+
+1. **Catalog dependency**: online-first; local extract chỉ là option + cần tải thủ công
+   20–48 chunk (installer python của họ); mirror không SLA. Ta: pack user-installed + precedence
+   ladder + preflight — không có network path nào trên solve/PCC.
+2. **Headless mỏng**: `headless_stubs.c` 310 dòng; SPCC CLI segfault (đo 2026-11-15, 5 lần
+   bracket: crop/setcpu/online/local đều crash). CLI automation của họ = .ssf + pipe, nhiều
+   workflow vẫn GUI-driven.
+3. **Không out-of-core / resume**: stack restart from zero (parity row 33); median stack buffer.
+4. **Không telemetry**: không có JSONL post-mortem, không có dispatch/OOM events (row 84).
+5. **Không no-silent-fallback**: hôm nay log "Local Gaia catalog is unavailable, reverting to
+   online" — fallback âm thầm giữa các nguồn chất lượng khác nhau là hành vi mặc định của họ.
+6. **Không uncertainty**: color calibration in kết quả, không đo độ tin cậy, không gate
+   significant-gain.
+7. **GPLv3 toàn bộ** → chỉ đọc-để-spec, không thể nhúng code; cộng đồng đóng góp schema
+   (SPCC-database) là tài sản của họ nhưng data curves dùng benchmark thì được, ship thì không.
+
+## 3. Năm lối đi "vượt" (chốt từ phiên 15-11, cập nhật bằng chứng hôm nay)
+
+1. **Blind solve từ pack** (card 45) — *điểm khác biệt lớn nhất; Siril không có lối này*.
+   Ngân sách: Stage B < 1 phút + 1–5 fine solve ~20s. PoC = NGC 7023 + M33.
+2. **Reliability có số**: typed gates + bench JSON làm proof-of-quality (không phải LOC).
+   Bằng chứng luôn sẵn: mỗi lần Siril crash headless là một điểm cho ta — nhưng phải ở dạng
+   "ta chạy được NGC 7293 qua CLI headless, họ không" chứ không phải mỉa mai.
+3. **PCC v2 physics** (card 44): XP spectra × sensor curves + **Teff white point + σ_K**.
+   Parity ≤2% đã đo; giá trị cộng thêm = uncertainty + gates (Siril không có).
+4. **Catalog-driven star mask** (card riêng sau card 44): mask sao từ pack (vị trí + mag +
+   PSF model) — giải đồng thời: màu tinh vân không cần StarNet, photometry nền sáng NGC 7293
+   (loại nhiễu trong annulus), và starless recombination.
+5. **GPU + zero-config + telemetry**: dispatcher VRAM-aware, auto weights, quality scoring —
+   đã có; thắng điểm UX "chạy được trên máy yếu/dài".
+
+## 4. Lộ trình thứ tự (chốt hôm nay)
+
+| Ưu tiên | Việc | Gate chấp nhận | Trạng thái |
+|---|---|---|---|
+| P0 | **Card 44: PCC v2** (PSF photometry + synphot + Teff WP + σ_K + gates) | NGC 7293 scatter < 0.3 dex; M45/M33 parity bench giữ ≤1% của §12 | card sẵn, code sau |
+| P0.5 | Sửa gain-gate false-positive (0.43–0.52 trên master thiên lam) theo K v2 | bench 4 master: 3/4 không còn fallback oan | phụ thuộc P0 |
+| P1 | **Card 45: blind solve PoC** | NGC 7023 + M33 solve không seed, tổng < 90s, cross-check PASS | card sẵn |
+| P1.5 | Mosaic-ghost diagnostics (M45/NGC 7293 detections lệch 74–149") | field card riêng | mở |
+| P2 | GUI Catalog Installer (P5 plan cũ) — schema như installer của Siril nhưng zero-GUI-dep | cài 7 chunk trong 1 click từ exe | mở |
+| P2.5 | Catalog-driven star mask (lối 4) | NGC 7293 PCC không cần detection; starless pair | sau P0 |
+| P3 | A/B full-pipeline apples-to-apples (điều kiện để tuyên bố tổng thể) | cùng corpus P0.5, metric QA cố định | giữ kỷ luật |
+
+## 5. Kỷ luật bằng chứng (giữ nguyên từ [[Kiểm kê thuật toán và kế hoạch vượt Siril]])
+
+- Mọi tuyên bố "vượt" phải có **A/B cùng máy, cùng input, cùng metric** — số hôm nay
+  (≤2% / 0.6% relative) là hợp lệ vì cùng master, cùng máy, cùng quy ước K.
+- NGC 7293 là **acceptance test phản-biên**: field ta đang thua; không được bỏ qua khi báo cáo.
+- Siril win ở đâu thì ghi ở đó (ecosystem, PSF photometry, livestacking…).
+
+## Liên kết
+
+- [[Kiểm kê thuật toán và kế hoạch vượt Siril]] · [[Kế hoạch PCC, WCS và plate solving]] ·
+  [[2026-11-15]] · docs/03_PARITY/SIRIL_PARITY.md (87-row matrix) ·
+  reports/research_20261106/43–45 (cards).
