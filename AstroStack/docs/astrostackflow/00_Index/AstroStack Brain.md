@@ -34,7 +34,7 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > [!important] Thứ tự công việc **không** còn nằm ở đây
 > Nguồn sự thật duy nhất về danh sách + trạng thái: **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (`AP-1 … AP-15`). Trang này chỉ để 3 dòng để mở máy lại là chạy được; chi tiết, phụ thuộc và "xong khi" ở Roadmap §4.
 
-1. **AP-1** (bug, sửa nhỏ): `integration/pipeline.py:430-435` nuốt lỗi đăng ký rồi vẫn chồng frame lệch = **S24** — đưa qua `registration/support.py`.
+1. **AP-1** (việc kế tiếp): đường autopilot **chưa có star-support veto** (`_estimate_shift` → `register_images` là thang star-first, không có lưới card 48, không provenance) + xoá helper chết `integration/pipeline.py:410-438` (nuốt lỗi đăng ký) ⇒ **S24**.
 2. **AP-2** (mở card 50): harness head-to-head Siril CLI ≥3 field, 8 số đo trung tính — chưa có thước thì "vượt Siril" không kiểm chứng được.
 3. **AP-3 → AP-4**: card "one brain, one pipe" rồi nối `ai/agent.py` (đã có `auto_config` + `pinned`) sang `fits_stack` thay vì pipeline RAM.
 
