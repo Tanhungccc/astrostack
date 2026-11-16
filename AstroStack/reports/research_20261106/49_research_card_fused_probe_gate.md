@@ -237,6 +237,15 @@ behaviour with the one loud notice. If the device plane cannot be reduced (no
 CuPy, odd shapes), the run uses the native single-stage gate and says so in the
 notice; it never skips the gate because the fast path was unavailable.
 
+Position in the project (user directive, 2026-11-16): the app is in the
+**make it work → make it right** phase, so the CPU route is the contract and
+the GPU route is the later speed-up.  Concretely: the arbitration itself is host
+NumPy code shared by every engine; `--engine auto` on a machine without CUDA goes
+to tiled rather than refusing; all 77 card-49 decision pairs were measured on
+CPU; and the 30 gate tests run without a GPU.  What remains GPU-only (the
+≥16-frame fused acceptance, `test_fused_warp_parity.py`) is deferred, not
+dropped — it costs throughput, never correctness.
+
 ## 11. Reproduce
 
 ```

@@ -31,15 +31,15 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 
 ## Bước kế tiếp khả thi (2026-11-16)
 
-> [!todo] Ưu tiên để tiếp tục nhanh, an toàn
-> 1. **N-49a** — nghiệm thu gate fused trên ≥16 frame (budget card 49 §9); mới chạy 6 frame, và timing buổi chiều chạy song song pytest nên cần số sạch.
-> 2. **Đóng nốt P1.4** (N-47d): GUI (`color_calib.apply_post_colour`) và `cli_advanced.cmd_spcc` chọn engine PCC v1/v2 + hiện `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` tới được v2.
-> 3. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ per-channel σ ↔ aperture r=kσ; gate scatter giảm ≥1.5× và |ΔK| ≤5%; thêm flag saturation/crowding cho path v2.
-> 4. **White reference thành output** (N-47b): spread `teff:6500` ↔ SED galaxy (đo 18% trên K_R) vào `sigma_gains`/provenance/UI.
-> 5. **Đóng S23 bằng bằng chứng GPU**: chạy `tests/test_fused_warp_parity.py` khi GPU thật rảnh (pin CPU-only mới chứng minh `staged_upload`, chưa chứng minh cả device twin). S21 đã đóng ở cả ba route (card 49).
-> 6. **P2 detector chung** (`DetectedSource` + adapters) — chưa động.
-> 7. **Reconcile canon + handoff**: `reports/beauty_20261111/08_CANON.md` với F41–F47 + chuỗi card 40–49; `docs/09_HANDOFF.md` (còn ghi từ 2026-11-07) cập nhật HEAD, suite, blocker.
-> 8. **Quyết định cần user (không tự đổi production)**: F44 exposure-strategy CLI/weighting vẫn probe-only; mọi default/CLI mới (mặc định engine PCC v2, estimator mới) cần evidence + quyết định. (ADR 33 amendment sigma auto-route đã ACCEPTED trong `docs/21_ADR_ENGINE_DEFAULT.md`.)
+> [!todo] Ưu tiên để tiếp tục nhanh, an toàn (doctrine #10: **CPU trước — make it work, make it right — rồi mới nâng lên GPU**)
+> 1. **N-47d — đóng nốt P1.4** (thuần CPU): GUI (`color_calib.apply_post_colour`) và `cli_advanced.cmd_spcc` chọn engine PCC v1/v2 + hiện `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` tới được v2.
+> 2. **Estimator A/B trong production** (N-47a, CPU): PSF σ-chung ↔ per-channel σ ↔ aperture r=kσ; gate scatter giảm ≥1.5× và |ΔK| ≤5%; thêm flag saturation/crowding cho path v2.
+> 3. **White reference thành output** (N-47b): spread `teff:6500` ↔ SED galaxy (đo 18% trên K_R) vào `sigma_gains`/provenance/UI.
+> 4. **N-48c** (CPU logic): lớp `no_reliable_translation` (11/139) tự handoff sang star model + `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; A/B mạnh hơn (FWHM/aperture retention, 12-frame strided).
+> 5. **P2 detector chung** (`DetectedSource` + adapters) — chưa động.
+> 6. **Reconcile canon + handoff**: `reports/beauty_20261111/08_CANON.md` với F41–F47 + chuỗi card 40–49; `docs/09_HANDOFF.md` (còn ghi từ 2026-11-07) cập nhật HEAD, suite, blocker.
+> 7. **Quyết định cần user (không tự đổi production)**: F44 exposure-strategy CLI/weighting vẫn probe-only; mọi default/CLI mới (mặc định engine PCC v2, estimator mới) cần evidence + quyết định. (ADR 33 amendment sigma auto-route đã ACCEPTED trong `docs/21_ADR_ENGINE_DEFAULT.md`.)
+> 8. **Tạm xếp sau — chờ GPU rảnh (mở, không phải đã xong)**: N-49a nghiệm thu gate fused trên ≥16 frame; chạy `tests/test_fused_warp_parity.py` để đóng S23 bằng bằng chứng GPU (pin CPU-only mới chỉ chứng minh `staged_upload`). Xếp sau được vì đường **CPU đã đủ và đúng**: `--engine auto` trên máy không CUDA → tiled (không bao giờ từ chối), gate phủ tiled CPU + drizzle v2, mọi quyết định của card 49 đo trên CPU, 30 test gate chạy không cần GPU. fused chỉ là *fast path*: thiếu nó không mất kết quả đúng, chỉ mất tốc độ.
 >
 > Mốc cũ (11-13): "ổn định dirty tree" + "làm mới handoff" — phần lớn đã xong qua các commit 11-14→11-16.
 

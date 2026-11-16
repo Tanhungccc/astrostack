@@ -83,16 +83,16 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 
 ## Bước kế tiếp khả thi
 
-1. **N-49a** — nghiệm thu gate fused trên ≥16 frame (budget card 49 §9); hiện mới 6 frame, và perf sweep mới chạy lúc CPU có chạy song song pytest.
-2. **Chạy lại `test_fused_warp_parity.py` khi GPU thật sự rảnh** (đóng S23 bằng evidence GPU, không chỉ bằng pin CPU stub) — hiện `steam.exe` khiến nó skip.
-3. **Đóng nốt P1.4** (N-47d): GUI + `cli_advanced.cmd_spcc` chọn engine v1/v2 và hiển thị `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` đi tới v2.
-4. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ aperture r=kσ ↔ hybrid; gate scatter giảm ≥1.5× và \|ΔK\| ≤5%; chưa chứng minh parity thì không merge engine (doctrine #7).
-5. **White reference thành output** (N-47b) + **chromatism guardrail** (N-47c): ghi spread `teff:6500` vs SED galaxy vào `sigma_gains`/provenance; flag khi \|Δσ\|>0.15 px.
-6. **N-48c**: lớp `no_reliable_translation` (11/139) tự handoff sang star model + `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; A/B mạnh hơn cho registration (FWHM/aperture retention, 12-frame strided).
-7. **P2 detector chung** (kế hoạch gốc, chưa làm): `DetectedSource` contract + adapters cho `quality.star_detection` / `registration.star_alignment` / `detection.source_extraction`.
-8. **Vệ sinh dữ liệu/API** (N-47e, N-47f): làm hợp đồng `PROFILES_DIR`/`ASTROSTACK_SENSOR_PROFILES` cho profile & whiteref short-name (thư mục mặc định `data/calib/sensor_profiles` chưa tồn tại — bench đang phải dẫn đường dẫn đầy đủ); sửa `synphot.load_sensor_profile` (key `RED/GREEN/BLUE`, tên "sensor×filter" vs giá trị); chạy lại Siril head-to-head trên master sạch Helix.
-9. Reconcile `reports/beauty_20261111/08_CANON.md` với F41–F47 + các mục 11-14→11-16.
-9. Reconcile `reports/beauty_20261111/08_CANON.md` với F41–F47 + các mục 11-14→11-16.
+Theo doctrine #10 — **CPU trước (make it work → make it right), GPU sau (make it fast)** — nên hai mục GPU-bound xếp xuống cuối cùng.
+
+1. **Đóng nốt P1.4** (N-47d, thuần CPU): GUI + `cli_advanced.cmd_spcc` chọn engine v1/v2 và hiển thị `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` đi tới v2.
+2. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ aperture r=kσ ↔ hybrid; gate scatter giảm ≥1.5× và \|ΔK\| ≤5%; chưa chứng minh parity thì không merge engine (doctrine #7).
+3. **White reference thành output** (N-47b) + **chromatism guardrail** (N-47c): ghi spread `teff:6500` vs SED galaxy vào `sigma_gains`/provenance; flag khi \|Δσ\|>0.15 px.
+4. **N-48c**: lớp `no_reliable_translation` (11/139) tự handoff sang star model + `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; A/B mạnh hơn cho registration (FWHM/aperture retention, 12-frame strided).
+5. **P2 detector chung** (kế hoạch gốc, chưa làm): `DetectedSource` contract + adapters cho `quality.star_detection` / `registration.star_alignment` / `detection.source_extraction`.
+6. **Vệ sinh dữ liệu/API** (N-47e, N-47f): làm hợp đồng `PROFILES_DIR`/`ASTROSTACK_SENSOR_PROFILES` cho profile & whiteref short-name (thư mục mặc định `data/calib/sensor_profiles` chưa tồn tại — bench đang phải dẫn đường dẫn đầy đủ); sửa `synphot.load_sensor_profile` (key `RED/GREEN/BLUE`, tên "sensor×filter" vs giá trị); chạy lại Siril head-to-head trên master sạch Helix.
+7. Reconcile `reports/beauty_20261111/08_CANON.md` với F41–F47 + các mục 11-14→11-16.
+8. **Tạm xếp sau — chờ GPU rảnh (vẫn mở, chưa xong)**: **N-49a** nghiệm thu gate fused trên ≥16 frame (budget card 49 §9 — mới 6 frame, perf sweep lại chạy song song pytest); và chạy lại `test_fused_warp_parity.py` để đóng S23 bằng bằng chứng GPU (pin CPU-only mới chỉ chứng minh `staged_upload`). Chấp nhận xếp sau vì đường CPU **đã đủ và đã đúng**: `--engine auto` trên máy không CUDA → tiled (không bao giờ từ chối), gate phủ tiled CPU + drizzle v2, mọi quyết định card 49 đo trên CPU, 30 test gate chạy không cần GPU. fused chỉ là fast path — thiếu nó mất tốc độ, không mất kết quả đúng.
 
 ## Liên kết
 
