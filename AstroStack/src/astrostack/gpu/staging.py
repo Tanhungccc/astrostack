@@ -56,7 +56,23 @@ def staged_upload(
     Semantics: byte-identical to ``cp.asarray(host, dtype=dtype)`` for
     float32 input (pinned copy is a memcpy). Returns a NEW device array
     (never the pool's pinned buffer itself).
+
+    A *device* ``host`` is the semi-fused case -- the card-39 device twins
+    (``CudaBackend.add_frame_batch_device`` / ``add_moment_batch_device`` /
+    ``calibrate_batch_device``) delegate here because the accumulation body must
+    stay bit-identical to the host path and only the H2D should disappear.  Such
+    an array is returned after the same dtype cast, without any numpy contact:
+    ``np.ascontiguousarray`` on a CuPy array raises ``TypeError: Implicit
+    conversion to a NumPy array is not allowed. Please use .get()``, which is
+    exactly what killed every tiled-GPU device-warp stack when this module
+    landed (measured 2026-11-16, NGC 7293 LP frames, ``--engine tiled --register``;
+    invisible to the suite because its only coverage,
+    ``tests/test_fused_warp_parity.py``, skips itself while another process holds
+    the GPU).
     """
+    if isinstance(host, cp.ndarray):
+        device = host if dtype is None or host.dtype == dtype else host.astype(dtype)
+        return device.copy() if copy else device
     array = np.ascontiguousarray(host)
     if array.dtype == np.float64:
         # Preserve the historical float64→float32 narrowing semantics of
