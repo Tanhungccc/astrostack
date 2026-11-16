@@ -25,12 +25,25 @@ nguon: [AGENTS.md, "docs/astrostackflow/60_Research/Chiến lược vượt Siri
 
 | Thuật ngữ chính thức | Nghĩa | Tên cũ bị bỏ |
 |---|---|---|
-| **đường ống (pipeline)** | chuỗi giai đoạn: đọc → hiệu chỉnh → đăng ký → xếp chồng → màu → hoàn thiện → kiểm | "one brain one pipe", "body" |
-| **giai đoạn (stage)** | một bước trong đường ống, có vào/ra rõ | "phase", "pass" khi nghĩa là stage |
-| **chính sách (policy)** | bảng quyết định: tín hiệu đo → giá trị chọn | "não", "brain", "agent" khi nghĩa là luật |
+| **Tuyển chọn theo đo lường** | tên gọi của **cả phương pháp** (thay cho "best-of-breed" tiếng Anh-Lỏ): nghiên cứu → chọn method tốt nhất cho từng khâu **bằng số đo đối đầu**, không bằng danh tiếng | "best-of-breed", "hybrid methods" |
+| **Đường ống có điều tiết** (*Bounded–Backpressure Pipeline*) | tên gọi của **tầng quản lý dòng chảy dữ liệu**: mỗi chặng nối nhau bằng **hàng đợi có trần**, đọc trước 1–2 batch, giải phóng buffer ngay khi dùng xong, không chờ GPU/CPU ở vòng nóng, ghi từng tile | "pipeline thường", "streaming", "data flow", "one brain one pipe", "body" |
+| **giai đoạn (stage)** | một chặng trong đường ống, có vào/ra + ngân sách riêng (RAM, giây/frame) | "phase", "pass" khi nghĩa là stage |
+| **chính sách (policy)** | bảng quyết định: tín hiệu đo → giá trị chọn, theo regime | "não", "brain", "agent" khi nghĩa là luật |
+| **điều phối (orchestration)** | ai cấp phát bộ nhớ / luồng / hàng đợi cho các stage — 4 luật ở §1b | "manager", "coordinator" |
 | **thẩm định (gate)** | chốt chặn có số: đạt thì đi tiếp, không thì từ chối có lý do | "guard", "arbitration", "veto" trộn lẫn |
-| **thước (harness)** | bộ đo đối đầu Siril, xuất ma trận | "scorecard", "bench" chung chung |
+| **thước (harness)** | bộ đo đối đầu Siril, xuất ma trận 8 số | "scorecard", "bench" chung chung |
 | **thẻ (card)** | tài liệu nghiên cứu + bằng chứng | "note", "report" |
+
+### 1b. Bốn luật của **Đường ống có điều tiết** (tên gọi hằng ngày: **ống điều tiết**)
+
+| # | Luật | Nghĩa cụ thể trong AstroStack | Vi phạm thì sao |
+|---|---|---|---|
+| Đ1 | **Hàng đợi có trần** (bounded queue) | số frame/chunk chờ giữa hai stage bị giới hạn theo **ngân sách RAM**, không phải vô hạn | RAM tăng theo số frame → 800 frame 4K là OOM |
+| Đ2 | **Dồn ngược (backpressure)** | stage sau chậm thì stage trước **dừng đọc**, không xếp đống thêm | queue phình + swap, trông như "chậm dần" |
+| Đ3 | **Chồng lấp I/O ↔ tính toán** | đọc trước 1–2 batch trong khi GPU warp/accumulate; không `.get()`/`.result()` trong vòng nóng | GPU chờ đĩa, đĩa chờ GPU |
+| Đ4 | **Một khung hình chỉ được đọc một lần** | mọi thống kê (chất lượng, sàng khung, đăng ký, normalization) đi trên **cùng một stream** | đọc lặp = thời gian gấp đôi, chính là cái đã đo: 42 % thời gian stack 12 frame |
+
+Đây không phải phát minh gì mới — nó là **producer–consumer + bounded buffer + backpressure**, tên chuẩn trong ngành. Chỉ là từ giờ gọi thống nhất **ống điều tiết**.
 
 ## 2. Vì sao mấy phiên gần đây toàn là ống nước, không phải thuật toán
 
@@ -67,7 +80,8 @@ Nghĩa là: *kết hợp các phương pháp tốt nhất* — cái lõi của p
 | Bước | Việc đang mở | Xong khi |
 |---|---|---|
 | 3 Nối | AP-4 (M2/M3): `pilot/run.py` điều khiển `stack_fits`; AP-7 bỏ hardcode `registration="star"` (đang tự khoá drizzle v2) | `astrostack process` ra master **trùng** `astrostack stack` (median \|Δ\| = 0); 12 ô ❌ trong §2.5 card 50 hoặc thành ✅ hoặc có lý do hoãn rõ ràng |
-| 5 Nhanh | **AP-21** (mở): **một lượt đọc duy nhất** cho sàng khung; cắt chi phí cố định; WCS bootstrap chỉ khi có cơ sở | 20 frame 4K ≤ Siril trên cùng máy; 50 frame wall CLI tiệm cận 1,9–3 s; số giây trước/sau ghi trong thẻ |
+| 5 Nhanh | **AP-21** (mở): áp 4 luật Đ1–Đ4 — **một lượt đọc duy nhất** cho sàng khung, WCS bootstrap có điều kiện, hàng đợi đọc có trần theo RAM, cắt chi phí cố định CLI (~6,6 s cho 50 frame theo ADR 21) | 20 frame 4K ≤ Siril trên cùng máy; 50 frame wall CLI tiệm cận 1,9–3 s; số trước/sau ghi trong thẻ |
+| 1+3 Chờ (user xếp sau) | **AP-22**: model AI **Alcyone** đã train (`astro_models/alcyone.onnx` + `alcyone.json`) nhưng chưa vào ống điều tiết (denoise/deconv bước 3) | *deferred* — làm sau khi ống đã đúng & đã nhanh; khi làm phải có gate ΔE/FWHM theo regime |
 | 2+4 Đo/Chốt | AP-18 (màu), AP-19 (số sao) | `delta_e_sky` ≤ Siril; `n_stars` ≥ Siril mà **không** mất FWHM |
 | 1 Nghiên cứu | AP-20 chính sách theo **regime** (OSC/narrowband/alt-az/sky-limited…), mỗi regime ngưỡng đo trên đúng dữ liệu của nó | không còn ô "vay ngưỡng" trong bảng quyết định |
 
