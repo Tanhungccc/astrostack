@@ -71,9 +71,9 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 
 | Hạng mục | Giá trị |
 |---|---|
-| HEAD commit | `eff2481` — `feat(registration): card 48b — star-support gate in production` (sau `a95d4a0` card 48 measure, `efa4bf8` vault reconcile) |
+| HEAD commit | `e8f03b7` — `fix(cosmetic): card 53 / AP-23 — the repair gate may fix defects, never sources` (sau `9efc6a5` AP-4 M2, `fc60bf1` card 52 / AP-7) |
 | Working tree | còn dirty ở `test/` sandbox, `.obsidian/`, vài vault page không thuộc phiên này; **toàn bộ `src/` `tests/` `scripts/` của phiên đã commit sạch** |
-| Test (full suite `py -3.13 -m pytest -q`) | **1610 passed, 23 skipped, 0 failed** trong 636 s (2026-11-16, sau card 48b). Cặp `xfailed/xpassed` của `test_sigma_clip_global_parity` dao động theo thứ tự chạy (waiver không strict, GPU accumulation drift) |
+| Test (full suite `py -3.13 -m pytest -q`) | **1733 passed, 23 skipped, 0 failed** trong 686 s (2026-11-16, sau AP-23). Cặp `xfailed/xpassed` của `test_sigma_clip_global_parity` dao động theo thứ tự chạy (waiver không strict, GPU accumulation drift) |
 | Plan đang theo | [[Kế hoạch PCC, WCS và plate solving]] §2.0 — P1 ≈ 3/4 (còn GUI/`cmd_spcc` v2), P4 thuật toán xong / dữ liệu chưa, P2 chưa làm. Backlog: N-47a…f + **N-48 gate = ĐÃ làm (tiled CPU/GPU + drizzle v2)**, **N-48b port fused = P0 còn lại**, N-48c handoff lớp `no_reliable` |
 | Benchmark hợp lệ cho photometry | `D:/tapcode/astro_masters/ngc7293_825_star_2key.fits` (peak/sky 13.55, `n_good=763`), `M45_master_v3.fits` (39.26). **Cấm** `NGC7293_master{,_v2,_v3}.fits` (1.14–1.75) |
 | Runtime | `py -3.13` |
@@ -98,6 +98,24 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 > * `DECISION_FIELDS`: danh sách 14 trường giờ sống ở **một** chỗ (trước đó label `registration` vs attribute `registration_model` bị lẫn — chỉ lộ ra khi in audit).
 > * **S27 mở** (gate mới của AP-21): cùng plan, cùng frame, `tile_rows` 96→16 ⇒ 1503 pixel khác, **median 0,000 nhưng max 547,9 ADU**; `virtual_dither=False` bớt 43 %, `auto_exclude=False` không bớt gì, `combine=mean` **tệ hơn** (2386, max 817,6). Có test **ngược chiều** để việc sửa xong không thể lọt qua im lặng.
 > * Trang module mới: [[pilot]].
+
+> [!info] 2026-11-16 (phiên 12) — **card 53: chạy thật M2 đào ra bước sửa cosmetic ăn sao**
+> * `pilot.run` trên 4 frame Helix ra master **tệ hơn** card 52 đo cùng frame ⇒ truy biến không bị test.
+> * Thủ phạm: `warm_fraction` mà plan tự chọn (0,3) — fwhm +14,6 %, n_stars −50 %, peak/sky −39 %.
+> * Mốc kiểm chứng: CLI default `--warm-fraction = 0,0`, và warm=0 tái hiện card 52 trong 0,3 %.
+> * `recommend_config` **tăng** warm khi SNR giảm — ngược chiều (SNR thấp là lúc ngưỡng tương đối dễ vượt nhầm).
+> * Roadmap: **AP-23 mở**, AP-19 re-point, **S28**; AP-4 M3 xếp sau AP-23 vì "chung thực với default sai vẫn ra ảnh sai".
+
+> [!info] 2026-11-16 (phiên 13) — **AP-23 xong: gate sửa defect, không sửa nguồn sáng**
+> * Test viết trước: `tests/test_cosmetic_star_protection.py` (11 case, **8 đỏ** trên code cũ); frame 1024² vì bug vô hình ở 64².
+> * `WARM_MIN_EXCESS_SIGMA=4,0`: ngưỡng cũ 2,4 MAD **là đuôi nhiễu** (99,6 % flag có excess < 5 MAD; 1,78 % khung hình bị sửa).
+> * `SPIKE_ISOLATION_RATIO=0,75`: ρ=(centre−cross)/(centre−same) = 1,0 defect vs 0,17 **nhân sao undersampled** (FWHM mosaic ~2 px). Một guard không đủ — nhiễu cũng dạng spike.
+> * Một luật, **bốn bản sao** + oracle; kernel nhận literal từ constant Python (`_guard_defines()`).
+> * Chặn hot gate ăn nhân sao: **peak/sky 10,33 → 17,19 (+66 %)** ngay tại warm=0 — 75 px/frame là 75 px quan trọng nhất.
+> * Giá thật nói thẳng: line 1 px 0,32σ → 0,57σ, vì gate đọc vệt là cấu trúc (sentinel mới là cơ chế); số cũ là **sẹo âm** −1,18 ADU ⇒ test nay bắt buộc `resid > 0`.
+> * Matrix 4 field chạy lại cả hai phía: fwhm thắng 3/3; n_stars −25 %→**−20 %** (AP-19 còn phần lớn); `delta_e_sky` không đổi ⇒ AP-18 có thủ phạm độc lập.
+> * **S29**: `--reuse-siril` từng so 3 field với master Siril của field khác (temp cố định) — nay cần manifest danh tính, khớp mới dùng.
+> * Mở **AP-24** (bản đồ warm từ site lặp lại, không cần dark, hợp Đ4). Full suite **1733 passed / 0 failed**.
 
 ## Bước kế tiếp khả thi
 

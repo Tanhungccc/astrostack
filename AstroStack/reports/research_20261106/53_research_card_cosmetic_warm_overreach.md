@@ -136,3 +136,106 @@ Card 52 §3.5's A/B numbers stay valid (they were produced by
 `scripts/ab_registration_model_20261116.py`, which pins `warm_fraction` through the
 plan) — but any *cross-card* comparison of absolute fwhm/n_stars must now state
 `warm_fraction`, because it is a first-order variable.
+
+---
+
+# IMPLEMENTATION RECORD (same day) — shipped, and it changed the plan twice
+
+Status: **AP-23 implemented** (guards + default), AP-19 partially closed, **AP-24
+opened**, lesson **S29**.  Contract file: `tests/test_cosmetic_star_protection.py`
+(11 cases, written *before* the fix; 8 of them failed red on the old gate, exactly
+as §2/§3 predicted).
+
+## 7. What the guards are
+
+`src/astrostack/cosmetic.py` gained two named, measured constants; the rule is
+implemented once and mirrored by construction in **four** copies that already
+existed (numpy host, CuPy single-frame, CuPy batch/fused-prep, and the NVRTC
+kernel — the kernel's literals are now *injected* from the Python constants via
+`_guard_defines()` so they cannot drift):
+
+| constant | value | provenance |
+|---|---|---|
+| `WARM_MIN_EXCESS_SIGMA` | 4.0 local MADs | pure-noise frame measures 4.5e-5 flagged at this floor = P(z>4/1.13)~3.2e-5 analytic tail; genuine repeating sites measure ~4 MADs, so flooring higher cannot preserve the feature |
+| `SPIKE_ISOLATION_RATIO` | 0.75 | `rho=(centre-cross_median)/(centre-same_median)`: ~1.0 single-site defect vs ~0.17 star core (measured: undersampled stars, annulus/core 0.93 @1 px) |
+
+`recommend_config` no longer raises warm with falling SNR — it recommends
+**0.0** always (`agent.py`, reason string records why and cites this card).
+
+## 8. Measured effect on real data (4 Helix LP frames, one knob at a time)
+
+| `warm_fraction` | before the guard | after the guard |
+|---|---|---|
+| 0.0 | fwhm 3.436 / n_stars 163 / peak-sky 10.33 | **3.346 / 166 / 17.19** |
+| 0.15 | 3.981 / 93 / 6.55 | 3.360 / 165 / 17.43 |
+| 0.30 | 3.939 / 81 / 6.35 | 3.360 / 165 / 17.43 |
+| 0.50 | — | 3.360 / 165 / 17.43 |
+
+* Warm damage is gone: worst delta vs warm=0 is **+0.4 % fwhm, −0.6 % detections**
+  (was +14.6 % / −50 %), i.e. inside the doctrine-8 2 % gate.
+* The knob is now inert for any `fraction <= 0.6` (all of them resolve to the
+  4-MAD floor) — it can no longer be turned into a weapon by a policy bug.
+* **Second, unexpected win at warm_fraction=0.0**: peak/sky 10.33 -> **17.19**
+  (+66 %), fwhm −2.6 %, detections +2 %.  That is the *hot* gate being stopped
+  from erasing star cores — the 74-of-75 finding from §3, which §2's metric table
+  had attributed to "negligible" because 75 pixels looked too few.  They were 75
+  of the most important pixels in the frame.  Card 52's `star` arm (11.17) is now
+  the *old* number for the same frames and route.
+
+## 9. The cost, measured — and why it is accepted
+
+`tests/test_sentinel_repair.py` broke, and the reason is a real trade, not a
+regression to hide.  Same 24-frame synthetic sequence, residual on the injected
+trail band:
+
+| injected structure | guard off (pre-fix) | guard on |
+|---|---|---|
+| 1-px-wide line, 960 ADU | 0.32 sigma (cosmetic ate 150 px) | **0.57 sigma** (81 px) |
+| 2-3 px-wide trail | **−0.21 sigma** (negative: over-subtracted scar) | +0.85 sigma (3 px) |
+
+A pixel in the middle of a 1-px *line* has two bright cross-neighbours, so rho
+~0.5: the gate now reads lines as **structure**, which is the intended semantics —
+a satellite/debris trail must be rejected by the stack with the offender named
+(`SENTFRM=5`, sentinel path), not erased in place by a hot-pixel filter.  Both
+tests now also assert `resid > 0`: the pre-fix "better" number was a dark scar,
+which is a *worse* answer that happened to score well.  The narrow-line test keeps
+the strict <=0.5 sigma idea as a 0.6 sigma bar with the two measurements written
+into its docstring.
+
+## 10. Post-AP-23 head-to-head vs Siril (all four fields re-run from scratch)
+
+20 frames/field, defaults both sides, `--engine tiled`; the stored card-50 Siril
+columns were re-measured, not reused (see S29 for why reuse became suspect).
+
+| field | fwhm_px ours/Siril | n_stars ours/Siril | snr/√s | delta_e_sky | bg_gradient_pct |
+|---|---|---|---|---|---|
+| helix_lp | 3.473 / 3.663 = **0.95 win** | 279 / 350 = **0.80** | 1.503 / 1.396 = 1.08 | 1.243 / 0.335 = 3.7 loss | **0.066 / 0.164 win** |
+| m45 | 3.552 / 3.638 = **0.98 win** | 827 / 842 = 0.98 parity | 2.024 / 2.168 = 0.93 | 1.739 / 0.655 loss | 0.340 / 0.544 win |
+| helix_825 | 3.452 / 3.570 = **0.97 win** | 225 / 276 = **0.82** | 1.598 / 1.524 = 1.05 | 0.827 / 0.108 loss | 0.316 / 0.641 win |
+| ngc7023 | 3.764 (Siril refused: <6 stars) | 147 | 0.970 | 49.7 | 0.079 |
+
+* **AP-19 partially closed**: the Helix star deficit moved −25 % -> **−20 %**
+  (helix_lp detections +6.9 %) and −19 % -> −18 % on the 825-frame folder.  The
+  remaining deficit is real and still unexplained — §2's other hypotheses must be
+  measured with the repair now correctly inert.
+* **AP-18 (`delta_e_sky`) is untouched** (3.7–7.6x worse), so the colour axis has
+  an independent cause.  It stays the gate of AP-5.
+* Caveat recorded honestly: `snr_per_sqrt_s` moved −5.7 % on helix_lp and +5.7 %
+  on helix_825 between the two runs.  It is the only metric in the table without a
+  published standard error, so treat single-run differences below ~10 % as noise
+  until it gets one (`fwhm_se` exists, `snr_se` does not).
+
+## 11. New work this produced
+
+* **AP-24** — replace per-frame statistical warm detection with the
+  **repeat-site map** measured in §3/§5: sites flagged in >=75 % of frames at the
+  same detector coordinate (845 sites over 8 frames = 1.0e-4 of the frame).
+  Noise cannot repeat; stars move with the dither; a thermal site does not.  It
+  fits Chronos Đ4 (rides the same read stream) and gives the *dark-free* warm map
+  the autopilot should actually want.
+* **S29** — the benchmark harness itself had the card-47 stale-artefact bug:
+  `--reuse-siril` returned any `seq/stacked.fit` present in a **fixed** temp dir,
+  so three fields were compared against the Helix LP Siril master until the
+  identity manifest (`seq/frames.identity.json`, sha256 of name|size|mtime) and
+  the field-specific default work dir landed.  Reuse now refuses without a
+  matching manifest instead of quietly lying.

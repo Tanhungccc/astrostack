@@ -74,6 +74,24 @@ Chọn ở `_make_tile_combiner`; danh sách hợp lệ ở `_STACK_COMBINE_METH
 ## Liên kết
 
 - [[Mô hình tile out-of-core]] · [[Sigma clipping và rejection]] · [[Ba engine xếp chồng]]
+## Bước cosmetic trước debayer (`astrostack/cosmetic.py`)
+
+Chạy trên **mosaic Bayer thô** ( semantics Siril): defect một điểm còn tách được
+khỏi tín hiệu thật; sau debayer nó đã loang thành blob RGB.
+
+> [!warning] Card 53 / AP-23 — hai guard, đo而不是 đoán
+> `WARM_MIN_EXCESS_SIGMA = 4.0` (sàn tuyệt đối theo local MAD) diệt **đuôi nhiễu**;
+> `SPIKE_ISOLATION_RATIO = 0.75` với ρ = (centre−cross_median)/(centre−same_median)
+> diệt **nhân sao undersampled** (ρ≈0,17) trong khi defect thật có ρ≈1,0.
+> Trước hai guard này, `warm_fraction=0.3` sửa **1,78 %** khung hình và làm
+> n_stars −50 %; gate hot thì ăn nhân sao (peak/sky −66 %).
+> Có **bốn** bản sao của cùng một quy tắc (numpy, CuPy đơn frame, CuPy batch cho
+> fused, NVRTC kernel) — kernel nhận literal qua `_guard_defines()` từ constant
+> Python, và `tests/test_cosmetic_kernel_parity.py` +
+> `tests/test_cosmetic_star_protection.py` giữ chúng khớp nhau.
+> Default `warm_fraction` giờ là **0.0**: warm thật đo ở ~4 MAD, nằm *trong* đuôi
+> nhiễu ⇒ không statistical per-frame nào tách nổi (xem AP-24).
+
 - [[Luồng 14 giai đoạn]] · [[TileStacker]] · [[backends]]
 
 > [!question]- Tự kiểm tra
