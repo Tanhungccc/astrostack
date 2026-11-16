@@ -1,0 +1,319 @@
+"""Pilot plan — the autopilot's decisions as data (card 51, step M1).
+
+Research card: ``reports/research_20261106/51_research_card_one_brain_one_pipe.md``
+
+Why this file exists
+--------------------
+The recommendation engine (``astrostack.ai.agent.recommend_config``) already
+produces 19 fields, and ``auto_configure`` quietly **ignores 7 of them**
+(``debayer_method``, ``denoise_method``, ``deconv_method``,
+``source_extraction``, ``quality_mask``, ``device``, ``tile_mb``).  Meanwhile the
+gated engines that actually decide image quality live behind
+``fits_stack.stack_fits``, whose ~50 parameters the brain never addresses, and
+the drizzle-v2 eligibility rule sits inside a CLI branch
+(``cli.py:1713-1741``).
+
+This module closes that gap as *pure data*: one ``Plan`` per run, one
+``EngineChoice`` per decision, each carrying the reason and the evidence id that
+produced it, plus the explicit list of fields nothing consumes yet.  Nothing here
+calls the pipeline — wiring happens in card 51 M2/M3, and step M1 is provably
+behaviour-neutral because no production code imports this package yet.
+
+The no-silent-drop rule (card 51 §5.1)
+--------------------------------------
+``RECOMMENDATION_KEYS`` is the contract with ``recommend_config``.  A key that is
+neither routed nor listed in ``DEFERRED_KEYS`` makes ``build_plan`` raise, so
+adding a recommendation forces a conscious decision here instead of vanishing.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+__all__ = ["EngineChoice", "Plan", "RECOMMENDATION_KEYS", "DEFERRED_KEYS",
+           "build_plan", "to_stack_kwargs", "choose_drizzle_engine"]
+
+#: Keys ``recommend_config`` returns (agent.py:616-635, verified 2026-11-16).
+RECOMMENDATION_KEYS = frozenset({
+    "mode", "stacking", "registration", "quality_threshold", "warm_fraction",
+    "cfa_split", "palette", "drizzle", "drizzle_cfa",
+    "catalog_assisted_registration", "device", "tile_mb", "debayer_method",
+    "denoise_method", "deconv_method", "source_extraction", "quality_mask",
+    "reasons",
+})
+
+#: Routed by a later step of card 51, not by M1.  Each entry says which step.
+DEFERRED_KEYS: dict[str, str] = {
+    "debayer_method": "M4 (post-stack debayer policy; RAM path only today)",
+    "deconv_method": "M4 (AP-16: deconv needs its guard before auto-enabling)",
+    "source_extraction": "M4 (AP-15 detector contract)",
+    "quality_mask": "M4 (needs an out-of-core consumer in stack_fits)",
+}
+
+#: rec ``stacking`` -> ``stack_fits(combine=...)``.  The target surface has 9
+#: values (mean, median, sigma-clip, hybrid, winsorized-sigma, weighted,
+#: weighted_sigma_clip, opt_wmean, linear-fit); the brain could reach 4.
+_COMBINE_MAP = {
+    "average": "mean",
+    "mean": "mean",
+    "median": "median",
+    "sigma_clip": "sigma-clip",
+    "sigma-clip": "sigma-clip",
+    "hybrid": "hybrid",
+    "winsorized": "winsorized-sigma",
+    "winsorized-sigma": "winsorized-sigma",
+    "weighted": "weighted",
+    "weighted_sigma_clip": "weighted_sigma_clip",
+    "opt_wmean": "opt_wmean",
+    "linear_fit": "linear-fit",
+    "linear-fit": "linear-fit",
+}
+
+#: rec ``registration`` -> ``stack_fits(registration_model=...)``.
+#: ``auto``/``dft`` land on the phase path, which is the one the star-support
+#: gate arbitrates (cards 48b/49/S24); ``star`` asks the star alignment model.
+_REGISTRATION_MAP = {
+    "auto": "translation",
+    "dft": "translation",
+    "translation": "translation",
+    "star": "star",
+    "similarity": "similarity",
+    "homography": "homography",
+}
+
+
+@dataclass(frozen=True)
+class EngineChoice:
+    """One decision: value, the sentence that justifies it, and its evidence."""
+
+    value: Any
+    reason: str
+    evidence: str = "card 51 §3.2"
+
+    def as_line(self) -> str:
+        return f"{self.reason} [{self.evidence}]"
+
+
+@dataclass(frozen=True)
+class Plan:
+    """Everything the executor needs, as data the report can print verbatim."""
+
+    combine: EngineChoice
+    normalize: EngineChoice
+    registration_model: EngineChoice
+    engine: EngineChoice
+    tile_mb: EngineChoice
+    device: EngineChoice
+    warm_fraction: EngineChoice
+    cfa_split: EngineChoice
+    quality_threshold: EngineChoice
+    auto_exclude: EngineChoice
+    drizzle: EngineChoice
+    drizzle_engine: EngineChoice
+    colour: EngineChoice
+    finish: EngineChoice
+    pinned: frozenset[str] = frozenset()
+    deferred: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+    def decision_lines(self) -> tuple[str, ...]:
+        choices = {
+            "combine": self.combine, "normalize": self.normalize,
+            "registration": self.registration_model, "engine": self.engine,
+            "tile_mb": self.tile_mb, "device": self.device,
+            "warm_fraction": self.warm_fraction, "cfa_split": self.cfa_split,
+            "quality_threshold": self.quality_threshold,
+            "auto_exclude": self.auto_exclude, "drizzle": self.drizzle,
+            "drizzle_engine": self.drizzle_engine, "colour": self.colour,
+            "finish": self.finish,
+        }
+        return tuple(f"{key}={choice.value} :: {choice.as_line()}"
+                     for key, choice in choices.items())
+
+
+def _choice(name: str, value: Any, why: str, *, pinned: frozenset[str],
+            evidence: str = "card 51 §3.2") -> EngineChoice:
+    if name in pinned:
+        return EngineChoice(value, f"{name} pinned by the user; not overridden",
+                            "card 51 §3.3 (pinned contract)")
+    return EngineChoice(value, why, evidence)
+
+
+def build_plan(recommendation: Mapping[str, Any], *,
+               pinned: Any = (), palette_hint: str | None = None) -> Plan:
+    """Turn a ``recommend_config`` mapping into a :class:`Plan`.
+
+    Raises on an unknown key (silent drop is the failure mode this module
+    exists to prevent) and on an unmappable value rather than defaulting.
+    """
+    pins = frozenset(pinned or ())
+    unknown = set(recommendation) - RECOMMENDATION_KEYS
+    if unknown:
+        raise KeyError(
+            f"recommend_config produced keys the pilot does not route: "
+            f"{sorted(unknown)} — extend plan.py (card 51 §5.1), do not ignore")
+    missing = RECOMMENDATION_KEYS - set(recommendation)
+    if missing:
+        raise KeyError(f"recommend_config did not produce {sorted(missing)}")
+
+    stacking = str(recommendation["stacking"])
+    if stacking not in _COMBINE_MAP:
+        raise ValueError(f"unrouted stacking method {stacking!r}")
+    registration = str(recommendation["registration"])
+    if registration not in _REGISTRATION_MAP:
+        raise ValueError(f"unrouted registration method {registration!r}")
+
+    combine = _choice(
+        "combine", _COMBINE_MAP[stacking],
+        f"recommendation said stacking={stacking!r}", pinned=pins)
+    normalize = _choice(
+        "normalize", "addscale",
+        "IKSS additive-with-scale: the normalization class Siril runs by "
+        "default, pinned for comparability and for the measured colour result",
+        pinned=pins, evidence="card 50 §2.2; AP-18")
+    reg = _choice(
+        "registration_model", _REGISTRATION_MAP[registration],
+        f"recommendation said registration={registration!r}; note it is "
+        "hardcoded to 'star' upstream (agent.py:472) and 'star' blocks drizzle v2",
+        pinned=pins, evidence="card 48 §1; agent.py:472; AP-7")
+    engine = _choice("engine", "auto",
+                     "ADR 33: fused when eligible, tiled otherwise; never a "
+                     "silent device downgrade", pinned=pins,
+                     evidence="docs/21_ADR_ENGINE_DEFAULT.md")
+    tile_mb = _choice("tile_mb", recommendation["tile_mb"],
+                      "recommendation now reaches the executor (was dropped by "
+                      "auto_configure)", pinned=pins, evidence="card 51 §1")
+    device = _choice("device", recommendation["device"],
+                     "recommendation now reaches the executor (was dropped)",
+                     pinned=pins, evidence="card 51 §1")
+    warm = _choice("warm_fraction", float(recommendation["warm_fraction"]),
+                   f"SNR-scaled cosmetic gate (rec warm="
+                   f"{recommendation['warm_fraction']:g})", pinned=pins,
+                   evidence="AP-7 (threshold not yet sourced)")
+    cfa_split = _choice("cfa_split", bool(recommendation["cfa_split"]),
+                        "narrowband super-pixel planes"
+                        if recommendation["cfa_split"] else "bayer lights are debayered",
+                        pinned=pins)
+    quality = _choice("quality_threshold", float(recommendation["quality_threshold"]),
+                      "relative to measured scores, not an absolute floor",
+                      pinned=pins, evidence="AP-7 (rule unsourced)")
+    auto_exclude = _choice("auto_exclude", True,
+                           "ramp/corrupt frame screening with provenance",
+                           pinned=pins, evidence="quality/auto_exclusion.py ramp-v1")
+    drizzle = _choice("drizzle", bool(recommendation["drizzle"]),
+                      "recommended by dataset size/scale", pinned=pins)
+    request = {
+        "drizzle": bool(drizzle.value),
+        "register_grbg": True,
+        "cfa_split": bool(cfa_split.value),
+        "equalize_cfa": False,
+        "dark_optim": False,
+        "reject_saturated": False,
+        "rejection_map": None,
+        "sentinel_map": None,
+        "sentinel_repair": False,
+        "quality_from": None,
+        "weight": "none",
+        "combine": str(combine.value),
+        "drizzle_kernel": "square",
+        "registration_model": str(reg.value),
+        "filters": None,
+    }
+    drizzle_engine = choose_drizzle_engine(request)
+    palette = str(palette_hint or recommendation.get("palette") or "RGB").upper()
+    colour = _choice(
+        "colour", "none",
+        "today's autopilot reaches only star-WB; PCC selection is AP-5",
+        pinned=pins, evidence="pipeline.py:1183; AP-5/AP-18")
+    finish = _choice(
+        "finish", recommendation["denoise_method"],
+        "denoise recommendation now reaches the executor (was dropped); the "
+        "ONNX/CUDA fallback must be labelled, not fatal",
+        pinned=pins, evidence="card 51 §1; AP-17")
+
+    notes = []
+    if palette in ("SHO", "HOO") and not cfa_split.value:
+        notes.append(f"palette {palette} ignored: only valid on cfa_split planes")
+    deferred = tuple(f"{key} -> {DEFERRED_KEYS[key]}"
+                     for key in sorted(set(recommendation) & set(DEFERRED_KEYS)))
+    return Plan(combine=combine, normalize=normalize, registration_model=reg,
+                engine=engine, tile_mb=tile_mb, device=device, warm_fraction=warm,
+                cfa_split=cfa_split, quality_threshold=quality,
+                auto_exclude=auto_exclude, drizzle=drizzle,
+                drizzle_engine=drizzle_engine, colour=colour, finish=finish,
+                pinned=frozenset(pins), deferred=deferred,
+                notes=tuple(notes))
+
+
+def to_stack_kwargs(plan: Plan) -> dict:
+    """The ``stack_fits`` keyword arguments a Plan implies.
+
+    Deliberately excludes I/O policy (``input_paths``, ``output_path``,
+    ``overwrite``, ``resume``) — those belong to the caller, not to a decision.
+    ``tests/test_pilot_plan.py`` asserts every produced key is a real parameter of
+    ``stack_fits``, so a renamed engine argument fails here, not in production.
+    """
+    kwargs = {
+        "combine": plan.combine.value,
+        "normalize": plan.normalize.value,
+        "registration_model": plan.registration_model.value,
+        "device": plan.device.value,
+        "warm_fraction": plan.warm_fraction.value,
+        "cfa_split": plan.cfa_split.value,
+        "auto_exclude": plan.auto_exclude.value,
+        # The pilot path stacks Bayer lights, which is what the gated
+        # registration + drizzle engines expect; a pre-debayered input stays on
+        # the manual CLI path.
+        "register_grbg": True,
+    }
+    if plan.tile_mb.value is not None:
+        kwargs["tile_mb"] = int(plan.tile_mb.value)
+    if plan.drizzle.value:
+        kwargs["drizzle"] = True
+        kwargs["drizzle_kernel"] = "square"
+    return kwargs
+
+
+def choose_drizzle_engine(request: Mapping[str, Any]) -> EngineChoice:
+    """v2 or legacy, as a first-class decision with a named blocker.
+
+    Same clauses as the inline rule in ``cli.py:1713-1741`` (verified 2026-11-16),
+    relocated so the pilot can reason about it — and so the answer says *why*.
+    Note the loop it creates: ``recommend_config`` hardcodes ``registration =
+    "star"`` (agent.py:472), and ``registration_model != "star"`` is one of these
+    clauses, so following the recommendation today permanently blocks the
+    structure-invariant drizzle engine.
+    """
+    blockers = []
+    if not request.get("drizzle"):
+        return EngineChoice("legacy", "drizzle not requested", "card 51 §3.2")
+    checks = [
+        ("register_grbg", bool(request.get("register_grbg")),
+         "drizzle v2 needs the GRBG registration path"),
+        ("cfa_split", not request.get("cfa_split"), "cfa_split is unsupported"),
+        ("equalize_cfa", not request.get("equalize_cfa"), "equalize_cfa unsupported"),
+        ("dark_optim", not request.get("dark_optim"), "dark optimization unsupported"),
+        ("reject_saturated", not request.get("reject_saturated"),
+         "saturated rejection unsupported"),
+        ("rejection_map", request.get("rejection_map") is None, "rejection map given"),
+        ("sentinel_map", request.get("sentinel_map") is None, "sentinel map given"),
+        ("sentinel_repair", not request.get("sentinel_repair"), "sentinel repair on"),
+        ("quality_from", request.get("quality_from") is None, "external quality file"),
+        ("weight", request.get("weight") != "auto", "auto-weight unsupported"),
+        ("combine", request.get("combine") == "mean", "only mean combine is parity-tested"),
+        ("drizzle_kernel", request.get("drizzle_kernel") == "square",
+         "only the square kernel is implemented"),
+        ("registration_model", request.get("registration_model") != "star",
+         "star registration model unsupported on v2"),
+        ("filters", request.get("filters") is None,
+         "quality filters unsupported (the CLI tests six filter flags "
+         "individually; the pilot passes them as one group)"),
+    ]
+    for name, ok, why in checks:
+        if not ok:
+            blockers.append(f"{name}: {why}")
+    if blockers:
+        return EngineChoice("legacy", "v2 blocked by " + "; ".join(blockers),
+                            "cli.py:1713-1741")
+    return EngineChoice("v2", "all 14 clauses satisfied", "cli.py:1713-1741")
