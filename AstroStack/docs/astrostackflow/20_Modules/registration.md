@@ -1,14 +1,14 @@
 ---
 tags: [module, thuat-toan]
 aliases: [registration, Registration ladder]
-cap-nhat: 2026-11-13
-nguon: [src/astrostack/registration/pipeline.py, src/astrostack/registration/phase.py, src/astrostack/registration/lattice.py, src/astrostack/gpu/registration_gpu.py]
+cap-nhat: 2026-11-16
+nguon: [src/astrostack/registration/pipeline.py, src/astrostack/registration/phase.py, src/astrostack/registration/lattice.py, src/astrostack/gpu/registration_gpu.py, src/astrostack/cfa.py, reports/research_20261106/48_research_card_star_support_arbitration.md]
 ---
 
 # registration
 
 > [!summary] Ý chính
-> Registration là một **thang 4 nấc**: star RANSAC → lattice (chống fixed-pattern) → WCS bootstrap → phase correlation. Nấc thấp chỉ chạy khi nấc cao thất bại, và mọi thất bại đều **typed**, không có `(0,0)` im lặng.
+> Registration là một **thang 4 nấc**: star RANSAC → lattice (chống fixed-pattern) → WCS bootstrap → phase correlation. Nấc thấp chỉ chạy khi nấc cao thất bại. **Ngoại lệ đã đo (card 48, 2026-11-16):** ở nấc phase-translation thuần (`--registration-model translation`, `cfa.estimate_translation_hierarchical`) **vẫn có `(0,0)` im lặng** — 53/139 cặp thật trên NGC 7293 LP bị trọng tài star-support bác, 49/53 là `(0,0)` chính xác. Xem mục "Card 48" bên dưới.
 
 ## Thang 4 nấc
 
@@ -41,6 +41,28 @@ nguon: [src/astrostack/registration/pipeline.py, src/astrostack/registration/pha
 - Lattice thay shift, cull frame không match; master 344 frame.
 - **Nhưng PSF master vẫn giãn 1.53 px** (ref 0.90) và model flux 0.807 — xem [[Đo flux sao]]. Lattice sửa được dịch chuyển lớn, **chưa sửa được độ sắc**.
 - Header từng ghi `REGMETH=PHASE` dù HISTORY từng frame ghi `method=LATTICE` → đã sửa 2026-11-11 để lấy method từ estimates.
+
+## Card 48 (2026-11-16) — star support là trọng tài đã đo, gate chưa implement
+
+Probe: `scripts/probe_registration_zerolag_20261116.py` (chỉ-đọc, dùng đúng chain sản xuất: `_read_image` → `convert_pattern_to_grbg` → `cosmetic_correction(sigma=8, warm_fraction=0)` → `grbg_green_superpixels`). **139 cặp / 10 lần chạy / 3 trường + 3 mức tol.**
+
+| Lớp | n | `support(chosen)` | Chi tiết |
+|---|---|---|---|
+| consistent | 75 | **0.593–0.98** | residual khớp median 0.29 spx |
+| contradicted | 53 | **0.000–0.011** | 49/53 là `(0,0)`; 36/53 qua nhánh `use_origin` (cfa.py:391-405); candidate tốt nhất ≥ 0.30; sai median 52.9 px, max **812.5 px** |
+| no_reliable_translation | 11 | 0.000–0.058 | baseline dài: không hypothesis nào dịch chuyển khớp ≥ 0.30 (best 0.14–0.28) ⇒ cần model rotation hoặc **từ chối frame** |
+
+**Margin 54×** (0.011 ↔ 0.593) ⇒ mọi `s_min ∈ 0.10…0.55` cho 53/53 bắt được, 0/75 báo nhầm; `s_min = 0.25` được chọn vì trùng `min_quality`/`registration_min_quality` sẵn có (`fits_stack.py:3238`, `:4621`, `:4840`).
+
+Những gì **không** đủ làm trọng tài (đo trực tiếp, không suy luận):
+
+- Biên độ zero-lag (`origin/global`): median **1.00** trên Helix **và** 1.00 trên các cặp consecutive đăng ký đúng ⇒ không phân biệt được. M45 0.03, NGC 7023 0.01 ⇒ failure thuộc về trường + baseline, không phải phổ quát.
+- Nhánh `use_origin`: chỉ giải thích 68% ca hỏng; 17/53 có đỉnh toàn cục thực sự nằm ở zero-lag.
+- So peak toàn cục với peak trong window: mù hoàn toàn với lớp surface-dominated.
+- Candidate thắng trong 53 ca: `centroid_mode_shift` 31, `window_peak` 12, `star_map` 9, `global_peak` 1 ⇒ **không được** tin `star_map` một mình (đúng như phản đối "37.9 px trên field dày" từng ghi ở `fits_stack.py:3506-3519`); phải **chọn theo support**.
+- Nhạy tol: phát hiện lỗi không đổi ở tol 1/2/3, nhưng *nhãn* lớp đổi (5 cặp rơi từ contradicted → no_reliable ở tol 1.0) ⇒ `s_ok = 0.30` chỉ có nghĩa kèm `tol = 2.0 spx`.
+
+Gate đã spec ở card 48 §6 (module mới `registration/support.py`, state `ok|override|unreliable`); **chưa wire** vì `unreliable` đổi hành vi mà người dùng sẽ cảm nhận (frame đang xếp chồng hôm nay sẽ bị **từ chối**) — cần quyết định, xem [[Kế hoạch PCC, WCS và plate solving]] §2.0.1 (N-48) và S21 trong [[Nợ kỹ thuật và rủi ro]].
 
 ## Bẫy
 

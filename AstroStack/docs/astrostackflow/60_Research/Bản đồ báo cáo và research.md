@@ -73,6 +73,7 @@ Card đã viết/được nhắc tới (ví dụ): 44 HFR core, 45 tilt/aberrati
 | 45 | `45_research_card_blind_solve_poc.md` | PoC blind solve (không seed) — phạm vi/điều kiện bật |
 | 46 | `46_research_overtake_siril_scorecard.md` | scorecard chỗ thắng/chỗ thua so với Siril 1.4.5 |
 | 47 | `47_research_card_psf_chromatism_verdict.md` | **bác blue-bloat** (Δσ(B−R)=0.000–0.040 px, 4 field); nhân tố thật = estimator + white reference; **P0**: `calib/star_integrity.py` gate `no_stellar_signal` (peak/sky ≥ 2.0) + rút kết luận "NGC 7293 field bệnh lý" → `937b7ce` |
+| 48 | `48_research_card_star_support_arbitration.md` | đo trọng tài cho translation registration (139 cặp, `scripts/probe_registration_zerolag_20261116.py`): **star-pair support** phân biệt 54× (bad ≤0.011 ↔ good ≥0.593), `s_min=0.25` khớp `min_quality` sẵn có; `use_origin` chỉ giải thích 36/53, zero-lag amplitude không phân biệt được; gate `ok/override/unreliable` **đã spec, chưa wire** (dừng ở quyết định UX). Evidence: `48_registration_support_evidence.json` |
 
 Card 47 là card **đo đạc** đầu tiên rút lại kết luận của chính mình; xem [[Chiến lược vượt Siril]] (mục rút lại) và [[Dữ liệu thật và quy trình kiểm chứng]] (gate toàn vẹn sao).
 

@@ -59,6 +59,7 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 | 2026-11-15 | **Card 44 — PCC v2 engine** (`c3d4bee`) | clean-room SPCC physics: `calib/synphot.py` (XP × sensor × white point) + `calib/psf_photometry.py` + `sigma_gains` (độ bất định Siril không có); parity M45 2.2% / NGC 7023 0.6% / M33 7.5%; CLI `--pcc-engine v2` |
 | 2026-11-15 | **Bench head-to-head Siril 1.4.5** (`5de51f6`, `d0b2b84`) + **card 46 scorecard** (`cf29daf`) | bằng chứng Siril SPCC crash CLI; scorecard chỗ thắng/chỗ thua |
 | 2026-11-16 | **Card 47 — phán quyết PSF/sắc sai + gate toàn vẹn sao** (`937b7ce`) | Δσ(B−R)=0.000–0.040 px trên 4 field → **bác blue-bloat**; nhân tố thật = estimator (scatter giảm tới 2.9×) + white reference (swing 18% K_R); phát hiện master `NGC7293_master{,_v2,_v3}` **mất sao** (peak/sky 1.14–1.75) → `calib/star_integrity.py` gate `no_stellar_signal` + 8 test; suite **1589 passed / 23 skipped** |
+| 2026-11-16 | **Card 48 — đo trọng tài cho translation registration** (probe mới `scripts/probe_registration_zerolag_20261116.py`, chưa sửa production) | 139 cặp / 10 lần chạy / 3 trường: **star-pair support** phân cách **54×** (ca hỏng ≤ 0.011 ↔ ca đúng ≥ 0.593), 53/53 bắt được với mọi `s_min` 0.10–0.55 và 0 báo nhầm; `use_origin` (cfa.py:391-405) chỉ giải thích 36/53; zero-lag amplitude **không** phân biệt được (1.00 cả ở cặp đúng); failure là **session-scale** (20 cặp consecutive đăng ký đúng 20/20) và field-dependent (Helix 1.00 ↔ M45 0.03); gate `ok/override/unreliable` đã spec, **chờ quyết định UX** |
 
 ## Trạng thái hiện tại (2026-11-16)
 
@@ -67,7 +68,7 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 | HEAD commit | `937b7ce` — `feat(pcc): card 47 — star-integrity gate refuses starless masters` |
 | Working tree | 23 M + 45 untracked, **không còn sửa trong `src/` `tests/` `scripts/`** (toàn bộ mã phiên này đã commit); dirty chủ yếu `test/` sandbox, `.obsidian/`, vault pages đang sửa |
 | Test (full suite `py -3.13 -q`) | **1589 passed, 23 skipped, 1 xfailed, 12 xpassed** trong 624 s (2026-11-16) |
-| Plan đang theo | [[Kế hoạch PCC, WCS và plate solving]] §2.0 — P1 ≈ 3/4 (còn GUI/`cmd_spcc` v2), P4 thuật toán xong / dữ liệu chưa, P2 chưa làm |
+| Plan đang theo | [[Kế hoạch PCC, WCS và plate solving]] §2.0 — P1 ≈ 3/4 (còn GUI/`cmd_spcc` v2), P4 thuật toán xong / dữ liệu chưa, P2 chưa làm. Backlog: N-47a…f + **N-48 gate star-support (card 48, chờ quyết định)** |
 | Benchmark hợp lệ cho photometry | `D:/tapcode/astro_masters/ngc7293_825_star_2key.fits` (peak/sky 13.55, `n_good=763`), `M45_master_v3.fits` (39.26). **Cấm** `NGC7293_master{,_v2,_v3}.fits` (1.14–1.75) |
 | Runtime | `py -3.13` |
 
@@ -82,7 +83,7 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 1. **Đóng nốt P1.4** (N-47d): GUI + `cli_advanced.cmd_spcc` chọn engine v1/v2 và hiển thị `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` đi tới v2.
 2. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ aperture r=kσ ↔ hybrid; gate scatter giảm ≥1.5× và \|ΔK\| ≤5%; chưa chứng minh parity thì không merge engine (doctrine #7).
 3. **White reference thành output** (N-47b) + **chromatism guardrail** (N-47c): ghi spread `teff:6500` vs SED galaxy vào `sigma_gains`/provenance; flag khi \|Δσ\|>0.15 px.
-4. **Registration golden test** (N-47g): 20 frame LP NGC 7293 đo được 11/19 misregistered (median 59.4 px, max 78.6 px) mà `estimate_translation_hierarchical` trả ~(0,0) → phải fail loud, không silent-wrong.
+4. **Registration gate star-support (N-48 / S21)** — card 48 đã đo xong trọng tài (139 cặp, margin 54×) và spec gate; còn lại là **quyết định UX** (`unreliable` = từ chối frame) rồi implement + parity GPU + test ghim từ `48_registration_support_evidence.json`.
 5. **P2 detector chung** (kế hoạch gốc, chưa làm): `DetectedSource` contract + adapters cho `quality.star_detection` / `registration.star_alignment` / `detection.source_extraction`.
 6. **Vệ sinh dữ liệu/API** (N-47e, N-47f): làm hợp đồng `PROFILES_DIR`/`ASTROSTACK_SENSOR_PROFILES` cho profile & whiteref short-name (thư mục mặc định `data/calib/sensor_profiles` chưa tồn tại — bench đang phải dẫn đường dẫn đầy đủ); sửa `synphot.load_sensor_profile` (key `RED/GREEN/BLUE`, tên "sensor×filter" vs giá trị); chạy lại Siril head-to-head trên master sạch Helix.
 7. Reconcile `reports/beauty_20261111/08_CANON.md` với F41–F47 + các mục 11-14→11-16.
