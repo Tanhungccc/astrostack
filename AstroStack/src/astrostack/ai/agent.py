@@ -468,8 +468,21 @@ def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
     else:
         stacking = "median"
 
-    # Registration: triangle matching needs stars to match.
-    registration = "star"
+    # Registration: no constant is right, so the brain no longer picks one.
+    # Measured (card 52, 16 + 8 wide-baseline pairs on 4 real Seestar sessions):
+    #   * field rotation is real and monotone in dt -- NGC 7293 -0.0755 deg at
+    #     28 min, -0.1237 at 55, -0.1746 at 93, i.e. 1.24/2.03/2.86 px of corner
+    #     displacement, past the 1.5 px the star-support gate enforces;
+    #   * M45 stayed at 0.48/0.77 px for its ~40-minute session, inside it;
+    #   * and the star model is not a safe superset: at a 13-min baseline the raw
+    #     triangle fit returned rot -7.22 deg / tx 2980 px / confidence 0.029 with
+    #     star support 0.000, stopped only by pipeline.py:624-636.
+    # So `auto` routes to the phase path the gate arbitrates (cards 48b/49), and
+    # registration/plan.py resolves translation vs star from measured corners.
+    # The previous `registration = "star"` here also blocked drizzle v2 by
+    # construction (cli.py:1727 clause `registration_model != "star"`) -- the
+    # self-lock card 51 §1 recorded.
+    registration = "auto"
 
     # Quality threshold: keep ~80% of frames, drop outliers only.  The
     # threshold is RELATIVE to the measured scores — an absolute floor like
@@ -634,6 +647,37 @@ def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _registration_method_for_ram(rec_value: str, current):
+    """Route the recommendation's registration token onto the RAM pipeline.
+
+    ``auto`` maps to ``STAR_BASED`` here, not to ``RegistrationMethod.AUTO``, and
+    that is a measurement rather than a preference.  Card 52's A/B on this engine
+    (4 Helix LP frames, gate on, identical source rectangle from the CLIP* keys):
+
+        STAR_BASED  fwhm 4.017  peak/sky 9.64  snr/root(s) 5.33
+        AUTO        fwhm 3.988  peak/sky 7.88  snr/root(s) 4.82   (-18 % / -10 %)
+
+    The mechanism is the engine, not the estimator: this pipeline registers with
+    ``registration.register_images`` (star primary, phase correlation last resort
+    behind the 1.5 ratio gate, card 41) and warps with whatever it is handed -- it
+    can *veto* an unsupported shift (AP-1) but cannot repair one.  So AUTO's extra
+    phase rung adds translation-only frames this engine cannot fix.  The gated
+    tiled/fused route is the opposite case (cards 48b/49 repair there), which is
+    why ``pilot.plan`` resolves ``auto`` through ``registration.model`` instead of
+    through this table.  AP-4 replaces this engine as the production path; until
+    then the recommendation must not silently change pixels (canon F48).
+    """
+    from astrostack.integration.pipeline import RegistrationMethod
+
+    return {
+        "auto": RegistrationMethod.STAR_BASED,
+        "dft": RegistrationMethod.DFT,
+        "star": RegistrationMethod.STAR_BASED,
+        "translation": RegistrationMethod.DFT,
+        "similarity": RegistrationMethod.STAR_BASED,
+    }.get(str(rec_value), current)
+
+
 def auto_configure(
     config,
     input_files: List[Path],
@@ -674,7 +718,8 @@ def auto_configure(
         "auto": RegistrationMethod.AUTO,
         "dft": RegistrationMethod.DFT,
         "star": RegistrationMethod.STAR_BASED,
-    }
+    }  # kept for user-pinned values; the recommendation route is
+       # _registration_method_for_ram (card 52 A/B), below.
 
     pinned = set(getattr(config, "pinned", None) or ())
     if "mode" not in pinned:
@@ -684,9 +729,8 @@ def auto_configure(
             rec["stacking"], config.stacking_method
         )
     if "registration_method" not in pinned:
-        config.registration_method = reg_map.get(
-            rec["registration"], config.registration_method
-        )
+        config.registration_method = _registration_method_for_ram(
+            rec["registration"], config.registration_method)
     if "quality_threshold" not in pinned:
         config.quality_threshold = float(rec["quality_threshold"])
     if "warm_fraction" not in pinned:
@@ -822,8 +866,8 @@ class AstroStackAgent:
             )
 
             reg_method_map = {
-                "auto": RegistrationMethod.AUTO,
-                "dft": RegistrationMethod.DFT,
+                "auto": RegistrationMethod.STAR_BASED,   # card 52 A/B, see
+                "dft": RegistrationMethod.DFT,           # _registration_method_for_ram
                 "star": RegistrationMethod.STAR_BASED,
             }
             stack_method_map = {

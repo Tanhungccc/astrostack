@@ -141,11 +141,19 @@ def _choice(name: str, value: Any, why: str, *, pinned: frozenset[str],
 
 
 def build_plan(recommendation: Mapping[str, Any], *,
-               pinned: Any = (), palette_hint: str | None = None) -> Plan:
+               pinned: Any = (), palette_hint: str | None = None,
+               rotation_decision: Any = None) -> Plan:
     """Turn a ``recommend_config`` mapping into a :class:`Plan`.
 
     Raises on an unknown key (silent drop is the failure mode this module
     exists to prevent) and on an unmappable value rather than defaulting.
+
+    ``rotation_decision`` is a ``registration.model.ModelDecision`` from a
+    measured session preflight (card 52).  When the recommendation says ``auto``
+    and no measurement was supplied, the plan asks the same rule with an empty
+    sample, so the answer is the rule's own ``unmeasured`` sentence -- one
+    implementation, and the reason field never claims a measurement that did not
+    happen (doctrine #7, #9).
     """
     pins = frozenset(pinned or ())
     unknown = set(recommendation) - RECOMMENDATION_KEYS
@@ -163,6 +171,11 @@ def build_plan(recommendation: Mapping[str, Any], *,
     registration = str(recommendation["registration"])
     if registration not in _REGISTRATION_MAP:
         raise ValueError(f"unrouted registration method {registration!r}")
+    if rotation_decision is not None and registration != "auto":
+        raise ValueError(
+            f"a measured rotation decision was supplied but the recommendation "
+            f"already fixed registration={registration!r}; pin it or let the "
+            "brain say auto (card 52)")
 
     combine = _choice(
         "combine", _COMBINE_MAP[stacking],
@@ -172,11 +185,41 @@ def build_plan(recommendation: Mapping[str, Any], *,
         "IKSS additive-with-scale: the normalization class Siril runs by "
         "default, pinned for comparability and for the measured colour result",
         pinned=pins, evidence="card 50 §2.2; AP-18")
-    reg = _choice(
-        "registration_model", _REGISTRATION_MAP[registration],
-        f"recommendation said registration={registration!r}; note it is "
-        "hardcoded to 'star' upstream (agent.py:472) and 'star' blocks drizzle v2",
-        pinned=pins, evidence="card 48 §1; agent.py:472; AP-7")
+    if registration == "auto":
+        decision = rotation_decision
+        if decision is None:
+            # No preflight ran: ask the rule for an empty sample instead of
+            # inventing a sentence here, so "translation because unmeasured"
+            # is worded exactly as the module that owns the rule words it.
+            from astrostack.registration.model import choose_registration_model
+
+            decision = choose_registration_model(())
+        if "registration_model" in pins:
+            # F48/pin contract: a pin means the user decided, so the measurement
+            # reports but does not override.  The value comes from the
+            # recommendation's own route (card 51 §3.3, same shape as the
+            # combine pin test); what the measurement said stays in the reason so
+            # the audit trail does not lose it.
+            reg = EngineChoice(
+                _REGISTRATION_MAP[registration],
+                f"registration_model pinned by the user; not overridden "
+                f"(a card 52 measurement would have said "
+                f"{_REGISTRATION_MAP[decision.value]!r}: {decision.reason})",
+                "card 51 §3.3 (pinned contract); card 52")
+        else:
+            reg = _choice(
+                "registration_model", _REGISTRATION_MAP[decision.value],
+                decision.reason, pinned=pins,
+                evidence=f"card 52 (measured corners vs gate r_max_px); "
+                         f"usable={decision.evidence.get('usable')} "
+                         f"max_corner_px={decision.evidence.get('max_corner_px')} "
+                         f"limit_px={decision.evidence.get('limit_px')}")
+    else:
+        reg = _choice(
+            "registration_model", _REGISTRATION_MAP[registration],
+            f"recommendation said registration={registration!r}",
+            pinned=pins, evidence="card 48 §1; card 52 (auto route replaced the "
+                                   "hardcoded 'star' at agent.py:472)")
     engine = _choice("engine", "auto",
                      "ADR 33: fused when eligible, tiled otherwise; never a "
                      "silent device downgrade", pinned=pins,
@@ -280,10 +323,13 @@ def choose_drizzle_engine(request: Mapping[str, Any]) -> EngineChoice:
 
     Same clauses as the inline rule in ``cli.py:1713-1741`` (verified 2026-11-16),
     relocated so the pilot can reason about it — and so the answer says *why*.
-    Note the loop it creates: ``recommend_config`` hardcodes ``registration =
-    "star"`` (agent.py:472), and ``registration_model != "star"`` is one of these
-    clauses, so following the recommendation today permanently blocks the
-    structure-invariant drizzle engine.
+    Clause 7 (``registration_model != "star"``) used to be a self-lock: while
+    ``recommend_config`` hardcoded ``registration = "star"``, every drizzle
+    recommendation blocked the structure-invariant engine with the same breath
+    (card 51 §1).  Card 52 replaced the constant with ``auto`` resolved from
+    measured corner displacement, so the clause now fires only when rotation was
+    actually measured past the gate's own 1.5 px tolerance — a real constraint,
+    stated with its number.
     """
     blockers = []
     if not request.get("drizzle"):

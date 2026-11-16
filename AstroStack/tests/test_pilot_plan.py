@@ -105,20 +105,110 @@ def test_normalization_is_addscale_not_none():
     assert "card 50" in plan.normalize.evidence
 
 
-def test_registration_star_is_carried_honestly_and_explains_the_drizzle_loop():
-    """recommend_config hardcodes registration="star" (agent.py:472), and "star"
-    is one of the drizzle-v2 blockers — so whenever drizzle *is* recommended,
-    following the registration default silently keeps the structure-invariant
-    engine out of reach.  The Plan must state that, not hide it behind a bool.
+def test_the_brain_no_longer_ships_a_constant_for_registration():
+    """AP-7 part 1: the hardcoded ``registration="star"`` is gone.
+
+    What replaced it is *not* "translation so that drizzle v2 unlocks": the
+    card 52 A/B measured translation losing 9.3 % FWHM and 22 % of the stars on
+    the gated tiled route, at the same rectangle, same frames.  So the plan now
+    resolves ``auto`` through the rule, and with no measured bound the answer is
+    the model that measured better — stated with its numbers instead of hidden
+    behind a constant.
     """
     rec = _recommendation()
-    assert rec["registration"] == "star"            # the upstream hardcode
-    rec["drizzle"] = True                           # the case the loop applies to
+    assert rec["registration"] == "auto"          # no constant model anymore
+    rec["drizzle"] = True
     plan = build_plan(rec)
     assert plan.registration_model.value == "star"
-    assert "hardcoded" in plan.registration_model.reason
+    assert "card 52" in plan.registration_model.reason
+    assert "3.778" in plan.registration_model.reason   # the evidence, in the reason
+    assert "hardcoded" not in plan.registration_model.reason
+    # the blocker is still named, so the cost of the decision stays visible
     assert plan.drizzle_engine.value == "legacy"
     assert "registration_model" in plan.drizzle_engine.reason
+
+
+def test_measured_rotation_can_still_legitimately_pick_star():
+    """The bound is not the only road to star: a measurement can demand it too."""
+    from astrostack.registration.model import CornerMeasurement, \
+        choose_registration_model
+
+    corners = [CornerMeasurement(dt_s=1670.0, rot_deg=-0.0755, corner_px=1.24,
+                                n_pairs=76, tangential_excess_px=1.24, usable=True),
+               CornerMeasurement(dt_s=5560.0, rot_deg=-0.1746, corner_px=2.86,
+                                n_pairs=76, tangential_excess_px=2.86, usable=True)]
+    decision = choose_registration_model(corners, max_corner_px=1.5)
+    assert decision.value == "star"
+    assert "card 52 rule 1" in decision.reason
+    rec = _recommendation()
+    rec["drizzle"] = True
+    plan = build_plan(rec, rotation_decision=decision)
+    assert plan.registration_model.value == "star"
+    assert "2.86" in plan.registration_model.evidence
+    assert plan.drizzle_engine.value == "legacy"
+    assert "registration_model" in plan.drizzle_engine.reason
+
+
+def test_measured_translation_is_the_only_way_to_unlock_drizzle_v2():
+    """v2 eligibility must be *earned* by a measurement against a real bound.
+
+    This is the path AP-7b has to make reachable: it needs the FWHM-vs-corner-
+    smear curve before a bound can be established, and until then nothing takes
+    drizzle v2 out of the cold by declaring a number.
+    """
+    from astrostack.registration.model import CornerMeasurement, \
+        choose_registration_model
+
+    corners = [CornerMeasurement(dt_s=693.0, rot_deg=0.0291, corner_px=0.48,
+                                n_pairs=90, tangential_excess_px=0.48, usable=True),
+               CornerMeasurement(dt_s=2093.0, rot_deg=0.0472, corner_px=0.71,
+                                n_pairs=69, tangential_excess_px=0.71, usable=True)]
+    rec = _recommendation()
+    rec["drizzle"] = True
+    plan = build_plan(rec, rotation_decision=choose_registration_model(
+        corners, max_corner_px=1.5))
+    assert plan.registration_model.value == "translation"
+    assert "card 52 rule 2" in plan.registration_model.reason
+    assert "registration_model" not in plan.drizzle_engine.reason
+
+
+def test_rotation_decision_on_a_fixed_recommendation_raises():
+    """Silently ignoring a measurement is the failure mode this module exists for."""
+    from astrostack.registration.model import CornerMeasurement, \
+        choose_registration_model
+
+    decision = choose_registration_model(
+        [CornerMeasurement(1670.0, -0.0755, 1.24, 76, 1.24, True),
+         CornerMeasurement(5560.0, -0.1746, 2.86, 76, 2.86, True)],
+        max_corner_px=1.5)
+    rec = _recommendation()
+    rec["registration"] = "similarity"
+    with pytest.raises(ValueError, match="already fixed"):
+        build_plan(rec, rotation_decision=decision)
+
+
+def test_pinned_registration_beats_the_measurement():
+    """F48: a pin is a user decision; the measurement reports, the user decides."""
+    from astrostack.registration.model import CornerMeasurement, \
+        choose_registration_model
+
+    decision = choose_registration_model(
+        [CornerMeasurement(1670.0, -0.0755, 1.24, 76, 1.24, True),
+         CornerMeasurement(5560.0, -0.1746, 2.86, 76, 2.86, True)],
+        max_corner_px=1.5)
+    plan = build_plan(_recommendation(), pinned={"registration_model"},
+                      rotation_decision=decision)
+    assert plan.registration_model.value == "translation"  # the pin's own route
+    assert "pinned by the user" in plan.registration_model.reason
+    assert "would have said 'star'" in plan.registration_model.reason
+
+
+def test_stack_kwargs_never_hand_auto_to_the_engine():
+    """``stack_fits`` accepts only translation/similarity/star/homography
+    (fits_stack.py:5173) — an unresolved 'auto' must never reach it."""
+    kwargs = to_stack_kwargs(build_plan(_recommendation()))
+    assert kwargs["registration_model"] in {
+        "translation", "similarity", "star", "homography"}
 
 
 def test_pinned_fields_are_never_overridden():

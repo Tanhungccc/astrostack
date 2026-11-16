@@ -1,0 +1,378 @@
+{
+ "purpose": "AP-7: derive `registration` from measured session rotation instead of hardcoding 'star' (agent.py:472)",
+ "chain": "_read_image -> convert_pattern_to_grbg -> cosmetic_correction(sigma=8.0, warm_fraction=0.0) -> grbg_green_superpixels; affine = pipeline.py:511-537 params; gate = support.measure_translation_support",
+ "fields": [
+  {
+   "field": "helix_825",
+   "n_files": 825,
+   "pairs": [
+    {
+     "ref": "Light_NGC 7293_10.0s_LP_20260725-004424.fit",
+     "mov": "Light_NGC 7293_10.0s_LP_20260725-005746.fit",
+     "dt_s": 802.4,
+     "n_stars_ref": 93,
+     "n_stars_mov": 100,
+     "affine": {
+      "rot_deg": -7.2217,
+      "rot_deg_per_min": -0.54,
+      "tx_px": 2980.608,
+      "ty_px": 1190.974,
+      "scale": 1.11704,
+      "confidence": 0.0291,
+      "corner_disp_px": 118.334,
+      "frame": [
+       1536,
+       1080
+      ]
+     },
+     "gate_variants": {
+      "correct_negated": {
+       "dx_plane": -2980.608,
+       "dy_plane": -1190.974,
+       "state": "unreliable",
+       "support": 0.0,
+       "residual_px": null
+      },
+      "sign_error": {
+       "dx_plane": 2980.608,
+       "dy_plane": 1190.974,
+       "state": "unreliable",
+       "support": 0.0,
+       "residual_px": null
+      },
+      "half_scale_error": {
+       "dx_plane": -1490.304,
+       "dy_plane": -595.487,
+       "state": "unreliable",
+       "support": 0.0,
+       "residual_px": null
+      }
+     },
+     "production_translation": {
+      "ladder_method": "PHASE_HIER",
+      "ladder_dx_plane": 0.001,
+      "ladder_dy_plane": -0.002,
+      "support_before": 0.0,
+      "state_before": "unreliable",
+      "final_method": "PHASE_HIER",
+      "final_dx_plane": 48.803,
+      "final_dy_plane": -36.538,
+      "support_after": 0.7699,
+      "state_after": "override",
+      "residual_after_px": null,
+      "best_key": "star_map",
+      "best_support": 0.7699
+     },
+     "seconds": 2.09,
+     "offset_frames": 60
+    },
+    {
+     "ref": "Light_NGC 7293_10.0s_LP_20260725-004424.fit",
+     "mov": "Light_NGC 7293_10.0s_LP_20260725-011752.fit",
+     "dt_s": 2007.82,
+     "n_stars_ref": 93,
+     "n_stars_mov": 98,
+     "affine": {
+      "rot_deg": -0.0755,
+      "rot_deg_per_min": -0.0023,
+      "tx_px": -19.204,
+      "ty_px": 10.1,
+      "scale": 0.99976,
+      "confidence": 0.1667,
+      "corner_disp_px": 1.237,
+      "frame": [
+       1536,
+       1080
+      ]
+     },
+     "gate_variants": {
+      "correct_negated": {
+       "dx_plane": 19.204,
+       "dy_plane": -10.1,
+       "state": "ok",
+       "support": 0.6726,
+       "residual_px": 1.454
+      },
+      "sign_error": {
+       "dx_plane": -19.204,
+       "dy_plane": 10.1,
+       "state": "unreliable",
+       "support": 0.0088,
+       "residual_px": 1.844
+      },
+      "half_scale_error": {
+       "dx_plane": 9.602,
+       "dy_plane": -5.05,
+       "state": "unreliable",
+       "support": 0.0177,
+       "residual_px": 2.46
+      }
+     },
+     "production_translation": {
+      "ladder_method": "PHASE_HIER",
+      "ladder_dx_plane": 0.003,
+      "ladder_dy_plane": -0.002,
+      "support_before": 0.0088,
+      "state_before": "unreliable",
+      "final_method": "PHASE_HIER",
+      "final_dx_plane": 18.449,
+      "final_dy_plane": -9.089,
+      "support_after": 0.6726,
+      "state_after": "override",
+      "residual_after_px": 0.984,
+      "best_key": "mode",
+      "best_support": 0.6726
+     },
+     "seconds": 1.35,
+     "offset_frames": 150
+    },
+    {
+     "ref": "Light_NGC 7293_10.0s_LP_20260725-004424.fit",
+     "mov": "Light_NGC 7293_10.0s_LP_20260725-015132.fit",
+     "dt_s": 4027.99,
+     "n_stars_ref": 93,
+     "n_stars_mov": 100,
+     "affine": {
+      "rot_deg": -0.1237,
+      "rot_deg_per_min": -0.0018,
+      "tx_px": -37.129,
+      "ty_px": 1.238,
+      "scale": 0.99995,
+      "confidence": 0.186,
+      "corner_disp_px": 2.027,
+      "frame": [
+       1536,
+       1080
+      ]
+     },
+     "gate_variants": {
+      "correct_negated": {
+       "dx_plane": 37.129,
+       "dy_plane": -1.238,
+       "state": "ok",
+       "support": 0.6372,
+       "residual_px": 2.053
+      },
+      "sign_error": {
+       "dx_plane": -37.129,
+       "dy_plane": 1.238,
+       "state": "unreliable",
+       "support": 0.0,
+       "residual_px": null
+      },
+      "half_scale_error": {
+       "dx_plane": 18.564,
+       "dy_plane": -0.619,
+       "state": "unreliable",
+       "support": 0.0088,
+       "residual_px": 1.678
+      }
+     },
+     "production_translation": {
+      "ladder_method": "PHASE_HIER",
+      "ladder_dx_plane": -0.001,
+      "ladder_dy_plane": -0.003,
+      "support_before": 0.0088,
+      "state_before": "unreliable",
+      "final_method": "PHASE_HIER",
+      "final_dx_plane": 35.963,
+      "final_dy_plane": 0.138,
+      "support_after": 0.5133,
+      "state_after": "override",
+      "residual_after_px": null,
+      "best_key": "star_map",
+      "best_support": 0.5133
+     },
+     "seconds": 1.33,
+     "offset_frames": 300
+    },
+    {
+     "ref": "Light_NGC 7293_10.0s_LP_20260725-004424.fit",
+     "mov": "Light_NGC 7293_10.0s_LP_20260725-023644.fit",
+     "dt_s": 6740.23,
+     "n_stars_ref": 93,
+     "n_stars_mov": 97,
+     "affine": {
+      "rot_deg": -0.1746,
+      "rot_deg_per_min": -0.0016,
+      "tx_px": -15.932,
+      "ty_px": 11.313,
+      "scale": 0.99993,
+      "confidence": 0.1622,
+      "corner_disp_px": 2.861,
+      "frame": [
+       1536,
+       1080
+      ]
+     },
+     "gate_variants": {
+      "correct_negated": {
+       "dx_plane": 15.932,
+       "dy_plane": -11.313,
+       "state": "ok",
+       "support": 0.5091,
+       "residual_px": 2.512
+      },
+      "sign_error": {
+       "dx_plane": -15.932,
+       "dy_plane": 11.313,
+       "state": "unreliable",
+       "support": 0.0,
+       "residual_px": null
+      },
+      "half_scale_error": {
+       "dx_plane": 7.966,
+       "dy_plane": -5.656,
+       "state": "unreliable",
+       "support": 0.0273,
+       "residual_px": 3.615
+      }
+     },
+     "production_translation": {
+      "ladder_method": "PHASE_HIER",
+      "ladder_dx_plane": 0.001,
+      "ladder_dy_plane": -0.002,
+      "support_before": 0.0,
+      "state_before": "unreliable",
+      "final_method": "PHASE_HIER",
+      "final_dx_plane": 15.008,
+      "final_dy_plane": -9.437,
+      "support_after": 0.4364,
+      "state_after": "override",
+      "residual_after_px": null,
+      "best_key": "mode",
+      "best_support": 0.4364
+     },
+     "seconds": 1.41,
+     "offset_frames": 500
+    }
+   ]
+  },
+  {
+   "field": "m45",
+   "n_files": 221,
+   "pairs": [
+    {
+     "ref": "Light_M 45_10.0s_IRCUT_20260812-044204.fit",
+     "mov": "Light_M 45_10.0s_IRCUT_20260812-045632.fit",
+     "dt_s": 866.46,
+     "n_stars_ref": 100,
+     "n_stars_mov": 100,
+     "affine": {
+      "rot_deg": 0.0291,
+      "rot_deg_per_min": 0.002,
+      "tx_px": -17.354,
+      "ty_px": -56.512,
+      "scale": 0.99995,
+      "confidence": 0.1807,
+      "corner_disp_px": 0.477,
+      "frame": [
+       1536,
+       1080
+      ]
+     },
+     "gate_variants": {
+      "correct_negated": {
+       "dx_plane": 17.354,
+       "dy_plane": 56.512,
+       "state": "ok",
+       "support": 0.9,
+       "residual_px": 0.589
+      },
+      "sign_error": {
+       "dx_plane": -17.354,
+       "dy_plane": -56.512,
+       "state": "unreliable",
+       "support": 0.0083,
+       "residual_px": 2.008
+      },
+      "half_scale_error": {
+       "dx_plane": 8.677,
+       "dy_plane": 28.256,
+       "state": "unreliable",
+       "support": 0.0,
+       "residual_px": null
+      }
+     },
+     "production_translation": {
+      "ladder_method": "PHASE_HIER",
+      "ladder_dx_plane": 17.909,
+      "ladder_dy_plane": 56.302,
+      "support_before": 0.9,
+      "state_before": "ok",
+      "final_method": "PHASE_HIER",
+      "final_dx_plane": 17.909,
+      "final_dy_plane": 56.302,
+      "support_after": 0.9,
+      "state_after": "ok",
+      "residual_after_px": 0.212,
+      "best_key": "accepted",
+      "best_support": 0.9
+     },
+     "seconds": 1.15,
+     "offset_frames": 60
+    },
+    {
+     "ref": "Light_M 45_10.0s_IRCUT_20260812-044204.fit",
+     "mov": "Light_M 45_10.0s_IRCUT_20260812-051727.fit",
+     "dt_s": 2122.41,
+     "n_stars_ref": 100,
+     "n_stars_mov": 16,
+     "affine": {
+      "rot_deg": 0.0472,
+      "rot_deg_per_min": 0.0013,
+      "tx_px": -11.892,
+      "ty_px": -34.86,
+      "scale": 0.9997,
+      "confidence": 0.175,
+      "corner_disp_px": 0.774,
+      "frame": [
+       1536,
+       1080
+      ]
+     },
+     "gate_variants": {
+      "correct_negated": {
+       "dx_plane": 11.892,
+       "dy_plane": 34.86,
+       "state": "ok",
+       "support": 0.9857,
+       "residual_px": 0.889
+      },
+      "sign_error": {
+       "dx_plane": -11.892,
+       "dy_plane": -34.86,
+       "state": "unreliable",
+       "support": 0.0286,
+       "residual_px": 3.152
+      },
+      "half_scale_error": {
+       "dx_plane": 5.946,
+       "dy_plane": 17.43,
+       "state": "unreliable",
+       "support": 0.0,
+       "residual_px": null
+      }
+     },
+     "production_translation": {
+      "ladder_method": "PHASE_HIER",
+      "ladder_dx_plane": 12.862,
+      "ladder_dy_plane": 34.821,
+      "support_before": 0.9857,
+      "state_before": "ok",
+      "final_method": "PHASE_HIER",
+      "final_dx_plane": 12.862,
+      "final_dy_plane": 34.821,
+      "support_after": 0.9857,
+      "state_after": "ok",
+      "residual_after_px": 0.295,
+      "best_key": "accepted",
+      "best_support": 0.9857
+     },
+     "seconds": 1.07,
+     "offset_frames": 150
+    }
+   ]
+  }
+ ]
+}

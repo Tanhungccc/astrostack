@@ -75,6 +75,68 @@ class TestAutoConfigure:
         assert by_list["n_lights"] == by_dir["n_lights"] == 8
 
 
+class TestRegistrationRoute:
+    """Card 52 / AP-7: the recommendation's ``auto`` must not change RAM pixels.
+
+    Canon F48 lets the autopilot change pixel-affecting defaults only with
+    evidence.  The evidence for this route is the card 52 A/B measured on THIS
+    engine (4 Helix LP frames, gate on, compared over the identical source
+    rectangle taken from the CLIPX/CLIPY/CLIPW/CLIPH keys -- an earlier take
+    compared different canvases and produced a fake 315 % gradient change):
+
+        STAR_BASED   fwhm 4.017   peak/sky 9.64   snr/root(s) 5.33
+        AUTO         fwhm 3.988   peak/sky 7.88   snr/root(s) 4.82
+
+    AUTO's extra phase-correlation rung costs 18 % of peak/sky here, because this
+    pipeline can veto an unsupported shift (AP-1) but cannot repair one; the
+    gated tiled/fused route can repair, which is why ``pilot.plan`` resolves
+    ``auto`` through ``registration.model`` instead of through this table.
+    """
+
+    def test_recommendation_no_longer_hardcodes_a_model(self, light_files):
+        from astrostack.ai.agent import recommend_config
+
+        rec = recommend_config({"n_lights": 8, "mean_star_count": 4,
+                                "median_snr": 12.0, "mean_quality": 50.0,
+                                "quality_scores": [50.0] * 8,
+                                "is_osc": True, "sensor": "osc"})
+        assert rec["registration"] == "auto"
+
+    def test_auto_resolves_to_star_based_on_the_ram_engine(self, light_files):
+        cfg = ProcessingConfig(mode=ProcessingMode.BALANCED,
+                               registration_method=RegistrationMethod.DFT)
+        out, _reasons = auto_configure(cfg, list(light_files))
+        assert out.registration_method is RegistrationMethod.STAR_BASED
+
+    def test_pinned_registration_is_never_rewritten(self, light_files):
+        cfg = ProcessingConfig(mode=ProcessingMode.BALANCED)
+        cfg.pinned = {"registration_method"}
+        cfg.registration_method = RegistrationMethod.AUTO
+        out, _reasons = auto_configure(cfg, list(light_files))
+        assert out.registration_method is RegistrationMethod.AUTO
+
+    def test_ram_route_and_plan_route_agree_that_star_is_today_s_answer(self, light_files):
+        """Both consumers of ``auto`` land on the same answer, by different roads.
+
+        The RAM engine gets it from the measured routing table; the plan gets it
+        from ``registration.model`` refusing to pick translation without an
+        established bound.  Two mechanisms, one answer -- and neither is a
+        constant in ``recommend_config`` any more.
+        """
+        from astrostack.ai.agent import recommend_config
+        from astrostack.pilot.plan import build_plan
+
+        cfg = ProcessingConfig(mode=ProcessingMode.BALANCED)
+        out, _ = auto_configure(cfg, list(light_files))
+        rec = recommend_config({"n_lights": 60, "mean_star_count": 55,
+                                "median_snr": 14.0, "mean_quality": 52.0,
+                                "quality_scores": [52.0] * 60,
+                                "is_osc": True, "sensor": "osc"})
+        plan = build_plan(rec)
+        assert out.registration_method.name == "STAR_BASED"
+        assert plan.registration_model.value == "star"
+
+
 class TestPipelineHook:
     def test_process_runs_auto_config_and_stacks(self, light_files, tmp_path):
         config = ProcessingConfig(auto_config=True)

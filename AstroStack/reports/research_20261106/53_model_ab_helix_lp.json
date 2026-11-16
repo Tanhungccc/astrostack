@@ -1,0 +1,92 @@
+{
+ "frames": [
+  "bench_siril\\in\\Light_NGC 7293_10.0s_LP_20260724-235042.fit",
+  "bench_siril\\in\\Light_NGC 7293_10.0s_LP_20260724-235403.fit",
+  "bench_siril\\in\\Light_NGC 7293_10.0s_LP_20260724-235724.fit",
+  "bench_siril\\in\\Light_NGC 7293_10.0s_LP_20260725-000045.fit"
+ ],
+ "frame_indices": [
+  0,
+  15,
+  30,
+  45
+ ],
+ "stride": 15,
+ "models": [
+  "translation",
+  "star"
+ ],
+ "metrics": {
+  "translation": {
+   "fwhm_px": 3.786427641536115,
+   "elongation": 1.2093236226337691,
+   "n_stars": 133,
+   "snr_per_sqrt_s": 6.266976038800217,
+   "delta_e_sky": 1.1159009980164938,
+   "bg_gradient_pct": 0.08095047028570779,
+   "peak_sky": 9.69109508295849,
+   "fwhm_se": 0.020722381370479256
+  },
+  "star": {
+   "fwhm_px": 3.6289828410339484,
+   "elongation": 1.1789500309201828,
+   "n_stars": 147,
+   "snr_per_sqrt_s": 6.2568248650337095,
+   "delta_e_sky": 1.1170638739731893,
+   "bg_gradient_pct": 0.0790362544392324,
+   "peak_sky": 10.314166646093376,
+   "fwhm_se": 0.021800264662833146
+  }
+ },
+ "smear": {
+  "pairs": [
+   {
+    "frame": "Light_NGC 7293_10.0s_LP_20260724-235403.fit",
+    "gate_state": "ok",
+    "support": 0.7833,
+    "rot_deg": 0.0147,
+    "corner_px": 0.283,
+    "excess_px": 0.052
+   },
+   {
+    "frame": "Light_NGC 7293_10.0s_LP_20260724-235724.fit",
+    "gate_state": "override",
+    "support": 0.0,
+    "rot_deg": -0.0474,
+    "corner_px": 0.911,
+    "excess_px": 0.33
+   },
+   {
+    "frame": "Light_NGC 7293_10.0s_LP_20260725-000045.fit",
+    "gate_state": "ok",
+    "support": 0.7917,
+    "rot_deg": -0.039,
+    "corner_px": 0.75,
+    "excess_px": 0.25
+   }
+  ],
+  "max_corner_px": 0.911,
+  "plane_shape": [
+   1920,
+   1080
+  ],
+  "note": "plane px; 1 plane px = 2 Bayer mosaic px"
+ },
+ "rectangle": [
+  0,
+  0,
+  2160,
+  3840
+ ],
+ "comparison": "translation -> star",
+ "verdict": [
+  "fwhm_px: 3.786 -> 3.629 (-4.16 %)",
+  "elongation: 1.209 -> 1.179 (-2.51 %)",
+  "n_stars: 133 -> 147 (+10.53 %)",
+  "snr_per_sqrt_s: 6.267 -> 6.257 (-0.16 %)",
+  "delta_e_sky: 1.116 -> 1.117 (+0.10 %)",
+  "bg_gradient_pct: 0.08095 -> 0.07904 (-2.36 %)",
+  "peak_sky: 9.691 -> 10.31 (+6.43 %)"
+ ],
+ "f48_pass": true
+}

@@ -24,10 +24,31 @@ def _analysis(**overrides):
     return base
 
 
+def _resolves_to_star_today(rec):
+    """Both routes that consume the recommendation, asserted to reach ``star``.
+
+    Card 52 removed the hardcoded ``registration = "star"`` (AP-7). The guarantee
+    these tests used to pin -- "a normal broadband session registers on stars" --
+    did not disappear, it moved: the RAM engine maps ``auto`` to STAR_BASED
+    because the A/B measured AUTO losing 18 % of peak/sky there, and the plan
+    maps ``auto`` through ``registration.model``, which refuses ``translation``
+    until a resolution-vs-smear bound has been measured (AP-7b). Asserting the
+    route's *result* instead of the token is what keeps these tests honest.
+    """
+    from astrostack.ai.agent import _registration_method_for_ram
+    from astrostack.integration.pipeline import RegistrationMethod
+    from astrostack.pilot.plan import build_plan
+
+    ram = _registration_method_for_ram(rec["registration"], None)
+    plan_value = build_plan(rec).registration_model.value
+    return ram is RegistrationMethod.STAR_BASED and plan_value == "star"
+
+
 def test_broadband_widefield_defaults():
     rec = recommend_config(_analysis(n_files=60, n_lights=60))
     assert rec["stacking"] == "sigma_clip"
-    assert rec["registration"] == "star"
+    assert rec["registration"] == "auto"          # card 52: no constant
+    assert _resolves_to_star_today(rec)           # ...and it still lands on star
     assert rec["cfa_split"] is False
     assert rec["warm_fraction"] == 0.3
     assert rec["mode"] == "balanced"
@@ -42,8 +63,15 @@ def test_narrowband_filter_enables_cfa_split():
 
 
 def test_sparse_stars_keep_star_registration():
+    """A star-poor session must still register on stars, not on a bare phase peak.
+
+    The mechanism changed at card 52 (the token is ``auto`` now), the requirement
+    did not: sparse fields are exactly where an unrepaired translation does the
+    most damage, and both routes still answer ``star``.
+    """
     rec = recommend_config(_analysis(mean_star_count=5))
-    assert rec["registration"] == "star"
+    assert rec["registration"] == "auto"
+    assert _resolves_to_star_today(rec)
 
 
 def test_low_snr_raises_warm_repair():
