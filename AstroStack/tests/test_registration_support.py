@@ -576,6 +576,149 @@ def test_fused_route_refuses_an_unplaceable_frame_loudly() -> None:
                           start=0, names=["ref.fit", "mov.fit"])
 
 
+def _star_plane(dy=0.0, dx=0.0, *, seed=5, n=14, size=128):
+    """A small green-style plane of isolated Gaussians moved by (dy, dx)."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:size, 0:size]
+    plane = np.full((size, size), 900.0, dtype=np.float32)
+    for _ in range(n):
+        y = rng.uniform(12.0, size - 12.0) + dy
+        x = rng.uniform(12.0, size - 12.0) + dx
+        amp = rng.uniform(1500.0, 6000.0)
+        plane = plane + (amp * np.exp(
+            -((yy - y) ** 2 + (xx - x) ** 2) / (2 * 1.3 ** 2))).astype(np.float32)
+    return plane + rng.normal(0.0, 6.0, plane.shape).astype(np.float32)
+
+
+def test_full_resolution_params_keep_the_matching_radius_physical() -> None:
+    """tol is stated on the superpixel plane; full-res callers must double it."""
+    base = SupportGateParams()
+    full = support.full_resolution_params()
+    assert full.tol_px == base.tol_px * support.FULL_RES_PER_SUPERPIXEL == 4.0
+    assert support.full_resolution_params(tol_px=1.0).tol_px == 1.0
+
+
+def test_veto_scores_the_good_shift_and_refuses_the_collapse() -> None:
+    """AP-1/S24: same formula and thresholds as ``arbitrate``, minus the repair."""
+    ref = _star_plane()
+    mov = _star_plane(dy=6.0, dx=-9.0)
+    ok = support.measure_translation_support(ref, mov, -9.0, 6.0)
+    bad = support.measure_translation_support(ref, mov, 0.0, 0.0)
+
+    assert ok.state == "ok" and ok.support >= SupportGateParams().s_min
+    assert bad.state == "unreliable" and bad.support < SupportGateParams().s_min
+    assert bad.support <= ok.support / 4.0          # the classes stay far apart
+    # a veto never invents a replacement: this engine warps with the shift it got
+    assert bad.best is None and bad.candidates == {} and bad.shift is None
+
+
+def test_veto_declares_itself_blind_on_a_star_poor_field() -> None:
+    blank = np.full((96, 96), 800.0, np.float32)
+    verdict = support.measure_translation_support(blank, blank, 0.0, 0.0)
+    assert verdict.state == "unmeasured" and verdict.best_key == "n/a"
+
+
+def test_veto_honours_warn_and_off_without_blocking(monkeypatch) -> None:
+    ref, mov = _star_plane(), _star_plane(dy=6.0, dx=-9.0)
+    monkeypatch.setenv(support.MODE_ENV, "warn")
+    assert support.measure_translation_support(ref, mov, 0.0, 0.0).state == "ok"
+    monkeypatch.setenv(support.MODE_ENV, "off")
+    assert support.measure_translation_support(ref, mov, 0.0, 0.0).state == "unmeasured"
+
+
+def test_autopilot_refuses_a_phase_shift_that_pairs_no_stars(monkeypatch) -> None:
+    """The RAM pipeline warps with the shift it is handed, so a last-resort
+    phase answer that pairs no stars must cost the **frame**, never the master.
+
+    The star rung is deliberately not exercised here: it carries its own
+    inlier/residual consensus gate, while the phase-correlation rung is exactly
+    the class card 48 measured collapsing onto the fixed-pattern peak.  The
+    veto keys on that *rung* (``metadata["pc"]`` / ``method == "dft"``), not on
+    ``transform_matrix is None`` -- the PC rung does return a matrix (a pure
+    translation), and keying on None made the veto dead code once already.
+    """
+    from types import SimpleNamespace
+
+    from astrostack import registration as registration_mod
+    from astrostack.integration.pipeline import (
+        IntegratedPipeline,
+        ProcessingConfig,
+        RegistrationMethod,
+    )
+
+    ref = _star_plane()
+    mov = _star_plane(dy=6.0, dx=-9.0)
+
+    def fake(translation):
+        def _register(reference, moving, **kwargs):
+            dx, dy = translation
+            return SimpleNamespace(
+                translation=translation, confidence=0.40,
+                # production shape of the PC rung's answer (registration/
+                # pipeline.py:760): a pure-translation matrix, NOT None.  An
+                # earlier version of this fake returned None and the veto then
+                # silently never ran -- the test, not the code, was the lie.
+                transform_matrix=np.array([[1.0, 0.0, -dx], [0.0, 1.0, -dy]]),
+                method="dft", correlation_peak=2.0,
+                metadata={"pc": True, "reason": "forced"},
+                registered_image=moving)
+        return _register
+
+    pipe = IntegratedPipeline(ProcessingConfig(
+        registration_method=RegistrationMethod.DFT))
+
+    monkeypatch.setattr(registration_mod, "register_images", fake((0.0, 0.0)))
+    with pytest.raises(ValueError, match="star support"):
+        pipe._estimate_shift(ref, mov, False)
+
+    monkeypatch.setattr(registration_mod, "register_images", fake((-9.0, 6.0)))
+    shift, matrix, verdict = pipe._estimate_shift(ref, mov, False)
+    assert shift == (-9.0, 6.0)
+    assert matrix is not None                      # the PC matrix is kept as-is
+    assert verdict.state == "ok" and verdict.support >= 0.9
+
+    # a star-rung answer (matrix present) is NOT re-arbitrated by translation
+    def fake_matrix(reference, moving, **kwargs):
+        return SimpleNamespace(
+            translation=(-9.0, 6.0), confidence=0.9,
+            transform_matrix=np.array([[1.0, 0.0, -9.0], [0.0, 1.0, 6.0]]),
+            method="star", correlation_peak=5.0, metadata={"n_inliers": 14,
+                                                          "median_residual_px": 0.2},
+            registered_image=moving)
+    monkeypatch.setattr(registration_mod, "register_images", fake_matrix)
+    _shift, _matrix, verdict = pipe._estimate_shift(ref, mov, False)
+    assert verdict is None
+
+
+def test_star_poor_autopilot_frame_is_accepted_loudly_not_silently(monkeypatch) -> None:
+    """Blind != verified: the pipeline must record the abstention, not hide it."""
+    from types import SimpleNamespace
+
+    from astrostack import registration as registration_mod
+    from astrostack.integration.pipeline import (
+        IntegratedPipeline,
+        ProcessingConfig,
+        RegistrationMethod,
+    )
+
+    blank = np.full((96, 96), 800.0, np.float32)
+
+    def _register(reference, moving, **kwargs):
+        return SimpleNamespace(translation=(0.0, 0.0), confidence=0.30,
+                               transform_matrix=np.array([[1.0, 0.0, 0.0],
+                                                          [0.0, 1.0, 0.0]]),
+                               method="dft", correlation_peak=1.0,
+                               metadata={"pc": True, "reason": "forced"},
+                               registered_image=moving)
+
+    monkeypatch.setattr(registration_mod, "register_images", _register)
+    pipe = IntegratedPipeline(ProcessingConfig(
+        registration_method=RegistrationMethod.DFT))
+    shift, matrix, verdict = pipe._estimate_shift(blank, blank, False)
+    assert shift == (0.0, 0.0) and verdict.state == "unmeasured"
+    assert any("UNVERIFIED" in note for note in pipe._fallback_reasons)
+
+
 @pytest.mark.parametrize("scale", [2, 4])
 def test_probe_reduction_matches_between_numpy_and_cupy(scale: int) -> None:
     """Card 49 §8.5: the device must produce the plane the host would have."""

@@ -365,6 +365,75 @@ def arbitrate(
     return SupportVerdict(state, accepted, best_key, best, candidates, settings)
 
 
+def full_resolution_params(**overrides) -> SupportGateParams:
+    """Gate params whose ``tol_px`` is the card-48 radius in **full-resolution** pixels.
+
+    ``arbitrate`` is normally fed the green-superpixel plane, where
+    ``tol_px=2.0`` means two superpixels = ``2 * FULL_RES_PER_SUPERPIXEL = 4``
+    full-resolution pixels (card 49 §5 spelled the same rule out for decimated
+    probes: the matching radius must stay a fixed *physical* size, otherwise a
+    coarser plane silently tightens the gate -- measured consequence: at the
+    native tol the s=4 probe mislabelled 15/16 Helix pairs).
+
+    Callers that arbitrate on a full-resolution plane (the RAM autopilot, whose
+    registration answer comes back in image pixels) use this instead of
+    hand-multiplying the constant.  ``overrides`` win, so a caller may still
+    state an explicit radius.
+    """
+    base = SupportGateParams()
+    overrides.setdefault("tol_px", base.tol_px * FULL_RES_PER_SUPERPIXEL)
+    return replace(base, **overrides)
+
+
+def measure_translation_support(
+    reference: np.ndarray,
+    moving: np.ndarray,
+    dx: float,
+    dy: float,
+    *,
+    params: SupportGateParams | None = None,
+    mode: str | None = None,
+) -> SupportVerdict:
+    """Veto-only star check: the :func:`arbitrate` formula without repair.
+
+    For engines whose accepted answer does **not** come from the phase ladder.
+    The RAM autopilot registers through ``registration.register_images`` (star
+    triangle matching primary, phase correlation last resort -- card 41) and
+    warps with whatever transform that produced; rewriting only ``dx/dy`` from a
+    superpixel candidate there would desynchronise the shift from the matrix it
+    actually uses.  What such an engine can honestly do with a shift that pairs
+    no stars is **refuse the frame**.
+
+    Shares with :func:`arbitrate` the formula, the centroid source and every
+    threshold in :class:`SupportGateParams` (doctrine #7: one threshold set, all
+    engines), and returns the same ``STATES`` minus ``override`` -- no candidate
+    generation happens, so the cost is two centroid passes only, and a
+    ``verdict.best`` is always ``None``.
+
+    ``ASTROSTACK_REG_GATE=off`` returns ``unmeasured`` after the one loud notice;
+    ``warn`` reports but never blocks (``ok``), matching :func:`arbitrate`.
+    """
+    from astrostack.registration import phase
+
+    p = params or full_resolution_params()
+    settings = mode or gate_mode()
+    if settings == "off":
+        notice_gate_disabled_once()
+        blind = SupportMeasure((float(dx), float(dy)), 0.0, 0.0, 0.0,
+                              float("nan"), 0, 0)
+        return SupportVerdict("unmeasured", blind, "n/a", None, {}, settings)
+
+    ref_pts = phase._cached_reference_centroids(reference, max_stars=p.max_stars)
+    mov_pts = phase.star_centroids(moving, k_sigma=p.k_sigma, max_stars=p.max_stars)
+    accepted = star_pair_support(ref_pts, mov_pts, dx, dy, tol_px=p.tol_px)
+    if min(accepted.n_ref, accepted.n_mov) < p.min_stars:
+        return SupportVerdict("unmeasured", accepted, "n/a", None, {}, settings)
+    if accepted.support >= p.s_min:
+        return SupportVerdict("ok", accepted, "accepted", accepted, {}, settings)
+    state = "ok" if settings == "warn" else "unreliable"
+    return SupportVerdict(state, accepted, "n/a", None, {}, settings)
+
+
 def gate_estimate(
     reference: np.ndarray,
     moving: np.ndarray,
@@ -586,9 +655,11 @@ __all__ = [
     "best_key_support",
     "blockmean_probe",
     "candidate_shifts",
+    "full_resolution_params",
     "gate_estimate",
     "gate_mode",
     "gate_translation_estimate",
+    "measure_translation_support",
     "notice_gate_disabled_once",
     "probe_gate",
     "star_pair_support",

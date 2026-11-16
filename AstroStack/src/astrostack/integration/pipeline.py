@@ -172,6 +172,12 @@ class ImageMetadata:
     star_count: int
     registration_shift: Tuple[float, float]  # (dx, dy)
     registration_matrix: Optional[np.ndarray] = None
+    #: star-pair support of ``registration_shift`` measured by
+    #: ``registration/support.py`` (card 48); NaN when the gate did not run --
+    #: a star-rung answer carries its own consensus gate, or the gate is off.
+    reg_support: float = float("nan")
+    #: one of ``registration.support.STATES``
+    reg_state: str = "unmeasured"
     is_valid: bool = True
     rejection_reason: Optional[str] = None
 
@@ -405,36 +411,6 @@ def iter_assess_files(
         yield i, path, q
         if progress_callback:
             progress_callback(i + 1, total, path.name)
-
-
-def register_image_list(
-    images: List[np.ndarray],
-    method: str = "auto",
-    progress_callback=None,
-) -> Tuple[List[np.ndarray], List[Tuple[float, float]]]:
-    """Register a list of images to the first (reference) image."""
-    from astrostack.registration import register_images
-
-    if not images:
-        return [], []
-
-    reference = np.asarray(images[0])
-    registered = [reference]
-    offsets = [(0.0, 0.0)]
-
-    for i, moving in enumerate(images[1:], start=1):
-        if progress_callback:
-            progress_callback(f"Registering {i}/{len(images)-1}", i / max(len(images) - 1, 1))
-        try:
-            result = register_images(reference, np.asarray(moving), method=method)
-            registered.append(result.registered_image)
-            offsets.append(result.translation)
-        except Exception as exc:
-            logger.warning(f"Registration failed for frame {i}: {exc}; using unaligned frame")
-            registered.append(np.asarray(moving))
-            offsets.append((0.0, 0.0))
-
-    return registered, offsets
 
 
 def stack_image_arrays(
@@ -870,7 +846,35 @@ class IntegratedPipeline:
                                 )
             except ValueError:
                 raise ValueError("Registration did not produce a reliable match")
-            return (float(dx), float(dy)), result.transform_matrix
+            verdict = None
+            if metadata.get("pc") or result_method == "dft":
+                # Card 48/49 veto, this engine's flavour.  A phase-correlation
+                # answer (the last-resort rung, and everything ``--reg-method
+                # dft`` produces) is a *pure translation*: the ladder builds
+                # [[1,0,-dx],[0,1,-dy]] for it, so scoring star pairs under
+                # (dx, dy) is exact here.  This is also the rung card 48 measured
+                # collapsing onto the fixed-pattern peak (139 pairs, median error
+                # 52.9 px).  Repairing is not on the menu -- the warp uses this
+                # very shift -- so an unsupported frame costs the frame, never
+                # the master.  The star rung is deliberately not vetoed: it
+                # carries its own inlier/residual consensus gate.
+                from astrostack.registration.support import (
+                    measure_translation_support,
+                )
+
+                verdict = measure_translation_support(ref, mov, float(dx), float(dy))
+                if verdict.state == "unmeasured":
+                    self._fallback_reasons.append(
+                        "registration gate: too few compact sources "
+                        f"({verdict.accepted.n_ref}/{verdict.accepted.n_mov} centroids) "
+                        "to verify a phase-correlation shift; frame accepted "
+                        "UNVERIFIED (loud by design)")
+                elif verdict.state == "unreliable":
+                    raise ValueError(
+                        f"star support {verdict.support * 100:.0f}%: the "
+                        f"({dx:+.2f},{dy:+.2f}) px phase-correlation shift pairs "
+                        "too few stars (card 48 registration gate)")
+            return (float(dx), float(dy)), result.transform_matrix, verdict
         except Exception as exc:
             self.logger.warning("Registration failed: %s", exc)
             raise
@@ -1059,12 +1063,14 @@ class IntegratedPipeline:
                 self._prepare_catalog_registration(reference)
                 shift = (0.0, 0.0)
                 matrix = None
+                gate_verdict = None      # reference frame: nothing to verify
             else:
                 # For RGB, use green channel for registration (most sensitive)
                 ref_gray = reference[..., 1] if reference.ndim == 3 else reference
                 img_gray = image[..., 1] if image.ndim == 3 else image
                 try:
-                    shift, matrix = self._estimate_shift(ref_gray, img_gray, use_gpu)
+                    shift, matrix, gate_verdict = self._estimate_shift(
+                        ref_gray, img_gray, use_gpu)
                 except Exception as exc:
                     self.logger.warning("Rejecting %s: %s", path, exc)
                     metas.append(ImageMetadata(
@@ -1093,6 +1099,10 @@ class IntegratedPipeline:
                 star_count=int(q["star_count"]),
                 registration_shift=shift,
                 registration_matrix=matrix,
+                reg_support=(float(gate_verdict.support) if gate_verdict is not None
+                             else float("nan")),
+                reg_state=(gate_verdict.state if gate_verdict is not None
+                           else "unmeasured"),
             ))
 
         if reference is None:
@@ -1375,6 +1385,9 @@ class IntegratedPipeline:
                         ),
                         "rejected": not m.is_valid,
                         "rejection_reason": m.rejection_reason,
+                        "reg_support": (None if m.reg_support != m.reg_support
+                                        else round(float(m.reg_support), 4)),
+                        "reg_state": m.reg_state,
                     }
                     for m in metas
                 ],

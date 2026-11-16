@@ -339,7 +339,7 @@ def test_pipeline_dft_routes_to_ladder_not_rewritten(monkeypatch):
     config = ProcessingConfig(registration_method=RegistrationMethod.DFT)
     pipe = IntegratedPipeline(config)
     ref = np.zeros((64, 64), dtype=np.float32)
-    shift, matrix = pipe._estimate_shift(ref, ref.copy(), False)
+    shift, matrix, _verdict = pipe._estimate_shift(ref, ref.copy(), False)
 
     assert calls, "DFT config must reach the registration backend"
     assert calls[0]["method"] == "dft"
