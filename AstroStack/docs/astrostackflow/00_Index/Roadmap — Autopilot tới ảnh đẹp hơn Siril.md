@@ -131,7 +131,25 @@ Trạng thái: ✅ xong · 🔵 mở (làm được ngay) · ⚪ chờ (có ph�
 |---|---|---|---|---|---|
 | **AP-1** | ~~autopilot **không có star-support veto**~~ + xoá helper chết nuốt lỗi registration | bug | — | frame PC không nối được sao bị **từ chối có lý do**; đo thật peak/sky 1.18/0 đỉnh (off) → 13.76/64 (on) | ✅ **xong `c08164f`** |
 | **AP-17** | `auto_finish` **chết đứng** khi ONNX không có CUDA EP: `StackError: onnxruntime session fell back to CPU…` bật *sau khi* đã stack xong ⇒ một lệnh tự động không bao giờ ra ảnh trên máy thiếu onnxruntime-gpu/CUDA_PATH. Cần fallback **có nhãn** (N2V-on-CPU hoặc NL-means + reason trong report) —loud, không im lặng (doctrine #5 cho phép fallback khi nó được đặt tên) | bug | — | `cli_advanced stack` chạy hết chuỗi trên máy CPU-only và in `denoise: <method> (reason=…)` | 🔵 **mới (11-16)** |
-| **AP-2** | Harness head-to-head Siril, 8 số đo §1, ≥3 field thật, xuất JSON + lệnh tái lập | đo | — | mỗi field có matrix số; không cần verdict tổng hợp | 🔵 |
+| **AP-2** | Harness head-to-head Siril + 8 số đo (`qc/beauty_metrics.py`, `scripts/bench_vs_siril_20261116.py`, card 50) | đo | — | 12 golden test + 4 field JSON có lệnh tái lập | ✅ **xong** (số ở §4.1) |
+| **AP-18** | **`delta_e_sky` master linear ta tệ hơn Siril 3–8×** (0.83–1.70 vs 0.11–0.66) khi chưa bên nào colour-correct → truy nguồn trong normalization/debayer | đo+code | AP-2 | ΔE ≤ Siril trên cả 3 field — đây là *gate thật* của AP-5 | 🔵 **mới (card 50 §10)** |
+| **AP-19** | **`n_stars` ta thấp hơn 19–25% trên Helix** trong khi FWHM lại tốt hơn → nghi S/N floor/MAD phình vì gradient, fused rejection ăn peak mờ, hoặc debayer smoothing | đo+code | AP-2 | `n_stars` ≥ Siril mà không mất FWHM — *gate* của AP-7 | 🔵 **mới (card 50 §10)** |
+
+### 4.1 Matrix đầu tiên (card 50 §10 · 20 frame/field · mỗi bên chạy default của mình)
+
+| metric | helix_lp | m45 | helix_825 | kết luận |
+|---|---|---|---|---|
+| `fwhm_px` Siril/Ours | 3.663 / **3.521** | 3.638 / **3.558** | 3.570 / **3.506** | **ta thắng 3/3** |
+| `elongation` | **1.127** / 1.140 | **1.108** / 1.143 | 1.144 / **1.142** | Siril 2/3 |
+| `n_stars` | **350** / 261 | **842** / 826 | **276** / 224 | **Siril 3/3** → AP-19 |
+| `snr_per_sqrt_s` | 1.396 / **1.595** | **2.168** / 2.034 | 1.524 / 1.512 | hòa |
+| `delta_e_sky` | **0.335** / 1.243 | **0.655** / 1.696 | **0.108** / 0.825 | **Siril 3/3, 3–8×** → AP-18 |
+| `bg_gradient_pct` | 0.164 / **0.067** | 0.544 / **0.338** | 0.641 / **0.317** | **ta thắng 3/3** |
+| `hot_residue` | 0 / 0 | 0 / 0 | 0 / 0 | hòa |
+
+**Robustness (không phải số đo ảnh)**: ở NGC 7023, Siril **không ra master** — `atRecalcTrans: only 5 stars in list(s), require at least 6` — còn ta xếp NSTACK=20 trong 6.1 s.
+
+Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ phẳng, sự cứng cỏi; thua màu và số sao. Hai chỗ thua giờ có số để theo đuổi, đó là toàn bộ mục đích của AP-2.
 | **AP-3** | **Card 50**: thiết kế "one brain, one pipe" — interface policy layer, file map, test plan, perf budget, quy tắc `pinned` | card | AP-2 (để có gate) | card được duyệt, không có code trước đó | ⚪ |
 | **AP-4** | Não điều khiển `fits_stack` (tiled/fused/drizzle v2 + gate 48b/49 + telemetry); `stack_image_arrays` chỉ còn cho preview RAM | code | AP-3 | `astrostack process` ra master **trùng khớp** `astrostack stack --engine tiled` (parity test, median \|Δ\| = 0) | ⚪ |
 | **AP-5** | Auto-PCC: policy chọn v2 (khi `star_integrity.ok` + `assess_catalog_readiness` đạt) else v1, ghi `PCCFALLBACK=<reason>`; white reference cũng tự chọn | code | AP-4 | test headless ghim từng reason; **không** có selector mới | ⚪ |
@@ -154,12 +172,13 @@ Trạng thái: ✅ xong · 🔵 mở (làm được ngay) · ⚪ chờ (có ph�
 2. **Đợt 2 — một đường ống duy nhất**: **AP-3** (card) → **AP-4** → **AP-5/AP-6/AP-8** → **AP-7**. Đây là lúc "autopilot" thật sự tồn tại trên engine tốt.
 3. **Đợt 3 — đóng gói**: **AP-9** one-command, rồi **AP-14** GUI, **AP-12** GPU fast path, **AP-13/AP-15** dọn dẹp.
 
-## 6. Đang đứng ở đâu (cập nhật 2026-11-16, phiên 7)
+## 6. Đang đứng ở đâu (cập nhật 2026-11-16, phiên 8)
 
-- **AP-1 xong** (`c08164f`): autopilot veto rung phase-correlation; nghiệm thu bằng A/B thật (peak/sky 1.18/0 đỉnh khi gate off → 13.76/64 khi gate on; star rung không đổi 7.07). Suite **1632 passed / 23 skipped / 0 failed** (613 s).
-- Việc **kế tiếp**: **AP-2** (card 50 + harness head-to-head Siril, 8 số đo, ≥3 field) → **AP-3** (card 51 "one brain, one pipe") → **AP-4**. Đòn bẩy lớn nhất vẫn là AP-4 (§2.5: não chạm ✅7 · 🟡3 · ❌12).
-- Hai việc mới khi chạy thật: **AP-17** (`auto_finish` chết vì ONNX thiếu CUDA EP — chặn đường one-command trên máy CPU-only) và **doc drift**: `docs/03_PARITY/SIRIL_PARITY.md` ghi "no Malvar/VNG" trong khi `cfa.py:700 debayer_rggb_vng` tồn tại và agent đang khuyến nghị `vng` → sửa vào **AP-13**.
-- Ràng buộc đang áp dụng: CPU trước — GPU sau (doctrine #10) ⇒ AP-12 🔒; GUI sau cùng (user directive) ⇒ AP-14 🔒; các phương pháp **chưa tồn tại** (BM3D, star-removal, AI deconv, coverage-aware coadd, X-Trans/Malvar, input RAW/SER) được user hoãn tới sau mốc *worked-and-right* — muốn làm phải mở card.
+- **AP-1 xong** (`c08164f`); **AP-2 xong** (card 50 + `qc/beauty_metrics.py` + `scripts/bench_vs_siril_20261116.py`, 4 field, 12 golden test).
+- Matrix đầu (§4.1) nói thẳng: **chưa vượt Siril** — thắng `fwhm_px` 3/3, `bg_gradient_pct` 3/3, và robustness (NGC 7023: Siril không đăng ký được, ta ra master); thua `delta_e_sky` 3–8× (**AP-18**) và `n_stars` −19…−25% (**AP-19**); `snr_per_sqrt_s` hòa.
+- **Kế tiếp**: AP-3 (card 51 “one brain, one pipe”) → AP-4, với **AP-18/AP-19 được dùng làm gate nghiệm thu** cho AP-5/AP-7. Không cộng điểm tổng khi user chưa chốt trọng số (card 50 §7).
+- Còn mở từ phiên 7: **AP-17** (`auto_finish` chết vì ONNX thiếu CUDA EP) và **doc drift** (`SIRIL_PARITY` ghi "no Malvar/VNG" trong khi `cfa.py:700 debayer_rggb_vng` tồn tại và agent đang khuyên `vng`) → AP-13.
+- Ràng buộc: CPU trước — GPU sau ⇒ AP-12 🔒; GUI sau cùng ⇒ AP-14 🔒; phương pháp chưa tồn tại (BM3D, star-removal, AI deconv, coverage-aware coadd, X-Trans/Malvar, RAW/SER) hoãn tới sau mốc *worked-and-right*.
 
 ## 7. Liên kết
 

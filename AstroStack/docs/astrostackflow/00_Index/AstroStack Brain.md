@@ -10,10 +10,11 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > [!summary] Một câu để nhớ
 > AstroStack là pipeline stack ảnh thiên văn bằng Python 3.13: đọc FITS → calibrate → register → tile-stack/reject → mosaic → post-process. Hiện có **3 engine stacking song song** (gốc, tiled-GPU, fused frame-major) — đây là cả sức mạnh lẫn nợ.
 
-> [!info] Trạng thái (cập nhật 2026-11-16, phiên 5)
-> - **HEAD**: `feat(registration): card 49 — two-stage star-support gate on the fused device route` + `fix(gpu): S23` (lấy hash bằng `git log -1`; trang này không tự ghi hash của commit chứa nó).
-> - **Full suite**: **1625 passed / 23 skipped / 0 failed** trong 684 s (2026-11-16, sau S22 + card 49 + S23). Chuỗi: 1589 (card 47) → 1610 (48b) → 1612 (S22) → 1625 (49 + S23).
-> - **Registration gate đã phủ cả ba route**: tiled CPU, tiled GPU batch, drizzle v2 (48b) + **fused device** (49). Parity đo thật trên Helix: fused-on vs tiled median \|Δ\| **0.000 ADU**, corr 0.99999; peak/sky 9.02 ↔ 5.56 khi tắt gate.
+> [!info] Trạng thái (cập nhật 2026-11-16, phiên 8)
+> - **Việc đã ghi gần nhất**: card 50 (AP-2) → `feat(qc): beauty metrics + head-to-head Siril harness`; trước đó AP-1 `c08164f`, card 49 `6dd107b`, S23 `4ae3058`. Hash thật: `git log -1`.
+> - **Full suite**: **1644 passed / 23 skipped / 0 failed** (621 s). Chuỗi: 1589 (47) → 1610 (48b) → 1612 (S22) → 1625 (49+S23) → 1632 (AP-1) → 1644 (AP-2).
+> - **Cái thước đã có** (card 50): `qc/beauty_metrics.py` + `scripts/bench_vs_siril_20261116.py`, 12 golden test, 4 field. Kết luận trung thực: **chưa vượt Siril về ảnh** — thắng `fwhm_px` 3/3, `bg_gradient_pct` 3/3, robustness (NGC 7023: Siril không đăng ký được); thua `delta_e_sky` 3–8× (**AP-18**) và `n_stars` −19…−25% (**AP-19**); `snr_per_sqrt_s` hòa. Matrix: Roadmap §4.1.
+> - **Registration gate phủ cả bốn đường**: tiled CPU, tiled GPU batch, drizzle v2 (48b), fused device (49), RAM autopilot veto (AP-1). Parity đo thật trên Helix: fused-on vs tiled median \|Δ\| **0.000 ADU**, corr 0.99999; peak/sky 9.02 ↔ 5.56 khi tắt gate.
 > - **Cảnh báo coverage (S23)**: `test_fused_warp_parity.py` tự skip khi tiến trình khác giữ GPU (máy này `steam.exe`) ⇒ section GPU của suite **không chạy**, và đó là lỗ làm S23 lọt. Muốn bằng chứng GPU: tắt app giữ GPU rồi chạy lại file đó.
 > - **Working tree**: vẫn dirty (~45 untracked: `reports/` gitignore một phần, `test/` sandbox, `.obsidian/`) — phân biệt commit state vs working tree trước khi hứa "đã verify".
 > - **Hướng đi đang theo**: [[Kế hoạch PCC, WCS và plate solving]] — **§2.0 (reconcile 2026-11-16)** là trạng thái thật: P1 ≈ 3/4 (còn GUI/`cmd_spcc` nối engine v2), P4 thuật toán xong/dữ liệu chưa, P2 detector chung **chưa làm**, P3/P5 một phần. Backlog mới: N-47a…g, **N-48 star-support gate = ĐÃ làm trên tiled(CPU+GPU)+drizzle v2** (policy "từ chối frame"), **N-48b port sang fused device = P0 còn lại**, N-48c auto-handoff lớp `no_reliable`.
@@ -32,11 +33,13 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 ## Bước kế tiếp khả thi (2026-11-16)
 
 > [!important] Thứ tự công việc **không** còn nằm ở đây
-> Nguồn sự thật duy nhất về danh sách + trạng thái: **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (`AP-1 … AP-15`). Trang này chỉ để 3 dòng để mở máy lại là chạy được; chi tiết, phụ thuộc và "xong khi" ở Roadmap §4.
+> Nguồn sự thật duy nhất về danh sách + trạng thái: **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (`AP-1 … AP-19`). Trang này chỉ để vài dòng để mở máy lại là chạy được; chi tiết, phụ thuộc và "xong khi" ở Roadmap §4, matrix head-to-head ở §4.1.
 
-1. **AP-1** (việc kế tiếp): đường autopilot **chưa có star-support veto** (`_estimate_shift` → `register_images` là thang star-first, không có lưới card 48, không provenance) + xoá helper chết `integration/pipeline.py:410-438` (nuốt lỗi đăng ký) ⇒ **S24**.
-2. **AP-2** (mở card 50): harness head-to-head Siril CLI ≥3 field, 8 số đo trung tính — chưa có thước thì "vượt Siril" không kiểm chứng được.
-3. **AP-3 → AP-4**: card "one brain, one pipe" rồi nối `ai/agent.py` (đã có `auto_config` + `pinned`) sang `fits_stack` thay vì pipeline RAM.
+1. **AP-3 → AP-4**: card 51 “one brain, one pipe”, rồi nối `ai/agent.py` (đã có `auto_config` + `pinned`) vào `fits_stack` thay vì pipeline RAM — đòn bẩy lớn nhất (§2.5: não chỉ chạm ✅7 · 🟡3 · ❌12 phương pháp).
+2. **AP-18 (màu)**: `delta_e_sky` master linear của ta 0.83–1.70 vs Siril 0.11–0.66 → gate thật của AP-5.
+3. **AP-19 (sao)**: `n_stars` thấp hơn 19–25% trên Helix dù FWHM tốt hơn → gate thật của AP-7.
+4. **AP-17**: `auto_finish` chết vì ONNX thiếu CUDA EP *sau khi* đã xếp chồng ⇒ one-command không ra file trên máy đó.
+5. ✅ done: **AP-1** (veto autopilot, `c08164f`), **AP-2** (card 50 + harness, 4 field).
 
 Ràng buộc đang áp dụng: **CPU trước, GPU sau** (doctrine #10) ⇒ AP-12 🔒; **GUI làm sau cùng** (user 2026-11-16) ⇒ AP-14 🔒. Mọi default/CLI mới vẫn cần evidence + quyết định của user (F44 exposure-strategy còn probe-only).
 > 8. **Tạm xếp sau — chờ GPU rảnh (mở, không phải đã xong)**: N-49a nghiệm thu gate fused trên ≥16 frame; chạy `tests/test_fused_warp_parity.py` để đóng S23 bằng bằng chứng GPU (pin CPU-only mới chỉ chứng minh `staged_upload`). Xếp sau được vì đường **CPU đã đủ và đúng**: `--engine auto` trên máy không CUDA → tiled (không bao giờ từ chối), gate phủ tiled CPU + drizzle v2, mọi quyết định của card 49 đo trên CPU, 30 test gate chạy không cần GPU. fused chỉ là *fast path*: thiếu nó không mất kết quả đúng, chỉ mất tốc độ.

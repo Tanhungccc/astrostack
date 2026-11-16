@@ -31,6 +31,29 @@ nguon: [docs/03_PARITY/SIRIL_PARITY.md, reports/research_20261106/43_research_ca
 1 thua có nguyên nhân + fix đã card (NGC 7293 photometry), 1 potential-win chưa PoC (blind solve),
 1 thua dài hạn (ecosystem breadth — không đuổi, chọn lọc).
 
+> [!warning] Scorecard trên là **năng lực**, không phải **chất lượng ảnh**.
+> Từ 2026-11-16 có số đo chất lượng ảnh thật sự: xem §1B.
+
+## 1B. Head-to-head chất lượng ảnh (card 50, 2026-11-16, 20 frame/field)
+
+Cùng máy, cùng frame, mỗi bên chạy **default của mình** (chỉ ghim `rej 3 3` + normalization class `addscale` vì hai thứ đó đổi quang học). Siril = `link → register -2pass → seqapplyreg → stack rej 3 3 -norm=addscale`; ta = `stack --register --registration-model translation --engine auto`. Số từ `50_headtohead_*.json`.
+
+| Trục | helix_lp | m45 | helix_825 | Ai thắng |
+|---|---|---|---|---|
+| `fwhm_px` (nhỏ = nét) | 3.663 / **3.521** | 3.638 / **3.558** | 3.570 / **3.506** | **ta 3/3** (−3.9%, −2.2%, −1.8%) |
+| `elongation` | **1.127** / 1.140 | **1.108** / 1.143 | 1.144 / **1.142** | Siril 2/3 |
+| `n_stars` (lớn = giữ sao tốt) | **350** / 261 | **842** / 826 | **276** / 224 | **Siril 3/3** |
+| `snr_per_sqrt_s` | 1.396 / **1.595** | **2.168** / 2.034 | 1.524 / 1.512 | hòa |
+| `delta_e_sky` (nhỏ = nền trung tính) | **0.335** / 1.243 | **0.655** / 1.696 | **0.108** / 0.825 | **Siril 3/3, 3–8×** |
+| `bg_gradient_pct` | 0.164 / **0.067** | 0.544 / **0.338** | 0.641 / **0.317** | **ta 3/3** |
+| `hot_residue` | 0/0 | 0/0 | 0/0 | hòa |
+
+**Cứng cỏi (không phải số đo ảnh):** trên NGC 7023, Siril **không tạo được master** — `atRecalcTrans: only 5 stars in list(s), require at least 6` (bộ asterism matcher của nó đòi ≥6 sao); ta NSTACK=20, 6.1 s. Siril 1.2.6 cũng **từ chối sequence trộn exposure** theo cách khác; ta báo lỗi có chủ đích (`light exposure mismatch … Exposure normalization is not implemented`).
+
+**Tuyên bố trung thực: chưa vượt Siril về ảnh.** Thắng độ nét, độ phẳng nền, và khả năng chạy được ở field mà đối thủ bó tay; thua **độ trung tính màu của master linear** (AP-18) và **số sao giữ được** (AP-19). Hai chỗ thua đó giờ là *gate nghiệm thu* của AP-5 và AP-7 — không còn là cảm nhận.
+
+**Kỷ luật khi đọc bảng này:** bản chạy đầu tiên của harness so một plane **green-mean (½ sampling)** với plane RGB (đủ sampling) ⇒ Table 4× số sao sai; và card 50 từng ghi thời gian *chưa đo*. Cả hai bị chính artifact của harness bắt ra (card 50 §2.3, §6). Trước khi trích số ở đâu, kiểm tra JSON có `colour_condition` + `layout` như trên.
+
 ## 2. Điểm yếu cấu trúc của Siril (khó vá — không phải bug lẻ)
 
 1. **Catalog dependency**: online-first; local extract chỉ là option + cần tải thủ công
