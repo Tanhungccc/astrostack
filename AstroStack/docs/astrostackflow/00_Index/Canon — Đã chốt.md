@@ -74,6 +74,9 @@ nguon: [reports/beauty_20261111/08_CANON.md, docs/08_PROGRESS.md, docs/astrostac
 | F46-p2 | **P2 R1/R2/R3/S10** (2026-11-13): fused provenance `engine=fused` + `stacking_passes` + `outlier_model`; `_ManagedMask`/GPU `_ManagedCudaMask` RAII + leak regression; `_CappedThreadPoolExecutor` 2×workers cap + write assert; S10 telemetry loud + fail-count | 1507/0/23 (commit state) |
 | F46 | **P1 S14 + S18** (2026-11-13): `stretch.stretch_to_8bit` SP=None auto sky (khớp export, S14); cosmetic nanmedian-axis0 gate K≤16 parity bit-identical (S18) | vault Nợ S14/S18 đóng |
 | F47 | **R2 tail GPUStacker mask manager** (2026-11-13): `_ManagedCudaMask`/`_mask_from_bool` RAII cho `stack_with_rejection`; regression test restore PoolUsedBytes | regression test |
+| **F48** | **Autopilot được phép đổi default chạm điểm ảnh** (2026-11-16, user đồng ý): `combine`, `normalize=addscale` (IKSS), `registration_model`, `drizzle-engine v2`, `colour=PCC v2` do `pilot/plan.py` quyết, **với hai điều kiện**: (a) mỗi quyết định mang `reason + evidence` in trong báo cáo; (b) không được lùi bất kỳ số nào trong matrix card 50 quá gate (`fwhm_px` không tăng, `delta_e_sky` AP-18, `n_stars` AP-19) và master phải parity với `astrostack stack` (median \|Δ\| = 0) | card 51 §4 M2 gate; user 2026-11-16 |
+| **F49** | **Không có điểm tổng hợp "đẹp" cho tới khi user chốt trọng số** (2026-11-16): harness chỉ xuất matrix 8 số; verdict = `null` + lý do trong JSON. Lý do: trộn nét/màu/nền thành 1 số sẽ cho phép thứ này mua bằng thứ khác — đúng chỗ self-deception dễ nhất | card 50 §7 |
+| **F50** | **Chính sách loại frame của autopilot** (2026-11-16): warn khi loại >10% phiên; **từ chối chạy** (typed error, kèm hướng dẫn) khi >25% trừ `--force`; mỗi frame loại phải có `reason` trong telemetry (`ramp-v1`, `registration_support`) | user đồng ý; `quality/auto_exclusion.py`, card 48b |
 ## 3. Phương pháp chuẩn
 
 | Bước | Chuẩn | Trạng thái |
