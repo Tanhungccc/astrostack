@@ -66,10 +66,10 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 
 | Hạng mục | Giá trị |
 |---|---|
-| HEAD commit | `937b7ce` — `feat(pcc): card 47 — star-integrity gate refuses starless masters` |
-| Working tree | 23 M + 45 untracked, **không còn sửa trong `src/` `tests/` `scripts/`** (toàn bộ mã phiên này đã commit); dirty chủ yếu `test/` sandbox, `.obsidian/`, vault pages đang sửa |
-| Test (full suite `py -3.13 -q`) | **1589 passed, 23 skipped, 1 xfailed, 12 xpassed** trong 624 s (2026-11-16) |
-| Plan đang theo | [[Kế hoạch PCC, WCS và plate solving]] §2.0 — P1 ≈ 3/4 (còn GUI/`cmd_spcc` v2), P4 thuật toán xong / dữ liệu chưa, P2 chưa làm. Backlog: N-47a…f + **N-48 gate star-support (card 48, chờ quyết định)** |
+| HEAD commit | `eff2481` — `feat(registration): card 48b — star-support gate in production` (sau `a95d4a0` card 48 measure, `efa4bf8` vault reconcile) |
+| Working tree | còn dirty ở `test/` sandbox, `.obsidian/`, vài vault page không thuộc phiên này; **toàn bộ `src/` `tests/` `scripts/` của phiên đã commit sạch** |
+| Test (full suite `py -3.13 -m pytest -q`) | **1610 passed, 23 skipped, 0 failed** trong 636 s (2026-11-16, sau card 48b). Cặp `xfailed/xpassed` của `test_sigma_clip_global_parity` dao động theo thứ tự chạy (waiver không strict, GPU accumulation drift) |
+| Plan đang theo | [[Kế hoạch PCC, WCS và plate solving]] §2.0 — P1 ≈ 3/4 (còn GUI/`cmd_spcc` v2), P4 thuật toán xong / dữ liệu chưa, P2 chưa làm. Backlog: N-47a…f + **N-48 gate = ĐÃ làm (tiled CPU/GPU + drizzle v2)**, **N-48b port fused = P0 còn lại**, N-48c handoff lớp `no_reliable` |
 | Benchmark hợp lệ cho photometry | `D:/tapcode/astro_masters/ngc7293_825_star_2key.fits` (peak/sky 13.55, `n_good=763`), `M45_master_v3.fits` (39.26). **Cấm** `NGC7293_master{,_v2,_v3}.fits` (1.14–1.75) |
 | Runtime | `py -3.13` |
 

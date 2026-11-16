@@ -10,10 +10,10 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > [!summary] Một câu để nhớ
 > AstroStack là pipeline stack ảnh thiên văn bằng Python 3.13: đọc FITS → calibrate → register → tile-stack/reject → mosaic → post-process. Hiện có **3 engine stacking song song** (gốc, tiled-GPU, fused frame-major) — đây là cả sức mạnh lẫn nợ.
 
-> [!info] Trạng thái (cập nhật 2026-11-16)
-> - **HEAD commit**: `937b7ce feat(pcc): card 47 — star-integrity gate refuses starless masters` (repo `AstroStack/`).
-> - **Full suite** (`py -3.13 -q`, 2026-11-16): **1589 passed / 23 skipped / 1 xfailed / 12 xpassed** trong 624 s. Mã PCC/astrometry của các phiên 11-14→11-16 đã commit sạch (`src/`, `tests/`, `scripts/` không còn sửa dở).
-> - **Working tree**: vẫn dirty (~45 untracked: `reports/` được gitignore, `test/` sandbox, `.obsidian/`) — phân biệt commit state vs working tree trước khi hứa "đã verify".
+> [!info] Trạng thái (cập nhật 2026-11-16, sau phiên 3)
+> - **HEAD**: `feat(registration): card 48b — star-support gate in production` (repo `AstroStack/`; xem `git log -1` để lấy hash — trang này không tự ghi hash của chính commit chứa nó).
+> - **Full suite** (`py -3.13 -m pytest -q`, 2026-11-16 phiên 3): **1610 passed / 23 skipped / 0 failed** trong 636 s. Trước đó (card 47): 1589 passed / 23 skipped.
+> - **Working tree**: vẫn dirty (~45 untracked: `reports/` gitignore một phần, `test/` sandbox, `.obsidian/`) — phân biệt commit state vs working tree trước khi hứa "đã verify".
 > - **Hướng đi đang theo**: [[Kế hoạch PCC, WCS và plate solving]] — **§2.0 (reconcile 2026-11-16)** là trạng thái thật: P1 ≈ 3/4 (còn GUI/`cmd_spcc` nối engine v2), P4 thuật toán xong/dữ liệu chưa, P2 detector chung **chưa làm**, P3/P5 một phần. Backlog mới: N-47a…g, **N-48 star-support gate = ĐÃ làm trên tiled(CPU+GPU)+drizzle v2** (policy "từ chối frame"), **N-48b port sang fused device = P0 còn lại**, N-48c auto-handoff lớp `no_reliable`.
 > - **Hành vi mới cần biết khi đọc log/header**: `REGMETH=PHASE+SUPPORT`, HISTORY `REG nnnn support=… state=override`, registration cache **v2**, telemetry event `registration_support`, escape `ASTROSTACK_REG_GATE=off|warn`; fused tự đăng ký trên device thì in notice + `REGGATE=NOT_APPLIED`.
 > - **Cảnh báo dữ liệu**: `astro_masters/NGC7293_master{,_v2,_v3}.fits` **không còn sao** — mọi benchmark cũ trên file đó đã rút lại; dùng `ngc7293_825_star_2key.fits`. Xem [[Dữ liệu thật và quy trình kiểm chứng]] · [[2026-11-16]].
