@@ -32,7 +32,10 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 ## Bước kế tiếp khả thi (2026-11-16)
 
 > [!todo] Ưu tiên để tiếp tục nhanh, an toàn (doctrine #10: **CPU trước — make it work, make it right — rồi mới nâng lên GPU**)
-> 1. **N-47d — đóng nốt P1.4** (thuần CPU): GUI (`color_calib.apply_post_colour`) và `cli_advanced.cmd_spcc` chọn engine PCC v1/v2 + hiện `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` tới được v2.
+> 0. **N-50 — đóng đinh chữ "chỉ tiêu" trước tiên** (card 50): harness head-to-head với Siril CLI trên ≥3 field thật, xuất *matrix* số đo trung tính (FWHM/elongation, số sao giữ được, SNR/giây, ΔE nền, tồn dư hot/cold, gradient, artifact). Chưa có cái này thì "vượt Siril" và "tự động" đều không kiểm chứng được.
+> 1. **N-47d — Auto-PCC (policy + CLI, chưa động GUI)**: hàm lõi/`cmd_spcc` tự chọn v2 khi `star_integrity.ok` + `assess_catalog_readiness` đạt, ngược lại v1 **kèm lý do** trong header (`PCCFALLBACK=`) + báo cáo. **Không** thêm bộ chọn v1/v2 cho user — selector bắt user phải biết PCC v2 tồn tại.
+> 1b. **N-47h — Autopilot one-command**: một lệnh chạy hết chuỗi, mọi quyết định do policy chọn + self-check không cho xuất ảnh hỏng + báo cáo "đã chọn X vì Y". Mục tiêu thật của app; các item khác là viên gạch.
+> 1c. **GUI = giai đoạn SAU** (user 2026-11-16: chỉ làm khi phần mềm đã đạt chỉ tiêu) ⇒ mọi việc liên quan `main_window.py`/30 widget xếp xuống P3, không thêm/xoá knob GUI lúc này.
 > 2. **Estimator A/B trong production** (N-47a, CPU): PSF σ-chung ↔ per-channel σ ↔ aperture r=kσ; gate scatter giảm ≥1.5× và |ΔK| ≤5%; thêm flag saturation/crowding cho path v2.
 > 3. **White reference thành output** (N-47b): spread `teff:6500` ↔ SED galaxy (đo 18% trên K_R) vào `sigma_gains`/provenance/UI.
 > 4. **N-48c** (CPU logic): lớp `no_reliable_translation` (11/139) tự handoff sang star model + `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; A/B mạnh hơn (FWHM/aperture retention, 12-frame strided).
