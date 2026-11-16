@@ -24,6 +24,44 @@ import logging
 
 import numpy as np
 
+# --- card 53 / AP-23 guards -------------------------------------------------
+# Both constants are measured, not tuned.  Probes:
+#   scripts/probe_cosmetic_isolation_ratio_20261116.py
+#   scripts/probe_cosmetic_guard_calibration_20261116.py  (8 Helix LP frames)
+#
+# WARM_MIN_EXCESS_SIGMA -- absolute floor on the excess over the same-colour
+# neighbourhood median, in local MADs.  The warm level used to be
+# ``fraction * sigma * scale`` = 2.4 MADs at fraction=0.3: pure noise tail.
+# 99.6 % of the 147 281 flags/frame it produced had an excess below 5 MADs,
+# and only 845 sites repeated across 75 % of the frames.  Flooring at 4 MADs
+# leaves 4.5e-5 of a pure-noise frame flagged, which matches the analytic tail
+# P(z > 4 / 1.13) ~ 3.2e-5 (the excess centre-minus-median-of-8 carries 1.13x
+# the pixel sigma, and the MAD of 8 neighbours reads slightly low).  Flooring
+# higher buys nothing real: the genuine repeating sites on this camera measure
+# ~4 MADs, i.e. inside that same tail, and no per-frame statistic separates
+# them (measured 4:1 false:true) — which is why warm detection now defaults to
+# 0.0 and why the real detector is the multi-frame repeat-site map (AP-24).
+# 4.0 is also the value the real-data A/B was measured with (residual damage
+# <= 0.6 % of detections), so it is kept rather than tightened unverified.
+WARM_MIN_EXCESS_SIGMA = 4.0
+
+# SPIKE_ISOLATION_RATIO -- dimensionless spike shape, rho =
+# (centre - cross_median) / (centre - same_median).
+# Stars on this mount are UNDERSAMPLED: mosaic-space FWHM ~2 px (annulus peak /
+# core = 0.93 at 1 px, 0.40 at 2 px, measured on a real LP sub).  No absolute
+# deviation threshold can protect a core — a 1000-sigma core differs from its
+# 1-px neighbours by ~100 sigma, far above any MAD gate — which is why 74 of
+# the 75 pixels repaired at warm_fraction=0 sat inside star footprints.  rho is
+# ~1.0 for a single-site defect (its cross neighbours are at background) and
+# ~0.17 for a star core (its cross neighbours are at 0.93 of the core).  rho
+# alone is not sufficient either (a noise spike is spike-like too), so the two
+# guards are orthogonal and both are required.  0.75 sits in the measured gap
+# and costs ~10 % of the already-tiny genuine population; a wide artefact is
+# deliberately NOT repaired here — a 2-3 px trail is not a single-site defect
+# (see tests/test_sentinel_repair.py, which used to be satisfied by exactly
+# that over-reach: it left a -1.2 ADU over-subtracted scar).
+SPIKE_ISOLATION_RATIO = 0.75
+
 
 def _gpu_nanmedian_axis0(work: np.ndarray, finite: np.ndarray):
     """GPU path for :func:`_nanmedian_axis0` (CuPy).  Returns None on any
@@ -263,6 +301,9 @@ def _cosmetic_gpu_batch_core(v, sigma: float, warm_fraction: float):
 
     scale = cp.maximum(same_mad, cp.float32(1e-6))
     same_max = cp.where(finite, neigh, -cp.inf).max(axis=0)
+    # card 53 / AP-23 guards — batch twin of the same rule (fused prep path).
+    spike_rho = (v - cross_median) / cp.maximum(v - same_median, cp.float32(1e-6))
+    spike_like = cp.isfinite(spike_rho) & (spike_rho >= SPIKE_ISOLATION_RATIO)
     suspect = (
         finite
         & cp.isfinite(same_median)
@@ -272,12 +313,11 @@ def _cosmetic_gpu_batch_core(v, sigma: float, warm_fraction: float):
         & (v > same_median)
         & (v > cross_median)
         & (v > cp.where(cp.isfinite(same_max), same_max, -cp.inf))
+        & spike_like
     )
     if warm_fraction > 0:
-        hot_level = same_median + sigma * scale
-        warm_level = same_median + warm_fraction * cp.maximum(
-            hot_level - same_median, cp.float32(0.0)
-        )
+        level = max(warm_fraction * sigma, WARM_MIN_EXCESS_SIGMA)
+        warm_level = same_median + level * scale
         warm = (
             finite
             & ~suspect
@@ -286,6 +326,7 @@ def _cosmetic_gpu_batch_core(v, sigma: float, warm_fraction: float):
             & cp.isfinite(warm_level)
             & (v > warm_level)
             & (v > cross_median + scale)
+            & spike_like
         )
         suspect = suspect | warm
 
@@ -369,6 +410,10 @@ def _cosmetic_gpu(values: np.ndarray, sigma: float, warm_fraction: float):
 
     scale = cp.maximum(same_mad, cp.float32(1e-6))
     same_max = cp.where(finite, neigh, -cp.inf).max(axis=0)
+    # card 53 / AP-23 guards — twin of the CPU path, kept identical by
+    # tests/test_cosmetic_kernel_parity.py and the star-protection contract.
+    spike_rho = (v - cross_median) / cp.maximum(v - same_median, cp.float32(1e-6))
+    spike_like = cp.isfinite(spike_rho) & (spike_rho >= SPIKE_ISOLATION_RATIO)
     suspect = (
             finite
             & cp.isfinite(same_median)
@@ -378,12 +423,11 @@ def _cosmetic_gpu(values: np.ndarray, sigma: float, warm_fraction: float):
             & (v > same_median)
             & (v > cross_median)
             & (v > cp.where(cp.isfinite(same_max), same_max, -cp.inf))
+            & spike_like
         )
     if warm_fraction > 0:
-        hot_level = same_median + sigma * scale
-        warm_level = same_median + warm_fraction * cp.maximum(
-            hot_level - same_median, cp.float32(0.0)
-        )
+        level = max(warm_fraction * sigma, WARM_MIN_EXCESS_SIGMA)
+        warm_level = same_median + level * scale
         warm = (
             finite
             & ~suspect
@@ -392,6 +436,7 @@ def _cosmetic_gpu(values: np.ndarray, sigma: float, warm_fraction: float):
             & cp.isfinite(warm_level)
             & (v > warm_level)
             & (v > cross_median + scale)
+            & spike_like
         )
         suspect = suspect | warm
 
@@ -422,15 +467,22 @@ def cosmetic_correction(
     per frame).  ``None`` keeps the historical size-based heuristic.
 
     ``sigma`` gates true single-pixel spikes (hot pixels).  ``warm_fraction``
-    (0..1) additionally repairs *warm* pixels — thermally elevated sites
-    that are not the local maximum but sit far above the noise floor.
-    Warm candidates must exceed ``median + warm_fraction * (hot - median)``
-    where ``hot`` is the sigma-gated hot level, AND pass the same
-    cross-channel isolation test, so stars (bright in every channel) and
-    nebulosity (spatially extended) are never touched.  ``0.0`` disables.
+    (0..1) additionally repairs *warm* pixels — sites elevated above their own
+    colour background but below the hot level.  Since card 53 both detectors
+    require (a) an absolute excess floor (``WARM_MIN_EXCESS_SIGMA`` local MADs)
+    and (b) spike shape (``SPIKE_ISOLATION_RATIO``), so neither stars (which
+    are undersampled here, and therefore look like spikes to any absolute
+    threshold) nor the sky-noise tail can be repaired.  ``0.0`` disables warm
+    detection and is the default: on real 10 s subs the genuine warm population
+    sits at ~4 MADs, inside the noise tail, so a per-frame statistic cannot
+    find it without collateral damage — see roadmap AP-24 for the multi-frame
+    repeat-site detector that can.
 
-    Typical deep-sky frames need ``warm_fraction ~ 0.3-0.5`` to catch
-    thousands of warm pixels; pure spikes need only ``sigma``.
+    Historical note (why the previous paragraph changed): the old text advised
+    ``warm_fraction ~ 0.3-0.5`` "to catch thousands of warm pixels".  Those
+    thousands were the upper tail of sky noise — 1.78 % of the frame at 0.3 —
+    and the damage was measured at fwhm +14.6 %, detections −50 %, peak/sky
+    −39 % (card 53, lesson S28).
     """
     values = np.asarray(mosaic, dtype=np.float32)
     if values.ndim != 2 or values.shape[0] % 2 or values.shape[1] % 2:
@@ -508,13 +560,16 @@ def cosmetic_correction(
     dev_cross = np.abs(centre - cross_median)
     scale = np.maximum(same_mad, 1e-6)
     # A hot pixel is BOTH an outlier vs its own colour AND vs the local
-    # cross-channel level (a real star fails the second test: it is bright
-    # in every channel, so cross_median is high too).  Sharpness gate: the
-    # centre must exceed the BRIGHTEST same-colour neighbour — a star core
-    # has bright same-colour neighbours nearby, a 1-px spike does not.  This
-    # is what keeps the 341-flag overreach down to the true spikes.
+    # cross-channel level, and must be spike-shaped.  The old comment here
+    # claimed the ``centre > same_max`` rule alone "keeps the overreach down to
+    # the true spikes"; card 53 measured that it does not - on undersampled
+    # real data (mosaic FWHM ~2 px) 74 of 75 repairs landed inside star
+    # footprints, because a star core IS the local maximum of its colour.  The
+    # discriminating quantity is the dimensionless ratio below.
     with np.errstate(all="ignore"):
         same_max = _nanmax_axis0(neighbours)
+        spike_rho = (centre - cross_median) / np.maximum(centre - same_median, 1e-6)
+    spike_like = np.isfinite(spike_rho) & (spike_rho >= SPIKE_ISOLATION_RATIO)
     suspect = (
         finite
         & np.isfinite(same_median)
@@ -524,6 +579,7 @@ def cosmetic_correction(
         & (centre > same_median)
         & (centre > cross_median)
         & (centre > np.where(np.isfinite(same_max), same_max, -np.inf))
+        & spike_like
     )
     if hot_threshold is not None:
         suspect |= finite & (values >= hot_threshold)
@@ -531,13 +587,19 @@ def cosmetic_correction(
         suspect |= finite & (values <= cold_threshold)
 
     if warm_fraction > 0:
-        # WARM pixels: thermally elevated but not the local maximum.
-        # Threshold is relative: median + warm_fraction * (hot_level - median)
-        # so it tracks the frame instead of a magic ADU number.  Same
-        # cross-channel isolation test — stars fail it (bright everywhere),
-        # warm pixels pass it (hot in one channel class only).
-        hot_level = same_median + sigma * scale
-        warm_level = same_median + warm_fraction * np.maximum(hot_level - same_median, 0.0)
+        # WARM pixels: thermally elevated sites that are not the local maximum.
+        # Two guards, both measured (see WARM_MIN_EXCESS_SIGMA above):
+        #  * an absolute floor on the excess, because ``fraction * sigma`` alone
+        #    is a noise-tail threshold (it repaired 1.78 % of a real frame);
+        #  * the same spike-shape ratio, so PSF wings - elevated together with
+        #    their neighbours - are never replaced by the local median.
+        # A genuine warm pixel passes both; escaping a marginal one is the safe
+        # error, and a master dark (or the repeat-site map, AP-24) is the right
+        # tool for the population this floor gives up on.
+        # hot level for reference is ``same_median + sigma * scale``; the warm
+        # floor is the larger of ``fraction`` of it and the measured minimum.
+        level = max(warm_fraction * sigma, WARM_MIN_EXCESS_SIGMA)
+        warm_level = same_median + level * scale
         warm = (
             finite
             & ~suspect
@@ -546,6 +608,7 @@ def cosmetic_correction(
             & np.isfinite(warm_level)
             & (centre > warm_level)
             & (centre > cross_median + scale)
+            & spike_like
         )
         suspect |= warm
 

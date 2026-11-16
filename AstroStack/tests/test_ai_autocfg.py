@@ -50,7 +50,7 @@ def test_broadband_widefield_defaults():
     assert rec["registration"] == "auto"          # card 52: no constant
     assert _resolves_to_star_today(rec)           # ...and it still lands on star
     assert rec["cfa_split"] is False
-    assert rec["warm_fraction"] == 0.3
+    assert rec["warm_fraction"] == 0.0      # card 53: never guess on sky noise
     assert rec["mode"] == "balanced"
     # Frame/star counts do not prove sub-pixel dither diversity.
     assert rec["drizzle"] is False
@@ -74,10 +74,18 @@ def test_sparse_stars_keep_star_registration():
     assert _resolves_to_star_today(rec)
 
 
-def test_low_snr_raises_warm_repair():
-    assert recommend_config(_analysis(median_snr=5.0))["warm_fraction"] == 0.5
-    assert recommend_config(_analysis(median_snr=15.0))["warm_fraction"] == 0.4
-    assert recommend_config(_analysis(median_snr=40.0))["warm_fraction"] == 0.3
+def test_low_snr_does_not_raise_warm_repair():
+    """Card 53 / lesson S28: the old rule was backwards.
+
+    It raised warm_fraction as median SNR fell, which repaired the noise tail
+    (1.78 % of a real frame) and cost fwhm +14.6 %, detections -50 %.
+    Low SNR is the reason to be MORE conservative, not less.
+    """
+    for snr in (1.0, 5.0, 15.0, 40.0, 200.0):
+        assert recommend_config(_analysis(median_snr=snr))["warm_fraction"] == 0.0, (
+            f"median_snr={snr}: warm repair must stay off — a per-frame "
+            f"statistic cannot separate warm sites from the noise tail"
+        )
 
 
 def test_quality_spread_sets_threshold():

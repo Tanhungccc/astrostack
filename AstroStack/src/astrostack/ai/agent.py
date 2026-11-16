@@ -495,13 +495,19 @@ def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
     else:
         threshold = 0.0
 
-    # Warm repair: noisier data needs the warmer gate.
-    if snr < 10:
-        warm = 0.5
-    elif snr < 20:
-        warm = 0.4
-    else:
-        warm = 0.3
+    # Warm repair is OFF by default (card 53 / lesson S28).  The rule here used
+    # to be "noisier data needs the warmer gate" (0.5 / 0.4 / 0.3 by median SNR)
+    # — measured backwards.  On 4 Helix LP frames that knob alone cost
+    # fwhm +14.6 %, detections -50 %, peak/sky -39 %, because the relative
+    # threshold it computed (2.4 local MADs) is simply the upper tail of sky
+    # noise: it repaired 1.78 % of the frame.  The gate now floors the excess at
+    # WARM_MIN_EXCESS_SIGMA and requires spike shape, which makes any value
+    # harmless — and also makes it do almost nothing, because the genuine warm
+    # sites on this camera measure ~4 MADs, inside that same tail.  No per-frame
+    # statistic can separate them (measured 4:1 false:true); a master dark does
+    # it physically, and the multi-frame repeat-site map will do it statistically
+    # (roadmap AP-24).  Until then the autopilot does not guess.
+    warm = 0.0
 
     # CFA split only for narrowband data on a raw Bayer mosaic (2D shape).
     filters = [
@@ -575,7 +581,8 @@ def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
         f"Stacking: {stacking} ({n_lights} frame)",
         f"Registration: {registration} ({star_count} sao/frame trung bình)",
         f"Quality ≥: {threshold} (trung bình {quality:.0f}, lệch chuẩn {q_std:.1f})",
-        f"Warm repair: {warm} (SNR trung vị {snr:.1f})",
+        f"Warm repair: {warm} (off — a per-frame statistic cannot separate warm "
+        f"sites from the sky-noise tail, card 53; measured median SNR {snr:.1f})",
         f"CFA split: {'ON — phát hiện filter narrowband' if cfa_split else 'OFF — broadband hoặc mono'}",
         f"Palette: {palette}" + (
             " (Hubble SHO: SII→R, Ha→G, OIII→B)" if palette == "SHO" and cfa_split

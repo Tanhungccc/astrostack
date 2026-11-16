@@ -147,19 +147,29 @@ extern "C" __global__ void cosmetic_mosaic_fused(
         same_max = fmax_f(same_max, isfinite_f(same[i]) ? same[i] : ninf_f());
     }
 
+    /* card 53 / AP-23 guards — must stay identical to the numpy/CuPy twins
+       (WARM_MIN_EXCESS_SIGMA, SPIKE_ISOLATION_RATIO in astrostack.cosmetic).
+       rho = (centre - cross_median) / (centre - same_median) is ~1 for a
+       single-site defect and ~0.17 for an undersampled star core. */
+    const float excess_same = centre - same_median;
+    const float denom = fmax_f(excess_same, 1e-6f);
+    const bool spike_like = isfinite_f((centre - cross_median) / denom)
+        && ((centre - cross_median) / denom) >= ASTROSTACK_SPIKE_RATIO;
+
     bool suspect = finite_centre && isfinite_f(same_median)
         && isfinite_f(cross_median)
         && (fabs_f(centre - same_median) > sigma * scale)
         && (fabs_f(centre - cross_median) > sigma * scale)
         && (centre > same_median) && (centre > cross_median)
-        && (centre > same_max);
+        && (centre > same_max)
+        && spike_like;
     if (warm_fraction > 0.0f) {
-        float hot_level = same_median + sigma * scale;
-        float warm_level = same_median
-            + warm_fraction * fmax_f(hot_level - same_median, 0.0f);
+        const float level = fmax_f(warm_fraction * sigma, ASTROSTACK_WARM_FLOOR);
+        float warm_level = same_median + level * scale;
         bool warm = finite_centre && !suspect && isfinite_f(same_median)
             && isfinite_f(cross_median) && isfinite_f(warm_level)
-            && (centre > warm_level) && (centre > cross_median + scale);
+            && (centre > warm_level) && (centre > cross_median + scale)
+            && spike_like;
         suspect = suspect || warm;
     }
     dst[idx] = suspect
@@ -186,6 +196,21 @@ def _ensure_cache_dir() -> None:
         pass
 
 
+def _guard_defines() -> str:
+    """Prelude injecting the two card-53 guards from the Python constants.
+
+    The kernel, the numpy gate and both CuPy twins must implement ONE rule
+    (doctrine rule 7); the literals therefore come from ``astrostack.cosmetic``
+    instead of being retyped here.
+    """
+    from astrostack.cosmetic import SPIKE_ISOLATION_RATIO, WARM_MIN_EXCESS_SIGMA
+
+    return (
+        f"#define ASTROSTACK_SPIKE_RATIO {SPIKE_ISOLATION_RATIO}f\n"
+        f"#define ASTROSTACK_WARM_FLOOR {WARM_MIN_EXCESS_SIGMA}f\n"
+    )
+
+
 def get_cosmetic_module(cp: Any) -> Any:
     """Compile/memoize the cosmetic ``RawModule``; raises on failure.
 
@@ -201,7 +226,7 @@ def get_cosmetic_module(cp: Any) -> Any:
         _patch_nvrtc_cxx17(cp)
         _ensure_cache_dir()
         start = time.perf_counter()
-        module = cp.RawModule(code=_COSMETIC_CUDA)
+        module = cp.RawModule(code=_guard_defines() + _COSMETIC_CUDA)
         module.get_function("cosmetic_mosaic_fused")
     except Exception as exc:  # NVRTC raises a zoo of types
         raise StackError(

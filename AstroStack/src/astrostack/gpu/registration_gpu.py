@@ -556,6 +556,15 @@ def _cosmetic_mosaic_batch_device_reference(cp, mosaics, warm_fraction: float):
     for n in maxes[1:]:
         same_max = cp.maximum(same_max, n)
 
+    # card 53 / AP-23 guards, injected from astrostack.cosmetic so the oracle,
+    # the kernel, the host twin and the batch twin cannot drift apart.
+    from astrostack.cosmetic import SPIKE_ISOLATION_RATIO, WARM_MIN_EXCESS_SIGMA
+
+    spike_rho = (centre - cross_median) / cp.maximum(
+        centre - same_median, cp.float32(1e-6)
+    )
+    spike_like = cp.isfinite(spike_rho) & (spike_rho >= SPIKE_ISOLATION_RATIO)
+
     suspect = (
         finite
         & cp.isfinite(same_median)
@@ -565,12 +574,11 @@ def _cosmetic_mosaic_batch_device_reference(cp, mosaics, warm_fraction: float):
         & (centre > same_median)
         & (centre > cross_median)
         & (centre > same_max)
+        & spike_like
     )
     if warm_fraction > 0:
-        hot_level = same_median + sigma * scale
-        warm_level = same_median + warm_fraction * cp.maximum(
-            hot_level - same_median, cp.float32(0.0)
-        )
+        level = max(warm_fraction * sigma, WARM_MIN_EXCESS_SIGMA)
+        warm_level = same_median + level * scale
         warm = (
             finite
             & ~suspect
@@ -579,6 +587,7 @@ def _cosmetic_mosaic_batch_device_reference(cp, mosaics, warm_fraction: float):
             & cp.isfinite(warm_level)
             & (centre > warm_level)
             & (centre > cross_median + scale)
+            & spike_like
         )
         suspect = suspect | warm
 

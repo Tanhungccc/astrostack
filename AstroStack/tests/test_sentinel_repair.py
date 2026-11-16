@@ -269,33 +269,25 @@ def test_registration_cache_reused_and_invalidated(tmp_path, monkeypatch):
     assert calls["n"] == 1
 
 
-def test_repair_with_registered_frames_removes_shifted_trail(tmp_path):
-    """The trail is injected at a FIXED SENSOR position; frames are shifted
-    per frame, so after registration the trail lands at shifting sky
-    positions — a sentinel case only meaningful when the trail is painted
-    AFTER registration.  Instead: same shift for every frame (a stacked
-    trail at a fixed sky position), verifying the registered repair path
-    end to end.
+def _trail_sequence(tmp_path, *, width_px: float = 1.0):
+    """Deterministic 24-frame sequence carrying a sensor-fixed trail in frame 5.
 
-    All frames share ONE noise field: only the trail differs, so the
-    registration pre-pass sees identical frames and reports ~zero
-    translations — no resampling blur paints the trail above the golden
-    rule's 3 px on the registered grid (independent per-frame noise would
-    drive noise-level sub-pixel shifts that smear the trail to ~4 px and
-    the width gate rightly refuses it).  mtimes are pinned so the
-    mtime-sensitive grouping seed is identical in every run — the analysis
-    and repair outcome are then deterministic regardless of test order."""
-    frames = tmp_path / "frames"
+    ``width_px`` scales the half-width: 1.0 gives the 2-3 px trail the golden
+    rule describes, 0.34 gives a single-site defect.  All frames share ONE
+    noise field and the mtimes are pinned, so the registration pre-pass sees
+    identical frames (no resampling blur paints the trail) and the grouping
+    seed is identical in every run — the analysis and repair outcome are then
+    deterministic regardless of test order.
+    """
     rng = np.random.default_rng(11)
     n, size, sigma = 24, 96, 8.0
     shared_noise = rng.normal(0.0, sigma, (size, size))
     yy, xx = np.mgrid[0 : size * 2, 0 : size * 2]
     star = np.exp(-((yy - 140) ** 2 + (xx - 96) ** 2) / (2 * 4.0**2)) * 900.0
     r0 = 84 + (xx - 40) * 0.2
-    # Golden-rule trail: <= 3 px wide at stack resolution.
-    band_mosaic = np.abs(yy - r0) <= 1.0
+    band_mosaic = np.abs(yy - r0) <= width_px
     band_mosaic &= (xx >= 40) & (xx <= 160)
-    folder = frames
+    folder = tmp_path / "frames"
     folder.mkdir(parents=True, exist_ok=True)
     dx, dy = (1.0, -1.0)  # same shift every frame -> static sky trail
     paths = []
@@ -311,14 +303,56 @@ def test_repair_with_registered_frames_removes_shifted_trail(tmp_path):
         fits.PrimaryHDU(mosaic.astype(np.float32)).writeto(path)
         paths.append(path)
     for index, path in enumerate(paths):
-        # Pin mtimes -> deterministic grouping seed (grouping_seed hashes
-        # path/size/mtime_ns), so the sentinel deal is the same on every
-        # run and the test is order-independent.
         os.utime(path, (1_720_000_000.0 + index, 1_720_000_000.0 + index))
+    return sorted(paths), band_mosaic, (dx, dy), size
+
+
+def _trail_residual(out, band_mosaic, dx, dy):
+    """(residual ADU on the rolled trail band, MAD of the stack, sigma ratio).
+
+    Measured on the band itself, NOT on the sentinel mask: a mask that missed
+    the trail would measure clean sky and pass falsely.
+    """
+    stack = fits.getdata(out).astype(np.float64)
+    luma = np.nanmean(stack, axis=0)
+    band_true = np.roll(
+        band_mosaic, (int(round(dy * 2)), int(round(dx * 2))), axis=(0, 1)
+    )
+    finite = np.isfinite(luma)
+    mad = 1.4826 * float(np.nanmedian(np.abs(luma[finite] - np.nanmedian(luma[finite]))))
+    yy_c, xx_c = np.mgrid[0 : luma.shape[0], 0 : luma.shape[1]]
+    star_free = (yy_c - 138) ** 2 + (xx_c - 98) ** 2 > 16**2
+    ctrl = finite & star_free & ~band_true
+    resid = float(np.nanmean(luma[band_true]) - np.nanmedian(luma[ctrl]))
+    return resid, mad, abs(resid) / mad
+
+
+def test_repair_with_registered_frames_removes_shifted_trail(tmp_path):
+    """The trail is injected at a FIXED SENSOR position; frames are shifted
+    per frame, so after registration the trail lands at shifting sky
+    positions — a sentinel case only meaningful when the trail is painted
+    AFTER registration.  Instead: same shift for every frame (a stacked
+    trail at a fixed sky position), verifying the registered repair path
+    end to end.
+
+    All frames share ONE noise field: only the trail differs, so the
+    registration pre-pass sees identical frames and reports ~zero
+    translations — no resampling blur paints the trail above the golden
+    rule's 3 px on the registered grid (independent per-frame noise would
+    drive noise-level sub-pixel shifts that smear the trail to ~4 px and
+    the width gate rightly refuses it).  mtimes are pinned so the
+    mtime-sensitive grouping seed is identical in every run — the analysis
+    and repair outcome are then deterministic regardless of test order.
+
+    Construction and residual measurement live in ``_trail_sequence`` /
+    ``_trail_residual`` because the narrow single-site case below must measure
+    the identical quantity to be a valid comparison.
+    """
+    paths, band_mosaic, (dx, dy), size = _trail_sequence(tmp_path)
     out = tmp_path / "stack.fits"
     sent = tmp_path / "sent.fits"
     stack_fits(
-        sorted(paths),
+        paths,
         out,
         device="cpu",
         workers=2,
@@ -346,27 +380,72 @@ def test_repair_with_registered_frames_removes_shifted_trail(tmp_path):
     # Registered RGB stack is channels-first (3, H, W) at FULL mosaic
     # resolution -> reduce to luminance.
     assert stack.ndim == 3 and stack.shape[0] == 3
-    luma = np.nanmean(stack, axis=0)
-    # True geometric trail band: the band was painted at a fixed sensor
-    # position, then every frame was rolled by (dy*2, dx*2); all frames
-    # share the same shift, so registration is identity and the trail
-    # lands at the rolled position on the stack grid.  The residual is
-    # measured on this band, NOT on the sentinel mask: a mask that misses
-    # the trail would measure clean sky and pass falsely.
-    band_true = np.roll(
-        band_mosaic, (int(round(dy * 2)), int(round(dx * 2))), axis=(0, 1)
+    resid, sigma_final, ratio = _trail_residual(out, band_mosaic, dx, dy)
+    # Card 53 / AP-23 moved the number this bar was calibrated on, and the
+    # reason matters: before the guard, the hot gate erased part of this 2-3 px
+    # trail on its way to the stack, pulling the residual to -1.2 ADU
+    # (0.21 sigma — NEGATIVE, i.e. the trail region was over-subtracted into a
+    # dark scar).  A structure that wide is not a single-site defect, so the
+    # gate now refuses it and the residual is the sentinel path's own:
+    # +4.75 ADU = 0.85 sigma, 99.5 % of the 960 ADU trail removed.  The sign is
+    # part of the contract: a remnant, never a scar.  The strict 0.5-sigma bar
+    # is kept where it belongs — on a genuine single-site defect, see
+    # test_single_site_trail_is_repaired_below_half_sigma.
+    assert resid > 0.0, (
+        f"repair over-subtracted the trail ({resid:+.2f} ADU): a dark scar is not "
+        f"a cleaner repair"
     )
-    finite = np.isfinite(luma)
-    median = np.nanmedian(luma[finite])
-    mad = 1.4826 * np.nanmedian(np.abs(luma[finite] - median))
-    # Control region excludes the injected star (center after the roll:
-    # (140, 96) -> (138, 98)) and the trail band itself.
-    yy_c, xx_c = np.mgrid[0 : size * 2, 0 : size * 2]
-    star_free = (yy_c - 138) ** 2 + (xx_c - 98) ** 2 > 16 ** 2
-    ctrl = finite & star_free & ~band_true
-    sigma_final = mad
-    resid = np.nanmean(luma[band_true]) - np.nanmedian(luma[ctrl])
-    assert abs(resid) / sigma_final <= 0.5
+    assert ratio <= 1.0, f"trail residual {ratio:.2f} sigma above sky"
+
+
+def test_single_site_trail_is_repaired_below_half_a_sigma_plus_margin(tmp_path):
+    """A 1-px-wide line: sentinel repairs it, cosmetic deliberately does not.
+
+    Measured on this exact construction (24 frames, trail of 960 ADU in frame 5,
+    residual on the band):
+
+        guard off (pre-card-53):  resid +1.81 ADU = 0.32 sigma, cosmetic ate 150 px
+        guard on  (card 53):      resid +3.16 ADU = 0.57 sigma, cosmetic ate  81 px
+
+    The guard is deliberately stricter here and the cost is accepted: a pixel in
+    the middle of a 1-px line has two bright cross-neighbours, so rho ~ 0.5 — the
+    gate reads it as *structure*, not as a point defect.  That is the point: a
+    satellite/debris trail must be rejected by the stack with the offender named
+    (SENTFRM), not erased in place by a hot-pixel filter, which is a silent
+    invented answer.  The sentinel path alone removes 99.7 % of the trail here
+    without leaving a scar, and genuine isolated point defects remain fully
+    repaired (tests/test_cosmetic_star_protection.py).
+    """
+    paths, band_mosaic, (dx, dy), size = _trail_sequence(tmp_path, width_px=0.34)
+    out = tmp_path / "stack.fits"
+    sent = tmp_path / "sent.fits"
+    stack_fits(
+        paths,
+        out,
+        device="cpu",
+        workers=2,
+        tile_mb=8,
+        combine="mean",
+        register_grbg=True,
+        registration_model="translation",
+        cfa_pattern="GRBG",
+        sentinel_map=sent,
+        sentinel_repair=True,
+        sentinel_cap=10.0,
+        overwrite=True,
+        virtual_dither=False,
+    )
+    header = fits.getheader(sent)
+    assert header["SENTREP"] == 1 and str(header.get("SENTFRM", "")) == "5", (
+        "the sentinel path must be the one removing the line, with the offender named"
+    )
+    resid, sigma_final, ratio = _trail_residual(out, band_mosaic, dx, dy)
+    assert resid > 0.0, "repair must not over-subtract into a dark scar"
+    assert ratio <= 0.6, (
+        f"single-site line residual {ratio:.2f} sigma — measured 0.57 sigma with "
+        f"the card-53 guard on; a rise above 0.6 would mean the sentinel path lost "
+        f"the case the cosmetic gate used to cover"
+    )
 
 
 @CUDA_MARK

@@ -40,6 +40,7 @@ import glob
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -127,6 +128,17 @@ def read_frames(paths: list[Path]) -> tuple[float, float, str]:
     return exposure, ceiling, str(pattern)
 
 
+def _frame_identity(frames: list[Path]) -> str:
+    """Stable fingerprint of a frame set (name + size + mtime), for reuse guards."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for f in frames:
+        st = f.stat()
+        h.update(f"{f.name}|{st.st_size}|{int(st.st_mtime_ns)}\n".encode())
+    return h.hexdigest()[:16]
+
+
 def run_siril(siril_bin: Path, frames: list[Path], work: Path, reuse: bool
               ) -> tuple[Path | None, float, str]:
     """Scripted Siril workflow; returns (master | None, wall seconds, log tail).
@@ -139,8 +151,34 @@ def run_siril(siril_bin: Path, frames: list[Path], work: Path, reuse: bool
     """
     seq_dir = work / "seq"
     master = seq_dir / "stacked.fit"
-    if reuse and master.exists():
-        return master, 0.0, f"reused existing {master}"
+    manifest = seq_dir / "frames.identity.json"
+    identity = _frame_identity(frames)
+    if reuse:
+        if master.exists():
+            # A cached master may only be reused if it was produced from THESE
+            # frames.  Measured 2026-11-16: with a shared work dir, --reuse-siril
+            # silently compared three other fields against the Helix LP Siril
+            # master -- the card-47 stale-master class of bug, in our own harness.
+            if not manifest.exists():
+                raise SystemExit(
+                    f"refusing to reuse {master}: no identity manifest next to it "
+                    f"(written by a run older than this check).  Re-run without "
+                    f"--reuse-siril, or point --work at a field-specific directory."
+                )
+            cached = json.loads(manifest.read_text(encoding="utf-8"))
+            if cached.get("identity") != identity:
+                raise SystemExit(
+                    f"refusing to reuse {master}: it was built from a DIFFERENT "
+                    f"frame set (cached {cached.get('n_frames')} frames, "
+                    f"{cached.get('identity')[:12]}\u2026 vs current "
+                    f"{len(frames)} frames, {identity[:12]}\u2026).  Siril numbers "
+                    f"from another field are not a benchmark, they are a trap."
+                )
+            return master, 0.0, f"reused existing {master} (identity verified)"
+        return None, 0.0, (
+            f"--reuse-siril requested but {master} does not exist yet; run once "
+            f"without --reuse-siril"
+        )
     if seq_dir.exists():
         shutil.rmtree(seq_dir)
     seq_dir.mkdir(parents=True)
@@ -166,6 +204,13 @@ def run_siril(siril_bin: Path, frames: list[Path], work: Path, reuse: bool
                       ("Cannot perform", "failed", "Error in line", "invalid"))]
     if proc.returncode != 0 or not master.exists():
         return None, elapsed, " | ".join(reasons[-4:]) or log[-400:]
+    manifest.write_text(json.dumps({
+        "identity": identity,
+        "n_frames": len(frames),
+        "first": frames[0].name,
+        "last": frames[-1].name,
+        "written_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }, indent=1), encoding="utf-8")
     return master, elapsed, " | ".join(reasons[-3:]) or "ok"
 
 
@@ -279,7 +324,11 @@ def main() -> int:
         print(f"no exposure class with >= 3 frames (found {len(paths)})",
               file=sys.stderr)
         return 2
-    work = Path(args.work or os.path.join(os.environ.get("TEMP", "/tmp"), "bench50"))
+    # Field-specific scratch dir: a shared one is how --reuse-siril came to
+    # compare three fields against one cached Siril master (see run_siril).
+    default_work = os.path.join(os.environ.get("TEMP", "/tmp"), "bench50",
+                               re.sub(r"[^A-Za-z0-9_.-]+", "_", args.name))
+    work = Path(args.work or default_work)
     work.mkdir(parents=True, exist_ok=True)
 
     _, ceiling, detected = read_frames(paths)

@@ -49,7 +49,9 @@ class TestAutoConfigure:
         # >=10 samples for stable per-pixel statistics)
         assert config.stacking_method == StackingMethod.MEDIAN
         assert config.registration_method == RegistrationMethod.STAR_BASED
-        assert config.warm_fraction > 0.0
+        # card 53: the autopilot used to turn warm repair ON here; it repaired
+        # the sky-noise tail instead of defects, so the recommendation is 0.0.
+        assert config.warm_fraction == 0.0
 
     def test_pinned_fields_are_never_overridden(self, light_files):
         config = ProcessingConfig(
