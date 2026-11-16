@@ -117,7 +117,7 @@ Cột quyết định: một thuật toán chỉ có giá trị khi nó nằm tr
 | `N-47i` GUI / giảm knob | **AP-14** (deferred) |
 | `N-48b` gate fused | ✅ xong (card 49) |
 | `N-48c` auto registration model | **AP-6** |
-| `N-48e` A/B registration mạnh hơn (FWHM/retention) | **AP-7** |
+| `N-48e` A/B registration mạnh hơn (FWHM/retention) | **AP-7b** |
 | `N-49a` fused acceptance ≥16 frame | **AP-12** |
 | `N-50` định nghĩa + đo chỉ tiêu | **AP-2** |
 | `S21` registration zero-lag | ✅ đóng ở cả 3 route (card 48/48b/49) |
@@ -163,10 +163,11 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
 > `recommend_config` hardcode `registration="star"` (`agent.py:472`) trong khi
 > `registration_model != "star"` là một trong 14 điều khoản drizzle-v2
 > (`cli.py:1713-1741`) ⇒ não tự tay chặn engine drizzle tốt nhất mỗi khi nó khuyên
-> drizzle. Phải bỏ hardcode đó (**AP-7**) trước khi AP-4 claim phần thắng drizzle.
+> drizzle. Card 52 đã bỏ hardcode đó (**AP-7** nửa đầu), nhưng đo tiếp ra điều ngược: chuyển sang `translation` **làm ảnh tệ hơn** (−9,3 % FWHM, −19 % sao ở 0,80 px), nên phần thưởng drizzle v2 phải **đo xong mới được lấy** (**AP-7b**).
 | **AP-5** | Auto-PCC: policy chọn v2 (khi `star_integrity.ok` + `assess_catalog_readiness` đạt) else v1, ghi `PCCFALLBACK=<reason>`; white reference cũng tự chọn | code | AP-4 | test headless ghim từng reason; **không** có selector mới | ⚪ |
 | **AP-6** | Auto registration model: `unreliable` vượt ngưỡng → tự pre-pass star model, stamp `REGMODEL=AUTO→star` | code | AP-4 | Helix 825 stride 25: tự đổi model, giữ ≥95% sao, không raise đột ngột | ⚪ |
-| **AP-7** | Nguồn hoá ngưỡng agent + estimator A/B: thay 4 hằng số chưa nguồn bằng số đo; bỏ hardcode `registration="star"` | đo+code | AP-2 | mỗi ngưỡng có comment nguồn + A/B trong card; gate scatter giảm ≥1.5×, \|ΔK\| ≤5% | ⚪ |
+| **AP-7** | Nguồn hoá ngưỡng agent + estimator A/B: thay 4 hằng số chưa nguồn bằng số đo; **bỏ hardcode `registration="star"` → `auto`** | đo+code | AP-2 + **card 52** | ✅ nửa đầu: hằng số đã mất (`agent.py`), `registration.model` + `plan(rotation_decision=)` đã nối, RAM route ghim về `STAR_BASED` nên **không đổi điểm ảnh** (F48). ❌ nửa sau: **không** mở drizzle v2 bằng `translation` — card 52 §3.5 đo translation **thua 9,3 % FWHM, −19 % n_stars ở corner smear 0,80 px** | 🟡 **một nửa → AP-7b** |
+| **AP-7b** | (card 52 §3.6) Đo **đường cong FWHM-vs-smear**: A/B `star`↔`translation` trên ≥4 field × ≥4 baseline theo protocol card 50, rồi **mới** chốt `SAFE_CORNER_PX` (hiện để `None` có chủ đích — một data point không sinh ra ngưỡng) | đo | AP-7 | ngưỡng kèm số + CI; `plan` chỉ chọn `translation` khi measurement đạt ngưỡng ⇒ drizzle v2 mở **bằng chứng**, không bằng tuyên bố | 🔵 **mở — gate thật của AP-4** |
 | **AP-8** | Self-check cuối chuỗi: không cho xuất ảnh hỏng (star_integrity, FWHM, bão hòa, ΔE nền, NaN) | code | AP-4 | vector master-starless bị chặn + in lý do | ⚪ |
 | **AP-9** | **One-command** `astrostack process <dir> -o out.fits` = AP-4…AP-8 + báo cáo "đã chọn X vì Y" | code | AP-4,5,6,8 | 3 field, 0 tham số, ảnh đạt AP-2 gate | ⚪ |
 | **AP-10** | Inventory stale master (`NGC7293_master{,_v2,_v3}`) + số head-to-head mới thay số đã rút | dữ liệu | AP-2 | page [[Dữ liệu thật và quy trình kiểm chứng]] cập nhật | 🔵 |
@@ -182,7 +183,7 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
 
 1. **Đợt 1 — trung thực trước đã** (xong 2026-11-16): **AP-1** (veto autopilot) · **AP-2** (thước + harness) · **AP-3/M1** (`pilot/plan.py`). Còn lại của đợt: **AP-10/AP-11** (dọn số & API để đo đúng).
 2. **Đợt 2 — nối cho hết + cho chảy** (user 2026-11-16: đảm bảo các chi vận hành, trả kết quả đúng, **không nghẽn**):
-   - **AP-7⚠** bỏ hardcode `registration="star"` → **AP-4 (M2/M3)**: `pilot/run.py` điều khiển `fits_stack` (mở khóa IKSS, auto-exclude, 5/9 combine, tiled+fused, drizzle v2, gate, provenance) → **AP-8** self-check chặn ảnh hỏng.
+   - **AP-7 ✅ nửa đầu** (bỏ hardcode, nối `registration.model`) → **AP-7b** (đo đường cong FWHM-vs-smear để có ngưỡng thật) → **AP-4 (M2/M3)**: `pilot/run.py` điều khiển `fits_stack` (mở khóa IKSS, auto-exclude, 5/9 combine, tiled+fused, drizzle v2, gate, provenance) → **AP-8** self-check chặn ảnh hỏng. Card 52 đổi thứ tự này: AP-4 không còn “chỉ chờ bỏ hardcode”, nó chờ **ngưỡng đo được**.
    - **AP-21 = dựng Chronos** — đúng 4 luật Đ1–Đ4 ([[Phương pháp của dự án]] §1b): một lượt đọc duy nhất (bỏ 42 % thời gian là lượt sàng khung đọc lại), hàng đợi có trần theo RAM, dồn ngược khi stage sau nghẽn, WCS bootstrap có điều kiện, cắt ~6,6 s chi phí cố định.
    - **Mỗi bước có gate**: parity \|Δ\| = 0 vs `astrostack stack` + matrix card 50 không lùi (F48).
 3. **Đợt 3 — chất lượng & autopilot nâng cao** (sau khi đường ống đã đúng và đã nhanh): **AP-18** (màu, gate của AP-5) · **AP-19** (số sao, gate của AP-7) · **AP-5** auto-PCC/white-ref · **AP-6** auto registration-model · **AP-20** chính sách theo regime · **AP-16** post-process policy · **AP-9** one-command · **AP-22** model Alcyone (đang 🔒 chờ ở đây). GUI (**AP-14**) và GPU fast-path (**AP-12**) vẫn 🔒 như cũ.
@@ -190,7 +191,7 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
 ## 6. Đang đứng ở đâu (cập nhật 2026-11-16, phiên 9)
 
 - **AP-3 xong** (`6f43805`): card 51 + M1 (`pilot/plan.py` — `Plan`/`EngineChoice`, mapping 100% keys của `recommend_config`, `choose_drizzle_engine` dời từ `cli.py:1713-1741`, 30 test). Chưa đổi hành vi: production chưa import `pilot`.
-- **Kế tiếp**: **AP-4 = M2/M3** (`pilot/run.py` điều khiển `stack_fits`), nhưng **AP-7⚠ phải bỏ hardcode `registration="star"` trước** (đang chặn drizzle v2 — card 51 §4). Sau đó AP-18/AP-19 là gate của AP-5/AP-7.
+- **Kế tiếp**: **AP-7b** — đo đường cong FWHM-vs-smear (card 52 §3.5 chứng minh `translation` thua ở 0,80 px nên chưa được mở drizzle v2 bằng cách đổi model); rồi **AP-4 = M2/M3** (`pilot/run.py`). AP-18/AP-19 vẫn là gate của AP-5/AP-7.
 - Matrix đầu (§4.1) nói thẳng: **chưa vượt Siril** — thắng `fwhm_px` 3/3, `bg_gradient_pct` 3/3, robustness (NGC 7023: Siril không đăng ký được, ta ra master); thua `delta_e_sky` 3–8× (**AP-18**) và `n_stars` −19…−25% (**AP-19**); `snr_per_sqrt_s` hòa.
 - Còn mở từ phiên 7: **AP-17** (`auto_finish` chết vì ONNX thiếu CUDA EP) và **doc drift** (`SIRIL_PARITY` ghi "no Malvar/VNG" trong khi `cfa.py:700 debayer_rggb_vng` tồn tại và agent đang khuyên `vng`) → AP-13.
 - Ràng buộc: CPU trước — GPU sau ⇒ AP-12 🔒; GUI sau cùng ⇒ AP-14 🔒; phương pháp chưa tồn tại (BM3D, star-removal, AI deconv, coverage-aware coadd, X-Trans/Malvar, RAW/SER) hoãn tới sau mốc *worked-and-right*.

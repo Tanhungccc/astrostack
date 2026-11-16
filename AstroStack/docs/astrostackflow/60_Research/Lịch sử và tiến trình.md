@@ -84,6 +84,13 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 > [!warning] Dirty tree
 > Phân biệt commit state vs working tree. Trước khi hứa "đã fix/xong", luôn `git status` + test mục tiêu/full suite phù hợp.
 
+> [!info] 2026-11-16 (phiên 10) — **AP-7 đo xong, và nó đổi luôn thứ tự ưu tiên** (card 52)
+> * Module mới `registration/model.py`: estimator rotation đi trên centroid mà gate **đã trích** (0 lần đọc khung — luật Đ4), parity ≤0,019° với anchor tam giác trên 8 cặp rộng, dấu đúng 7/8 (cặp lệch là 11 s: cả hai trong nền nhiễu ~0,015°).
+> * Bỏ hardcode `registration="star"` → `auto`; RAM route map về `STAR_BASED` qua `_registration_method_for_ram` nên **không đổi điểm ảnh** (F48), plan route giải qua rule.
+> * Kết quả ngược kỳ vọng: `translation`+gate **thua** `star` trên mọi axis (fwhm 3,778 vs 3,427; n_stars 132 vs 162; peak/sky 10,50 vs 11,17) **tại corner smear 0,80 px**, và `AUTO` trên máy RAM mất 18 % peak/sky ⇒ ngưỡng 1,5 px vay từ support gate là **sai khái niệm** (S26), nên `SAFE_CORNER_PX=None` — từ chối chọn `translation`แทน việc chế số.
+> * Lần A/B đầu của tôi **vô hiệu** vì so hai canvas khác nhau (đúng cái bẫy card 50 đã ghi); phải cắt theo `CLIPX/CLIPY/CLIPW/CLIPH` rồi mới được kết luận.
+> * Hệ quả roadmap: **AP-4 giờ bị gate bởi AP-7b** (đo đường cong FWHM-vs-smear), không phải bởi "bỏ hardcode".
+
 ## Bước kế tiếp khả thi
 
 > [!important] Không còn nằm ở đây

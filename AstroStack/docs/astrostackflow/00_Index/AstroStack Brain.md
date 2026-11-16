@@ -32,6 +32,8 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 
 ## Bước kế tiếp khả thi (2026-11-16)
 
+> [!warning] Card 52 đã đổi một bước ngoặt: **AP-7 không còn là "bỏ hardcode rồi là mở drizzle v2"**. Đo thật trên 4 field cho thấy (a) rotation là có thật và tăng theo Δt (NGC 7293: −0,1746° ở 93 phút = 3,17 px góc), (b) nhưng **dịch sang `translation` làm ảnh XẤU HƠN**: fwhm 3,778 vs 3,427, n_stars 132 vs 162, peak/sky 10,50 vs 11,17 trên cùng 4 khung Helix, smear chỉ 0,80 px. Nên `SAFE_CORNER_PX = None` (module từ chối chọn `translation` thay vì bịa ngưỡng), và **AP-7b** (đo đường cong FWHM-vs-smear) mới là gate thật của AP-4. Chi tiết: `reports/research_20261106/52_research_card_rotation_and_model_choice.md`, nợ **S26**.
+
 > [!tip] Tên gọi chính thức (F51, để khỏi lạc): phương pháp = **Tuyển chọn theo đo lường**; tầng quản lý dòng chảy = **Chronos** (4 luật Đ1–Đ4). Tất cả ở [[Phương pháp của dự án]].
 
 > [!important] Thứ tự công việc **không** còn nằm ở đây

@@ -87,6 +87,42 @@ Chứng minh end-to-end (bộ 4 frame GRBG tổng hợp có pattern tĩnh đủ 
 
 **Việc còn mở của registration** (chi tiết + trạng thái: [[Roadmap — Autopilot tới ảnh đẹp hơn Siril]] §4): **AP-6** lớp `no_reliable_translation` (11/139) mới *khuyên* `--registration-model star`, chưa tự chuyển · **AP-7** sweep ≥100 cặp trên field dày + A/B FWHM/aperture retention 12-frame strided · **AP-12** 🔒 gate fused mới nghiệm thu 6 frame, budget card 49 §9 đòi ≥16 · `REGSUP`/`REGSTATE` per-frame trong `status.jsonl` (thuộc AP-6).
 
+## Card 52 (2026-11-16) — rotation có thật, và vì sao **không được hằng số nào**
+
+Module mới: `src/astrostack/registration/model.py` (pure, không I/O).
+
+| API | Dùng gì | Chi phí |
+|---|---|---|
+| `rotation_from_paired_centroids(ref_pts, mov_pts, dx, dy)` | similarity fit (Procrustes/Umeyama) trên **chính centroid list mà support gate đã trích** ⇒ đo rotation của 1 cặp mà không đọc khung lần hai (luật Đ4 của Chronos). 8 px *catch* ở vòng 1, 4 px *accept* từ vòng 2, một lượt MAD k_sigma=6 | ~µs trên ≤120 điểm, **0 lần đọc thêm** |
+| `corner_displacement_px(rot, H, W)` | đổi góc ra **thứ thật sự phá ảnh**: `hypot(H/2,W/2)·|rad|`, tính bằng **plane px** (1 plane px = 2 mosaic px) | pure |
+| `choose_registration_model(corners, max_corner_px=SAFE_CORNER_PX)` | `ModelDecision(value, reason, evidence)` | pure |
+
+**Số đã đo** (probe `scripts/probe_registration_model_20261116.py`, 4 field):
+
+| cặp | Δt | rot (anchor) | rot (centroid-fit) | corner px |
+|---|---|---|---|---|
+| NGC 7293 +150 | 28 phút | −0.0755° | −0.0795° | 1.30 |
+| NGC 7293 +300 | 55 phút | −0.1237° | −0.1414° | 2.32 |
+| NGC 7293 +500 | 93 phút | −0.1746° | −0.1936° | **3.17** |
+| M 45 +150 | 35 phút | +0.0472° | +0.0435° | 0.71 |
+
+Hai estimator độc lập khớp nhau **≤0,019°**, dấu đúng 7/8 (cặp lệch là 11 s — cả hai nằm trong nền nhiễu ~0,015°).
+
+Ba kết luận buộc đổi kế hoạch:
+
+1. **Rotation có thật và đơn điệu theo Δt**, dấu nhất quán trong một field, **ngược nhau giữa các field** ⇒ `translation` hay `star` đều không thể là hằng số.
+2. `PC_ROTATION_VETO_DEG = 2.0` tương ứng **32,8 plane px** — lỏng gấp ~22 lần ngưỡng của gate; nó là tripwire "PC ra đồ rác", **không phải** bộ chọn model. Đừng dùng lại.
+3. **`star` không phải tập an toàn**: ở Δt = 802 s, RANSAC thô trả `rot −7,22° / tx 2980 px / conf 0,029 / support 0,000`; chỉ có guard `pipeline.py:624-636` (`|dx| > 0.8w`, `conf < 0.05`) chặn lại — chặn bằng độ lớn, không bằng hiểu rotation.
+
+Và **A/B quyết định** (4 khung Helix LP, gate bật, cùng vùng ảnh):
+
+| đường | `star` | `translation`(+gate) | kết luận |
+|---|---|---|---|
+| tiled (`--engine tiled`) | fwhm 3,427 · n_stars 162 · peak/sky 11,17 · snr 6,69 | 3,778 · 132 · 10,50 · 6,35 | translation **thua mọi axis** ở corner 0,80 px |
+| RAM autopilot | peak/sky 9,64 · snr 5,33 | `AUTO`: 7,88 · 4,82 | AUTO **hồi quy 18 %** ⇒ F48 FAIL |
+
+Vì vậy `agent.py` không còn hằng số (`"auto"`), nhưng **RAM route được map về `STAR_BASED`** (`_registration_method_for_ram`, ghi A/B trong docstring) để không đổi điểm ảnh; `pilot.plan` giải `auto` qua `registration.model`; và `SAFE_CORNER_PX = None` — module **từ chối** chọn `translation` cho tới khi AP-7b đo xong đường cong FWHM-vs-smear.
+
 ## Bẫy
 
 > [!warning] `source_map` là output→source
@@ -104,7 +140,7 @@ Chứng minh end-to-end (bộ 4 frame GRBG tổng hợp có pattern tĩnh đủ 
 
 ## Test bảo vệ
 
-`test_registration.py`, `test_registration_phase.py`, `test_registration_lattice.py`, `test_registration_support.py` (29 test gate card 48+49), `test_registration_gpu_batch.py`, `test_fused_warp_parity.py`, `test_staged_upload_device_passthrough.py` (pin S23, chạy không cần GPU), `test_wcs_bootstrap.py`, `test_sentinel_repair.py` (pin cache v2).
+`test_registration.py`, `test_registration_phase.py`, `test_registration_lattice.py`, `test_registration_support.py`, `test_registration_model.py` (20 test card 52) (29 test gate card 48+49), `test_registration_gpu_batch.py`, `test_fused_warp_parity.py`, `test_staged_upload_device_passthrough.py` (pin S23, chạy không cần GPU), `test_wcs_bootstrap.py`, `test_sentinel_repair.py` (pin cache v2).
 
 ## Liên kết
 
