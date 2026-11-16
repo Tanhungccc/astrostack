@@ -1,0 +1,59 @@
+{
+ "card": "50",
+ "generated_utc": "2026-11-16T10:04:04.835350+00:00",
+ "field": "ngc7023",
+ "frames": "D:/Users/LENOVO/Downloads/NGC 7023_sub1/NGC 7023_sub/*.fit",
+ "frames_seen": 823,
+ "frames_used": 20,
+ "exposure_s_per_frame": 20.0,
+ "cfa_pattern": "GRBG",
+ "ceiling_adu": 65535.0,
+ "siril_version": "siril 1.2.6",
+ "timings_s": {
+  "siril": 0.5,
+  "astrostack": 6.1
+ },
+ "recipes": {
+  "siril": "link -> register -2pass -> seqapplyreg -> stack rej 3 3 -norm=addscale",
+  "astrostack": "stack --register --registration-model translation --sigma-low 3 --sigma-high 3 --normalize addscale --engine auto --tile-mb 128"
+ },
+ "notes": {
+  "siril": "atRecalcTrans: only 5 stars in list(s), require at least 6initial call to atFindTrans failed | initial call to atFindTrans failed | initial call to atFindTrans failed | Reading sequence failed, file cannot be opened: seq.seq.",
+  "astrostack": "ed: stats 16/20\nfused: stats 20/20\nastrostack: fused registration gate (card 49): scored=19 probe_ok=18 escalated=1 override=1 unreliable=0 unmeasured=0 downloaded=11.9 MB gate=0.32 s\nWARNING: VerifyWarning: Card is too long, comment will be truncated. [astropy.io.fits.card]\n | REGMETH=PHASE+SUPPORT"
+ },
+ "metrics": {
+  "astrostack": {
+   "fwhm_px": 3.7796486697665426,
+   "fwhm_se": 0.012484255304632891,
+   "elongation": 1.2418729351545674,
+   "n_stars": 146,
+   "snr_per_sqrt_s": 0.9714411860034347,
+   "delta_e_sky": 49.66548642302304,
+   "hot_residue": 0,
+   "bg_gradient": 3.3333028157551325,
+   "bg_gradient_pct": 0.08174588985646174,
+   "sky_level": 4077.6396484375,
+   "nan_fraction": 0.0,
+   "frames_kept": 20,
+   "frames_dropped": 0,
+   "knobs_touched": 0,
+   "notes": [
+    "plane=green_channel(rgb)"
+   ],
+   "layout": "rgb",
+   "shape": [
+    3,
+    1920,
+    1080
+   ],
+   "master": "C:\\Users\\LENOVO\\AppData\\Local\\Temp\\bench50_n7023\\ours\\ours.fit"
+  },
+  "siril": {
+   "siril_status": "failed",
+   "failure": "atRecalcTrans: only 5 stars in list(s), require at least 6initial call to atFindTrans failed | initial call to atFindTrans failed | initial call to atFindTrans failed | Reading sequence failed, file cannot be opened: seq.seq.",
+   "wall_s": 0.5
+  }
+ },
+ "verdict": null,
+ "verdict_reason": "weights for a composite score are an open user decision (card 50 \u00a77); this harness reports the matrix only."
+}

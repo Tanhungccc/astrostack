@@ -1,0 +1,84 @@
+{
+ "card": "50",
+ "generated_utc": "2026-11-16T10:00:21.529446+00:00",
+ "field": "helix_lp",
+ "frames": "bench_siril/in/Light_NGC 7293_10.0s_LP_*.fit",
+ "frames_used": 20,
+ "exposure_s_per_frame": 10.0,
+ "cfa_pattern": "GRBG",
+ "ceiling_adu": 33522.0,
+ "siril_version": "siril 1.2.6",
+ "timings_s": {
+  "siril": 0.0,
+  "astrostack": 8.1
+ },
+ "recipes": {
+  "siril": "link -> register -2pass -> seqapplyreg -> stack rej 3 3 -norm=addscale",
+  "astrostack": "stack --register --registration-model translation --sigma-low 3 --sigma-high 3 --normalize addscale --engine auto --tile-mb 128"
+ },
+ "notes": {
+  "siril": "reused existing C:\\Users\\LENOVO\\AppData\\Local\\Temp\\bench50\\seq\\stacked.fit",
+  "astrostack": "2/20\nfused: stats 16/20\nfused: stats 20/20\nastrostack: fused registration gate (card 49): scored=19 probe_ok=19 escalated=0 override=0 unreliable=0 unmeasured=0 downloaded=39.4 MB gate=0.34 s\nWARNING: VerifyWarning: Card is too long, comment will be truncated. [astropy.io.fits.card]\n | REGMETH=PHASE"
+ },
+ "metrics": {
+  "siril": {
+   "fwhm_px": 3.6626649355909087,
+   "fwhm_se": 0.024532688113428635,
+   "elongation": 1.1270613150851485,
+   "n_stars": 350,
+   "snr_per_sqrt_s": 1.3956862712867204,
+   "delta_e_sky": 0.33497503675072193,
+   "hot_residue": 0,
+   "bg_gradient": 3.003982904677474e-05,
+   "bg_gradient_pct": 0.1642226712030149,
+   "sky_level": 0.018292132765054703,
+   "nan_fraction": 0.0,
+   "frames_kept": 20,
+   "frames_dropped": 0,
+   "knobs_touched": 0,
+   "notes": [
+    "plane=green_channel(rgb)"
+   ],
+   "layout": "cfa_mosaic -> bilinear RGB (same debayer as ours)",
+   "green_mean_diagnostic": {
+    "fwhm_px": 3.685076419375756,
+    "elongation": 1.1611170357202845,
+    "n_stars": 191
+   },
+   "colour_condition": "debayered with astrostack.cfa (card 50 \u00a72.3)",
+   "shape": [
+    3840,
+    2160
+   ],
+   "master": "C:\\Users\\LENOVO\\AppData\\Local\\Temp\\bench50\\seq\\stacked.fit"
+  },
+  "astrostack": {
+   "fwhm_px": 3.5207528840143096,
+   "fwhm_se": 0.015800469096619127,
+   "elongation": 1.1400692849714054,
+   "n_stars": 261,
+   "snr_per_sqrt_s": 1.5944535806861093,
+   "delta_e_sky": 1.242727782710276,
+   "hot_residue": 0,
+   "bg_gradient": 0.8044281005859375,
+   "bg_gradient_pct": 0.06694055251281214,
+   "sky_level": 1201.7052001953125,
+   "nan_fraction": 0.0,
+   "frames_kept": 20,
+   "frames_dropped": 0,
+   "knobs_touched": 0,
+   "notes": [
+    "plane=green_channel(rgb)"
+   ],
+   "layout": "rgb",
+   "shape": [
+    3,
+    3840,
+    2160
+   ],
+   "master": "C:\\Users\\LENOVO\\AppData\\Local\\Temp\\bench50\\ours\\ours.fit"
+  }
+ },
+ "verdict": null,
+ "verdict_reason": "weights for a composite score are an open user decision (card 50 \u00a77); this harness reports the matrix only."
+}

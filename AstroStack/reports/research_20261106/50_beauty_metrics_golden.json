@@ -1,0 +1,104 @@
+{
+ "cast_6_0_-6": {
+  "bg_gradient": 0.04930241902661692,
+  "bg_gradient_pct": 0.004929960710749815,
+  "delta_e_sky": 0.9170300582489157,
+  "elongation": 1.0063937838245691,
+  "frames_dropped": -1,
+  "frames_kept": -1,
+  "fwhm_px": 3.1867230218150606,
+  "fwhm_se": 0.0023449188335302657,
+  "hot_residue": 0,
+  "knobs_touched": 0,
+  "n_stars": 9,
+  "nan_fraction": 0.0,
+  "notes": [
+   "plane=green_channel(rgb)"
+  ],
+  "sky_level": 1000.0570373535156,
+  "snr_per_sqrt_s": 49.71564995033593
+ },
+ "clean": {
+  "bg_gradient": 0.04930241902661692,
+  "bg_gradient_pct": 0.004929960710749815,
+  "delta_e_sky": 0.024308614539467574,
+  "elongation": 1.0063937838245691,
+  "frames_dropped": -1,
+  "frames_kept": -1,
+  "fwhm_px": 3.1867230218150606,
+  "fwhm_se": 0.0023449188335302657,
+  "hot_residue": 0,
+  "knobs_touched": 0,
+  "n_stars": 9,
+  "nan_fraction": 0.0,
+  "notes": [
+   "plane=green_channel(rgb)"
+  ],
+  "sky_level": 1000.0570373535156,
+  "snr_per_sqrt_s": 49.71564995033593
+ },
+ "fwhm_response": {
+  "2.6": 2.6219367502939663,
+  "3.2": 3.1867230218150606,
+  "4.5": 4.229997215593697,
+  "6.0": 4.9469251765806055
+ },
+ "smeared_3px": {
+  "bg_gradient": 0.04970804850250943,
+  "bg_gradient_pct": 0.004970490857450805,
+  "delta_e_sky": 0.024308614539467574,
+  "elongation": 1.4012920703944722,
+  "frames_dropped": -1,
+  "frames_kept": -1,
+  "fwhm_px": 3.876097533160656,
+  "fwhm_se": 0.001200441382431483,
+  "hot_residue": 0,
+  "knobs_touched": 0,
+  "n_stars": 9,
+  "nan_fraction": 0.0,
+  "notes": [
+   "plane=green_channel(rgb)"
+  ],
+  "sky_level": 1000.0631713867188,
+  "snr_per_sqrt_s": 27.858093211305015
+ },
+ "spikes_12": {
+  "bg_gradient": 0.04819679260248222,
+  "bg_gradient_pct": 0.004819403785904624,
+  "delta_e_sky": 0.024308614539467574,
+  "elongation": 1.0063937838245691,
+  "frames_dropped": -1,
+  "frames_kept": -1,
+  "fwhm_px": 3.1867230218150606,
+  "fwhm_se": 0.0023449188335302657,
+  "hot_residue": 12,
+  "knobs_touched": 0,
+  "n_stars": 9,
+  "nan_fraction": 0.0,
+  "notes": [
+   "plane=green_channel(rgb)"
+  ],
+  "sky_level": 1000.0571594238281,
+  "snr_per_sqrt_s": 49.712293128525694
+ },
+ "tilt_0p4": {
+  "bg_gradient": 83.92232767740887,
+  "bg_gradient_pct": 8.39242255000131,
+  "delta_e_sky": 0.027772144794817034,
+  "elongation": 1.0064483638907757,
+  "frames_dropped": -1,
+  "frames_kept": -1,
+  "fwhm_px": 3.190841639446099,
+  "fwhm_se": 0.0027869524240743994,
+  "hot_residue": 0,
+  "knobs_touched": 0,
+  "n_stars": 9,
+  "nan_fraction": 0.0,
+  "notes": [
+   "plane=green_channel(rgb)"
+  ],
+  "sky_level": 999.9773864746094,
+  "snr_per_sqrt_s": 5.6131057651221905
+ },
+ "window": 9
+}
