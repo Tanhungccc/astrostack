@@ -132,3 +132,32 @@ def test_drizzle_requires_dither_evidence():
         _analysis(n_files=30, n_lights=30, dithered=True)
     )
     assert rec["drizzle"] is True
+
+
+def test_cfa_equalisation_is_on_without_a_flat_and_off_with_one():
+    """Card 54 / AP-18: the measured cure for delta_e_sky, gated on calibration.
+
+    Measured with the card-50 harness on the same frames, both sides at defaults:
+    delta_e_sky 1.243 -> 0.0795 (Helix LP) and 1.739 -> 0.2551 (M45), fwhm
+    unchanged (3.4734 -> 3.4720), snr +1..+3 %.  A master flat already carries the
+    channel response, so with one present the brain must stop guessing.
+    """
+    rec = recommend_config(_analysis())
+    assert rec["equalize_cfa"] is True
+    assert any("equaliz" in r.lower() or "equalisation" in r.lower()
+               for r in rec["reasons"]), "the decision must be reported, not implicit"
+
+    with_flat = _analysis()
+    with_flat["has_flat"] = True
+    assert recommend_config(with_flat)["equalize_cfa"] is False
+
+
+def test_cfa_equalisation_never_runs_in_cfa_split_mode():
+    """Hazard guard (card 54): with cfa_split, each Bayer class IS a different
+    filter — equalising the classes to the green level would delete exactly the
+    signal that mode exists to separate.  Narrowband must switch it off."""
+    rec = recommend_config(_analysis(files=[{"filter": "Ha 7nm", "path": "x.fit"}]))
+    assert rec["cfa_split"] is True
+    assert rec["equalize_cfa"] is False, (
+        "equalise + cfa_split would flatten the per-filter planes to one level")
+    assert any("cfa_split" in r for r in rec["reasons"]), "the refusal must be reported"

@@ -38,6 +38,7 @@ __all__ = ["EngineChoice", "Plan", "RECOMMENDATION_KEYS", "DEFERRED_KEYS",
 #: Keys ``recommend_config`` returns (agent.py:616-635, verified 2026-11-16).
 RECOMMENDATION_KEYS = frozenset({
     "mode", "stacking", "registration", "quality_threshold", "warm_fraction",
+    "equalize_cfa",
     "cfa_split", "palette", "drizzle", "drizzle_cfa",
     "catalog_assisted_registration", "device", "tile_mb", "debayer_method",
     "denoise_method", "deconv_method", "source_extraction", "quality_mask",
@@ -108,6 +109,7 @@ DECISION_FIELDS: dict[str, str] = {
     "tile_mb": "tile_mb",
     "device": "device",
     "warm_fraction": "warm_fraction",
+    "equalize_cfa": "equalize_cfa",
     "cfa_split": "cfa_split",
     "quality_threshold": "quality_threshold",
     "auto_exclude": "auto_exclude",
@@ -144,6 +146,7 @@ EXECUTED_LABELS: tuple[str, ...] = (
     "tile_mb",
     "device",
     "warm_fraction",
+    "equalize_cfa",
     "cfa_split",
     "auto_exclude",
     "drizzle",
@@ -161,6 +164,7 @@ class Plan:
     tile_mb: EngineChoice
     device: EngineChoice
     warm_fraction: EngineChoice
+    equalize_cfa: EngineChoice
     cfa_split: EngineChoice
     quality_threshold: EngineChoice
     auto_exclude: EngineChoice
@@ -289,6 +293,15 @@ def build_plan(recommendation: Mapping[str, Any], *,
                         "narrowband super-pixel planes"
                         if recommendation["cfa_split"] else "bayer lights are debayered",
                         pinned=pins)
+    # AP-18 / card 54: the measured cure for our worst metric.  Its cost is part
+    # of the record, because it changes what the route selection can promise.
+    equalize = _choice(
+        "equalize_cfa", bool(recommendation["equalize_cfa"]),
+        "Siril -equalize_cfa parity; measured delta_e_sky 1.243 -> 0.0795 (Helix LP) "
+        "and 1.739 -> 0.2551 (M45) with fwhm unchanged"
+        if recommendation["equalize_cfa"] else
+        "a master flat already carries the channel response (no double correction)",
+        pinned=pins, evidence="card 54 §3")
     quality = _choice("quality_threshold", float(recommendation["quality_threshold"]),
                       "relative to measured scores, not an absolute floor",
                       pinned=pins, evidence="AP-7 (rule unsourced)")
@@ -301,7 +314,9 @@ def build_plan(recommendation: Mapping[str, Any], *,
         "drizzle": bool(drizzle.value),
         "register_grbg": True,
         "cfa_split": bool(cfa_split.value),
-        "equalize_cfa": False,
+        # Was hardcoded False here — the same self-lock shape card 51 §1 found for
+        # registration: the brain's choice must be what the clause evaluates.
+        "equalize_cfa": bool(equalize.value),
         "dark_optim": False,
         "reject_saturated": False,
         "rejection_map": None,
@@ -333,6 +348,7 @@ def build_plan(recommendation: Mapping[str, Any], *,
                      for key in sorted(set(recommendation) & set(DEFERRED_KEYS)))
     return Plan(combine=combine, normalize=normalize, registration_model=reg,
                 engine=engine, tile_mb=tile_mb, device=device, warm_fraction=warm,
+                equalize_cfa=equalize,
                 cfa_split=cfa_split, quality_threshold=quality,
                 auto_exclude=auto_exclude, drizzle=drizzle,
                 drizzle_engine=drizzle_engine, colour=colour, finish=finish,
@@ -354,6 +370,7 @@ def to_stack_kwargs(plan: Plan) -> dict:
         "registration_model": plan.registration_model.value,
         "device": plan.device.value,
         "warm_fraction": plan.warm_fraction.value,
+        "equalize_cfa": bool(plan.equalize_cfa.value),
         "cfa_split": plan.cfa_split.value,
         "auto_exclude": plan.auto_exclude.value,
         # The pilot path stacks Bayer lights, which is what the gated

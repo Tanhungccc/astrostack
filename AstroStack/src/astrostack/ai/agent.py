@@ -509,6 +509,7 @@ def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
     # (roadmap AP-24).  Until then the autopilot does not guess.
     warm = 0.0
 
+
     # CFA split only for narrowband data on a raw Bayer mosaic (2D shape).
     filters = [
         str(f.get("filter", "")).lower()
@@ -518,6 +519,36 @@ def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
         any(key in f for key in NARROWBAND_FILTER_KEYS) for f in filters
     )
     cfa_split = bool(narrow and analysis.get("shape") and len(analysis["shape"]) == 2)
+
+    # CFA class equalisation = Siril ``calibrate -equalize_cfa`` parity, and it
+    # is the cure for AP-18 (card 54).  Measured on the card-50 harness, same
+    # frames, both sides at defaults: our sky sits 0.94 % low in R and 0.73 %
+    # high in B while Siril's sits 0.10 %/0.24 % off neutral, and that alone is
+    # the whole delta_e_sky loss.  Turning this knob moves
+    # delta_e_sky 1.243 -> 0.0795 (Helix LP) and 1.739 -> 0.2551 (M45): our worst
+    # axis becomes a 2.6-4.2x WIN, with fwhm unchanged (3.4734 -> 3.4720),
+    # n_stars unchanged/+1 % and snr_per_sqrt_s +1..+3 %.
+    #
+    # OFF when a flat is available: a flat already carries the channel-dependent
+    # response and is the physically measured version of the same correction, so
+    # applying both would double-correct.
+    #
+    # The cost is real and gets named, not hidden: --equalize-cfa is refused by
+    # the fused engine (cli.py:1223) and is one of the drizzle-v2 eligibility
+    # clauses (cli.py:1717) because the v2 path does not apply CFA gains yet.
+    # AP-25 removes that conflict; until then a session that needs drizzle picks
+    # one of the two, and the plan says which.
+    equalize_cfa = not bool(analysis.get("has_flat", False)) and not cfa_split
+    equalize_reason = (
+        "ON — per-Bayer-class gains (Siril -equalize_cfa parity); measured cure for "
+        "AP-18: delta_e_sky 1.243 -> 0.0795 on Helix LP, 1.739 -> 0.2551 on M45, fwhm "
+        "unchanged. Cost: refuses the fused engine and blocks drizzle v2 until AP-25"
+        if equalize_cfa else
+        ("OFF — cfa_split is on: each Bayer class IS a different filter there, so "
+         "forcing them to one level would delete the colour signal it is measuring" if cfa_split
+         else "OFF — a master flat already carries the channel-dependent response; "
+              "applying both would double-correct (card 54)")
+    )
 
     # Palette recommendation for narrowband imaging.  A single Bayer mosaic
     # split carries at most TWO distinct bands (R sites vs G/B sites), so
@@ -583,6 +614,7 @@ def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
         f"Quality ≥: {threshold} (trung bình {quality:.0f}, lệch chuẩn {q_std:.1f})",
         f"Warm repair: {warm} (off — a per-frame statistic cannot separate warm "
         f"sites from the sky-noise tail, card 53; measured median SNR {snr:.1f})",
+        f"CFA equalisation: {equalize_reason}",
         f"CFA split: {'ON — phát hiện filter narrowband' if cfa_split else 'OFF — broadband hoặc mono'}",
         f"Palette: {palette}" + (
             " (Hubble SHO: SII→R, Ha→G, OIII→B)" if palette == "SHO" and cfa_split
@@ -638,6 +670,7 @@ def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
         "registration": registration,
         "quality_threshold": threshold,
         "warm_fraction": warm,
+        "equalize_cfa": equalize_cfa,
         "cfa_split": cfa_split,
         "palette": palette,
         "drizzle": bool(drizzle),

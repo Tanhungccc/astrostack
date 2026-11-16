@@ -15,6 +15,7 @@ import pytest
 from astrostack.ai.agent import recommend_config
 from astrostack.fits_stack import stack_fits
 from astrostack.pilot.plan import (
+    DECISION_FIELDS,
     DEFERRED_KEYS,
     RECOMMENDATION_KEYS,
     build_plan,
@@ -49,13 +50,25 @@ def test_recommendation_keys_match_the_real_producer():
 def test_every_key_is_routed_or_deferred():
     rec = _recommendation()
     plan = build_plan(rec)
-    routed_by_hand = {
-        "mode", "stacking", "registration", "quality_threshold", "warm_fraction",
-        "cfa_split", "palette", "drizzle", "drizzle_cfa",
-        "catalog_assisted_registration", "device", "tile_mb", "denoise_method",
-        "reasons",
+    # Derived: every Plan attribute is a routing target, so a field added to
+    # DECISION_FIELDS needs no test edit (equalize_cfa, card 54, was such a case).
+    # Explicit: the handful of recommendation keys whose name differs from the
+    # field they feed — this table is the only place that may say so.
+    KEY_ALIASES = {
+        "mode": "mode",
+        "stacking": "combine",
+        "registration": "registration_model",
+        "palette": "colour",
+        "denoise_method": "finish",
+        "drizzle_cfa": "drizzle",
+        "catalog_assisted_registration": "registration_model",
+        "reasons": "reasons",
     }
-    assert set(rec) == routed_by_hand | set(DEFERRED_KEYS)
+    routed = set(DECISION_FIELDS.values()) | set(KEY_ALIASES)
+    unrouted = set(rec) - routed - set(DEFERRED_KEYS)
+    assert not unrouted, (
+        f"unrouted keys: {sorted(unrouted)} — the brain produced an opinion the "
+        "executor neither acts on nor defers on record")
     assert {entry.split(" -> ")[0] for entry in plan.deferred} == set(
         DEFERRED_KEYS)
 
@@ -234,9 +247,12 @@ def test_stack_kwargs_are_all_real_stack_fits_parameters():
 def test_decision_lines_name_every_choice_for_the_report():
     plan = build_plan(_recommendation())
     lines = plan.decision_lines()
-    assert len(lines) == 14
+    assert len(lines) == len(DECISION_FIELDS), (
+        "the report must print exactly the audited fields, and DECISION_FIELDS is "
+        "the only list of them")
     assert all(" :: " in line for line in lines)
-    for key in ("combine", "normalize", "drizzle_engine", "colour", "finish"):
+    for key in ("combine", "normalize", "drizzle_engine", "colour", "finish",
+                "equalize_cfa"):
         assert any(line.startswith(f"{key}=") for line in lines)
 
 

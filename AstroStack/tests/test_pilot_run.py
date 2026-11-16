@@ -129,40 +129,68 @@ def test_run_and_engine_agree_bit_for_bit_on_the_same_plan(tmp_path):
 def test_tile_geometry_changes_pixels_tripwire_for_S27(tmp_path):
     """KNOWN DEFECT, asserted so that fixing it cannot pass unnoticed (§5.3).
 
-    Same plan, same frames, only the tile geometry different -- 1 tile versus 6:
-    1503 differing pixels, median |Δ| = 0.000 ADU, max |Δ| = 547.9 ADU.  Measured
-    partial contributors: ``virtual_dither=False`` removes 43 % of them
-    (1503 -> 855), ``auto_exclude=False`` removes none (1503), and
-    ``combine="mean"`` is WORSE (2386 pixels, max 817.6) -- median robustness
-    hides part of the effect, it does not cause it.
+    Same plan, same frames, only the tile geometry different — 1 tile versus 6.
+    Original measurement (card 51 §5.3, equalise off): 1503 differing pixels,
+    median |Δ| = 0.000 ADU, max |Δ| = 547.9 ADU.  Partial contributors measured
+    then: ``virtual_dither=False`` removes 43 % of them (1503 -> 855),
+    ``auto_exclude=False`` removes none, and ``combine="mean"`` is WORSE (2386
+    pixels, max 817.6) — median robustness hides part of the effect, it does not
+    cause it.
 
-    Why this is not academic: AP-21 (Chronos) turns tile size into a RAM-budget
-    knob, so a gate that looks only at the median would call that "no regression"
-    while star cores move by hundreds of ADU.  The assertion is therefore
-    deliberately the opposite of parity: when the tiled engine becomes
-    tile-invariant this test fails, and the correct response is to invert it to
-    max |Δ| = 0 and close lesson S27.
+    New lead from card 54 (2026-11-16, same fixture, 5 frames, tile_rows 96 vs
+    16): turning ``equalize_cfa`` on collapses the magnitude ~1000x while the
+    *count* of differing pixels stays the same —
+
+        equalize_cfa=False   6 differing px   max |Δ| = 1973.61 ADU
+        equalize_cfa=True    5 differing px   max |Δ| =    1.85 ADU
+
+    so the whole-frame per-class pass that equalisation forces is entangled with
+    whatever makes the tiled accumulation order-dependent.  The obvious
+    explanation — that ``normalize=addscale`` estimated its statistics per tile —
+    was checked and is FALSE: ``_frame_stats`` reads the whole frame strided
+    (fits_stack.py:344, step=8).  AP-21 must find the real mechanism; until then
+    the median stays at 0.000 while star cores move, which is precisely why the
+    Chronos gate may not be written in medians.
+
+    Why this is not academic: AP-21 turns tile size into a RAM-budget knob, so a
+    gate that looks only at the median would call that "no regression".  The
+    assertion is therefore deliberately the opposite of parity: when the tiled
+    engine becomes tile-invariant this test fails, and the correct response is to
+    invert it to max |Δ| = 0 and close lesson S27.
     """
     frames = _grbg_session(tmp_path, n=4)
     plan = plan_for(_analysis(frames))
-    kw = {k: v for k, v in to_stack_kwargs(plan).items() if k != "tile_mb"}
-    out_a, out_b = tmp_path / "one_tile.fits", tmp_path / "six_tiles.fits"
-    stack_fits(input_paths=[str(f) for f in frames], output_path=str(out_a),
-               overwrite=True, tile_rows=96, **kw)
-    stack_fits(input_paths=[str(f) for f in frames], output_path=str(out_b),
-               overwrite=True, tile_rows=16, **kw)
-    a = np.asarray(fits.getdata(out_a), dtype=np.float64)
-    b = np.asarray(fits.getdata(out_b), dtype=np.float64)
-    d = np.abs(a - b)
-    d[~np.isfinite(d)] = np.nan
-    n_diff = int((np.nan_to_num(d, nan=0.0) > 0).sum())
-    assert n_diff > 0, (
-        "tile geometry no longer changes pixels -- S27 is fixed: invert this test "
+    kw = {k: v for k, v in to_stack_kwargs(plan).items()
+          if k not in ("tile_mb", "equalize_cfa")}
+
+    def spread(equalise: bool) -> tuple[int, float]:
+        out_a, out_b = tmp_path / f"one_{equalise}.fits", tmp_path / f"six_{equalise}.fits"
+        for geom, dest in ((96, out_a), (16, out_b)):
+            stack_fits(input_paths=[str(f) for f in frames],
+                       output_path=str(dest), overwrite=True,
+                       tile_rows=geom, equalize_cfa=equalise, **kw)
+        a = np.asarray(fits.getdata(out_a), dtype=np.float64)
+        b = np.asarray(fits.getdata(out_b), dtype=np.float64)
+        d = np.abs(a - b)
+        d[~np.isfinite(d)] = np.nan
+        return int((np.nan_to_num(d, nan=0.0) > 0).sum()), float(np.nanmax(d))
+
+    n_off, max_off = spread(False)
+    n_on, max_on = spread(True)
+
+    assert n_off > 0 and n_on > 0, (
+        "tile geometry no longer changes pixels — S27 is fixed: invert this test "
         "to require max |Δ| = 0 and close the lesson")
-    assert float(np.nanmedian(d)) == 0.0, "median moved: something else changed"
-    assert float(np.nanmax(d)) > 100.0, (
-        f"max |Δ| = {np.nanmax(d)}: re-measure and re-document the bound, do not "
-        "delete the tripwire")
+    assert max_off > 100.0, (
+        f"max |Δ| with equalise off = {max_off}: re-measure and re-document the "
+        "bound, do not delete the tripwire")
+    assert max_on < max_off / 10.0, (
+        f"the card 54 lead (equalise collapses the tile dependence {max_off:.1f} -> "
+        f"{max_on:.2f} ADU) no longer reproduces; AP-21 either found the mechanism "
+        "or something masked it — find out before touching the bound")
+    assert max_on > 0.0, (
+        "equalise alone made the engine tile-invariant: that closes S27, say so "
+        "in the lesson instead of leaving the tripwire inverted")
 
 
 def test_run_records_the_plan_that_produced_the_master(tmp_path):
