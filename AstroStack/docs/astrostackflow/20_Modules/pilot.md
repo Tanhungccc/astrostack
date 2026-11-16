@@ -75,5 +75,10 @@ median = max **|Δ| = 0,000 ADU**, corr = 1,0, NaN coverage giống nhau —
 ## Liên kết
 
 [[registration]] (card 52 `registration.model` là thứ `plan` phân xử) ·
-[[fits_stack]] (engine duy nhất) · [[Bản đồ module.md|Bản đồ module]] ·
+[[fits_stack]] (engine duy nhất) · [[Bản đồ module]] ·
 card 51 §5.3 · card 52 §4 · [[Nợ kỹ thuật và rủi ro]] S22/S26/S27
+
+> [!warning] Chính lượt chạy thật của M2 (4 frame Helix qua `pilot.run`) mới lộ ra
+> **card 53 / S28**: plan chọn `warm_fraction=0.3`, và bước sửa cosmetic đó làm
+> `n_stars 163→81`, `fwhm +14,6 %`. Executor đúng + quyết định sai = vẫn ra ảnh
+> sai; audit sidecar sinh ra để loại sai lầm thứ hai nhìn thấy được.
