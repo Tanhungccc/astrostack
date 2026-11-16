@@ -91,6 +91,14 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 > * Lần A/B đầu của tôi **vô hiệu** vì so hai canvas khác nhau (đúng cái bẫy card 50 đã ghi); phải cắt theo `CLIPX/CLIPY/CLIPW/CLIPH` rồi mới được kết luận.
 > * Hệ quả roadmap: **AP-4 giờ bị gate bởi AP-7b** (đo đường cong FWHM-vs-smear), không phải bởi "bỏ hardcode".
 
+> [!info] 2026-11-16 (phiên 11) — **AP-4 M2: một não một ống được thực thi hóa** (card 51 §5.3)
+> * `src/astrostack/pilot/run.py`: `resolve_frames` (dùng `fits_io.find_fits_files` như CLI) → `analyze` → `plan_for` → `to_stack_kwargs` → `stack_fits` → đọc header ngược → viết `<master>.plan.json`. Không nhánh, không fallback RAM: thiếu frame / key calibration sai / master không ghi ⇒ `StackError`.
+> * Parity M2 đạt **bit-for-bit**: median = max |Δ| = 0,000 ADU, corr = 1,0, NaN pattern giống nhau (15 test `tests/test_pilot_run.py`).
+> * Sửa tại engine vì thiếu bằng chứng: `stack_fits` ghi `STACKMTH` nhưng **không ghi gì cho `normalize`**; nay thêm `NORMALIZ` + hoist `COMBINE_HEADER_CODES` để bên kiểm toán đọc đúng bảng của bên ghi.
+> * `DECISION_FIELDS`: danh sách 14 trường giờ sống ở **một** chỗ (trước đó label `registration` vs attribute `registration_model` bị lẫn — chỉ lộ ra khi in audit).
+> * **S27 mở** (gate mới của AP-21): cùng plan, cùng frame, `tile_rows` 96→16 ⇒ 1503 pixel khác, **median 0,000 nhưng max 547,9 ADU**; `virtual_dither=False` bớt 43 %, `auto_exclude=False` không bớt gì, `combine=mean` **tệ hơn** (2386, max 817,6). Có test **ngược chiều** để việc sửa xong không thể lọt qua im lặng.
+> * Trang module mới: [[pilot]].
+
 ## Bước kế tiếp khả thi
 
 > [!important] Không còn nằm ở đây

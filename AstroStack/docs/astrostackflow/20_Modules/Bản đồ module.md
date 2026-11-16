@@ -16,6 +16,7 @@ nguon: [src/astrostack/, docs/astrostackflow/20_Modules/, docs/astrostackflow/10
 |---|---|---|
 | `fits_stack.py` | orchestrator out-of-core, 7.766 dòng | [[fits_stack]] |
 | `backends.py` | CPU/CUDA cùng một giao thức accumulator | [[backends]] |
+| `pilot/` (plan.py + run.py) | não → `Plan` (value/reason/evidence) → **engine duy nhất** `stack_fits` + audit `<master>.plan.json` (card 51 M1/M2, AP-4) | [[pilot]] |
 | `pipeline.py` | `TileRegion`/`TilePipeline`/`TileStacker` | [[TileStacker]] |
 | `device.py` | probe → budget → chọn backend | [[Dispatcher thiết bị và fallback]] |
 
