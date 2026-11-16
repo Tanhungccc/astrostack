@@ -83,16 +83,10 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 
 ## Bước kế tiếp khả thi
 
-Theo doctrine #10 — **CPU trước (make it work → make it right), GPU sau (make it fast)** — nên hai mục GPU-bound xếp xuống cuối cùng.
+> [!important] Không còn nằm ở đây
+> Trang này là **biên niên sự** — chuyện đã xảy ra. Danh sách việc + thứ tự + trạng thái sống duy nhất: **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (`AP-1 … AP-15`). Mọi ID cũ (`P1.4`, `N-47a…i`, `N-48b/c/e`, `N-49a`, `N-50`) đã được ánh xạ ở Roadmap §3 để không mất ý nào. Lịch sử ghi tại đây vẫn giữ nguyên.
 
-1. **Đóng nốt P1.4** (N-47d, thuần CPU): GUI + `cli_advanced.cmd_spcc` chọn engine v1/v2 và hiển thị `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` đi tới v2.
-2. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ aperture r=kσ ↔ hybrid; gate scatter giảm ≥1.5× và \|ΔK\| ≤5%; chưa chứng minh parity thì không merge engine (doctrine #7).
-3. **White reference thành output** (N-47b) + **chromatism guardrail** (N-47c): ghi spread `teff:6500` vs SED galaxy vào `sigma_gains`/provenance; flag khi \|Δσ\|>0.15 px.
-4. **N-48c**: lớp `no_reliable_translation` (11/139) tự handoff sang star model + `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; A/B mạnh hơn cho registration (FWHM/aperture retention, 12-frame strided).
-5. **P2 detector chung** (kế hoạch gốc, chưa làm): `DetectedSource` contract + adapters cho `quality.star_detection` / `registration.star_alignment` / `detection.source_extraction`.
-6. **Vệ sinh dữ liệu/API** (N-47e, N-47f): làm hợp đồng `PROFILES_DIR`/`ASTROSTACK_SENSOR_PROFILES` cho profile & whiteref short-name (thư mục mặc định `data/calib/sensor_profiles` chưa tồn tại — bench đang phải dẫn đường dẫn đầy đủ); sửa `synphot.load_sensor_profile` (key `RED/GREEN/BLUE`, tên "sensor×filter" vs giá trị); chạy lại Siril head-to-head trên master sạch Helix.
-7. Reconcile `reports/beauty_20261111/08_CANON.md` với F41–F47 + các mục 11-14→11-16.
-8. **Tạm xếp sau — chờ GPU rảnh (vẫn mở, chưa xong)**: **N-49a** nghiệm thu gate fused trên ≥16 frame (budget card 49 §9 — mới 6 frame, perf sweep lại chạy song song pytest); và chạy lại `test_fused_warp_parity.py` để đóng S23 bằng bằng chứng GPU (pin CPU-only mới chỉ chứng minh `staged_upload`). Chấp nhận xếp sau vì đường CPU **đã đủ và đã đúng**: `--engine auto` trên máy không CUDA → tiled (không bao giờ từ chối), gate phủ tiled CPU + drizzle v2, mọi quyết định card 49 đo trên CPU, 30 test gate chạy không cần GPU. fused chỉ là fast path — thiếu nó mất tốc độ, không mất kết quả đúng.
+Riêng hai ràng buộc đang áp dụng (user 2026-11-16): **CPU trước, GPU sau** (doctrine #10) và **GUI làm sau cùng** — cả hai đã đưa vào Roadmap như các mục 🔒 (`AP-12`, `AP-14`).
 
 ## Liên kết
 

@@ -27,21 +27,18 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 2. Muốn hiểu một quyết định? → [[Canon — Đã chốt]] và `docs/08_PROGRESS.md`
 3. Muốn biết lịch sử? → [[Lịch sử và tiến trình]] và daily notes [[2026-11-16]], [[2026-11-15]], [[2026-11-13]]
 4. Muốn sửa bug? → [[Coding doctrine]] → [[Bài học điều tra]]
-5. Muốn biết đang thiếu gì? → [[Nợ kỹ thuật và rủi ro]] → [[Kiểm kê thuật toán và kế hoạch vượt Siril]]
+5. Muốn biết đang thiếu gì / làm gì tiếp? → **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (`AP##`) → [[Nợ kỹ thuật và rủi ro]] (`S##`) → [[Kiểm kê thuật toán và kế hoạch vượt Siril]]
 
 ## Bước kế tiếp khả thi (2026-11-16)
 
-> [!todo] Ưu tiên để tiếp tục nhanh, an toàn (doctrine #10: **CPU trước — make it work, make it right — rồi mới nâng lên GPU**)
-> 0. **N-50 — đóng đinh chữ "chỉ tiêu" trước tiên** (card 50): harness head-to-head với Siril CLI trên ≥3 field thật, xuất *matrix* số đo trung tính (FWHM/elongation, số sao giữ được, SNR/giây, ΔE nền, tồn dư hot/cold, gradient, artifact). Chưa có cái này thì "vượt Siril" và "tự động" đều không kiểm chứng được.
-> 1. **N-47d — Auto-PCC (policy + CLI, chưa động GUI)**: hàm lõi/`cmd_spcc` tự chọn v2 khi `star_integrity.ok` + `assess_catalog_readiness` đạt, ngược lại v1 **kèm lý do** trong header (`PCCFALLBACK=`) + báo cáo. **Không** thêm bộ chọn v1/v2 cho user — selector bắt user phải biết PCC v2 tồn tại.
-> 1b. **N-47h — Autopilot one-command**: một lệnh chạy hết chuỗi, mọi quyết định do policy chọn + self-check không cho xuất ảnh hỏng + báo cáo "đã chọn X vì Y". Mục tiêu thật của app; các item khác là viên gạch.
-> 1c. **GUI = giai đoạn SAU** (user 2026-11-16: chỉ làm khi phần mềm đã đạt chỉ tiêu) ⇒ mọi việc liên quan `main_window.py`/30 widget xếp xuống P3, không thêm/xoá knob GUI lúc này.
-> 2. **Estimator A/B trong production** (N-47a, CPU): PSF σ-chung ↔ per-channel σ ↔ aperture r=kσ; gate scatter giảm ≥1.5× và |ΔK| ≤5%; thêm flag saturation/crowding cho path v2.
-> 3. **White reference thành output** (N-47b): spread `teff:6500` ↔ SED galaxy (đo 18% trên K_R) vào `sigma_gains`/provenance/UI.
-> 4. **N-48c** (CPU logic): lớp `no_reliable_translation` (11/139) tự handoff sang star model + `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; A/B mạnh hơn (FWHM/aperture retention, 12-frame strided).
-> 5. **P2 detector chung** (`DetectedSource` + adapters) — chưa động.
-> 6. **Reconcile canon + handoff**: `reports/beauty_20261111/08_CANON.md` với F41–F47 + chuỗi card 40–49; `docs/09_HANDOFF.md` (còn ghi từ 2026-11-07) cập nhật HEAD, suite, blocker.
-> 7. **Quyết định cần user (không tự đổi production)**: F44 exposure-strategy CLI/weighting vẫn probe-only; mọi default/CLI mới (mặc định engine PCC v2, estimator mới) cần evidence + quyết định. (ADR 33 amendment sigma auto-route đã ACCEPTED trong `docs/21_ADR_ENGINE_DEFAULT.md`.)
+> [!important] Thứ tự công việc **không** còn nằm ở đây
+> Nguồn sự thật duy nhất về danh sách + trạng thái: **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (`AP-1 … AP-15`). Trang này chỉ để 3 dòng để mở máy lại là chạy được; chi tiết, phụ thuộc và "xong khi" ở Roadmap §4.
+
+1. **AP-1** (bug, sửa nhỏ): `integration/pipeline.py:430-435` nuốt lỗi đăng ký rồi vẫn chồng frame lệch = **S24** — đưa qua `registration/support.py`.
+2. **AP-2** (mở card 50): harness head-to-head Siril CLI ≥3 field, 8 số đo trung tính — chưa có thước thì "vượt Siril" không kiểm chứng được.
+3. **AP-3 → AP-4**: card "one brain, one pipe" rồi nối `ai/agent.py` (đã có `auto_config` + `pinned`) sang `fits_stack` thay vì pipeline RAM.
+
+Ràng buộc đang áp dụng: **CPU trước, GPU sau** (doctrine #10) ⇒ AP-12 🔒; **GUI làm sau cùng** (user 2026-11-16) ⇒ AP-14 🔒. Mọi default/CLI mới vẫn cần evidence + quyết định của user (F44 exposure-strategy còn probe-only).
 > 8. **Tạm xếp sau — chờ GPU rảnh (mở, không phải đã xong)**: N-49a nghiệm thu gate fused trên ≥16 frame; chạy `tests/test_fused_warp_parity.py` để đóng S23 bằng bằng chứng GPU (pin CPU-only mới chỉ chứng minh `staged_upload`). Xếp sau được vì đường **CPU đã đủ và đúng**: `--engine auto` trên máy không CUDA → tiled (không bao giờ từ chối), gate phủ tiled CPU + drizzle v2, mọi quyết định của card 49 đo trên CPU, 30 test gate chạy không cần GPU. fused chỉ là *fast path*: thiếu nó không mất kết quả đúng, chỉ mất tốc độ.
 >
 > Mốc cũ (11-13): "ổn định dirty tree" + "làm mới handoff" — phần lớn đã xong qua các commit 11-14→11-16.
@@ -68,10 +65,13 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 - [[Coding doctrine]] · [[Silent bugs và fallback]] · [[Bài học điều tra]] · [[Nợ kỹ thuật và rủi ro]]
 
 ### 60 — Nghiên cứu
-- [[Lịch sử và tiến trình]] · [[Chương trình 2026-11]] · [[Chương trình ảnh đẹp 2026-11]] · [[sentinel]] (Sentinel v2) · [[Kiểm kê thuật toán và kế hoạch vượt Siril]] · [[Kế hoạch PCC, WCS và plate solving]]
+- **Sống**: [[Roadmap — Autopilot tới ảnh đẹp hơn Siril]] (thứ tự + trạng thái) · [[Kế hoạch PCC, WCS và plate solving]] (chi tiết P##/N-47## cho màu & WCS) · [[Lịch sử và tiến trình]]
+- **Lịch sử, không còn là backlog**: [[Chương trình 2026-11]] (triage 11-11) · [[Chương trình ảnh đẹp 2026-11]] (11-11) · [[Kiểm kê thuật toán và kế hoạch vượt Siril]] (11-13) · [[Chiến lược vượt Siril]] — việc còn sống của chúng đã được ánh xạ vào `AP##` (Roadmap §3)
+- [[sentinel]] (Sentinel v2) · [[Bản đồ báo cáo và research]] (card 40–49)
 
 ### 00 — Nguồn chuẩn
 - [[Canon — Đã chốt]] — **nguồn duy nhất** cho số liệu, quyết định, tiêu chí
+- [[Roadmap — Autopilot tới ảnh đẹp hơn Siril]] — **nguồn duy nhất** cho thứ tự + trạng thái công việc (`AP##`); trùng lặp backlog là lỗi đã xảy ra (6 trang cùng giữ list, sửa 2026-11-16)
 
 ## Đã làm 2026-11-11 (phiên dựng vault)
 

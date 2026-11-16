@@ -81,7 +81,7 @@ Chứng minh end-to-end (bộ 4 frame GRBG tổng hợp có pattern tĩnh đủ 
 
 **Nghiệm thu thật của gate fused** (6 frame Helix LP stride 25, 3840×2160): fused-có-gate `REGGATE=PROBE+SUPPORT` peak/sky **9.02** \| fused `REG_GATE=off` 5.56 \| tiled 9.02. So master: **fused-on vs tiled median \|Δ\| 0.000 ADU, p99 0.00, corr 0.99999**; fused-off vs tiled median 22.1 ADU, corr 0.316. Bốn frame escalate tái hiện đáp số tiled *chính xác từng chữ số*. Run in: `scored=5 probe_ok=1 escalated=4 downloaded=43.5 MB gate=2.73 s`.
 
-**Việc còn mở**: N-49a — gate fused mới nghiệm thu trên 6 frame, budget §9 yêu cầu ≥16 frame để đóng cửa perf; lớp `no_reliable_translation` (11/139) hiện mới *khuyên* `--registration-model star` chứ chưa tự chuyển; `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; sweep ≥100 cặp trên field dày trước khi nói gate đã đạt chuẩn field dày.
+**Việc còn mở của registration** (chi tiết + trạng thái: [[Roadmap — Autopilot tới ảnh đẹp hơn Siril]] §4): **AP-6** lớp `no_reliable_translation` (11/139) mới *khuyên* `--registration-model star`, chưa tự chuyển · **AP-7** sweep ≥100 cặp trên field dày + A/B FWHM/aperture retention 12-frame strided · **AP-12** 🔒 gate fused mới nghiệm thu 6 frame, budget card 49 §9 đòi ≥16 · `REGSUP`/`REGSTATE` per-frame trong `status.jsonl` (thuộc AP-6).
 
 ## Bẫy
 

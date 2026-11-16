@@ -11,6 +11,7 @@ Vault này là **bộ não thứ hai** của AstroStack: mỗi note là một kh
 
 | Bạn cần | Đi |
 |---|---|
+| **Làm tiếp việc dở / xem còn gì phải làm** | **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (§4 danh sách `AP-nn`, §6 đang đứng đâu) |
 | Hiểu hệ thống chạy thế nào | [[Kiến trúc tổng thể]] → [[Luồng 14 giai đoạn]] |
 | Sửa một module | [[Bản đồ module]] |
 | Nhớ công thức | [[Bản đồ thuật toán]] |

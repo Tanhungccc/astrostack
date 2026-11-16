@@ -21,12 +21,14 @@ nguon: [docs/astrostackflow/Welcome.md, docs/astrostackflow/00_Index/AstroStack 
 | 5 | **Tiêu đề = câu hỏi/cãi, không phải chủ đề** — "Bẫy CUB và reduce của CuPy" ✓, "GPU kernels" ✗ | AI không map được note → câu hỏi nào |
 | 6 | **Không phụ thuộc ngữ cảnh phiên** — cấm "như đã bàn hôm trước"; mọi thứ nằm trong file hoặc wikilink | AI đọc vault lần đầu mỗi session → mất ngữ cảnh |
 | 7 | **Khối Tự kiểm tra = test của note** — AI phải trả lời được 3 câu từ nội dung note, không cần mở code | Trả lời không được → note thiếu cơ chế hoặc thiếu số |
+| 8 | **Một backlog, một nơi** — thứ tự + trạng thái công việc chỉ sống ở [[Roadmap — Autopilot tới ảnh đẹp hơn Siril]] (`AP-nn`). Nợ/bug = `S##` ở [[Nợ kỹ thuật và rủi ro]]; thuật toán = `card NN`; trang module/plan chỉ được **link** ID, không tự giữ list "còn làm" | 6 trang plan cùng giữ backlog (xảy ra 2026-11-16): trùng, mâu thuẫn thứ tự, AI phiên mới không biết trang nào thắng, việc bị quên |
 
-## 3 anti-pattern
+## 4 anti-pattern
 
 1. **Bảng số copy ở nhiều note** → drift, không rõ nguồn chuẩn.
 2. **Số không mốc ngày** → AI trình bày số 2026-11-04 như hiện tại.
 3. **Alias trùng / quá nhiều** → wikilink resolve mơ hồ.
+4. **Backlog rải rác** → cùng một việc mang 3 ID khác nhau ở 3 trang (`N-47d` / `P1.4` / "A" trong hội thoại), không biết cái nào đã làm. Thuốc: quy tắc 8 + bảng ánh xạ ID ở Roadmap §3.
 
 ## Template 1 note
 

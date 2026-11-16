@@ -134,6 +134,8 @@ Suite 2026-11-16: **1589 passed, 23 skipped, 1 xfailed, 12 xpassed** (`py -3.13`
 
 ### 2.0.1 Backlog mới từ card 47 (chưa có trong P1–P5 bên dưới)
 
+> [!note] Trang này **không** quyết thứ tự. Bảng dưới giữ chi tiết kỹ thuật riêng của màu/WCS; **thứ tự + trạng thái** do [[Roadmap — Autopilot tới ảnh đẹp hơn Siril]] owned (`AP-nn`), ánh xạ ở Roadmap §3: N-47a→AP-7 · N-47b/c→AP-5/AP-8 · N-47d→AP-5 · N-47e→AP-11 · N-47f→AP-10 · N-47g→✅ · N-47h→AP-9 · N-47i→AP-14 🔒 · N-50→AP-2.
+
 | ID | Việc | Gate chấp nhận | Ưu tiên |
 |---|---|---|---|
 | N-47a | A/B estimator trong production: PSF (σ chung) ↔ aperture r=kσ ↔ hybrid (aperture + nền model + COG tie-out) | scatter giảm ≥1.5× **và** \|ΔK\| ≤5% trên field reference; không merge engine khi chưa chứng minh parity (doctrine #7) | P1 (nối P1.2) |

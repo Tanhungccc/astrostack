@@ -18,6 +18,12 @@ Python astrophotography stacking app (CLI + PySide6 GUI). Source under `src/astr
 - GUI: `PYTHONPATH=src py -3.13 -m astrostack.gui.main_window`
 - Build exe: `PYTHONUTF8=1 py -3.13 build_exe.py` (cleans `dist/AstroStack` first if rebuild fails with "not empty")
 
+## Planning: one source of truth (2026-11-16 — user standing directive)
+
+Work order + status live in **exactly one file**: `AstroStack/docs/astrostackflow/00_Index/Roadmap — Autopilot tới ảnh đẹp hơn Siril.md` (IDs `AP-1…AP-15`, old-ID mapping in §3). Do **not** start a second backlog anywhere — link the `AP-nn` id. Related namespaces, each with its own home: `S##` = debt/bug (`50_Lessons/Nợ kỹ thuật và rủi ro.md`), `card NN` = algorithm evidence (`reports/research_*/`), `F##` = locked decisions (`00_Index/Canon — Đã chốt.md`).
+
+Product goal the roadmap serves (user): **one command, no manual knobs, an image measurably better than Siril on the same data**; GUI is explicitly the last phase (only after the target is met); CPU first, GPU after (doctrine #10). The autonomy layer already exists (`src/astrostack/ai/agent.py::auto_configure` + `ProcessingConfig.pinned`, ON by default in GUI/`cli_advanced`) but drives the in-memory pipeline, not the gated engines — see AP-1…AP-4 and lesson S24.
+
 ## Structure
 
 - `src/astrostack/fits_stack.py` — out-of-core FITS stacking (channels-first output `(3,H,W)`).
