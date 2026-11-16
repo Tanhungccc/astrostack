@@ -150,8 +150,14 @@ Trạng thái: ✅ xong · 🔵 mở (làm được ngay) · ⚪ chờ (có ph�
 **Robustness (không phải số đo ảnh)**: ở NGC 7023, Siril **không ra master** — `atRecalcTrans: only 5 stars in list(s), require at least 6` — còn ta xếp NSTACK=20 trong 6.1 s.
 
 Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ phẳng, sự cứng cỏi; thua màu và số sao. Hai chỗ thua giờ có số để theo đuổi, đó là toàn bộ mục đích của AP-2.
-| **AP-3** | **Card 50**: thiết kế "one brain, one pipe" — interface policy layer, file map, test plan, perf budget, quy tắc `pinned` | card | AP-2 (để có gate) | card được duyệt, không có code trước đó | ⚪ |
-| **AP-4** | Não điều khiển `fits_stack` (tiled/fused/drizzle v2 + gate 48b/49 + telemetry); `stack_image_arrays` chỉ còn cho preview RAM | code | AP-3 | `astrostack process` ra master **trùng khớp** `astrostack stack --engine tiled` (parity test, median \|Δ\| = 0) | ⚪ |
+| **AP-3** | Card 51 "one brain, one pipe": thiết kế + **M1** (`pilot/plan.py`: `Plan`/`EngineChoice` + mapping table + drizzle-engine rule relocated) | card | AP-2 | card được duyệt; M1 không đổi hành vi | ✅ **xong `6f43805`** |
+| **AP-4** | **M2/M3**: `pilot/run.py` điều khiển `stack_fits`; `pilot.run` là executor duy nhất cho GUI/CLI/agent | code | AP-3 + **AP-7⚠** | `astrostack process` ra master **trùng** `astrostack stack --engine tiled` (parity median \|Δ\| = 0); matrix card 50 không lùi | 🔵 |
+
+> [!warning] Điều kiện tiên quyết của AP-4 (card 51 §4)
+> `recommend_config` hardcode `registration="star"` (`agent.py:472`) trong khi
+> `registration_model != "star"` là một trong 14 điều khoản drizzle-v2
+> (`cli.py:1713-1741`) ⇒ não tự tay chặn engine drizzle tốt nhất mỗi khi nó khuyên
+> drizzle. Phải bỏ hardcode đó (**AP-7**) trước khi AP-4 claim phần thắng drizzle.
 | **AP-5** | Auto-PCC: policy chọn v2 (khi `star_integrity.ok` + `assess_catalog_readiness` đạt) else v1, ghi `PCCFALLBACK=<reason>`; white reference cũng tự chọn | code | AP-4 | test headless ghim từng reason; **không** có selector mới | ⚪ |
 | **AP-6** | Auto registration model: `unreliable` vượt ngưỡng → tự pre-pass star model, stamp `REGMODEL=AUTO→star` | code | AP-4 | Helix 825 stride 25: tự đổi model, giữ ≥95% sao, không raise đột ngột | ⚪ |
 | **AP-7** | Nguồn hoá ngưỡng agent + estimator A/B: thay 4 hằng số chưa nguồn bằng số đo; bỏ hardcode `registration="star"` | đo+code | AP-2 | mỗi ngưỡng có comment nguồn + A/B trong card; gate scatter giảm ≥1.5×, \|ΔK\| ≤5% | ⚪ |
@@ -160,7 +166,7 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
 | **AP-10** | Inventory stale master (`NGC7293_master{,_v2,_v3}`) + số head-to-head mới thay số đã rút | dữ liệu | AP-2 | page [[Dữ liệu thật và quy trình kiểm chứng]] cập nhật | 🔵 |
 | **AP-11** | Vệ sinh API: `PROFILES_DIR`/`ASTROSTACK_SENSOR_PROFILES` thành hợp đồng; `load_sensor_profile` key `RED/GREEN/BLUE` | code | — | test resolve short-name; không còn "bench phải dẫn đường dẫn đầy đủ" | 🔵 |
 | **AP-12** | Vỡ nợ GPU: fused acceptance ≥16 frame (card 49 §9) + `test_fused_warp_parity.py` khi GPU thật rảnh | đo | GPU rảnh | số sạch trong card 49 §12; S23 đóng bằng bằng chứng GPU | 🔒 (doctrine #10) |
-| **AP-13** | Reconcile `reports/beauty_20261111/08_CANON.md` + `docs/09_HANDOFF.md` với F41–F47, card 40–49 | vault | — | canon không còn mâu thuẫn trang nào | 🔵 |
+| **AP-13** | Reconcile `reports/beauty_20261111/08_CANON.md` + `docs/09_HANDOFF.md` với F41–F47, card 40–51 | vault | — | canon không còn mâu thuẫn trang nào; **thêm**: trang module cho `20_Modules/pilot.md` và `20_Modules/qc.md` (hai gói chưa có trang riêng — AGENTS đã ghi) | 🔵 |
 | **AP-14** | **Giai đoạn GUI**: nối GUI vào AP-9, 30 widget xuống *advanced/collapsible*, mặc định ẩn | GUI | AP-9 + AP-2 đạt | user không phải chạm knob nào mà vẫn ra ảnh đạt | 🔒 (user: GUI làm sau) |
 | **AP-15** | P2 detector chung (`DetectedSource` + adapters cho quality/registration/detection) | code | — | một detector, ba nơi dùng, parity chứng minh | 🔵 (tuỳ chọn) |
 
@@ -172,11 +178,11 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
 2. **Đợt 2 — một đường ống duy nhất**: **AP-3** (card) → **AP-4** → **AP-5/AP-6/AP-8** → **AP-7**. Đây là lúc "autopilot" thật sự tồn tại trên engine tốt.
 3. **Đợt 3 — đóng gói**: **AP-9** one-command, rồi **AP-14** GUI, **AP-12** GPU fast path, **AP-13/AP-15** dọn dẹp.
 
-## 6. Đang đứng ở đâu (cập nhật 2026-11-16, phiên 8)
+## 6. Đang đứng ở đâu (cập nhật 2026-11-16, phiên 9)
 
-- **AP-1 xong** (`c08164f`); **AP-2 xong** (card 50 + `qc/beauty_metrics.py` + `scripts/bench_vs_siril_20261116.py`, 4 field, 12 golden test).
-- Matrix đầu (§4.1) nói thẳng: **chưa vượt Siril** — thắng `fwhm_px` 3/3, `bg_gradient_pct` 3/3, và robustness (NGC 7023: Siril không đăng ký được, ta ra master); thua `delta_e_sky` 3–8× (**AP-18**) và `n_stars` −19…−25% (**AP-19**); `snr_per_sqrt_s` hòa.
-- **Kế tiếp**: AP-3 (card 51 “one brain, one pipe”) → AP-4, với **AP-18/AP-19 được dùng làm gate nghiệm thu** cho AP-5/AP-7. Không cộng điểm tổng khi user chưa chốt trọng số (card 50 §7).
+- **AP-3 xong** (`6f43805`): card 51 + M1 (`pilot/plan.py` — `Plan`/`EngineChoice`, mapping 100% keys của `recommend_config`, `choose_drizzle_engine` dời từ `cli.py:1713-1741`, 30 test). Chưa đổi hành vi: production chưa import `pilot`.
+- **Kế tiếp**: **AP-4 = M2/M3** (`pilot/run.py` điều khiển `stack_fits`), nhưng **AP-7⚠ phải bỏ hardcode `registration="star"` trước** (đang chặn drizzle v2 — card 51 §4). Sau đó AP-18/AP-19 là gate của AP-5/AP-7.
+- Matrix đầu (§4.1) nói thẳng: **chưa vượt Siril** — thắng `fwhm_px` 3/3, `bg_gradient_pct` 3/3, robustness (NGC 7023: Siril không đăng ký được, ta ra master); thua `delta_e_sky` 3–8× (**AP-18**) và `n_stars` −19…−25% (**AP-19**); `snr_per_sqrt_s` hòa.
 - Còn mở từ phiên 7: **AP-17** (`auto_finish` chết vì ONNX thiếu CUDA EP) và **doc drift** (`SIRIL_PARITY` ghi "no Malvar/VNG" trong khi `cfa.py:700 debayer_rggb_vng` tồn tại và agent đang khuyên `vng`) → AP-13.
 - Ràng buộc: CPU trước — GPU sau ⇒ AP-12 🔒; GUI sau cùng ⇒ AP-14 🔒; phương pháp chưa tồn tại (BM3D, star-removal, AI deconv, coverage-aware coadd, X-Trans/Malvar, RAW/SER) hoãn tới sau mốc *worked-and-right*.
 

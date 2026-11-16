@@ -35,11 +35,11 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > [!important] Thứ tự công việc **không** còn nằm ở đây
 > Nguồn sự thật duy nhất về danh sách + trạng thái: **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (`AP-1 … AP-19`). Trang này chỉ để vài dòng để mở máy lại là chạy được; chi tiết, phụ thuộc và "xong khi" ở Roadmap §4, matrix head-to-head ở §4.1.
 
-1. **AP-3 → AP-4**: card 51 “one brain, one pipe”, rồi nối `ai/agent.py` (đã có `auto_config` + `pinned`) vào `fits_stack` thay vì pipeline RAM — đòn bẩy lớn nhất (§2.5: não chỉ chạm ✅7 · 🟡3 · ❌12 phương pháp).
+1. **AP-7⚠ rồi mới AP-4**: bỏ hardcode `registration="star"` (`agent.py:472`) — nó là 1 trong 14 điều khoản chặn drizzle v2 (`cli.py:1713-1741`), tức não đang tự tay khoá engine giữ bất biến cấu trúc (card 51 §4). Sau đó **AP-4 = M2/M3**: `pilot/run.py` điều khiển `fits_stack` thay `process()` RAM — đòn bẩy lớn nhất (§2.5: não chỉ chạm ✅7 · 🟡3 · ❌12 phương pháp).
 2. **AP-18 (màu)**: `delta_e_sky` master linear của ta 0.83–1.70 vs Siril 0.11–0.66 → gate thật của AP-5.
 3. **AP-19 (sao)**: `n_stars` thấp hơn 19–25% trên Helix dù FWHM tốt hơn → gate thật của AP-7.
 4. **AP-17**: `auto_finish` chết vì ONNX thiếu CUDA EP *sau khi* đã xếp chồng ⇒ one-command không ra file trên máy đó.
-5. ✅ done: **AP-1** (veto autopilot, `c08164f`), **AP-2** (card 50 + harness, 4 field).
+5. ✅ done hôm nay: **AP-1** (veto autopilot, `c08164f`) · **AP-2** (card 50 + harness, 4 field, `bf31aa7`) · **AP-3/M1** (card 51 + `pilot/plan.py`, 30 test, chưa đổi hành vi, `6f43805`).
 
 Ràng buộc đang áp dụng: **CPU trước, GPU sau** (doctrine #10) ⇒ AP-12 🔒; **GUI làm sau cùng** (user 2026-11-16) ⇒ AP-14 🔒. Mọi default/CLI mới vẫn cần evidence + quyết định của user (F44 exposure-strategy còn probe-only).
 > 8. **Tạm xếp sau — chờ GPU rảnh (mở, không phải đã xong)**: N-49a nghiệm thu gate fused trên ≥16 frame; chạy `tests/test_fused_warp_parity.py` để đóng S23 bằng bằng chứng GPU (pin CPU-only mới chỉ chứng minh `staged_upload`). Xếp sau được vì đường **CPU đã đủ và đúng**: `--engine auto` trên máy không CUDA → tiled (không bao giờ từ chối), gate phủ tiled CPU + drizzle v2, mọi quyết định của card 49 đo trên CPU, 30 test gate chạy không cần GPU. fused chỉ là *fast path*: thiếu nó không mất kết quả đúng, chỉ mất tốc độ.
