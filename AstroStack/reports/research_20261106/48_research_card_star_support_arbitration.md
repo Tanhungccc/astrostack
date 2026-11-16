@@ -316,16 +316,39 @@ unaligned; `warn` measures and reports but changes nothing (A/B mode).
 
 **Measured end-to-end effect** (synthetic 4-frame GRBG set with a static pattern
 strong enough to collapse phase — `tests/test_registration_support.py`):
-
 | Route | `REGMETH` | star peaks | `star_integrity` |
 |---|---|---|---|
 | tiled, gate enforced | `PHASE+SUPPORT` | **49** | ok (peak/sky 4.32) |
 | tiled, `ASTROSTACK_REG_GATE=off` | `PHASE` | **0** | refused by card 47's gate |
 | fused (device, no gate) | `PHASE` | **0** | peak/sky 2.27 — the gap the notice describes |
 
-Recovered shifts on that set: accepted `(0,0)` at 2 % star support replaced by
-`star_map` at 96–98 % with residual 0.16–0.20 px, error 0.02 px against truth on
-all three movers.
+Recovered shifts on the synthetic set: accepted `(0,0)` at 2 % star support
+replaced by `star_map` at 96–98 % with residual 0.16–0.20 px, error 0.02 px
+against truth on all three movers.
+
+**Real-data confirmation** (2026-11-16, same day, version 4 of the session — NGC
+7293 LP frames at stride 25 = ~5 min baselines, 4 frames, `--engine tiled
+--device cpu --registration-model translation`):
+
+| run | `REGMETH` | peak/sky | NaN (G) | `>10·MAD` maxima |
+|---|---|---|---|---|
+| gate enforced | `PHASE+SUPPORT` | **8.97** | **124** | 126 |
+| `ASTROSTACK_REG_GATE=off` | `PHASE` | 7.82 | 4320 | 160 |
+
+The gate repaired exactly the two frames that collapsed: `(0,0)` at 0 % support →
+`star_map (30.85, 10.99)` at 79 % support (residual 0.76 px) and `mode (17.37,
+−20.37)` at 77 % (residual 1.01 px).  Read the peak column with care: **`n_peaks`
+is not an alignment metric** — misregistration splits one star into several local
+maxima, so the count rises (160 > 126) while the PSF degrades, exactly the caveat
+`star_integrity` documents.  The alignment-sensitive numbers here are peak/sky
+(+15 %) and the NaN holes (35× fewer).
+
+That A/B also found a **false refusal in the card-47 gate**: tiled stacks of
+dithered frames carry NaN where no frame covered a pixel, and `np.median`/`np.max`
+over the raw array made `peak/sky = 0.00`, refusing a master with 126 real star
+peaks.  Fixed the same day (finite-sample statistics + reported `nan_fraction`,
+ceiling 0.5; 2 new tests).  Lesson recorded in `AGENTS.md`: in image-level gates,
+NaN is a state, not a value.
 
 **Tests** — `tests/test_registration_support.py`, 21 tests: formula pinned to the
 docstring (denominator `min(|R|,|M|)`, both directions, NaN residual), premise
