@@ -7,6 +7,8 @@ nguon: [AGENTS.md, "src/astrostack/ai/agent.py", "src/astrostack/integration/pip
 
 # Roadmap — Autopilot tới ảnh đẹp hơn Siril
 
+> [!note] Từ vựng & phương pháp: xem **[[Phương pháp của dự án]]** (5 bước Nghiên cứu → Đo → Nối → Chốt → Nhanh, và bảng tên chính thức: pipeline / stage / policy / gate / harness / card). Trang này chỉ giữ **danh sách việc + thứ tự + trạng thái**.
+
 > [!summary] Một câu
 > Đích của app: **một lệnh, không chỉnh gì, ra ảnh đẹp hơn Siril trên cùng dữ liệu**. GUI để làm **sau cùng**. Trang này là **nguồn sự thật duy nhất về thứ tự và trạng thái công việc**; mọi trang khác chỉ được *link* tới ID `AP-nn`, không tự mở danh sách riêng.
 
@@ -134,6 +136,7 @@ Trạng thái: ✅ xong · 🔵 mở (làm được ngay) · ⚪ chờ (có ph�
 | **AP-2** | Harness head-to-head Siril + 8 số đo (`qc/beauty_metrics.py`, `scripts/bench_vs_siril_20261116.py`, card 50) | đo | — | 12 golden test + 4 field JSON có lệnh tái lập | ✅ **xong** (số ở §4.1) |
 | **AP-18** | **`delta_e_sky` master linear ta tệ hơn Siril 3–8×** (0.83–1.70 vs 0.11–0.66) khi chưa bên nào colour-correct → truy nguồn trong normalization/debayer | đo+code | AP-2 | ΔE ≤ Siril trên cả 3 field — đây là *gate thật* của AP-5 | 🔵 **mới (card 50 §10)** |
 | **AP-20** | **Regime-aware policy** (card 52, chưa mở): não phải biết *đang chụp loại gì* rồi mới quyết. Bốn lớp: (1) **do đạc regime** từ header + mẫu frame (OSC/mono/DSLR, narrowband vs broadband, sub dài/ngắn so với sky-limited, tracking so với alt-az rotation, FPN/static-pattern strength, dither hay đứng yên, mật độ sao/crowding, moonlight/sky glow); (2) **bảng quyết định theo regime** với ngưỡng *đã đo trên đúng dữ liệu regime đó* (không vay ngưỡng của Helix cho narrowband); (3) **arbitrate trong lúc chạy** (card 48/49/S24 là hình mẫu: rẻ để quyết, mắc để trả lời); (4) **verify sau chạy**: master phải nằm trong acceptance band của regime, lệch thì retry có trần (đổi model đăng ký / chỉnh combine) rồi *mới* tới tay người. Kèm loop nuôi corpus: telemetry ghi `(regime, plan, outcome)` để mỗi lần sai thành 1 golden vector | card+đo | AP-2 (thước), F48 | mỗi regime có ≥1 field đo thật trong `50_headtohead_*.json`; decision table không còn ô "borrowed threshold" | 🔵 **mở — điều kiện an toàn của F48** |
+| **AP-21** | **Lưu lượng & bộ nhớ của đường ống** (nghiên cứu thẻ riêng, theo bước 5 của [[Phương pháp của dự án]]): gộp lượt sàng khung vào dòng đọc chính (bỏ 1 lượt đọc-full-frame thừa = 42% thời gian run 12 frame), WCS bootstrap có điều kiện, hàng đợi đọc có trần theo RAM, cắt chi phí cố định CLI (~6,6 s cho 50 frame theo ADR 21) | đo+code | — | 20 frame/4K ≤ Siril cùng máy; wall CLI 50 frame tiệm cận 1,9–3 s; số trước/sau ghi trong thẻ; parity \|Δ\| = 0 vẫn giữ | 🔵 **mở** |
 | **AP-19** | **`n_stars` ta thấp hơn 19–25% trên Helix** trong khi FWHM lại tốt hơn → nghi S/N floor/MAD phình vì gradient, fused rejection ăn peak mờ, hoặc debayer smoothing | đo+code | AP-2 | `n_stars` ≥ Siril mà không mất FWHM — *gate* của AP-7 | 🔵 **mới (card 50 §10)** |
 
 ### 4.1 Matrix đầu tiên (card 50 §10 · 20 frame/field · mỗi bên chạy default của mình)
@@ -175,9 +178,12 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
 
 ## 5. Ba đợt, theo thứ tự
 
-1. **Đợt 1 — trung thực trước đã** (không đụng kiến trúc): **AP-1** (bug đang phá ảnh), **AP-2** (cái thước), **AP-10/AP-11** (dọn số & API để đo đúng).
-2. **Đợt 2 — một đường ống duy nhất**: **AP-3** (card) → **AP-4** → **AP-5/AP-6/AP-8** → **AP-7**. Đây là lúc "autopilot" thật sự tồn tại trên engine tốt.
-3. **Đợt 3 — đóng gói**: **AP-9** one-command, rồi **AP-14** GUI, **AP-12** GPU fast path, **AP-13/AP-15** dọn dẹp.
+1. **Đợt 1 — trung thực trước đã** (xong 2026-11-16): **AP-1** (veto autopilot) · **AP-2** (thước + harness) · **AP-3/M1** (`pilot/plan.py`). Còn lại của đợt: **AP-10/AP-11** (dọn số & API để đo đúng).
+2. **Đợt 2 — nối cho hết + cho chảy** (user 2026-11-16: đảm bảo các chi vận hành, trả kết quả đúng, **không nghẽn**):
+   - **AP-7⚠** bỏ hardcode `registration="star"` → **AP-4 (M2/M3)**: `pilot/run.py` điều khiển `fits_stack` (mở khóa IKSS, auto-exclude, 5/9 combine, tiled+fused, drizzle v2, gate, provenance) → **AP-8** self-check chặn ảnh hỏng.
+   - **AP-21 lưu lượng**: một lượt đọc duy nhất (bỏ 42 % thời gian là lượt sàng khung đọc lại), WCS bootstrap có điều kiện, hàng đợi đọc có trần theo RAM, cắt ~6,6 s chi phí cố định.
+   - **Mỗi bước có gate**: parity \|Δ\| = 0 vs `astrostack stack` + matrix card 50 không lùi (F48).
+3. **Đợt 3 — chất lượng & autopilot nâng cao** (sau khi đường ống đã đúng và đã nhanh): **AP-18** (màu, gate của AP-5) · **AP-19** (số sao, gate của AP-7) · **AP-5** auto-PCC/white-ref · **AP-6** auto registration-model · **AP-20** chính sách theo regime · **AP-16** post-process policy · **AP-9** one-command. GUI (**AP-14**) và GPU fast-path (**AP-12**) vẫn 🔒 như cũ.
 
 ## 6. Đang đứng ở đâu (cập nhật 2026-11-16, phiên 9)
 

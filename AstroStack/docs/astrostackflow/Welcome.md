@@ -5,12 +5,14 @@ Vault này là **bộ não thứ hai** của AstroStack: mỗi note là một kh
 ## Điểm vào
 
 → **[[AstroStack Brain]]** — bản đồ tổng, đọc trong 30 phút.
+→ **[[Phương pháp của dự án]]** — đang làm gì, bằng cách nào, và tên gọi chuẩn (pipeline / stage / policy / gate / harness / card). Mở khi thấy lạc.
 → **[[Quy tắc AI đọc vault]]** — hợp đồng biểu diễn (AI bắt buộc đọc trước khi viết/sửa note).
 
 ## Ba lối đi nhanh
 
 | Bạn cần | Đi |
 |---|---|
+| **Không rõ mình đang dùng phương pháp gì** | **[[Phương pháp của dự án]]** (5 bước: Nghiên cứu → Đo → Nối → Chốt → Nhanh) |
 | **Làm tiếp việc dở / xem còn gì phải làm** | **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (§4 danh sách `AP-nn`, §6 đang đứng đâu) |
 | Hiểu hệ thống chạy thế nào | [[Kiến trúc tổng thể]] → [[Luồng 14 giai đoạn]] |
 | Sửa một module | [[Bản đồ module]] |
