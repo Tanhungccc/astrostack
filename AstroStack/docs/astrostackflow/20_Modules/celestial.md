@@ -25,7 +25,7 @@ nguon: [src/astrostack/celestial/, src/astrostack/photometry.py, reports/researc
 | `calib/pcc_v2.py` | engine PCC v2: `compute_pcc_v2` (photometry thuần, không I/O) + `photometric_color_calibration_v2` (plumbing), `PCCv2Params` (gates), `PCCv2Error(reason)`, `PCCv2Result` + provenance `engine/scatter_dex/sigma_gains/sensor_profile/white_ref` |
 | `calib/synphot.py` | vật lý SPCC: XP spectra (`xp_sampled`) × sensor response × filter, photon-weight, Planck blackbody cho `teff:<K>`, `sed:<…>` whiteref; bundled `calib/profiles/generic_osc_uvir.json` |
 | `calib/psf_photometry.py` | forced-PSF photometry (σ ước lượng **chung 3 kênh**, Gaussian mẫu, flags `near_edge`) — đường đo của PCC v2 |
-| `calib/star_integrity.py` | gate toàn dữ liệu trước calibration: `measure_star_integrity(rgb)` → `StarIntegrity(peak_sky_ratio, n_peaks, ok)`; `no_stellar_signal` khi peak/sky < 2.0 (card 47) |
+| `calib/star_integrity.py` | gate toàn dữ liệu trước calibration: `measure_star_integrity(rgb)` → `StarIntegrity(peak_sky_ratio, n_peaks, sky, nan_fraction, ok)`; mọi thống kê chạy trên **finite samples** (NaN border của stack dither lớn từng làm master tốt bị từ chối oan); `no_stellar_signal` khi peak/sky < 2.0 hoặc >50% frame không phủ (card 47 + phiên 4/11-16) |
 | `pcc.py` | ~~`photometric_color_calibrate`~~ **LEGACY** (`d8b9267`) — không wire vào auto flow |
 | `astrometry_net.py` | client online (tuỳ chọn) |
 
@@ -67,7 +67,9 @@ Chi tiết thuật toán ở [[Plate solve quad-hash]]. Điểm cần nhớ:
 - `synphot.load_sensor_profile()` trả key **`RED`/`GREEN`/`BLUE`**, không phải `R`/`G`/`B` (đã gây `KeyError: 'R'` trong probe). Short-name `sed:<name>`/profile người cài cần `PROFILES_DIR` (`ASTROSTACK_SENSOR_PROFILES`, mặc định `data/calib/sensor_profiles` — **chưa tồn tại trong repo**); bench phải dùng dạng đường dẫn (`sed:data/calib/spcc_response_bench/wb_avg_spiral.json`).
 - `psf_photometry.estimate_psf_sigma` chọn cửa sổ theo σ ⇒ **không** dùng để so bề rộng giữa các kênh (so sánh bias); dùng cửa sổ cố định. Card 47 có script đo chuẩn: `scripts/probe_psf_chromatic_20261116.py`.
 - `query_gaia_field` chỉ là compatibility wrapper — mã mới phải dùng `GaiaCatalogProvider`; đừng tự viết query TAP mới, và nhớ `ASTROSTACK_GAIA_OFFLINE=1` cho test.
-- Registration CPU `estimate_translation_hierarchical` có thể trả ~(0,0) khi pattern tĩnh thắng tương quan (đo thật: 11/19 frame LP NGC 7293 lệch 59–79 px). Sai số này phá master **trước khi** PCC kịp thấy — gate star-integrity chỉ là lưới chắn cuối.
+- `StarIntegrity.n_peaks` **không** phải thước đo chất lượng đăng ký: stack lệch biến một sao thành nhiều cực đại nên đếm đỉnh có thể *tăng* (đo 2026-11-16: gate tắt 160 đỉnh / peak-sky 7.82 ↔ gate bật 126 đỉnh / 8.97). Muốn biết đăng ký hỏng hay không: peak/sky, FWHM/aperture retention — không phải số đỉnh.
+- `measure_star_integrity` từ 2026-11-16 chạy mọi reduce trên **finite samples** và báo `nan_fraction` riêng: trước đó NaN border của stack dither lớn làm `median/max` → NaN → `peak/sky=0` → **từ chối oan master tốt**. Đừng suy ra "pipeline sạch NaN" từ `nan=0.00%` nếu chỗ khác tự fill NaN.
+- Registration CPU `estimate_translation_hierarchical` từng trả ~(0,0) khi pattern tĩnh thắng tương quan (session-scale: 53/139 cặp, max 812 px — card 48). Sai số này phá master **trước khi** PCC kịp thấy. Từ card 48b, đường tiled (CPU+GPU) và drizzle v2 có **star-support gate** cull/raise; chỉ còn fused device route chưa trọng tài (N-48b). Gate star-integrity vẫn là lưới chắn cuối — nó bắt hậu quả, gate registration bắt nguyên nhân.
 - ~~Annotation chỉ dùng ở GUI; không có đường CLI/report~~ **đã đóng** (`d530922`): có CLI/report path + fix bug silent-empty projection.
 - Trạng thái chung của kế hoạch PCC/WCS và backlog N-47a…g: [[Kế hoạch PCC, WCS và plate solving]] §2.0.
 

@@ -60,6 +60,7 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 | 2026-11-15 | **Bench head-to-head Siril 1.4.5** (`5de51f6`, `d0b2b84`) + **card 46 scorecard** (`cf29daf`) | bằng chứng Siril SPCC crash CLI; scorecard chỗ thắng/chỗ thua |
 | 2026-11-16 | **Card 47 — phán quyết PSF/sắc sai + gate toàn vẹn sao** (`937b7ce`) | Δσ(B−R)=0.000–0.040 px trên 4 field → **bác blue-bloat**; nhân tố thật = estimator (scatter giảm tới 2.9×) + white reference (swing 18% K_R); phát hiện master `NGC7293_master{,_v2,_v3}` **mất sao** (peak/sky 1.14–1.75) → `calib/star_integrity.py` gate `no_stellar_signal` + 8 test; suite **1589 passed / 23 skipped** |
 | 2026-11-16 | **Card 48 — đo trọng tài cho translation registration** (probe mới `scripts/probe_registration_zerolag_20261116.py`, chưa sửa production) | 139 cặp / 10 lần chạy / 3 trường: **star-pair support** phân cách **54×** (ca hỏng ≤ 0.011 ↔ ca đúng ≥ 0.593), 53/53 bắt được với mọi `s_min` 0.10–0.55 và 0 báo nhầm; `use_origin` (cfa.py:391-405) chỉ giải thích 36/53; zero-lag amplitude **không** phân biệt được (1.00 cả ở cặp đúng); failure là **session-scale** (20 cặp consecutive đăng ký đúng 20/20) và field-dependent (Helix 1.00 ↔ M45 0.03); gate `ok/override/unreliable` đã spec, **chờ quyết định UX** |
+| 2026-11-16 | **Phiên 4 — verification dữ liệu thật của gate + sửa S22** | Helix stride 25 (4 frame, tiled CPU): gate bật peak/sky **8.97**/NaN 124 ↔ gate tắt 7.82/NaN 4320; hai ca `(0,0)` sửa bằng star_map 79% & mode 77%. Phép đo lộ **S22**: `star_integrity` reduce trên mảng thô ⇒ NaN border của stack dither lớn làm `peak/sky = 0` ⇒ **từ chối oan master tốt**; sửa = finite samples + `nan_fraction` (trần 0.5) + `maximum_filter` trên `-inf`, 10 test. Đọc số cho đúng: `n_peaks` **tăng** khi đăng ký lệch (160 > 126) ⇒ không phải thước chất lượng |
 | 2026-11-16 | **Card 48b — star-support gate vào production** (policy (a): từ chối frame) | Module mới `registration/support.py` (formula thuần + notice + policy) wired vào **3/4 đường registration**: tiled CPU, tiled GPU batch (cùng hàm ⇒ parity do chia sẻ implementation), drizzle v2 (raise). Provenance: `REGMETH=PHASE+SUPPORT`, HISTORY `REG nnnn support=… state=override`, **registration cache v2** (`support:null → NaN`), telemetry `registration_support`; escape `ASTROSTACK_REG_GATE=off\|warn`. 21 test `test_registration_support.py`; e2e synthetic: gate bật **49 đỉnh sao / peak-sky 4.32** ↔ gate tắt **0 đỉnh**; bug roundtrip do pin cache của `test_sentinel_repair` bắt được. **Còn mở: fused device route** (notice + `REGGATE=NOT_APPLIED`) |
 
 ## Trạng thái hiện tại (2026-11-16)
@@ -81,13 +82,15 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 
 ## Bước kế tiếp khả thi
 
-1. **Đóng nốt P1.4** (N-47d): GUI + `cli_advanced.cmd_spcc` chọn engine v1/v2 và hiển thị `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` đi tới v2.
-2. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ aperture r=kσ ↔ hybrid; gate scatter giảm ≥1.5× và \|ΔK\| ≤5%; chưa chứng minh parity thì không merge engine (doctrine #7).
-3. **White reference thành output** (N-47b) + **chromatism guardrail** (N-47c): ghi spread `teff:6500` vs SED galaxy vào `sigma_gains`/provenance; flag khi \|Δσ\|>0.15 px.
-4. **Registration gate star-support (N-48 / S21)** — card 48 đã đo xong trọng tài (139 cặp, margin 54×) và spec gate; còn lại là **quyết định UX** (`unreliable` = từ chối frame) rồi implement + parity GPU + test ghim từ `48_registration_support_evidence.json`.
-5. **P2 detector chung** (kế hoạch gốc, chưa làm): `DetectedSource` contract + adapters cho `quality.star_detection` / `registration.star_alignment` / `detection.source_extraction`.
-6. **Vệ sinh dữ liệu/API** (N-47e, N-47f): làm hợp đồng `PROFILES_DIR`/`ASTROSTACK_SENSOR_PROFILES` cho profile & whiteref short-name (thư mục mặc định `data/calib/sensor_profiles` chưa tồn tại — bench đang phải dẫn đường dẫn đầy đủ); sửa `synphot.load_sensor_profile` (key `RED/GREEN/BLUE`, tên "sensor×filter" vs giá trị); chạy lại Siril head-to-head trên master sạch Helix.
-7. Reconcile `reports/beauty_20261111/08_CANON.md` với F41–F47 + các mục 11-14→11-16.
+1. **Chạy lại full suite** cho bản sửa S22 (`star_integrity` NaN) — phiên này mới chạy 33 test liên quan (star-integrity + PCC), chưa chạy lại toàn bộ.
+2. **Đóng nốt P1.4** (N-47d): GUI + `cli_advanced.cmd_spcc` chọn engine v1/v2 và hiển thị `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` đi tới v2.
+3. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ aperture r=kσ ↔ hybrid; gate scatter giảm ≥1.5× và \|ΔK\| ≤5%; chưa chứng minh parity thì không merge engine (doctrine #7).
+4. **White reference thành output** (N-47b) + **chromatism guardrail** (N-47c): ghi spread `teff:6500` vs SED galaxy vào `sigma_gains`/provenance; flag khi \|Δσ\|>0.15 px.
+5. **N-48b — port star-support gate sang fused device route**: phần S21 còn lại (tiled CPU/GPU + drizzle v2 đã xong, đã kiểm chứng trên Helix thật); `--engine fused` mới chỉ notice + `REGGATE=NOT_APPLIED`.
+6. **N-48c**: lớp `no_reliable_translation` (11/139) tự handoff sang star model + `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; A/B mạnh hơn cho registration (FWHM/aperture retention, 12-frame strided).
+7. **P2 detector chung** (kế hoạch gốc, chưa làm): `DetectedSource` contract + adapters cho `quality.star_detection` / `registration.star_alignment` / `detection.source_extraction`.
+8. **Vệ sinh dữ liệu/API** (N-47e, N-47f): làm hợp đồng `PROFILES_DIR`/`ASTROSTACK_SENSOR_PROFILES` cho profile & whiteref short-name (thư mục mặc định `data/calib/sensor_profiles` chưa tồn tại — bench đang phải dẫn đường dẫn đầy đủ); sửa `synphot.load_sensor_profile` (key `RED/GREEN/BLUE`, tên "sensor×filter" vs giá trị); chạy lại Siril head-to-head trên master sạch Helix.
+9. Reconcile `reports/beauty_20261111/08_CANON.md` với F41–F47 + các mục 11-14→11-16.
 
 ## Liên kết
 

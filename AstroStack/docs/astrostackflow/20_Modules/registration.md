@@ -75,7 +75,9 @@ Provenance mới: `RegistrationEstimate.support/.reg_state`; `REGMETH=PHASE+SUPP
 
 Chứng minh end-to-end (bộ 4 frame GRBG tổng hợp có pattern tĩnh đủ mạnh làm phase sập về `(0,0)`): gate bật → `REGMETH=PHASE+SUPPORT`, 49 đỉnh sao, `star_integrity` ok (peak/sky 4.32); gate tắt → 0 đỉnh, peak/sky ~0 → bị chính gate card 47 từ chối. Shift phục hồi đúng tới 0.02 px, support 96–98%, residual 0.16–0.20 px.
 
-**Việc còn mở**: port gate sang đường device của fused (đo trên chính vector tổng hợp: fused cho peak/sky 2.27, 0 đỉnh sao); lớp `no_reliable_translation` (11/139) hiện mới *khuyên* `--registration-model star` chứ chưa tự chuyển; `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; sweep ≥100 cặp trên field dày trước khi nói gate đã đạt chuẩn field dày.
+**Kiểm chứng trên dữ liệu thật** (4 frame Helix LP stride 25, `--engine tiled --device cpu`): gate bật → `REGMETH=PHASE+SUPPORT`, peak/sky **8.97**, NaN 124 px; `ASTROSTACK_REG_GATE=off` → `PHASE`, peak/sky 7.82, NaN 4320 px. Gate sửa đúng hai ca `(0,0)`: `star_map (30.85,10.99)` support 79% residual 0.76 px, và `mode (17.37,−20.37)` support 77% residual 1.01 px. Đếm đỉnh **tăng** khi gate tắt (160 > 126) — chứng cứ `n_peaks` không dùng được làm thước chất lượng đăng ký.
+
+**Việc còn mở**: port gate sang **fused device route** (`REGGATE=NOT_APPLIED`, đo trên vector-collapse tổng hợp: peak/sky 2.27, 0 đỉnh sao); lớp `no_reliable_translation` (11/139) hiện mới *khuyên* `--registration-model star` chứ chưa tự chuyển; `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; sweep ≥100 cặp trên field dày trước khi nói gate đã đạt chuẩn field dày.
 
 ## Bẫy
 

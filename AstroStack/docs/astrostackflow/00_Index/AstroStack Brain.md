@@ -10,9 +10,9 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > [!summary] Một câu để nhớ
 > AstroStack là pipeline stack ảnh thiên văn bằng Python 3.13: đọc FITS → calibrate → register → tile-stack/reject → mosaic → post-process. Hiện có **3 engine stacking song song** (gốc, tiled-GPU, fused frame-major) — đây là cả sức mạnh lẫn nợ.
 
-> [!info] Trạng thái (cập nhật 2026-11-16, sau phiên 3)
-> - **HEAD**: `feat(registration): card 48b — star-support gate in production` (repo `AstroStack/`; xem `git log -1` để lấy hash — trang này không tự ghi hash của chính commit chứa nó).
-> - **Full suite** (`py -3.13 -m pytest -q`, 2026-11-16 phiên 3): **1610 passed / 23 skipped / 0 failed** trong 636 s. Trước đó (card 47): 1589 passed / 23 skipped.
+> [!info] Trạng thái (cập nhật 2026-11-16, phiên 4)
+> - **HEAD**: `feat(registration): card 48b — star-support gate in production` + sửa S22 (`star_integrity` NaN) — xem `git log -1`; trang này không tự ghi hash của commit chứa nó.
+> - **Full suite** gần nhất **nguyên vẹn**: 1610 passed / 23 skipped / 0 failed (636 s, ngay sau card 48b). **Sau bản sửa S22 mới chỉ chạy 33 test liên quan** → cần chạy lại full suite.
 > - **Working tree**: vẫn dirty (~45 untracked: `reports/` gitignore một phần, `test/` sandbox, `.obsidian/`) — phân biệt commit state vs working tree trước khi hứa "đã verify".
 > - **Hướng đi đang theo**: [[Kế hoạch PCC, WCS và plate solving]] — **§2.0 (reconcile 2026-11-16)** là trạng thái thật: P1 ≈ 3/4 (còn GUI/`cmd_spcc` nối engine v2), P4 thuật toán xong/dữ liệu chưa, P2 detector chung **chưa làm**, P3/P5 một phần. Backlog mới: N-47a…g, **N-48 star-support gate = ĐÃ làm trên tiled(CPU+GPU)+drizzle v2** (policy "từ chối frame"), **N-48b port sang fused device = P0 còn lại**, N-48c auto-handoff lớp `no_reliable`.
 > - **Hành vi mới cần biết khi đọc log/header**: `REGMETH=PHASE+SUPPORT`, HISTORY `REG nnnn support=… state=override`, registration cache **v2**, telemetry event `registration_support`, escape `ASTROSTACK_REG_GATE=off|warn`; fused tự đăng ký trên device thì in notice + `REGGATE=NOT_APPLIED`.
@@ -30,13 +30,14 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 ## Bước kế tiếp khả thi (2026-11-16)
 
 > [!todo] Ưu tiên để tiếp tục nhanh, an toàn
-> 1. **Đóng nốt P1.4** (N-47d): GUI (`color_calib.apply_post_colour`) và `cli_advanced.cmd_spcc` chọn engine PCC v1/v2 + hiện `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` tới được v2.
-> 2. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ per-channel σ ↔ aperture r=kσ; gate scatter giảm ≥1.5× và |ΔK| ≤5%; thêm flag saturation/crowding cho path v2.
-> 3. **White reference thành output** (N-47b): spread `teff:6500` ↔ SED galaxy (đo 18% trên K_R) vào `sigma_gains`/provenance/UI.
-> 4. **N-48b — port star-support gate sang fused device route**: gate đã bật mặc định trên tiled CPU+GPU và drizzle v2 (card 48b, `registration/support.py`); `--engine fused` (và `auto` khi đủ điều kiện) mới chỉ in notice + `REGGATE=NOT_APPLIED` — đo trên vector-collapse tổng hợp: master fused peak/sky 2.27, 0 đỉnh sao. Việc còn lại: centroid + support phía device, không tải cả frame về host.
-> 5. **P2 detector chung** (`DetectedSource` + adapters) — chưa động.
-> 6. **Reconcile canon + handoff**: `reports/beauty_20261111/08_CANON.md` với F41–F47 + chuỗi PCC cards 40–47; `docs/09_HANDOFF.md` (còn ghi từ 2026-11-07) cập nhật HEAD `937b7ce`, suite, blocker.
-> 7. **Quyết định cần user (không tự đổi production)**: F44 exposure-strategy CLI/weighting vẫn probe-only; mọi default/CLI mới (kể cả mặc định engine PCC v2, estimator mới) cần evidence + quyết định. (ADR 33 amendment sigma auto-route đã ACCEPTED trong `docs/21_ADR_ENGINE_DEFAULT.md`.)
+> 1. **Chạy lại full suite** — `star_integrity` vừa sửa lỗi từ chối oan master có NaN border (S22, phiên 4/11-16); mới chỉ 33 test liên quan xanh.
+> 2. **Đóng nốt P1.4** (N-47d): GUI (`color_calib.apply_post_colour`) và `cli_advanced.cmd_spcc` chọn engine PCC v1/v2 + hiện `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` tới được v2.
+> 3. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ per-channel σ ↔ aperture r=kσ; gate scatter giảm ≥1.5× và |ΔK| ≤5%; thêm flag saturation/crowding cho path v2.
+> 4. **White reference thành output** (N-47b): spread `teff:6500` ↔ SED galaxy (đo 18% trên K_R) vào `sigma_gains`/provenance/UI.
+> 5. **N-48b — port star-support gate sang fused device route**: gate đã bật mặc định trên tiled CPU+GPU và drizzle v2, **đã kiểm chứng trên Helix thật** (peak/sky 8.97 & NaN 124 ↔ gate tắt 7.82 & NaN 4320); `--engine fused` mới chỉ notice + `REGGATE=NOT_APPLIED` (đo trên vector-collapse tổng hợp: 2.27, 0 đỉnh). Việc còn lại: centroid + support phía device, không tải cả frame về host.
+> 6. **P2 detector chung** (`DetectedSource` + adapters) — chưa động.
+> 7. **Reconcile canon + handoff**: `reports/beauty_20261111/08_CANON.md` với F41–F47 + chuỗi card 40–48; `docs/09_HANDOFF.md` (còn ghi từ 2026-11-07) cập nhật HEAD, suite, blocker.
+> 8. **Quyết định cần user (không tự đổi production)**: F44 exposure-strategy CLI/weighting vẫn probe-only; mọi default/CLI mới (mặc định engine PCC v2, estimator mới) cần evidence + quyết định. (ADR 33 amendment sigma auto-route đã ACCEPTED trong `docs/21_ADR_ENGINE_DEFAULT.md`.)
 >
 > Mốc cũ (11-13): "ổn định dirty tree" + "làm mới handoff" — phần lớn đã xong qua các commit 11-14→11-16.
 

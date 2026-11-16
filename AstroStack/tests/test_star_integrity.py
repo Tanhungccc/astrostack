@@ -93,6 +93,37 @@ def test_channels_first_layout_is_rejected():
         measure_star_integrity(np.zeros((3, H, W), dtype=np.float32))
 
 
+def test_nan_coverage_border_does_not_refuse_a_good_master():
+    """Real-data regression (2026-11-16, Helix LP strided 4-frame tiled stack).
+
+    A dithered tiled stack leaves NaN where no frame covered the pixel (measured
+    1.5e-5 of the frame).  Reducing over the raw array made ``median``/``max`` NaN,
+    which collapsed to ``peak/sky = 0`` and refused a master holding 1399 star
+    peaks — a false refusal by the very gate that exists to catch dead masters.
+    """
+    field = _star_field()
+    field[:20, :, :] = np.nan            # 11 % of rows: no coverage
+    field[:, :10, :] = np.nan
+    it = measure_star_integrity(field)
+    assert it.ok is True, str(it)
+    assert 0.0 < it.nan_fraction < 0.2
+    assert it.n_peaks == 12              # NaN must not delete a neighbouring peak
+    assert it.peak_sky_ratio > 10.0
+    assert "nan=" in str(it)             # and the hole is reported, not hidden
+
+
+def test_majority_unmeasured_frame_is_refused():
+    """NaN over most of the frame is not "no stars", but it is still unusable."""
+    field = _star_field()
+    field[int(H * 0.4):, :, :] = np.nan    # 60 % of the frame has no coverage
+    it = measure_star_integrity(field)
+    assert it.nan_fraction > star_integrity.DEFAULT_MAX_NAN_FRACTION
+    assert it.ok is False
+    all_nan = np.full((H, W, 3), np.nan, dtype=np.float32)
+    dead = measure_star_integrity(all_nan)
+    assert dead.ok is False and dead.n_peaks == 0 and dead.peak_sky_ratio == 0.0
+
+
 def test_compute_pcc_v2_refuses_before_touching_the_catalog(monkeypatch):
     monkeypatch.setattr(
         pcc_v2.SirilXpPackCollection, "cone_search_decoded",
@@ -124,6 +155,8 @@ def test_thresholds_are_pinned_by_the_measurement_that_sourced_them():
     """Doctrine #6/#9: the docstring is the parity contract for magic constants."""
     assert DEFAULT_MIN_PEAK_SKY_RATIO == pcc_v2.PCCv2Params().min_peak_sky_ratio == 2.0
     assert DEFAULT_MAD_SIGMA == 10.0 and DEFAULT_PEAK_FOOTPRINT == 9
+    assert star_integrity.DEFAULT_MAX_NAN_FRACTION == 0.5
     doc = star_integrity.__doc__
     for token in ("1.14", "1.75", "10.5", "21.9", "0.046", "median(G)", "1.4826"):
         assert token in doc, f"star_integrity docstring lost {token!r}"
+    assert "NaN policy" in doc, "the NaN rule needs its measurement, not just code"
