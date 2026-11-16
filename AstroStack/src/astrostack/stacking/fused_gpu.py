@@ -570,9 +570,23 @@ def _as_host(cp, array) -> np.ndarray:
     it, the very bug S23 pinned for :func:`astrostack.gpu.staging.staged_upload`.
     Tests drive the same code with plain NumPy, where the module has no
     ``asnumpy`` and the array is already host memory.
+
+    The fallback is deliberately narrow: without ``asnumpy`` we accept only
+    memory that is genuinely host-resident.  Letting NumPy try on anything else
+    would either raise the S23 TypeError from a random depth or -- worse, on some
+    backends -- succeed through an implicit ``__cuda_array_interface__`` copy with
+    no provenance, so the refusal is stated instead.
     """
     asnumpy = getattr(cp, "asnumpy", None)
-    return asnumpy(array) if asnumpy is not None else np.asarray(array)
+    if asnumpy is not None:
+        return asnumpy(array)
+    if isinstance(array, np.ndarray):
+        return array
+    raise TypeError(
+        f"fused registration gate: {type(array).__name__} is not host memory and "
+        f"the backend module {getattr(cp, '__name__', cp)!r} exposes no asnumpy(); "
+        "refusing to hand a device array to NumPy (S23)."
+    )
 
 
 def prime_fused_gate(gate: dict, reference_plane, cp) -> None:

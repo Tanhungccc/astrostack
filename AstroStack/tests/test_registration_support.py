@@ -586,3 +586,39 @@ def test_probe_reduction_matches_between_numpy_and_cupy(scale: int) -> None:
         device = support.blockmean_probe(cupy.asarray(plane), scale)
         np.testing.assert_allclose(cupy.asnumpy(device), host, rtol=1e-6, atol=1e-6)
 
+
+def test_as_host_refuses_to_let_numpy_touch_a_device_array() -> None:
+    """S23-class guard, pinned on the CPU path (no CUDA needed to prove it).
+
+    Doctrine #10 puts the CPU reference first, so the fused gate must be
+    verifiable without a free GPU -- which only works if its download step cannot
+    quietly become "NumPy tries to convert a device array" (the bug that killed
+    every tiled-GPU stack in S23).
+    """
+    from astrostack.stacking.fused_gpu import _as_host
+
+    host = np.zeros((4, 4), np.float32)
+    assert _as_host(np, host) is host        # numpy module: already host memory
+
+    calls: list = []
+
+    class Cupyish:
+        """A backend module that can download."""
+
+        __name__ = "cupyish"
+
+        @staticmethod
+        def asnumpy(array):
+            calls.append(array)
+            return np.asarray(array)
+
+    payload = np.ones((2, 2), np.float32)
+    assert isinstance(_as_host(Cupyish, payload), np.ndarray)
+    assert calls == [payload]                # the download hook is what ran
+
+    class OpaqueDeviceArray:
+        """Not host memory, and the module offers no way down: must be refused."""
+
+    with pytest.raises(TypeError, match="refusing to hand a device array"):
+        _as_host(np, OpaqueDeviceArray())
+
