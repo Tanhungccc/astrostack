@@ -63,7 +63,7 @@ Autopilot **đã tồn tại** (~900 dòng `src/astrostack/ai/agent.py`) với t
 
 Ba lỗi trong chính đường autopilot:
 
-1. **Không có star-support veto trong đường autopilot** — `_estimate_shift` (`integration/pipeline.py:791`) gọi `register_images` (thang star-first + ratio gate, card 41) mà **không** qua `registration/support.py` (card 48/49), và không ghi `REGMETH/REGGATE/HISTORY`. Chưa đo thấy collapse ở đường này, nhưng cũng chưa có bằng chứng nó miễn nhiễm. Kèm theo: helper **chết** `integration/pipeline.py:410-438` mang đúng pattern nuốt lỗi `except → "using unaligned frame"` (0 call site) — bẫy cho ai đó gọi sau này ⇒ xoá. Ghi là **S24**.
+1. ~~**Không có star-support veto trong đường autopilot**~~ → **đã sửa (AP-1, `c08164f`)**. Đường autopilot giờ từ chối frame mà shift phase-correlation không nối được sao, và ghi `reg_support`/`reg_state` vào báo cáo per-frame. Nghiệm thu thật (4 frame Helix LP, baseline +68/+108/+335 s, `--reg-method dft` để ép đúng rung dễ sập): **gate off → 4 frame, peak/sky 1.18, 0 đỉnh sao (NO STELLAR SIGNAL)** ↔ **gate on → 1 frame, peak/sky 13.76, 64 đỉnh**; star rung không đổi (4 frame, 7.07). Helper chết `register_image_list` (pattern nuốt lỗi) đã xoá. Ghi chú: veto chỉ áp cho **rung PC**; star rung giữ consensus gate riêng (inliers/residual) ⇒ repair shift tự động vẫn còn ở **AP-4**.
 2. **Ngưỡng không nguồn** (doctrine #9): `n_lights>=10 → sigma_clip`, `snr<10 → warm=0.5`, `threshold = quality − 1.0·q_std`, và `registration = "star"` **hardcode** (`ai/agent.py:464-491`) ⇒ "AUTO" registration chưa thực sự tự quyết. Chưa A/B cái nào.
 3. **Não không chạm PCC**: màu chuẩn (v2, 10–25% K / scatter tới 2.9×, card 45–47) phải gõ tay ⇒ trái mục tiêu.
 
@@ -78,7 +78,7 @@ Cột quyết định: một thuật toán chỉ có giá trị khi nó nằm tr
 | 3 | **Chuẩn hoá IKSS** (parity Siril `-norm=addscale`) (`algorithms/statistics.py`) | ✅ | ✅ `--normalize` | ❌ **không có** (0 tham chiếu trong `integration/`) | gap 2.9 ADU đã đo (card 39 §12) | **AP-4** |
 | 4 | Tự loại frame ramp/hỏng (`quality/auto_exclusion.py`, policy `ramp-v1`) | ✅ | ✅ mặc định, có telemetry | ❌ (RAM chỉ dùng `quality_threshold`) | measured | **AP-4** |
 | 5 | Star-triangle registration + 2θ + ratio gate (`registration/`) | ✅ | ✅ (model star) | ✅ `register_images("star"→auto)` | card 41/43, F41/F42 | — |
-| 6 | **Star-support gate** chống `(0,0)` (card 48/48b/49, `registration/support.py`) | ✅ | ✅ enforce cả 3 route | ❌ **không có veto** ở đường não | 139 cặp (48) + 77 cặp (49) + parity 0.000 ADU | **AP-1 / AP-4** |
+| 6 | **Star-support gate** chống `(0,0)` (card 48/48b/49, `registration/support.py`) | ✅ | ✅ enforce cả 3 route | 🟡 **veto cho rung PC** (AP-1: từ chối frame, chưa repair, chưa `REGGATE`) | 139 + 77 cặp; A/B autopilot 1.18/0 đỉnh → 13.76/64 đỉnh | AP-4 |
 | 7 | Homography / distortion (core+Numba+CUDA, 0.3a–c) | ✅ | 🟡 end-to-end WCS→pixel mở (P1.1/1.2) | ❌ | validation field còn thiếu | plan P3 |
 | 8 | WCS bootstrap + plate solve + Gaia provider/readiness (`celestial/`) | ✅ | ✅ | 🟡 não có bật `catalog_assisted_registration` nhưng opt-in | card 44/45/46 | **AP-5** |
 | 9 | **9 kiểu combine** (`--combine`: hybrid, winsorized-sigma, opt_wmean, linear-fit, weighted_sigma_clip…) | ✅ | ✅ | ❌ não chỉ chọn được **4/9** (`average/median/sigma_clip/weighted` — `agent.py:668-673`) | parity engine-tracked | **AP-4 + AP-7** |
@@ -97,7 +97,7 @@ Cột quyết định: một thuật toán chỉ có giá trị khi nó nằm tr
 | 22 | Guard từ chối master không sao (`calib/star_integrity.py`, card 47) | ✅ | ✅ | ❌ | đo 5 field + S22 | **AP-8** |
 | — | BM3D, StarNet star-removal, AI deconv M1/M2, coverage-aware coadd, X-Trans/Malvar/VNG, input RAW/SER | ❌ | ❌ | ❌ | — | **chưa tồn tại** ⇒ không phải việc wiring; muốn làm phải mở card |
 
-Đọc bảng kiểu này: **cột autopilot mới là cột quyết định**. Hôm nay nó chạm được **7/22** phương pháp (✅ 7 · 🟡 2 phải bật tay/opt-in · ❌ **13 bị khóa**), tức thiếu đúng những thứ làm nên chất lượng ảnh: IKSS (3), auto-exclude (4), star-support gate (6), 5/9 combine (9), fused/tiled (10), **drizzle v2 (11)**, PCC v1/v2/SPCC (16–18), white-ref tự chọn (19), RL deconv (20), star-integrity guard (22) ⇒ AP-4 (nối não vào `fits_stack`) là việc có đòn bẩy lớn nhất, còn AP-1/AP-2 là đường dẫn tới nó.
+Đọc bảng kiểu này: **cột autopilot mới là cột quyết định**. Sau AP-1: **✅ 7 · 🟡 3 · ❌ 12/22** — vẫn thiếu đúng những thứ làm nên chất lượng ảnh: IKSS (3), auto-exclude (4), 5/9 combine (9), fused/tiled (10), **drizzle v2 (11)**, PCC v1/v2/SPCC (16–18), white-ref tự chọn (19), RL (20), star-integrity guard (22) ⇒ AP-4 (nối não vào `fits_stack`) là việc có đòn bẩy lớn nhất; AP-2/AP-3 tồn tại để mở đường cho nó.
 
 ## 3. Ánh xạ ID cũ → AP (không bỏ sót gì)
 
@@ -129,7 +129,8 @@ Trạng thái: ✅ xong · 🔵 mở (làm được ngay) · ⚪ chờ (có ph�
 
 | ID | Việc | Loại | Phụ thuộc | Xong khi | Trạng thái |
 |---|---|---|---|---|---|
-| **AP-1** | Đường autopilot **không có star-support veto**: `_estimate_shift` → `register_images` là thang star-first + ratio gate (khác pha-first của card 48, nên chưa thấy sập), nhưng **không** có lưới `registration/support.py` và không để lại provenance. Kèm: xoá `integration/pipeline.py:410-438` — helper **chết** (không ai gọi) mà lại nuốt lỗi đăng ký rồi vẫn trả frame lệch (bẫy cho caller tương lai) | bug | — | autopilot dùng cùng một gate + `REGGATE`/`REGMETH`; helper chết bị xoá; test synthetic chứng minh frame không đặt bị loại chứ không chồng lệch | 🔵 |
+| **AP-1** | ~~autopilot **không có star-support veto**~~ + xoá helper chết nuốt lỗi registration | bug | — | frame PC không nối được sao bị **từ chối có lý do**; đo thật peak/sky 1.18/0 đỉnh (off) → 13.76/64 (on) | ✅ **xong `c08164f`** |
+| **AP-17** | `auto_finish` **chết đứng** khi ONNX không có CUDA EP: `StackError: onnxruntime session fell back to CPU…` bật *sau khi* đã stack xong ⇒ một lệnh tự động không bao giờ ra ảnh trên máy thiếu onnxruntime-gpu/CUDA_PATH. Cần fallback **có nhãn** (N2V-on-CPU hoặc NL-means + reason trong report) —loud, không im lặng (doctrine #5 cho phép fallback khi nó được đặt tên) | bug | — | `cli_advanced stack` chạy hết chuỗi trên máy CPU-only và in `denoise: <method> (reason=…)` | 🔵 **mới (11-16)** |
 | **AP-2** | Harness head-to-head Siril, 8 số đo §1, ≥3 field thật, xuất JSON + lệnh tái lập | đo | — | mỗi field có matrix số; không cần verdict tổng hợp | 🔵 |
 | **AP-3** | **Card 50**: thiết kế "one brain, one pipe" — interface policy layer, file map, test plan, perf budget, quy tắc `pinned` | card | AP-2 (để có gate) | card được duyệt, không có code trước đó | ⚪ |
 | **AP-4** | Não điều khiển `fits_stack` (tiled/fused/drizzle v2 + gate 48b/49 + telemetry); `stack_image_arrays` chỉ còn cho preview RAM | code | AP-3 | `astrostack process` ra master **trùng khớp** `astrostack stack --engine tiled` (parity test, median \|Δ\| = 0) | ⚪ |
@@ -153,11 +154,12 @@ Trạng thái: ✅ xong · 🔵 mở (làm được ngay) · ⚪ chờ (có ph�
 2. **Đợt 2 — một đường ống duy nhất**: **AP-3** (card) → **AP-4** → **AP-5/AP-6/AP-8** → **AP-7**. Đây là lúc "autopilot" thật sự tồn tại trên engine tốt.
 3. **Đợt 3 — đóng gói**: **AP-9** one-command, rồi **AP-14** GUI, **AP-12** GPU fast path, **AP-13/AP-15** dọn dẹp.
 
-## 6. Đang đứng ở đâu (cập nhật 2026-11-16, cuối phiên 6)
+## 6. Đang đứng ở đâu (cập nhật 2026-11-16, phiên 7)
 
-- Đã đóng hôm nay: **S21** (gate registration cả 3 route — card 48/48b/49), **S22** (`star_integrity` NaN), **S23** (`staged_upload` device twin). Suite **1625 passed / 23 skipped / 0 failed**.
-- Việc **kế tiếp được chọn sẵn**: **AP-1** (mô tả đã đính chính — xem S24), rồi **AP-2** (mở card 50 = thước đo chỉ tiêu). Đòn bẩy lớn nhất của cả chương trình là **AP-4** (§2.5: autopilot chỉ chạm 7/22 phương pháp).
-- Ràng buộc đang áp dụng: CPU trước — GPU sau (doctrine #10) ⇒ AP-12 🔒; GUI sau cùng (user directive) ⇒ AP-14 🔒.
+- **AP-1 xong** (`c08164f`): autopilot veto rung phase-correlation; nghiệm thu bằng A/B thật (peak/sky 1.18/0 đỉnh khi gate off → 13.76/64 khi gate on; star rung không đổi 7.07). Suite **1632 passed / 23 skipped / 0 failed** (613 s).
+- Việc **kế tiếp**: **AP-2** (card 50 + harness head-to-head Siril, 8 số đo, ≥3 field) → **AP-3** (card 51 "one brain, one pipe") → **AP-4**. Đòn bẩy lớn nhất vẫn là AP-4 (§2.5: não chạm ✅7 · 🟡3 · ❌12).
+- Hai việc mới khi chạy thật: **AP-17** (`auto_finish` chết vì ONNX thiếu CUDA EP — chặn đường one-command trên máy CPU-only) và **doc drift**: `docs/03_PARITY/SIRIL_PARITY.md` ghi "no Malvar/VNG" trong khi `cfa.py:700 debayer_rggb_vng` tồn tại và agent đang khuyến nghị `vng` → sửa vào **AP-13**.
+- Ràng buộc đang áp dụng: CPU trước — GPU sau (doctrine #10) ⇒ AP-12 🔒; GUI sau cùng (user directive) ⇒ AP-14 🔒; các phương pháp **chưa tồn tại** (BM3D, star-removal, AI deconv, coverage-aware coadd, X-Trans/Malvar, input RAW/SER) được user hoãn tới sau mốc *worked-and-right* — muốn làm phải mở card.
 
 ## 7. Liên kết
 
