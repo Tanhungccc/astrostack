@@ -224,7 +224,38 @@ def test_summary_line_carries_the_engine_verdict(tmp_path):
     res = run(frames, tmp_path / "m.fits", analysis=_analysis(frames),
               overwrite=True, tile_mb=1)
     s = res.summary()
-    assert "frames" in s and "REGMETH=" in s and "STACKMTH=" in s
+    assert "frames" in s and "STACKMTH=" in s
+    # The gate half of the line must never claim more than the header says.
+    assert res.gate_claim in s
+
+
+def test_gate_claim_never_invents_a_gate_that_the_header_does_not_report():
+    """`registration_model=star` on the tiled route leaves the support gate inert.
+
+    Measured 2026-11-16: ASTROSTACK_REG_GATE=on|off|warn gave bit-identical
+    masters (peak/sky 18.70, 564 NaN) with REGMETH=PHASE and no SUPPORT.  A
+    summary that printed ``gate=tiled`` there would be the same species of
+    over-claim as ``finish=noise2astro`` beside a master nobody denoised.
+    """
+    from dataclasses import replace
+
+    from astrostack.pilot.run import RunResult
+
+    base = RunResult(plan=None, master=__import__("pathlib").Path("m.fits"),
+                     audit=__import__("pathlib").Path("m.plan.json"), kwargs={},
+                     n_frames=4, seconds=1.0,
+                     engine_facts={"STACKMTH": "MEDIAN", "REGMODEL": "STAR",
+                                   "REGMETH": "PHASE"})
+    assert base.gate_claim == "gate=NOT_APPLIED(PHASE)"
+
+    gated = replace(base, engine_facts={**base.engine_facts,
+                                        "REGMETH": "PHASE+SUPPORT"})
+    assert "SUPPORT" in gated.gate_claim
+
+    fused = replace(base, engine_facts={**base.engine_facts, "REGMETH": "PHASE",
+                                        "REGGATE": "PROBE+SUPPORT", "ENGINE": "fused"})
+    assert fused.gate_claim == "gate=PROBE+SUPPORT"
+    assert "route=fused" in fused.summary()
 
 
 # ------------------------------------------------------------- loud refusals

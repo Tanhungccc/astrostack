@@ -517,3 +517,45 @@ def test_star_map_beats_static_pattern_zero_lag():
     dx, dy = prefer_star_shift(reference, moving, 0.0, 0.0)
     assert abs(dx - truth[0]) <= 0.4, (dx, dy)
     assert abs(dy - truth[1]) <= 0.4, (dx, dy)
+
+
+# --------------------------------------------------------------------------
+# degenerate correlation surfaces must fail TYPED, not crash (lesson S30)
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("kind", ["identical", "flat", "all_nan"])
+def test_coarse_peak_rejects_degenerate_pairs_with_a_typed_error(kind):
+    """``_coarse_peak`` used to raise ZeroDivisionError, not StackError.
+
+    The ``spread <= 0`` guard sat UNDER the division, so a degenerate pair —
+    two identical frames, or a flat one (lens-cap light, a dark handed in as a
+    light) — reached ``(peak - mean) / 0.0`` first.  Found 2026-11-16 while
+    probing the autonomous door with a noiseless synthetic session: the door
+    returned an untyped crash instead of a reason a user could act on.
+    """
+    from astrostack.errors import StackError
+    from astrostack.registration.phase import _coarse_peak
+
+    ref = np.full((64, 64), 100.0, dtype=np.float32)
+    if kind == "identical":
+        mov = ref.copy()
+    elif kind == "flat":
+        mov = np.full((64, 64), 55.0, dtype=np.float32)
+    else:
+        mov = np.full((64, 64), np.nan, dtype=np.float32)
+
+    with pytest.raises(StackError) as exc:
+        _coarse_peak(ref, mov)
+    assert "degenerate" in str(exc.value).lower() or "reliable peak" in str(exc.value)
+
+
+def test_coarse_peak_still_accepts_a_real_pair():
+    """The typed guard must not disarm the normal path (tripwire symmetry)."""
+    from astrostack.registration.phase import _coarse_peak
+
+    rng = np.random.default_rng(4)
+    ref = rng.normal(100.0, 8.0, (64, 64)).astype(np.float32)
+    for (y, x) in ((20, 30), (41, 12), (11, 50)):
+        ref[y - 1:y + 2, x - 1:x + 2] += 900.0
+    mov = np.roll(ref, (3, -2), axis=(0, 1))
+    peak_x, peak_y, response = _coarse_peak(ref, mov)
+    assert response > 0 and np.isfinite(response)

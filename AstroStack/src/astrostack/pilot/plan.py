@@ -118,6 +118,38 @@ DECISION_FIELDS: dict[str, str] = {
 }
 
 
+#: Labels whose **value physically reaches** ``stack_fits`` through
+#: ``to_stack_kwargs``.  Everything else in ``DECISION_FIELDS`` is a decision the
+#: plan records honestly but the current executor does not act on — and the audit
+#: must say so, because a sidecar reading ``finish = noise2astro`` next to a
+#: master that was never denoised is the same class of self-deception that
+#: ``NORMALIZ`` was missing for (card 51 M2).
+#:
+#: Why each gap exists (and where it closes):
+#:   ``engine``            — fused is dispatched by ``cli.py:1563-1664``, not by
+#:                           ``stack_fits``; ``pilot.run`` is therefore tiled-only
+#:                           until the route selection moves (AP-21/Chronos).
+#:   ``drizzle_engine``    — v2 clause evaluation lives in ``cli.py`` too.
+#:   ``quality_threshold`` — the engine auto-excludes by its own policy
+#:                           (``auto_exclude``/``quality_from``); a numeric
+#:                           threshold has no consumer in ``stack_fits``.
+#:   ``colour``, ``finish`` — post-stack services (PCC/palette, N2V denoise) that
+#:                           today exist only inside ``IntegratedPipeline``.
+#: ``tests/test_pilot_plan.py`` derives this tuple from ``to_stack_kwargs`` itself,
+#: so widening the executor without updating the claim fails the suite.
+EXECUTED_LABELS: tuple[str, ...] = (
+    "combine",
+    "normalize",
+    "registration",
+    "tile_mb",
+    "device",
+    "warm_fraction",
+    "cfa_split",
+    "auto_exclude",
+    "drizzle",
+)
+
+
 @dataclass(frozen=True)
 class Plan:
     """Everything the executor needs, as data the report can print verbatim."""

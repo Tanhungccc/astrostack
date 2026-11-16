@@ -821,8 +821,19 @@ def _coarse_peak(
     mean = float(np.mean(surface))
     spread = float(np.std(surface))
     peak_y, peak_x = np.unravel_index(np.argmax(surface), surface.shape)
+    # Degenerate pair (identical frames, or a flat one: a lens-cap light, a dark
+    # handed in as a light) gives spread == 0.  The check must run BEFORE the
+    # division — it used to sit underneath it, so the caller got
+    # ZeroDivisionError, an untyped crash that no door can report usefully
+    # (found 2026-11-16 by an agent-route probe, lesson S30).
+    if not np.isfinite((mean, spread)).all() or spread <= 0.0:
+        raise StackError(
+            "Coarse registration stage could not find a reliable peak: the "
+            "correlation surface is degenerate (std = 0), which means the two "
+            "frames carry no independent signal (identical, flat, or all-NaN)."
+        )
     response = (float(surface[peak_y, peak_x]) - mean) / spread
-    if not np.isfinite((peak_x, peak_y, response)).all() or spread <= 0 or response <= 0:
+    if not np.isfinite((peak_x, peak_y, response)).all() or response <= 0:
         raise StackError("Coarse registration stage could not find a reliable peak.")
     return float(peak_x), float(peak_y), float(response)
 

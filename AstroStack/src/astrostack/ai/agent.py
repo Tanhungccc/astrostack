@@ -855,86 +855,64 @@ class AstroStackAgent:
                 "; ".join(recommendation.get("reasons", [])[:4]),
             )
 
-            # 3. Execute via integrated pipeline
-            report("execute", 0.18, "Loading frames")
+            # 3. Execute through the pilot — one brain, one pipe (card 51 M3a).
             light_files = [
                 Path(f["path"]) for f in analysis["files"]
                 if f.get("type") == "light" and "error" not in f
             ]
             if not light_files:
-                return {"status": "error", "error": "No usable light frames", "analysis": analysis}
-
-            from astrostack.integration.pipeline import (
-                IntegratedPipeline,
-                ProcessingConfig,
-                ProcessingMode,
-                StackingMethod,
-                RegistrationMethod,
-            )
-
-            reg_method_map = {
-                "auto": RegistrationMethod.STAR_BASED,   # card 52 A/B, see
-                "dft": RegistrationMethod.DFT,           # _registration_method_for_ram
-                "star": RegistrationMethod.STAR_BASED,
-            }
-            stack_method_map = {
-                "average": StackingMethod.AVERAGE,
-                "median": StackingMethod.MEDIAN,
-                "sigma_clip": StackingMethod.SIGMA_CLIP,
-                "weighted": StackingMethod.WEIGHTED,
-            }
-
-            config = ProcessingConfig(
-                mode={
-                    "fast": ProcessingMode.FAST,
-                    "balanced": ProcessingMode.BALANCED,
-                    "best": ProcessingMode.BEST,
-                }.get(recommendation["mode"], ProcessingMode.BALANCED),
-                stacking_method=stack_method_map.get(
-                    recommendation["stacking"], StackingMethod.SIGMA_CLIP
-                ),
-                registration_method=reg_method_map.get(
-                    recommendation["registration"], RegistrationMethod.AUTO
-                ),
-                quality_threshold=float(recommendation["quality_threshold"]),
-                warm_fraction=float(recommendation["warm_fraction"]),
-                cfa_split=bool(recommendation["cfa_split"]),
-                narrowband_palette=(
-                    recommendation["palette"]
-                    if recommendation["palette"] in ("SHO", "HOO")
-                    and recommendation["cfa_split"]
-                    else None
-                ),
-                use_drizzle=bool(recommendation["drizzle"]),
-                drizzle_cfa=bool(recommendation.get("drizzle_cfa", False)),
-                auto_config=False,
-            )
-            pipeline = IntegratedPipeline(config)
+                return {"status": "error", "error": "No usable light frames",
+                        "analysis": analysis}
+            #    IntegratedPipeline is deliberately NOT reachable from here:
+            #    until this commit the autonomous door drove the in-memory RAM
+            #    engine (lesson S24), i.e. the brain was wiring the weaker of the
+            #    two pipes while the gated engine held the registration gate
+            #    (cards 48b/49), sentinel repair and drizzle.  A pilot failure
+            #    returns status=error below; it never re-runs the RAM path.
+            from astrostack.pilot.run import run as pilot_run
 
             output_path = output_dir / "stacked_result.fits"
-
-            def pipeline_progress(msg, frac):
-                report("execute", 0.18 + frac * 0.75, str(msg))
-
-            result = pipeline.process(
+            report("execute", 0.18, "plan -> stack_fits (gated engine)")
+            result = pilot_run(
                 light_files,
-                output_path=output_path,
-                progress_callback=pipeline_progress,
+                output_path,
+                analysis=analysis,        # Chronos D4: do not read the frames twice
+                recommendation=recommendation,
+                overwrite=True,
+                progress_callback=lambda msg, frac: report(
+                    "execute", 0.18 + float(frac) * 0.75, str(msg)),
             )
-            report("execute", 0.95, f"Stacked {result.processed_count} frames")
+            plan_view = result.as_dict()["plan"]
+            report("execute", 0.95, result.summary())
 
             summary = {
                 "status": "ok",
-                "output": str(output_path),
-                "processed_count": result.processed_count,
-                "rejected_count": result.rejected_count,
+                "output": str(result.master),
+                "audit": str(result.audit),
+                "engine": "stack_fits",
+                # Counts come from the master header (NSTACK/NFRAMES), not from a
+                # caller-side tally: F50 wants every dropped frame accounted for
+                # by the thing that dropped it.
+                "processed_count": result.frames_kept,
+                "rejected_count": max(0, result.n_frames - result.frames_kept),
+                "frames_excluded": result.frames_excluded,
                 "mean_quality": analysis.get("mean_quality"),
                 "median_fwhm": analysis.get("median_fwhm"),
-                "processing_time_s": round(result.processing_time, 1),
+                "processing_time_s": round(result.seconds, 1),
+                "decisions": {label: entry["value"]
+                              for label, entry in plan_view.items()
+                              if isinstance(entry, dict)},
+                # Decided != done.  Post-stack services (colour/PCC, denoise
+                # finish) and the fused/drizzle-v2 route selection still live in
+                # other doors, so say which choices never touched the pixels
+                # instead of letting a reader assume they did.
+                "not_applied": result.not_applied,
+                "deferred": list(plan_view.get("deferred", [])),
+                "pinned": list(plan_view.get("pinned", [])),
                 "recommendation": recommendation,
                 "analysis": {k: v for k, v in analysis.items() if k != "files"},
             }
-            report("done", 1.0, f"Saved to {output_path.name}")
+            report("done", 1.0, f"Saved to {result.master.name}")
             return summary
 
         except Exception as exc:

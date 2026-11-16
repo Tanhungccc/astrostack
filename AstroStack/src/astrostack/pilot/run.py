@@ -53,6 +53,7 @@ Usage
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,7 +61,15 @@ from typing import Any, Mapping, Sequence
 
 from astrostack.errors import StackError
 from astrostack.fits_io import find_fits_files
-from astrostack.pilot.plan import DECISION_FIELDS, Plan, build_plan, to_stack_kwargs
+from astrostack.pilot.plan import (
+    DECISION_FIELDS,
+    EXECUTED_LABELS,
+    Plan,
+    build_plan,
+    to_stack_kwargs,
+)
+
+_LOG = logging.getLogger(__name__)
 
 __all__ = [
     "AUDIT_SUFFIX",
@@ -95,6 +104,21 @@ _ENGINE_FACTS = (
 #: audited through three different header dialects.
 _ROUTE_FACTS = ("ENGINE", "REGGATE", "REGCACHE", "CLIPX", "CLIPY", "CLIPW",
                 "CLIPH")
+
+
+def _report(callback, msg: str, frac: float) -> None:
+    """Progress is advisory: a broken callback must not kill a good stack.
+
+    Unlike the RAM path (which swallows every exception here), the message is
+    also logged, so a caller that watches the log still sees the step.
+    """
+    _LOG.info("pilot: %s", msg)
+    if callback is None:
+        return
+    try:
+        callback(msg, frac)
+    except Exception:  # noqa: BLE001 - progress is never a correctness path
+        _LOG.warning("pilot: progress callback raised; continuing", exc_info=True)
 
 
 def resolve_frames(inputs: Any) -> list[Path]:
@@ -171,12 +195,60 @@ class RunResult:
     engine_facts: dict = field(default_factory=dict)
 
     def summary(self) -> str:
-        return (f"{self.n_frames} frames -> {self.master.name} in "
+        excluded = self.frames_excluded
+        tail = f" excluded={excluded}" if excluded else ""
+        return (f"{self.frames_kept}/{self.n_frames} frames -> {self.master.name} in "
                 f"{self.seconds:.1f} s | STACKMTH={self.engine_facts.get('STACKMTH')} "
                 f"normalize={self.engine_facts.get('NORMALIZ')} "
-                f"REGMETH={self.engine_facts.get('REGMETH')} "
+                f"{self.gate_claim} "
                 f"REGMODEL={self.engine_facts.get('REGMODEL')} "
-                f"gate={self.engine_facts.get('REGGATE', 'tiled')}")
+                f"route={self.engine_facts.get('ENGINE') or 'tiled'}{tail}")
+
+    @property
+    def gate_claim(self) -> str:
+        """What the header can honestly say about the card-48b support gate.
+
+        Measured 2026-11-16: with ``registration_model=star`` on the tiled route,
+        ``ASTROSTACK_REG_GATE=on|off|warn`` produce bit-identical masters — the
+        gate arbitrates *translation* estimates, so on the star route it never
+        runs.  Printing ``gate=tiled`` there would read as "the gate was applied"
+        (the same over-claim class as ``finish=noise2astro`` on an undenoised
+        master), so the wording follows the header instead of the route name.
+        """
+        regmeth = str(self.engine_facts.get("REGMETH") or "")
+        if "SUPPORT" in regmeth or "SUPPORT" in str(self.engine_facts.get("REGGATE") or ""):
+            return f"gate={self.engine_facts.get('REGGATE') or 'SUPPORT'}"
+        if regmeth:
+            return f"gate=NOT_APPLIED({regmeth})"
+        return "gate=unknown"
+
+    @property
+    def frames_kept(self) -> int:
+        """Frames that reached the combine, as the ENGINE recorded it.
+
+        Read from ``NSTACK`` in the master header rather than from a caller-side
+        counter: F50 requires every dropped frame to have a reason, and a number
+        the engine wrote is auditable while a number the caller guessed is not.
+        Falls back to ``n_frames`` only for engines/routes that omit the key.
+        """
+        for key in ("NSTACK", "NFRAMES"):
+            value = self.engine_facts.get(key)
+            if isinstance(value, (int, float)) and value > 0:
+                return int(value)
+        return self.n_frames
+
+    @property
+    def frames_excluded(self) -> int:
+        value = self.engine_facts.get("NEXCL")
+        return int(value) if isinstance(value, (int, float)) else 0
+
+    @property
+    def not_applied(self) -> list[str]:
+        """Decisions this executor recorded but did not act on.
+
+        Callers print it; nobody may read ``plan.finish`` as "denoise ran".
+        """
+        return [label for label in DECISION_FIELDS if label not in EXECUTED_LABELS]
 
     def as_dict(self) -> dict:
         return {
@@ -191,27 +263,38 @@ class RunResult:
 
 
 def _plan_dict(plan: Plan) -> dict:
-    """label -> {value, reason, evidence}, walked through DECISION_FIELDS.
+    """label -> {value, reason, evidence, applied}, walked through DECISION_FIELDS.
 
     The label is what a report prints (``registration``) and the attribute is what
     the dataclass holds (``registration_model``); conflating them once caused an
     AttributeError here, which is why the label->attribute table in ``plan.py`` is
     the only list either name should ever be read from.
+
+    ``applied`` separates *decided* from *done*: a sidecar that says
+    ``finish = noise2astro`` beside a master nobody denoised would be the audit
+    lying about the run (see ``plan.EXECUTED_LABELS``).
     """
     out: dict[str, Any] = {}
     for label, attr in DECISION_FIELDS.items():
         choice = getattr(plan, attr)
         out[label] = {"value": (str(choice.value) if isinstance(choice.value, Path)
                                 else choice.value),
-                      "reason": choice.reason, "evidence": choice.evidence}
+                      "reason": choice.reason, "evidence": choice.evidence,
+                      "applied": label in EXECUTED_LABELS}
     out["deferred"] = list(plan.deferred)
     out["pinned"] = sorted(plan.pinned)
     return out
 
 
 def format_audit(plan: Plan) -> str:
-    """Human-readable decision log — one line per field, value + why."""
+    """Human-readable decision log — one line per field, value + why.
+
+    Fields the executor cannot act on yet are stamped ``NOT APPLIED`` rather than
+    printed as if they had run.
+    """
     lines = [f"  {label:20s} = {getattr(plan, attr).as_line()}"
+             + ("" if label in EXECUTED_LABELS
+                else "  [NOT APPLIED by this executor — see pilot.EXECUTED_LABELS]")
              for label, attr in DECISION_FIELDS.items()]
     lines += [f"  (deferred) {entry}" for entry in plan.deferred]
     return "\n".join(lines)
@@ -224,6 +307,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         calib: Mapping[str, Any] | None = None, overwrite: bool = False,
         resume: bool = False, tile_mb: int | None = None,
         wcs_header: Mapping[str, Any] | None = None,
+        progress_callback=None,
         dry_run: bool = False) -> RunResult:
     """Execute the session through ``stack_fits`` — the only engine here.
 
@@ -257,7 +341,9 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     out = Path(output)
 
     if plan is None:
+        _report(progress_callback, "Analyzing dataset", 0.02)
         an = dict(analysis) if analysis is not None else analyze(frames)
+        _report(progress_callback, "Planning decisions", 0.05)
         plan = plan_for(an, pinned=pinned, recommendation=recommendation,
                         rotation_decision=rotation_decision)
 
@@ -284,6 +370,9 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
 
     from astrostack.fits_stack import stack_fits
 
+    _report(progress_callback, f"Stacking {len(frames)} frames "
+                              f"({plan.combine.value if hasattr(plan.combine, 'value') else plan.combine})",
+            0.10)
     t0 = time.perf_counter()
     stack_fits(input_paths=[str(f) for f in frames], output_path=str(out),
                overwrite=overwrite, resume=resume, **kwargs)
@@ -296,9 +385,11 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             "'two sources of truth')")
 
     facts = _engine_facts(out)
+    _report(progress_callback, "Reading engine provenance from the master header", 0.97)
     res = RunResult(plan=plan, master=out, audit=audit_path_for(out),
                     kwargs=kwargs, n_frames=len(frames), seconds=seconds,
                     engine_facts=facts)
     audit_path_for(out).write_text(json.dumps(res.as_dict(), indent=1,
                                               ensure_ascii=False), encoding="utf-8")
+    _report(progress_callback, res.summary(), 1.0)
     return res

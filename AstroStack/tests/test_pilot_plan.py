@@ -278,3 +278,56 @@ def test_each_blocker_names_itself(field, value):
 
 def test_no_drizzle_request_short_circuits_to_legacy():
     assert choose_drizzle_engine(_request(drizzle=False)).value == "legacy"
+
+
+# --------------------------------------------------------------------------
+# decided != done  (card 51 M3a)
+# --------------------------------------------------------------------------
+def test_executed_labels_are_derived_from_the_executor_not_from_prose():
+    """EXECUTED_LABELS must be exactly the fields ``to_stack_kwargs`` consumes.
+
+    The audit prints every decision, so without this pin a reader could believe
+    ``finish = noise2astro`` meant a denoise ran, or that ``engine = auto``
+    selected the fused route (it does not: fused is dispatched in ``cli.py``,
+    so ``pilot.run`` is tiled-only today).  The test *derives* the claim by
+    perturbing one field at a time and seeing whether the kwargs move, so
+    extending the executor without updating the claim fails here.
+    """
+    from dataclasses import replace
+
+    from astrostack.pilot.plan import DECISION_FIELDS, EXECUTED_LABELS, to_stack_kwargs
+
+    plan = build_plan(_recommendation())
+    baseline = to_stack_kwargs(plan)
+
+    def probe(label: str, current):
+        if isinstance(current, bool):
+            return not current
+        if isinstance(current, int) or current is None:
+            return 32
+        if isinstance(current, float):
+            return float(current) + 0.25
+        return f"{label}-probe-value"
+
+    derived = []
+    for label, attr in DECISION_FIELDS.items():
+        choice = getattr(plan, attr)
+        mutated = replace(plan, **{attr: replace(choice, value=probe(label, choice.value))})
+        if to_stack_kwargs(mutated) != baseline:
+            derived.append(label)
+
+    assert tuple(derived) == EXECUTED_LABELS, (
+        f"the executor consumes {derived} but the plan claims {EXECUTED_LABELS}"
+    )
+
+
+def test_unexecuted_decisions_are_named_by_the_run_result(tmp_path):
+    """``RunResult.not_applied`` lists what the executor recorded and skipped."""
+    from astrostack.pilot.plan import DECISION_FIELDS as _DF
+    from astrostack.pilot.plan import EXECUTED_LABELS as _EX
+    from astrostack.pilot.run import plan_for
+
+    plan = plan_for(_analysis(), pinned=())
+    unapplied = [label for label in _DF if label not in _EX]
+    assert "finish" in unapplied and "colour" in unapplied and "engine" in unapplied
+    assert plan is not None
