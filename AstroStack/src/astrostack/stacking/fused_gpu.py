@@ -488,27 +488,166 @@ def load_affine_cache(path: Path, n_frames: int) -> list[np.ndarray]:
     return maps
 
 
-def warn_fused_gate_not_applied(registration_model: str, *, replayed: bool) -> bool:
-    """State the card-48 gap on the fused route; return True when it was printed.
+def fused_gate_notice(registration_model: str, *, replayed: bool) -> str:
+    """Announce how the fused route arbitrates; return its effective mode.
 
-    The star-support arbitration runs where the green planes already live on the
-    host (tiled engine, GPU batch path).  Fused correlates on device, and
-    re-downloading every frame just to arbitrate would multiply the very cost
-    this engine removes (measured fused steady state 1.8-1.9 s per 50 frames),
-    so until a device port exists the gap is announced, never implied.
-    ``replayed=True`` means the shifts came from the tiled registration cache,
-    which the gated pre-pass already arbitrated.
+    Card 49 replaced the old "gate not applied" notice with a two-stage gate.
+    Every ``translation`` frame pays one device-side block-mean probe of the
+    green-superpixel plane (measured 2.1 MB and ~15 ms on a healthy field);
+    only frames the probe cannot pass pay the native arbitration -- the same
+    :func:`astrostack.registration.support.gate_translation_estimate` call the
+    tiled route makes, which is what keeps the two engines in agreement.
+
+    A replayed run (``--fused-affine-cache``) inherits shifts a gated tiled
+    pre-pass already arbitrated, so it is exempt.  A non-``translation`` model is
+    out of the gate's scope (card 48b covers translation only).
     """
-    if registration_model != "translation" or replayed:
-        return False
+    from astrostack.registration.support import MODE_ENV, gate_mode
+
+    if registration_model != "translation":
+        return "skipped"
+    if replayed:
+        return "replayed"
+    mode = gate_mode()
+    if mode == "off":
+        print(
+            f"astrostack: notice: fused route with {MODE_ENV}=off: the device "
+            "phase answer is stacked UNARBITRATED - card 48 measured this "
+            "erasing every star on fixed-pattern fields.",
+            file=sys.stderr, flush=True,
+        )
+    elif mode == "warn":
+        print(
+            "astrostack: notice: fused registration gate in warn mode (card 49): "
+            "probe verdicts are counted, nothing is replaced or culled.",
+            file=sys.stderr, flush=True,
+        )
+    return mode
+
+
+def fused_gate_stamp(mode: str, *, replayed: bool, tally: dict) -> str:
+    """``REGGATE`` value: what the fused header can honestly claim about card 49.
+
+    ``PROBE``     every frame cleared stage 1 (no full plane was ever downloaded)
+    ``PROBE+SUPPORT``  at least one frame escalated to native arbitration
+    ``REPLAYED``  shifts came from a gated tiled cache
+    ``OFF``       :data:`astrostack.registration.support.MODE_ENV` disabled it
+    ``NOT_APPLIED``  out of scope (model != translation, or nothing scored)
+    """
+    if replayed:
+        return "REPLAYED"
+    if mode == "skipped":
+        return "NOT_APPLIED"
+    if mode == "off":
+        return "OFF"
+    if not tally.get("scored"):
+        return "NOT_APPLIED"
+    return "PROBE+SUPPORT" if tally.get("escalated") else "PROBE"
+
+
+def summarize_fused_gate(tally: dict, *, mode: str) -> None:
+    """One loud line per run: what the probe saw and what it cost."""
+    if mode not in ("enforce", "warn") or not tally.get("scored"):
+        return
     print(
-        "astrostack: notice: fused engine registers on device WITHOUT the "
-        "star-support gate (card 48) - on fixed-pattern fields phase can answer "
-        "(0,0) and the master loses its stars. Run --engine tiled once and "
-        "replay with --fused-affine-cache, or use --registration-model star.",
+        "astrostack: fused registration gate (card 49): "
+        f"scored={tally['scored']} probe_ok={tally.get('probe_ok', 0)} "
+        f"escalated={tally.get('escalated', 0)} "
+        f"override={tally.get('override', 0)} "
+        f"unreliable={tally.get('unreliable', 0)} "
+        f"unmeasured={tally.get('unmeasured', 0)} "
+        f"downloaded={tally.get('bytes', 0) / 1e6:.1f} MB "
+        f"gate={tally.get('ms', 0) / 1000.0:.2f} s",
         file=sys.stderr, flush=True,
     )
-    return True
+
+
+def _as_host(cp, array) -> np.ndarray:
+    """Download a device plane; a no-op when the caller is already on the host.
+
+    ``cp.asnumpy`` is the only correct conversion for a CuPy array -- ``np.asarray``
+    raises ``TypeError: Implicit conversion to a NumPy array is not allowed`` on
+    it, the very bug S23 pinned for :func:`astrostack.gpu.staging.staged_upload`.
+    Tests drive the same code with plain NumPy, where the module has no
+    ``asnumpy`` and the array is already host memory.
+    """
+    asnumpy = getattr(cp, "asnumpy", None)
+    return asnumpy(array) if asnumpy is not None else np.asarray(array)
+
+
+def prime_fused_gate(gate: dict, reference_plane, cp) -> None:
+    """Stage-1 reference: download only the *probe* of frame 0 (card 49 §5).
+
+    The full reference plane is fetched lazily by ``gate["prime_full"]`` on the
+    first escalation, so a healthy session never pays the 8.3 MB download the
+    native gate needs.  ``reference_plane`` is the device plane of the frame the
+    phase reference was built from, which is what the shifts are relative to.
+    """
+    from astrostack.registration.support import PROBE_SCALE, blockmean_probe
+
+    gate["scale"] = int(PROBE_SCALE)
+    gate["ref_probe"] = _as_host(cp, blockmean_probe(reference_plane, PROBE_SCALE))
+    gate["ready"] = True
+
+
+def _gate_fused_shifts(cp, lum, shifts, *, gate: dict, tally: dict, start: int,
+                       names: list[str]) -> list[tuple[float, float]]:
+    """Two-stage card-49 arbitration of device-computed translation shifts.
+
+    ``lum`` is the device green-superpixel batch, ``shifts[i]`` its phase answer
+    in superpixel units.  Stage 1 (:func:`probe_gate`) decides; a non-``ok``
+    verdict triggers stage 2, which runs the native arbiter and therefore can
+    replace the shift (``override``) or stop the run (``unreliable`` -- fused
+    cannot drop a frame without desynchronising its own path list, the same
+    reason drizzle v2 raises).  The probe never supplies a shift: card 49 §4 Q2
+    measured its winner to differ from the native winner by up to 2.8 px.
+    """
+    import time
+
+    from astrostack.cfa import RegistrationEstimate
+    from astrostack.registration.support import (
+        FULL_RES_PER_SUPERPIXEL,
+        blockmean_probe,
+        gate_translation_estimate,
+        probe_gate,
+    )
+
+    scale = int(gate["scale"])
+    out = list(shifts)
+    for i, (dx, dy) in enumerate(shifts):
+        if start + i == 0:
+            continue  # the reference frame: identity by construction, nothing to check
+        began = time.perf_counter()
+        probe = _as_host(cp, blockmean_probe(lum[i], scale))
+        tally["bytes"] = tally.get("bytes", 0) + probe.size * probe.itemsize
+        verdict = probe_gate(gate["ref_probe"], probe, dx, dy, probe_scale=scale,
+                             mode=gate["mode"])
+        tally["scored"] = tally.get("scored", 0) + 1
+        key = "probe_" + verdict.state
+        tally[key] = tally.get(key, 0) + 1
+        if verdict.state == "ok":
+            tally["ms"] = tally.get("ms", 0) + int((time.perf_counter() - began) * 1e3)
+            continue
+        # Stage 2 -- the identical call the tiled route makes, on native planes.
+        if gate["ref_plane"] is None:
+            gate["ref_plane"] = gate["prime_full"]()
+        moving = _as_host(cp, lum[i])
+        tally["bytes"] += moving.size * moving.itemsize
+        tally["escalated"] = tally.get("escalated", 0) + 1
+        estimate = RegistrationEstimate(
+            ((1.0, 0.0, dx * FULL_RES_PER_SUPERPIXEL),
+             (0.0, 1.0, dy * FULL_RES_PER_SUPERPIXEL)),
+            float("nan"), "PHASE", float(dx), float(dy))
+        gated, _native = gate_translation_estimate(
+            gate["ref_plane"], moving, estimate,
+            scale=FULL_RES_PER_SUPERPIXEL, name=names[i], tally=tally,
+            on_unreliable="raise", mode=gate["mode"])
+        out[i] = (float(gated.dx), float(gated.dy))
+        if gated.reg_state != "ok":
+            tally.setdefault("frames", []).append(
+                (start + i, float(gated.support), str(gated.reg_state)))
+        tally["ms"] = tally.get("ms", 0) + int((time.perf_counter() - began) * 1e3)
+    return out
 
 
 def _registration_shifts(cp, lum, prepared_reference, batch_size: int):
@@ -1231,9 +1370,15 @@ def stack_fused_gpu(
         file=sys.stderr,
         flush=True,
     )
-    # Card 48 honesty: this route correlates on device without the star-support
-    # arbitration unless the shifts were replayed from the gated tiled cache.
-    warn_fused_gate_not_applied(registration_model, replayed=affine_maps is not None)
+    # Card 49: two-stage gate on the device route -- probe every frame, escalate
+    # only what the probe cannot pass.  ``replayed`` runs inherit gated shifts.
+    gate_mode_used = fused_gate_notice(registration_model,
+                                       replayed=affine_maps is not None)
+    gate: dict = {"ready": False, "scale": 0, "ref_probe": None, "ref_plane": None,
+                  "mode": gate_mode_used,
+                  # lazily fetched only when some frame escalates (card 49 §5)
+                  "prime_full": lambda: _as_host(cp, prep([_read(paths[0])])[1][0])}
+    gate_tally: dict = {}
 
     def _snapshot(stage_name: str, completed: int, *, force: bool, last_save: float) -> float:
         """Persist accumulators (time-throttled; force at stage boundaries)."""
@@ -1296,6 +1441,8 @@ def stack_fused_gpu(
             # deterministic, so it matches the original run bit-for-bit.
             rgb0, lum0 = prep([_read(paths[0])])
             prepared_reference = prepare_phase_reference(cp, lum0[0])
+            if gate_mode_used in ("enforce", "warn") and affine_maps is None:
+                prime_fused_gate(gate, lum0[0], cp)
             del rgb0, lum0
         seq = start_batch
         for start, chunk_paths, raw in _prefetched_batches(paths, span, start_index):
@@ -1314,6 +1461,8 @@ def stack_fused_gpu(
             else:
                 if prepared_reference is None:
                     prepared_reference = prepare_phase_reference(cp, lum[0])
+                    if gate_mode_used in ("enforce", "warn") and affine_maps is None:
+                        prime_fused_gate(gate, lum[0], cp)
                     if len(chunk_paths) > 1:
                         shifts = [(0.0, 0.0)] + _registration_shifts(
                             cp, lum[1:], prepared_reference, len(chunk_paths) - 1
@@ -1324,6 +1473,10 @@ def stack_fused_gpu(
                     shifts = _registration_shifts(
                         cp, lum, prepared_reference, len(chunk_paths)
                     )
+                if gate["ready"]:
+                    shifts = _gate_fused_shifts(
+                        cp, lum, shifts, gate=gate, tally=gate_tally, start=start,
+                        names=[path.name for path in chunk_paths])
                 coeffs = _affine_rows(shifts, start, virtual_dither)
                 affine_batches.append(coeffs)
                 n_used += len(chunk_paths)
@@ -1575,11 +1728,33 @@ def stack_fused_gpu(
                 + "."
             )
     out_header["NSTACK"] = (n_used, "number of input frames")
-    out_header["REGMETH"] = ("PHASE", "registration method")
-    out_header["REGGATE"] = (
-        "REPLAYED" if affine_maps is not None else "NOT_APPLIED",
-        "card48 gate: cache vs device-unarbitrated",
+    out_header["REGMETH"] = (
+        "PHASE+SUPPORT" if gate_tally.get("override") else "PHASE",
+        "registration method",
     )
+    out_header["REGGATE"] = (
+        fused_gate_stamp(gate_mode_used, replayed=affine_maps is not None,
+                         tally=gate_tally),
+        "card49 gate: PROBE | PROBE+SUPPORT | REPLAYED | OFF | NOT_APPLIED",
+    )
+    for _index, _support, _state in gate_tally.get("frames", []):
+        out_header.add_history(
+            f"REG {_index:04d} support={_support:.3f} state={_state} "
+            "(fused probe escalated to native arbitration, card 49)")
+    summarize_fused_gate(gate_tally, mode=gate_mode_used)
+    if gate_tally.get("scored"):
+        try:
+            from astrostack.fits_stack import _telemetry
+
+            _telemetry({
+                "event": "registration_support",
+                "route": "fused",
+                "probe_scale": gate.get("scale"),
+                **{k: v for k, v in gate_tally.items() if k != "frames"},
+            }, output_path)
+        except Exception as exc:  # noqa: BLE001 - telemetry must never fail a stack
+            print(f"astrostack: notice: gate telemetry failed: {exc}",
+                  file=sys.stderr, flush=True)
     # R6 provenance: stamp the model actually used — similarity/star runs
     # must not masquerade as TRANSLATION (the affine maps differ).
     out_header["REGMODEL"] = (

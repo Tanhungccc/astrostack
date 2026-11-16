@@ -17,6 +17,11 @@ Real-field numbers (Helix LP: 53 contradicted pairs out of 139, margin 54x) are
 pinned by the probe instead of pytest, so the suite stays data-independent:
 ``scripts/probe_registration_zerolag_20261116.py`` +
 ``reports/research_20261106/48_registration_support_evidence.json``.
+
+Card 49 adds the fused device route: a 2x block-mean probe decides, and only a
+frame the probe cannot pass pays the native arbitration -- so the fused answer
+must equal the tiled answer wherever the gate touches pixels.  That parity, and
+the "healthy frames never download a plane" economics, are pinned below.
 """
 from __future__ import annotations
 
@@ -407,21 +412,177 @@ def test_drizzle_v2_prepass_refuses_unplaceable_frames(tmp_path) -> None:
         _estimate_registrations(list(paths), model="translation", min_quality=0.0)
 
 
-def test_fused_route_announces_that_the_gate_is_not_applied(capsys) -> None:
-    """Fused registers on device; the gap must be stated, never implied.
+def test_fused_gate_notice_is_loud_only_when_it_adds_something(capsys, monkeypatch) -> None:
+    """Card 49 replaced the "not applied" notice with a gate that runs."""
+    from astrostack.stacking.fused_gpu import fused_gate_notice
 
-    A device port of the gate is card 48 §8 open work; until then running fused
-    on a fixed-pattern field silently loses stars (measured: peak/sky 2.27 with
-    0 star peaks on the synthetic collapse vector), so this notice plus the
-    ``REGGATE`` header stamp are the contract.
-    """
-    from astrostack.stacking.fused_gpu import warn_fused_gate_not_applied
-
-    assert warn_fused_gate_not_applied("translation", replayed=False) is True
-    text = capsys.readouterr().err
-    assert "WITHOUT the star-support gate (card 48)" in text
-    assert "--fused-affine-cache" in text
-    # …and it stays quiet when it would be a lie or noise.
-    assert warn_fused_gate_not_applied("translation", replayed=True) is False
-    assert warn_fused_gate_not_applied("star", replayed=False) is False
+    monkeypatch.delenv(support.MODE_ENV, raising=False)
+    assert fused_gate_notice("translation", replayed=False) == "enforce"
+    assert capsys.readouterr().err == ""          # the normal case needs no sermon
+    assert fused_gate_notice("translation", replayed=True) == "replayed"
+    assert fused_gate_notice("star", replayed=False) == "skipped"
     assert capsys.readouterr().err == ""
+
+    monkeypatch.setenv(support.MODE_ENV, "off")
+    assert fused_gate_notice("translation", replayed=False) == "off"
+    text = capsys.readouterr().err
+    assert "UNARBITRATED" in text and "card 48" in text
+
+    monkeypatch.setenv(support.MODE_ENV, "warn")
+    assert fused_gate_notice("translation", replayed=False) == "warn"
+    assert "warn mode" in capsys.readouterr().err
+
+
+def test_fused_gate_stamp_claims_only_what_happened() -> None:
+    from astrostack.stacking.fused_gpu import fused_gate_stamp
+
+    assert fused_gate_stamp("enforce", replayed=True, tally={}) == "REPLAYED"
+    assert fused_gate_stamp("skipped", replayed=False, tally={}) == "NOT_APPLIED"
+    assert fused_gate_stamp("off", replayed=False, tally={}) == "OFF"
+    assert fused_gate_stamp("enforce", replayed=False, tally={}) == "NOT_APPLIED"
+    assert fused_gate_stamp(
+        "enforce", replayed=False, tally={"scored": 9}) == "PROBE"
+    assert fused_gate_stamp(
+        "enforce", replayed=False,
+        tally={"scored": 9, "escalated": 1}) == "PROBE+SUPPORT"
+
+
+# --------------------------------------------------------------------------
+# card 49 — stage 1: the block-mean probe
+# --------------------------------------------------------------------------
+def test_blockmean_probe_matches_the_documented_block_means() -> None:
+    """``probe[y,x] = mean(plane[y*s:(y+1)*s, x*s:(x+1)*s])``, edges dropped."""
+    plane = np.arange(24, dtype=np.float32).reshape(4, 6)
+    got = support.blockmean_probe(plane, 2)
+    np.testing.assert_allclose(got, [[3.5, 5.5, 7.5], [15.5, 17.5, 19.5]])
+    assert got.dtype == np.float32 and got.shape == (2, 3)
+    # a trailing partial block is dropped, never averaged short (card 49 §5)
+    assert support.blockmean_probe(np.zeros((5, 7), np.float32), 2).shape == (2, 3)
+    # batches reduce over the last two axes, which is how the device calls it
+    batch = np.stack([plane, plane * 2.0])
+    np.testing.assert_allclose(support.blockmean_probe(batch, 2)[1],
+                               support.blockmean_probe(plane, 2) * 2.0)
+    assert support.blockmean_probe(plane, 1) is plane        # identity, no copy
+    with pytest.raises(ValueError):
+        support.blockmean_probe(plane, 0)
+    with pytest.raises(ValueError):
+        support.blockmean_probe(np.zeros((3, 3), np.float32), 4)
+
+
+def test_probe_decides_the_collapse_and_passes_the_healthy_field() -> None:
+    """Q1 of card 49, on the synthetic vector the whole gate was built from."""
+    ref, mov = _planes(*COLLAPSE_TRUTH, pattern=_fpn())
+    est = cfa.estimate_translation_hierarchical(ref, mov)
+    verdict = support.probe_gate(support.blockmean_probe(ref, support.PROBE_SCALE),
+                                 support.blockmean_probe(mov, support.PROBE_SCALE),
+                                 est.dx, est.dy)
+    assert verdict.state != "ok", (
+        "the probe stopped seeing the collapse card 49 measured (12x margin "
+        "on 77 real pairs) — do not lower the probe resolution further")
+
+    clean_ref, clean_mov = _planes(*COLLAPSE_TRUTH)
+    clean_est = cfa.estimate_translation_hierarchical(clean_ref, clean_mov)
+    healthy = support.probe_gate(
+        support.blockmean_probe(clean_ref, support.PROBE_SCALE),
+        support.blockmean_probe(clean_mov, support.PROBE_SCALE),
+        clean_est.dx, clean_est.dy)
+    assert healthy.state == "ok" and healthy.support >= SupportGateParams().s_min
+
+
+def _fused_gate_state(ref_plane: np.ndarray, *, calls: list) -> dict:
+    return {
+        "ready": True,
+        "scale": support.PROBE_SCALE,
+        "mode": "enforce",
+        "ref_probe": support.blockmean_probe(ref_plane, support.PROBE_SCALE),
+        "ref_plane": None,
+        "prime_full": lambda: calls.append("full") or ref_plane,
+    }
+
+
+def test_fused_escalation_reproduces_the_native_answer_exactly() -> None:
+    """Engine parity is the contract: the probe may decide, never answer.
+
+    The escalated shift must be bit-for-bit what the tiled route's gate produces
+    on the same planes, otherwise ``--engine fused`` and ``--engine tiled``
+    would stack different pixels from the same frames (doctrine #7).
+    """
+    from astrostack.cfa import RegistrationEstimate
+    from astrostack.stacking.fused_gpu import _gate_fused_shifts
+
+    ref, mov = _planes(*COLLAPSE_TRUTH, pattern=_fpn())
+    est = cfa.estimate_translation_hierarchical(ref, mov)
+    calls: list = []
+    lum = np.stack([ref, mov])
+    shifts = [(0.0, 0.0), (est.dx, est.dy)]
+    tally: dict = {}
+    gated = _gate_fused_shifts(np, lum, shifts,
+                              gate=_fused_gate_state(ref, calls=calls), tally=tally,
+                              start=0, names=["ref.fit", "mov.fit"])
+
+    reference_est, native_verdict = support.gate_translation_estimate(
+        ref, mov,
+        RegistrationEstimate(((1.0, 0.0, est.dx * 2.0), (0.0, 1.0, est.dy * 2.0)),
+                             float("nan"), "PHASE", est.dx, est.dy),
+        scale=2.0, name="mov.fit", tally={})
+    assert gated[0] == shifts[0]                  # reference untouched
+    assert gated[1] == (reference_est.dx, reference_est.dy)   # exact, not approximate
+    assert native_verdict.state == "override"
+    truth = (COLLAPSE_TRUTH[1] / 2.0, COLLAPSE_TRUTH[0] / 2.0)
+    assert abs(gated[1][0] - truth[0]) <= 0.5 and abs(gated[1][1] - truth[1]) <= 0.5
+    assert tally["escalated"] == 1 and tally["scored"] == 1
+    assert tally.get("probe_ok", 0) == 0 and tally["probe_override"] == 1
+    assert tally["frames"] == [(1, pytest.approx(0.957, abs=1e-3), "override")]
+    assert calls == ["full"]                      # full plane fetched once, on demand
+    assert tally["bytes"] > ref.size * 4          # probe + escalation accounted
+
+
+def test_healthy_fused_frame_never_downloads_a_full_plane() -> None:
+    """The whole economics of card 49, pinned: stage 1 alone on a good field."""
+    from astrostack.stacking.fused_gpu import _gate_fused_shifts
+
+    ref, mov = _planes(*COLLAPSE_TRUTH)
+    est = cfa.estimate_translation_hierarchical(ref, mov)
+
+    def never():
+        raise AssertionError("stage 2 ran on a healthy field")
+
+    gate = _fused_gate_state(ref, calls=[])
+    gate["prime_full"] = never
+    tally: dict = {}
+    out = _gate_fused_shifts(np, np.stack([ref, mov]), [(0.0, 0.0), (est.dx, est.dy)],
+                            gate=gate, tally=tally, start=0,
+                            names=["ref.fit", "mov.fit"])
+    assert out == [(0.0, 0.0), (est.dx, est.dy)]  # device answer stands
+    assert tally.get("escalated", 0) == 0 and tally["probe_ok"] == 1
+
+
+def test_fused_route_refuses_an_unplaceable_frame_loudly() -> None:
+    """``unreliable`` on the fused route raises; culling would desync its path list."""
+    import cv2
+
+    from astrostack.stacking.fused_gpu import _gate_fused_shifts
+
+    base = _scene(seed=21, n_stars=80)
+    rotated = cv2.warpAffine(
+        base, cv2.getRotationMatrix2D((256, 256), 5.0, 1.0), (512, 512),
+        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    ref = cfa.grbg_green_superpixels(base)
+    mov = cfa.grbg_green_superpixels(rotated)
+    calls: list = []
+    with pytest.raises(StackError, match="registration gate"):
+        _gate_fused_shifts(np, np.stack([ref, mov]), [(0.0, 0.0), (0.0, 0.0)],
+                          gate=_fused_gate_state(ref, calls=calls), tally={},
+                          start=0, names=["ref.fit", "mov.fit"])
+
+
+@pytest.mark.parametrize("scale", [2, 4])
+def test_probe_reduction_matches_between_numpy_and_cupy(scale: int) -> None:
+    """Card 49 §8.5: the device must produce the plane the host would have."""
+    cupy = pytest.importorskip("cupy")
+    ref, mov = _planes(*COLLAPSE_TRUTH, pattern=_fpn())
+    for plane in (ref, mov):
+        host = support.blockmean_probe(plane, scale)
+        device = support.blockmean_probe(cupy.asarray(plane), scale)
+        np.testing.assert_allclose(cupy.asnumpy(device), host, rtol=1e-6, atol=1e-6)
+

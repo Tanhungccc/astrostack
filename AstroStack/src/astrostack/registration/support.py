@@ -72,6 +72,31 @@ Parameter sources (doctrine #9 — no unsourced magic numbers)
 No I/O, no globals mutated, device-agnostic numpy: both the CPU estimator and
 the GPU batch path call :func:`gate_estimate` on their host green-superpixel
 planes, so the two backends share one implementation and one threshold set.
+
+The fused device route: probe first, native second (card 49)
+----------------------------------------------------------
+The fused engine never brings pixels back to the host, so gating it with the
+full plane would cost an 8.3 MB download per frame.  Card 49 measured that the
+*decision* survives a 4x coarser probe (:data:`PROBE_SCALE`), while the
+*replacement shift* does not:
+
+    s=2 block-mean probe, tol 4 full-res px, 77 real pairs (46 placed, 31
+    flagged by the native arbiter):
+        good-pair accepted support    0.611 .. 1.000
+        flagged-pair accepted support 0.000 .. 0.052   (12x margin)
+        misses 0/31   false alarms 0/46   state flips vs native 2/77
+        but the probe's own winner differs from the native winner by up to
+        2.8 px (s=4: up to 5.5 px) -- a visible registration error, and a
+        fused/tiled parity break.
+
+So the fused route runs :func:`blockmean_probe` + :func:`probe_gate` on every
+frame (2.1 MB, ~15 ms healthy) and escalates to the ordinary :func:`arbitrate`
+on the full plane only when the probe does not say ``ok`` -- which makes the
+pixel-affecting answer identical to the tiled route's by construction.  Block
+mean, never striding: :func:`blockmean_probe` averages each ``s x s`` block
+(flux-conserving), while ``plane[::s, ::s]`` samples and was measured to lose
+72 % of the centroids at s=4 and 97 % at s=8, which turns the gate blind
+(:data:`PROBE_SCALE` sources: card 49 §4, §6).
 """
 
 from __future__ import annotations
@@ -88,6 +113,13 @@ logger = logging.getLogger(__name__)
 #: ``ASTROSTACK_REG_GATE`` = ``off`` | ``warn`` (measure, never act) | default enforce.
 MODE_ENV = "ASTROSTACK_REG_GATE"
 STATES = ("ok", "override", "unreliable", "unmeasured")
+
+#: Card 49 §6: stage-1 probe decimation and its matching tolerance.
+PROBE_SCALE = 2
+PROBE_TOL_FULL_PX = 4.0
+#: ``cfa.grbg_green_superpixels`` halves both axes, so one plane unit is two
+#: full-resolution pixels.
+FULL_RES_PER_SUPERPIXEL = 2.0
 
 
 def gate_mode(env: dict[str, str] | None = None) -> str:
@@ -458,22 +490,106 @@ def gate_translation_estimate(
     return gated, verdict
 
 
+def blockmean_probe(plane, scale: int = PROBE_SCALE):
+    """Flux-conserving ``scale x scale`` block reduction of a plane (card 49 §5).
+
+    ``probe[y, x] = mean(plane[y*s:(y+1)*s, x*s:(x+1)*s])``, trailing partial
+    blocks dropped (``H // s`` by ``W // s`` output); the reduction runs over
+    the **last two axes**, so a ``(B, H, W)`` device batch is probed in one call.
+    Averaging is mandatory,
+    not cosmetic: striding the same plane loses 72 % of the star centroids at
+    s=4 and 97 % at s=8 (card 49 §4 Q1), which turns the gate blind.
+
+    Device-agnostic on purpose -- only ``shape``, slicing, ``reshape`` and
+    ``mean`` are used -- so the fused route can reduce the plane on the GPU and
+    download ``1/s**2`` of the bytes.  dtype is preserved.
+    """
+    s = int(scale)
+    if s < 1:
+        raise ValueError("probe scale must be >= 1")
+    if s == 1:
+        return plane
+    height, width = int(plane.shape[-2]), int(plane.shape[-1])
+    rows, cols = height // s, width // s
+    if rows < 1 or cols < 1:
+        raise ValueError(f"plane {height}x{width} cannot be reduced by {s}")
+    block = plane[..., : rows * s, : cols * s]
+    shape = tuple(block.shape[:-2]) + (rows, s, cols, s)
+    return block.reshape(shape).mean(axis=(-3, -1)).astype(plane.dtype, copy=False)
+
+
+def probe_gate(
+    reference_probe,
+    moving_probe,
+    dx,
+    dy,
+    *,
+    probe_scale: int = PROBE_SCALE,
+    tol_full_px: float = PROBE_TOL_FULL_PX,
+    full_res_per_unit: float = FULL_RES_PER_SUPERPIXEL,
+    params: SupportGateParams | None = None,
+    mode: str | None = None,
+) -> SupportVerdict:
+    """Stage 1 of the fused gate: decide on the probe, never rewrite the shift.
+
+    ``dx``/``dy`` are in **native plane units** (the units the engine estimated
+    in).  A probe divides every distance by ``probe_scale``, so the verdict is
+    computed on ``dx / probe_scale`` with
+
+        tol_probe = tol_full_px / (probe_scale * full_res_per_unit)
+
+    which keeps the matching radius a fixed *physical* (full-resolution) size
+    whatever the decimation.
+
+    Parameters measured, not guessed (card 49 §4, §6; 77 real pairs, 5 field /
+    stride configurations, native arbitration as reference): at ``s=2``,
+    ``tol_full_px=4`` the accepted-support classes are 0.611..1.000 (placed)
+    versus 0.000..0.052 (flagged) -- a 12x margin, 0 misses in 31 flagged pairs,
+    0 false alarms in 46 placed pairs.  tol 2 px mislabels 11/16 Helix pairs;
+    tol 8 px lets one flagged pair through.
+
+    A non-``ok`` verdict is a **request to escalate**: the caller re-runs
+    :func:`arbitrate` on the full plane before touching a pixel, because the
+    probe's own winning shift differs from the native one by up to 2.8 px at
+    s=2 and 5.5 px at s=4 (card 49 §4 Q2) -- engine drift of exactly that size
+    is what doctrine #7 forbids.
+    """
+    s = int(probe_scale)
+    if s < 1:
+        raise ValueError("probe_scale must be >= 1")
+    if tol_full_px <= 0 or full_res_per_unit <= 0:
+        raise ValueError("tol_full_px and full_res_per_unit must be positive")
+    base = params or SupportGateParams()
+    probe_params = replace(base, tol_px=float(tol_full_px) / (s * float(full_res_per_unit)))
+    return arbitrate(reference_probe, moving_probe, float(dx) / s, float(dy) / s,
+                     params=probe_params, mode=mode)
+
+
 def best_key_support(best) -> str:
     return f"{best.support * 100:.0f}%" if best is not None else "n/a"
 
 
+# CAP-EXCEED(file>400): one gate, one threshold set, every engine (doctrine #7)
+# -- params, the pure arbiter and the three engine-facing wrappers (gate_estimate,
+# gate_translation_estimate, probe_gate) live together so CPU/GPU/fused cannot
+# drift apart; splitting them would fork the constants that card 48 measured.
 __all__ = [
     "MODE_ENV",
     "STATES",
+    "PROBE_SCALE",
+    "PROBE_TOL_FULL_PX",
+    "FULL_RES_PER_SUPERPIXEL",
     "SupportGateParams",
     "SupportMeasure",
     "SupportVerdict",
     "arbitrate",
     "best_key_support",
+    "blockmean_probe",
     "candidate_shifts",
     "gate_estimate",
     "gate_mode",
     "gate_translation_estimate",
     "notice_gate_disabled_once",
+    "probe_gate",
     "star_pair_support",
 ]
