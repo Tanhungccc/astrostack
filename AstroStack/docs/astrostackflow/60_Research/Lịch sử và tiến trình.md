@@ -117,6 +117,15 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 > * **S29**: `--reuse-siril` từng so 3 field với master Siril của field khác (temp cố định) — nay cần manifest danh tính, khớp mới dùng.
 > * Mở **AP-24** (bản đồ warm từ site lặp lại, không cần dark, hợp Đ4). Full suite **1733 passed / 0 failed**.
 
+> [!info] 2026-11-16 (phiên 14) — **AP-4 M3a: cửa tự hành đi qua engine thật**
+> * `AstroStackAgent.auto_process` → `pilot.run` → `stack_fits`; trước đó nó gọi ống RAM (S24) và **chưa từng có test**.
+> * 5 test đỏ-trước-xanh-sau (stash `agent.py` để chứng minh), fixture chặn `IntegratedPipeline.process` = fail.
+> * Thật 4 frame Helix LP: fwhm 3,413 · n_stars 160 · **peak/sky 18,70** vs baseline card 52 là 11,17 (**+67 %**).
+> * **S31 — decided ≠ done**: sidecar ghi `finish=noise2astro` trên master chưa hề denoise, `engine=auto` trong khi fused do `cli.py:1563` dispatch ⇒ `pilot.run` chỉ tiled. Thêm `EXECUTED_LABELS`, **test suy ra danh sách** bằng cách nhiễu từng trường.
+> * Hệ quả nói thẳng: M3a làm cửa agent **mất** palette/PCC/RL/deblend/finish/export ⇒ **M3b** phải nâng chúng lên service cấp-file rồi mới nối `cli_advanced`.
+> * Gate star-support **trơ** khi `registration_model=star` (`REG_GATE=on|off|warn` → master giống hệt từng bit) ⇒ "all three routes are covered" chỉ đúng cho route translation; `summary()` in `gate=NOT_APPLIED(PHASE)`.
+> * **S30**: `_coarse_peak` đặt guard dưới phép chia → `ZeroDivisionError` với frame phẳng/giống hệt; đã typed + 4 test. Full suite **1745 passed / 0 failed**.
+
 ## Bước kế tiếp khả thi
 
 > [!important] Không còn nằm ở đây

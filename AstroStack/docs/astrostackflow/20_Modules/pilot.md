@@ -72,11 +72,38 @@ median = max **|Δ| = 0,000 ADU**, corr = 1,0, NaN coverage giống nhau —
 * M4: ma trận card 50 không lùi sau mỗi bước.
 * M5: dẹp đường ống thừa (`StreamingStack`…) — grep-verified, không xóa trước khi có bằng chứng.
 
+
+## M3a (2026-11-16) — cửa agent đã đi qua đây, và audit phân biệt "quyết định" với "đã áp dụng"
+
+`AstroStackAgent.auto_process` → `pilot.run.run()` → `stack_fits`.  Trước đó cửa
+này dựng `ProcessingConfig` rồi gọi `IntegratedPipeline.process` (S24): não đi dây
+cái ống **yếu hơn**.  Test: `tests/test_agent_pilot_route.py` (5 case, đỏ trên code
+cũ; có fixture chặn `IntegratedPipeline.process` = fail để không ai nối lại ngầm).
+
+`run()` thêm `progress_callback`, `RunResult.frames_kept/frames_excluded` (đọc
+`NSTACK`/`NEXCL` từ **header master**, không đếm phía gọi — F50), `not_applied`,
+`gate_claim`.
+
+> [!warning] decided ≠ applied (S31)
+> `plan.EXECUTED_LABELS` liệt những trường mà giá trị thực sự vào kwargs của
+> `stack_fits`.  Phần còn lại — đo hôm nay: `engine`, `quality_threshold`,
+> `drizzle_engine`, `colour`, `finish` — in trong sidecar với `applied=false` và
+> `[NOT APPLIED ...]`.  Lý do phải nói thẳng: fused được dispatch từ
+> `cli.py:1563-1664` chứ không phải từ `stack_fits` ⇒ `pilot.run` **chỉ tiled**;
+> và `stack_fits` không có bước denoise nào ⇒ `finish=noise2astro` từng là lời
+> hứa không ai thực hiện.  Danh sách này **được suy ra bằng test** (nhiễu từng
+> trường, xem kwargs nào nhúc nhích), không được sửa bằng tay.
+
+> [!note] Hệ quả thật của M3a (không phải lỗi ẩn)
+> RAM path từng áp palette narrowband, PCC, RL deconv, deblend, auto-finish,
+> export.  `stack_fits` không làm gì trong số đó ⇒ cửa agent **mất** các dịch vụ
+> này.  Nâng chúng thành service cấp-file là **M3b**, rồi mới nối `cli_advanced`.
+
 ## Liên kết
 
 [[registration]] (card 52 `registration.model` là thứ `plan` phân xử) ·
 [[fits_stack]] (engine duy nhất) · [[Bản đồ module]] ·
-card 51 §5.3 · card 52 §4 · [[Nợ kỹ thuật và rủi ro]] S22/S26/S27
+card 51 §5.3 · card 52 §4 · [[Nợ kỹ thuật và rủi ro]] S22/S26/S27/S30/S31
 
 > [!warning] Chính lượt chạy thật của M2 (4 frame Helix qua `pilot.run`) mới lộ ra
 > **card 53 / S28**: plan chọn `warm_fraction=0.3`, và bước sửa cosmetic đó làm

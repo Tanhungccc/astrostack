@@ -79,7 +79,7 @@ Chọn ở `_make_tile_combiner`; danh sách hợp lệ ở `_STACK_COMBINE_METH
 Chạy trên **mosaic Bayer thô** ( semantics Siril): defect một điểm còn tách được
 khỏi tín hiệu thật; sau debayer nó đã loang thành blob RGB.
 
-> [!warning] Card 53 / AP-23 — hai guard, đo而不是 đoán
+> [!warning] Card 53 / AP-23 — hai guard, đều có số — không phải đoán
 > `WARM_MIN_EXCESS_SIGMA = 4.0` (sàn tuyệt đối theo local MAD) diệt **đuôi nhiễu**;
 > `SPIKE_ISOLATION_RATIO = 0.75` với ρ = (centre−cross_median)/(centre−same_median)
 > diệt **nhân sao undersampled** (ρ≈0,17) trong khi defect thật có ρ≈1,0.

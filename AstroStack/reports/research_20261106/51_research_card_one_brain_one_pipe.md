@@ -194,3 +194,65 @@ PYTHONPATH=src PYTHONUTF8=1 py -3.13 -m pytest tests/test_pilot_plan.py -q  # M1
 grep -n "drizzle = n_lights\|registration = \"star\"" src/astrostack/ai/agent.py  # 547, 472
 PYTHONPATH=src py -3.13 scripts/bench_vs_siril_20261116.py --help   # the stick (card 50)
 ```
+
+
+---
+
+# M3a RECORD (2026-11-16) — the autonomous door moved, and the audit got honest
+
+**Shipped**: `AstroStackAgent.auto_process` -> `pilot.run` -> `stack_fits`
+(commit `41544e4`).  Gate of §4 M3 met for this door: no silent fallback (a pilot
+failure returns `status=error`; the RAM pipe is not reachable and a test patches
+`IntegratedPipeline.process` to raise if anything touches it).
+
+| check | result |
+|---|---|
+| tests before the change | 5 new tests, **all red** on the old route (proved by stashing `agent.py`), all green after |
+| real data, 4 Helix LP frames | `engine=stack_fits`, `warm_fraction=0.0`, fwhm **3.413** / n_stars **160** / peak-sky **18.70** vs card 52's pre-AP-23 `star` baseline 3.427 / 162 / 11.17 |
+| coverage of this door before today | **none** — `auto_process` had no test at all, while carrying the "one command" promise |
+
+## The two findings that mattered more than the wiring
+
+**(1) decided != done.**  Writing the migration made the sidecar's lies visible:
+it printed `finish = noise2astro` beside a master nobody denoised, and
+`engine = auto` although **fused is dispatched from `cli.py:1563-1664`, not from
+`stack_fits`** — so `pilot.run` is tiled-only today.  Fix: `plan.EXECUTED_LABELS`
+names the fields whose value physically reaches the engine; `_plan_dict` stamps
+`applied`, `format_audit` prints `[NOT APPLIED ...]`, `RunResult.not_applied` and
+the agent summary expose it.  Measured un-applied set today:
+`engine, quality_threshold, drizzle_engine, colour, finish`.
+`tests/test_pilot_plan.py::test_executed_labels_are_derived_from_the_executor_not_from_prose`
+derives the tuple by perturbing one field at a time and watching which kwargs move,
+so the claim cannot rot into prose.
+
+**This also names a real regression, not a rumour**: the RAM path applied
+narrowband palette, PCC/colour calibration, RL deconvolution, deblending and
+auto-finish; `stack_fits` applies none of them.  The agent door therefore *lost*
+those services with M3a.  They are recorded as `NOT APPLIED` rather than silently
+skipped, and moving them to file-level services is **M3b** — the reason M3 was
+split instead of "done" in one commit.
+
+**(2) the support gate is inert on the route the plan chose.**  Measured with the
+env var, same 4 frames: `ASTROSTACK_REG_GATE=on|off|warn` -> **bit-identical**
+masters (peak/sky 18.70, 564 NaN, `REGMETH=PHASE`).  `arbitrate` guards
+*translation* estimates; with `registration_model=star` there is nothing for it to
+arbitrate, so the star route's own weak fits (quality **0.19** measured here) are
+protected only by the plausibility tripwire in `registration/pipeline.py:624-636`.
+AGENTS' "all three routes are covered" is therefore true of the *translation*
+routes and must not be read as "any route the plan may pick".  `summary()` stopped
+printing `gate=tiled` (which reads as applied) and now prints
+`gate=NOT_APPLIED(PHASE)` / `gate=PROBE+SUPPORT` derived from the header, plus
+`route=<ENGINE>`.
+
+**Bonus (S30)**: a degenerate probe session (identical/flat frames) raised
+`ZeroDivisionError` from `_coarse_peak` — its `spread <= 0` check sat *underneath*
+the division.  Typed `StackError` now, with 4 regression tests including the
+symmetry tripwire that a real pair still passes.
+
+## M3, restated
+
+| step | scope | status |
+|---|---|---|
+| **M3a** | agent door -> `pilot.run`; decided-vs-applied stamped; gate wording honest | ✅ **done** `41544e4` |
+| **M3b** | `cli_advanced stack` -> `pilot.run`, **after** the post-stack services (palette, PCC, RL, deblend, auto-finish, export) exist as file-level steps that run on the master; anything still unmoved must be *refused loudly* when requested, not served by the RAM path | 🔵 open — the real work left in AP-4 |
+| **M3c** | GUI worker -> `pilot.run`; `IntegratedPipeline.process` kept for preview/quality scoring only, docstring says so; offscreen smoke test must still write a master | 🔵 open |
