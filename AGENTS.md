@@ -24,6 +24,8 @@ Work order + status live in **exactly one file**: `AstroStack/docs/astrostackflo
 
 Product goal the roadmap serves (user): **one command, no manual knobs, an image measurably better than Siril on the same data**; GUI is explicitly the last phase (only after the target is met); CPU first, GPU after (doctrine #10). The autonomy layer already exists (`src/astrostack/ai/agent.py::auto_configure` + `ProcessingConfig.pinned`, ON by default in GUI/`cli_advanced`) but drives the in-memory pipeline, not the gated engines — see AP-1…AP-4 and lesson S24.
 
+Official names (F51, 2026-11-16 — use these, do not invent new ones): the method is **Tuyển chọn theo đo lường** (research → measure head-to-head → wire → gate → speed); the data-flow / memory / concurrency layer is **Chronos**, governed by four laws: **Đ1** bounded queues sized by a RAM budget, **Đ2** backpressure (a slow downstream stage stops the reader instead of piling up), **Đ3** overlap I/O with compute — no `.get()`/`.result()` in the hot loop, **Đ4** **one frame is read once** (every statistic rides the same stream). Đ4 is violated today and measured: pre-stack screening re-reads every frame = **42 %** of a 12-frame fused run (1.18 s of 2.83 s); ~6.6 s of the 50-frame CLI wall time is fixed overhead (`docs/21_ADR_ENGINE_DEFAULT.md:92`). Companion names (Ananke = gate, Mnemosyne = memory budget, Metis = policy) are **reserved, not created** — name a module only when it exists, and never rename working code for cosmetics.
+
 ## Structure
 
 - `src/astrostack/fits_stack.py` — out-of-core FITS stacking (channels-first output `(3,H,W)`).

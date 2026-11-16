@@ -32,6 +32,8 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 
 ## Bước kế tiếp khả thi (2026-11-16)
 
+> [!tip] Tên gọi chính thức (F51, để khỏi lạc): phương pháp = **Tuyển chọn theo đo lường**; tầng quản lý dòng chảy = **Chronos** (4 luật Đ1–Đ4). Tất cả ở [[Phương pháp của dự án]].
+
 > [!important] Thứ tự công việc **không** còn nằm ở đây
 > Nguồn sự thật duy nhất về danh sách + trạng thái: **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (`AP-1 … AP-19`). Trang này chỉ để vài dòng để mở máy lại là chạy được; chi tiết, phụ thuộc và "xong khi" ở Roadmap §4, matrix head-to-head ở §4.1.
 
