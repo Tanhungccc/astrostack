@@ -71,6 +71,19 @@ Chọn ở `_make_tile_combiner`; danh sách hợp lệ ở `_STACK_COMBINE_METH
 
 `tests/test_firststep_golden_master.py`, `test_combine_methods.py`, `test_fits_stack.py`, `test_cfa_split_stack.py`, `test_rejection_map_fits.py`, `test_streaming_stack.py`.
 
+> [!info] Card 54 / AP-18 — `equalize_cfa` giờ là mặc định của plan
+> `_equalize_cfa_gains` / `_estimate_frame_cfa_gains` (parity Siril
+> `calibrate -equalize_cfa`) từng tồn tại nhưng **không cửa tự động nào bật**.
+> Sky của sensor thiếu đỏ 2,1 % ngay từ frame gốc; `addscale` chỉ bù một nửa,
+> Siril bù gần hết — đó là toàn bộ khoản thua `delta_e_sky`.  Bật qua
+> `recommend_config`: ΔE 1,243 → 0,0795 (thắng Siril 4,2×) với fwhm không đổi.
+> **Hai điều kiện tắt**: có master flat (flat đã mang đáp ứng theo kênh, bù hai
+> lần là bù thừa) và `cfa_split` (ở chế độ đó mỗi lớp Bayer *là một filter khác
+> nhau — kéo về cùng mức là xoá tín hiệu đang đo).
+> **Chi phí thật**: +92,5 ms/frame vì gain được ước lượng bằng một lượt
+> **đọc lại cả frame** (`_read_tile(path, 0, shape[0])`) — phạm Đ4, và AP-21 sẽ
+> gộp vào stream.  Nó cũng chặn fused + drizzle v2 → **AP-27**.
+
 ## Liên kết
 
 - [[Mô hình tile out-of-core]] · [[Sigma clipping và rejection]] · [[Ba engine xếp chồng]]

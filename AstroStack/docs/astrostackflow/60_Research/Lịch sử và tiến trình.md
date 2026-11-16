@@ -126,6 +126,15 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 > * Gate star-support **trơ** khi `registration_model=star` (`REG_GATE=on|off|warn` → master giống hệt từng bit) ⇒ "all three routes are covered" chỉ đúng cho route translation; `summary()` in `gate=NOT_APPLIED(PHASE)`.
 > * **S30**: `_coarse_peak` đặt guard dưới phép chia → `ZeroDivisionError` với frame phẳng/giống hệt; đã typed + 4 test. Full suite **1745 passed / 0 failed**.
 
+> [!info] 2026-11-16 (phiên 16) — **AP-18 có thuốc: thiếu đỏ 2,1 % từ gốc, bước sửa đã có sẵn nhưng không ai bật**
+> * Bác ba nghi vấn về thước trước khi tin số: ΔE **bất biến tỉ lệ** (offset như nhau → ΔE như nhau ở 1200 ADU và 0,018), gamma chỉ phóng độ lớn không đổi hạng, NaN viền **bị loại** (0 tile >0,1 %).
+> * Cause: sky sensor thiếu đỏ **2,1 %** ở frame gốc (R/G=0,97922); `addscale` bù nửa; Siril chạy `calibrate -equalize_cfa` — bước **đã có trong engine** (`_equalize_cfa_gains`) nhưng **chưa cửa tự động nào bật**, và plan **hardcode False** trong đơn drizzle-v2.
+> * Result: ΔE 1,243→**0,0795** (thắng Siril 4,2×), 1,739→**0,2551** (2,6×); fwhm/n_stars nguyên, snr +1…3 %; xác nhận qua **chính cửa autopilot** (`EQCFA=True`, 0,0864/0,2550).
+> * Hazard tìm thấy khi soạn rule: **tắt khi `cfa_split`** (mỗi lớp Bayer là một filter — kéo về cùng mức là xóa tín hiệu) và **tắt khi có flat** (bù hai lần = bù thừa). Có test.
+> * Giá: **+92,5 ms/frame (+13,1 %)** do `_estimate_frame_cfa_gains` **đọc lại cả frame** ⇒ phạm **Đ4** (AP-21 nuốt được); chặn fused + drizzle v2 ⇒ **AP-27**.
+> * Phần còn = **AP-18b**: sau equalise tỉ số đã trung tính như Siril; residual là **phân tán ở biên** (B/G sd edge 0,00246 vs centre 0,00176, góc (0,7) lệch 3,6× sd) = vignetting pha sắc → cần flat hoặc sky 2-D theo kênh.
+> * Sự cố của tôi: **cấp trùng ID** (AP-25/AP-26 đã tồn tại → đổi thành AP-27) và làm mất nội dung dòng AP-24 — đã hàn + checker số cột. Full suite **1747 passed / 0 failed**.
+
 ## Bước kế tiếp khả thi
 
 > [!important] Không còn nằm ở đây
