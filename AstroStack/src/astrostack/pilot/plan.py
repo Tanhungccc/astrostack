@@ -32,7 +32,8 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 __all__ = ["EngineChoice", "Plan", "RECOMMENDATION_KEYS", "DEFERRED_KEYS",
-           "build_plan", "to_stack_kwargs", "choose_drizzle_engine"]
+           "DECISION_FIELDS", "build_plan", "to_stack_kwargs",
+           "choose_drizzle_engine"]
 
 #: Keys ``recommend_config`` returns (agent.py:616-635, verified 2026-11-16).
 RECOMMENDATION_KEYS = frozenset({
@@ -95,6 +96,28 @@ class EngineChoice:
         return f"{self.reason} [{self.evidence}]"
 
 
+#: label -> Plan attribute, listed ONCE (doctrine #7).  The report, the audit
+#: sidecar that ``pilot.run`` writes, and the tests all read this instead of
+#: re-listing the fourteen decision fields in three files — a field added to
+#: ``Plan`` but not here would silently stop being audited.
+DECISION_FIELDS: dict[str, str] = {
+    "combine": "combine",
+    "normalize": "normalize",
+    "registration": "registration_model",
+    "engine": "engine",
+    "tile_mb": "tile_mb",
+    "device": "device",
+    "warm_fraction": "warm_fraction",
+    "cfa_split": "cfa_split",
+    "quality_threshold": "quality_threshold",
+    "auto_exclude": "auto_exclude",
+    "drizzle": "drizzle",
+    "drizzle_engine": "drizzle_engine",
+    "colour": "colour",
+    "finish": "finish",
+}
+
+
 @dataclass(frozen=True)
 class Plan:
     """Everything the executor needs, as data the report can print verbatim."""
@@ -118,18 +141,14 @@ class Plan:
     notes: tuple[str, ...] = ()
 
     def decision_lines(self) -> tuple[str, ...]:
-        choices = {
-            "combine": self.combine, "normalize": self.normalize,
-            "registration": self.registration_model, "engine": self.engine,
-            "tile_mb": self.tile_mb, "device": self.device,
-            "warm_fraction": self.warm_fraction, "cfa_split": self.cfa_split,
-            "quality_threshold": self.quality_threshold,
-            "auto_exclude": self.auto_exclude, "drizzle": self.drizzle,
-            "drizzle_engine": self.drizzle_engine, "colour": self.colour,
-            "finish": self.finish,
-        }
-        return tuple(f"{key}={choice.value} :: {choice.as_line()}"
-                     for key, choice in choices.items())
+        return tuple(f"{label}={getattr(self, attr).value} :: "
+                     f"{getattr(self, attr).as_line()}"
+                     for label, attr in DECISION_FIELDS.items())
+
+    def decisions(self) -> dict[str, EngineChoice]:
+        """label -> EngineChoice, the same single list (card 51 §3.4)."""
+        return {label: getattr(self, attr)
+                for label, attr in DECISION_FIELDS.items()}
 
 
 def _choice(name: str, value: Any, why: str, *, pinned: frozenset[str],

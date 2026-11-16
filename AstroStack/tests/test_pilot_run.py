@@ -1,0 +1,318 @@
+"""Card 51 M2 / roadmap AP-4: ``pilot.run`` is the plan's executor, not a second
+opinion.
+
+The parity bar in card 51 §5.2 is median |Δ| = 0.000 ADU between ``pilot.run`` and
+the engine it is supposed to drive.  At unit level that means: given ONE plan, the
+executor must add nothing, drop nothing and reroute nothing -- so the comparison is
+``run(..., plan=P)`` against ``stack_fits(**to_stack_kwargs(P))`` on the same
+frames, and the masters must come out bit-identical.  Anything else means the plan
+is not actually what ran (which is the two-sources-of-truth bug M2 exists to end).
+
+The real-data leg (pilot.run vs the ``astrostack stack`` CLI over 4 fields) is a
+measurement, not a unit test: see
+``reports/research_20261106/51_m2_parity_*.json`` produced by
+scripts/ab_pilot_parity_20261116.py, and card 51 §5.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from astropy.io import fits
+
+from astrostack.errors import StackError
+from astrostack.fits_stack import stack_fits
+from astrostack.pilot.plan import DECISION_FIELDS, build_plan, to_stack_kwargs
+from astrostack.pilot.run import (
+    AUDIT_SUFFIX,
+    analyze,
+    audit_path_for,
+    format_audit,
+    plan_for,
+    resolve_frames,
+    run,
+)
+
+EXPTIME = 10.0
+
+
+def _grbg_session(tmp_path: Path, n: int = 5, shape=(96, 96),
+                  dither=(0, 2, -3, 1, 4, -2, 5)) -> list[Path]:
+    """GRBG frames with compact stars shifted by a known integer dither.
+
+    96x96 mosaic -> a 48x48 registration plane, which clears the hierarchical
+    estimator's 32-superpixel floor (cfa.py:358) so registration really runs
+    instead of being skipped -- a plan that never reaches the code it claims to
+    configure is not evidence of parity.
+    """
+    h, w = shape
+    stars = [(24, 30), (48, 60), (70, 20), (36, 78), (60, 44)]
+    paths = []
+    for i in range(n):
+        dy = dx = 0
+        if i < len(dither):
+            dy, dx = dither[i], -dither[i]
+        mosaic = np.full((h, w), 120.0, dtype=np.float32)
+        for (y, x) in stars:
+            yy, xx = y + dy, x + dx
+            if 1 <= yy < h - 1 and 1 <= xx < w - 1:
+                mosaic[yy - 1:yy + 2, xx - 1:xx + 2] += 4000.0
+                mosaic[yy, xx] += 12000.0
+        rng = np.random.default_rng(1000 + i)
+        mosaic += rng.normal(0, 3.0, size=mosaic.shape).astype(np.float32)
+        p = tmp_path / f"light_{i:02d}.fit"
+        hdu = fits.PrimaryHDU(data=mosaic)
+        hdu.header["BAYERPAT"] = "GRBG"
+        hdu.header["EXPTIME"] = EXPTIME
+        hdu.header["IMAGETYP"] = "LIGHT"
+        hdu.writeto(p, overwrite=True)
+        paths.append(p)
+    return paths
+
+
+def _analysis(paths: list[Path]) -> dict:
+    return {
+        "n_files": len(paths), "n_lights": len(paths), "mean_star_count": 5,
+        "median_snr": 20.0, "mean_quality": 60.0,
+        "quality_scores": [60.0] * len(paths),
+        "files": [{"filter": None} for _ in paths],
+        "dithered": True, "dtype": "float32", "exposures": [EXPTIME],
+        "shape": (96, 96), "has_lights": True,
+    }
+
+
+# --------------------------------------------------------------------- parity
+
+def test_run_and_engine_agree_bit_for_bit_on_the_same_plan(tmp_path):
+    """median AND max |Δ| = 0.000 ADU for one plan through both doors (§5.2).
+
+    Both doors get the SAME kwargs including ``tile_mb``: what is under test is
+    the executor -- ``run`` must add, drop and reroute nothing -- so anything that
+    legitimately changes the engine's numerics (tile geometry, card 51 §5.3) has
+    to be held equal.  An earlier version of this test overrode ``tile_mb`` on one
+    side only, then chased a "discrepancy" that was really the tile-invariance
+    defect, and asserted on a selection expression that subtracted nothing (it
+    reported the SKY LEVEL, 119.8 ADU, as if it were a difference).
+    """
+    frames = _grbg_session(tmp_path)
+    plan = plan_for(_analysis(frames))
+    kw = to_stack_kwargs(plan)
+
+    via_run = tmp_path / "via_run.fits"
+    via_engine = tmp_path / "via_engine.fits"
+
+    res = run(frames, via_run, plan=plan, overwrite=True)
+    stack_fits(input_paths=[str(f) for f in frames], output_path=str(via_engine),
+               overwrite=True, **kw)
+
+    a = np.asarray(fits.getdata(via_run), dtype=np.float64)
+    b = np.asarray(fits.getdata(via_engine), dtype=np.float64)
+    assert a.shape == b.shape
+    # NaN is a STATE, not a value (card 48b / S22): uncovered border pixels are
+    # legitimately NaN in BOTH masters, so parity means the NaN pattern matches
+    # and every covered pixel is equal.  Difference first, then mask.
+    nan_a, nan_b = np.isnan(a), np.isnan(b)
+    assert (nan_a == nan_b).all(), "the two doors disagree about coverage"
+    d = np.abs(a - b)[~(nan_a | nan_b)]
+    assert d.size > 1000
+    assert float(np.median(d)) == 0.0, f"median |Δ| = {np.median(d)} ADU"
+    assert float(np.max(d)) == 0.0, f"max |Δ| = {np.max(d)} ADU"
+    finite = ~(nan_a | nan_b)
+    corr = float(np.corrcoef(a[finite].ravel()[::7],
+                             b[finite].ravel()[::7])[0, 1])
+    assert corr == pytest.approx(1.0, abs=1e-12)
+    assert res.n_frames == len(frames)
+
+
+def test_tile_geometry_changes_pixels_tripwire_for_S27(tmp_path):
+    """KNOWN DEFECT, asserted so that fixing it cannot pass unnoticed (§5.3).
+
+    Same plan, same frames, only the tile geometry different -- 1 tile versus 6:
+    1503 differing pixels, median |Δ| = 0.000 ADU, max |Δ| = 547.9 ADU.  Measured
+    partial contributors: ``virtual_dither=False`` removes 43 % of them
+    (1503 -> 855), ``auto_exclude=False`` removes none (1503), and
+    ``combine="mean"`` is WORSE (2386 pixels, max 817.6) -- median robustness
+    hides part of the effect, it does not cause it.
+
+    Why this is not academic: AP-21 (Chronos) turns tile size into a RAM-budget
+    knob, so a gate that looks only at the median would call that "no regression"
+    while star cores move by hundreds of ADU.  The assertion is therefore
+    deliberately the opposite of parity: when the tiled engine becomes
+    tile-invariant this test fails, and the correct response is to invert it to
+    max |Δ| = 0 and close lesson S27.
+    """
+    frames = _grbg_session(tmp_path, n=4)
+    plan = plan_for(_analysis(frames))
+    kw = {k: v for k, v in to_stack_kwargs(plan).items() if k != "tile_mb"}
+    out_a, out_b = tmp_path / "one_tile.fits", tmp_path / "six_tiles.fits"
+    stack_fits(input_paths=[str(f) for f in frames], output_path=str(out_a),
+               overwrite=True, tile_rows=96, **kw)
+    stack_fits(input_paths=[str(f) for f in frames], output_path=str(out_b),
+               overwrite=True, tile_rows=16, **kw)
+    a = np.asarray(fits.getdata(out_a), dtype=np.float64)
+    b = np.asarray(fits.getdata(out_b), dtype=np.float64)
+    d = np.abs(a - b)
+    d[~np.isfinite(d)] = np.nan
+    n_diff = int((np.nan_to_num(d, nan=0.0) > 0).sum())
+    assert n_diff > 0, (
+        "tile geometry no longer changes pixels -- S27 is fixed: invert this test "
+        "to require max |Δ| = 0 and close the lesson")
+    assert float(np.nanmedian(d)) == 0.0, "median moved: something else changed"
+    assert float(np.nanmax(d)) > 100.0, (
+        f"max |Δ| = {np.nanmax(d)}: re-measure and re-document the bound, do not "
+        "delete the tripwire")
+
+
+def test_run_records_the_plan_that_produced_the_master(tmp_path):
+    """The sidecar is the audit trail: every decision field, with its reason."""
+    frames = _grbg_session(tmp_path, n=4)
+    out = tmp_path / "master.fits"
+    res = run(frames, out, analysis=_analysis(frames), overwrite=True, tile_mb=1)
+
+    assert res.audit == audit_path_for(out) == out.with_suffix(AUDIT_SUFFIX)
+    doc = json.loads(res.audit.read_text(encoding="utf-8"))
+    plan_doc = doc["plan"]
+    assert set(plan_doc) - {"deferred", "pinned"} == set(DECISION_FIELDS)
+    for label in DECISION_FIELDS:
+        assert plan_doc[label]["reason"], f"{label} decided without a reason"
+        assert plan_doc[label]["evidence"], f"{label} decided without evidence"
+    assert doc["engine_kwargs"]["registration_model"] in {
+        "translation", "similarity", "star", "homography"}
+    assert doc["frames"] == 4
+    assert doc["seconds"] > 0
+
+
+def test_engine_facts_are_read_back_not_invented(tmp_path):
+    """A plan that says X while the header says Y is the silent-fallback bug.
+
+    This test is also the pin for the key names: an earlier version asserted
+    ``COMBINE``/``NORMALIZ``, keys ``stack_fits`` never wrote (the engine calls it
+    ``STACKMTH`` and wrote nothing for normalization).  The writer now stamps
+    ``NORMALIZ`` and the codes come from the writer's own table.
+    """
+    from astrostack.fits_stack import COMBINE_HEADER_CODES
+
+    frames = _grbg_session(tmp_path, n=4)
+    res = run(frames, tmp_path / "m.fits", analysis=_analysis(frames),
+              overwrite=True, tile_mb=1)
+    facts = res.engine_facts
+    if res.plan.drizzle.value:
+        assert facts["STACKMTH"] == "DRIZZLE"
+    else:
+        assert facts["STACKMTH"] == COMBINE_HEADER_CODES[res.plan.combine.value]
+    assert facts["NORMALIZ"] == str(res.plan.normalize.value)
+    assert facts["REGMODEL"] == str(res.plan.registration_model.value).upper()
+    assert facts["NSTACK"] == res.n_frames
+    assert facts["_shape"][0] == 3          # channels-first output contract
+    assert facts["REGMETH"] and facts["WARPCON"]
+
+
+def test_registration_gate_is_visible_in_the_run_result(tmp_path):
+    """Cards 48b/49 stamped the gate into the header; the pilot must show it."""
+    frames = _grbg_session(tmp_path, n=5)
+    res = run(frames, tmp_path / "m.fits", analysis=_analysis(frames),
+              overwrite=True, tile_mb=1)
+    regmeth = str(res.engine_facts["REGMETH"])
+    assert regmeth.startswith("PHASE")      # translation route recorded
+    assert "SUPPORT" in regmeth or res.plan.registration_model.value == "star"
+
+
+def test_summary_line_carries_the_engine_verdict(tmp_path):
+    frames = _grbg_session(tmp_path, n=4)
+    res = run(frames, tmp_path / "m.fits", analysis=_analysis(frames),
+              overwrite=True, tile_mb=1)
+    s = res.summary()
+    assert "frames" in s and "REGMETH=" in s and "STACKMTH=" in s
+
+
+# ------------------------------------------------------------- loud refusals
+
+def test_no_frames_raises_instead_of_stacking_nothing(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(StackError, match="no FITS frames"):
+        run(empty, tmp_path / "m.fits")
+
+
+def test_unknown_calibration_key_raises_instead_of_being_dropped(tmp_path):
+    frames = _grbg_session(tmp_path, n=3)
+    with pytest.raises(StackError, match="calibration keys"):
+        run(frames, tmp_path / "m.fits", analysis=_analysis(frames),
+            calib={"drk_path": "x.fits"})
+
+
+def test_dry_run_writes_no_pixels_and_no_audit(tmp_path):
+    frames = _grbg_session(tmp_path, n=3)
+    out = tmp_path / "m.fits"
+    res = run(frames, out, analysis=_analysis(frames), dry_run=True)
+    assert not out.exists()
+    assert not audit_path_for(out).exists()
+    assert res.engine_facts == {"_dry_run": True}
+    assert res.kwargs["registration_model"] != "auto"
+
+
+def test_dry_run_kwargs_are_a_valid_engine_call(tmp_path):
+    """A dry run must be honest: those kwargs, given to the engine, work."""
+    import inspect
+
+    frames = _grbg_session(tmp_path, n=3)
+    res = run(frames, tmp_path / "m.fits", analysis=_analysis(frames),
+              dry_run=True)
+    allowed = set(inspect.signature(stack_fits).parameters)
+    assert set(res.kwargs) <= allowed, sorted(set(res.kwargs) - allowed)
+
+
+def test_pinned_choice_survives_the_whole_run(tmp_path):
+    frames = _grbg_session(tmp_path, n=4)
+    plan = build_plan(dict(__import__("astrostack.ai.agent", fromlist=["x"])
+                           .recommend_config(_analysis(frames))),
+                      pinned={"combine"})
+    res = run(frames, tmp_path / "m.fits", plan=plan, overwrite=True, tile_mb=1)
+    assert "pinned by the user" in res.plan.combine.reason
+    from astrostack.fits_stack import COMBINE_HEADER_CODES
+    assert res.engine_facts["STACKMTH"] in (
+        COMBINE_HEADER_CODES[res.plan.combine.value], "DRIZZLE")
+
+
+def test_prepared_analysis_avoids_a_second_read(tmp_path, monkeypatch):
+    """card 51 §5 debt (D4): a caller that already measured must not pay again."""
+    import astrostack.pilot.run as pr
+
+    frames = _grbg_session(tmp_path, n=3)
+    calls = []
+    monkeypatch.setattr(pr, "analyze",
+                        lambda *a, **k: calls.append(1) or _analysis(frames))
+    run(frames, tmp_path / "m.fits", analysis=_analysis(frames), overwrite=True,
+        tile_mb=1)
+    assert calls == []
+
+
+def test_resolve_frames_matches_the_cli_discovery(tmp_path):
+    frames = _grbg_session(tmp_path, n=3)
+    d = frames[0].parent
+    got = resolve_frames(d)
+    assert [p.name for p in got] == [p.name for p in frames]
+    assert resolve_frames(frames) == frames
+    assert len(resolve_frames(str(d / "*.fit"))) == 3
+
+
+def test_analyze_on_real_frames_returns_the_keys_recommend_config_reads(tmp_path):
+    frames = _grbg_session(tmp_path, n=4)
+    a = analyze(frames)
+    for key in ("n_lights", "mean_star_count", "median_snr", "mean_quality",
+                "quality_scores"):
+        assert key in a
+    plan = plan_for(a)
+    assert plan.decisions()
+
+
+def test_format_audit_lists_every_decision_and_deferred_key(tmp_path):
+    frames = _grbg_session(tmp_path, n=3)
+    plan = plan_for(_analysis(frames))
+    text = format_audit(plan)
+    for label in DECISION_FIELDS:
+        assert f"{label:20s} =" in text
+    for entry in plan.deferred:
+        assert "(deferred)" in text and entry.split(" -> ")[0] in text

@@ -72,6 +72,28 @@ from astrostack.sentinel import (
 )
 from astrostack.color_calib import color_calibrate
 from astrostack.gpu.warp_kernels import WARP_CONTRACT
+
+#: combine -> the code written into ``STACKMTH``.  Module level because
+#: ``pilot.run`` reads the master header back and must compare against THE SAME
+#: table the writer used (card 51 M2: an audit that re-implements the mapping is
+#: an audit that can drift).  Order and values are the historical inline dict.
+COMBINE_HEADER_CODES = {
+    "mean": "MEAN",
+    "median": "MEDIAN",
+    "sigma-clip": "SIGMA-CLIP",
+    "winsorized-sigma": "WINSOR",
+    "weighted": "WEIGHTED",
+    "weighted_sigma_clip": "WEIGHTED-SIGMA-CLIP",
+    "opt_wmean": "OPT-WMEAN",
+    "linear-fit": "LINFIT",
+    "mad": "MAD",
+    "median-sigma": "MEDSIGMA",
+    "percentile": "PCTCLIP",
+    "gesd": "GESD",
+    "min": "MIN",
+    "max": "MAX",
+    "sum": "SUM",
+}
 from astrostack.stacking.drizzle import DrizzleResampler, _fill_empty_weight
 from astrostack.stacking.linear_fit_rejection import linear_fit_rejection_stack
 
@@ -6587,23 +6609,7 @@ def stack_fits(
             )
             for line in _wrap_name_history("EXCLUDED:", excluded_names):
                 header.add_history(line)
-    method_names = {
-        "mean": "MEAN",
-        "median": "MEDIAN",
-        "sigma-clip": "SIGMA-CLIP",
-        "winsorized-sigma": "WINSOR",
-        "weighted": "WEIGHTED",
-        "weighted_sigma_clip": "WEIGHTED-SIGMA-CLIP",
-        "opt_wmean": "OPT-WMEAN",
-        "linear-fit": "LINFIT",
-        "mad": "MAD",
-        "median-sigma": "MEDSIGMA",
-        "percentile": "PCTCLIP",
-        "gesd": "GESD",
-        "min": "MIN",
-        "max": "MAX",
-        "sum": "SUM",
-    }
+    method_names = COMBINE_HEADER_CODES
     if drizzle:
         header["STACKMTH"] = ("DRIZZLE", "Stack combination method")
         header["DRIZZLE"] = (True, "Drizzled output")
@@ -6628,6 +6634,11 @@ def stack_fits(
         )
     else:
         header["STACKMTH"] = (method_names[combine], "Stack combination method")
+    # Provenance gap closed for pilot.run (card 51 M2): ``normalize`` decided the
+    # pixel scaling of every frame, yet nothing in the header said which one ran,
+    # so a master could not be audited without re-running it.  Header-only change:
+    # no pixel depends on this key.
+    header["NORMALIZ"] = (str(normalize), "Frame normalization before combine")
     header["STACKDEV"] = (backend.name.upper(), "Processing backend")
     header["WARPCON"] = (WARP_CONTRACT, "Registration warp contract")
     if wcs_header:

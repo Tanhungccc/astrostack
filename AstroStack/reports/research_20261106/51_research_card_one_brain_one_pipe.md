@@ -1,6 +1,6 @@
 # Card 51 — one brain, one pipe: re-pointing the autopilot at the gated engines (AP-3/AP-4)
 
-Status: **M1 implemented** (`pilot/plan.py`, 30 tests) — M2..M5 await the go-ahead
+Status: **M1 + M2 implemented** (M2 = `pilot/run.py`, 15 tests in `tests/test_pilot_run.py`) — M3..M5 await the go-ahead
 · Date: 2026-11-16 · Depends on: card 50 (the stick), cards 47/48/48b/49 (the gates), S24/AP-1
 Roadmap: `AP-3` (this card) → `AP-4` (M2/M3) → gates `AP-18` (sky colour), `AP-19` (stellar content)
 
@@ -115,11 +115,58 @@ Each step is separately shippable; each ends with the card-50 matrix on the same
 ## 5. Test plan
 
 1. **Mapping completeness** — for each `ProcessingConfig` field, a test asserts the target argument it produces (or raises). No field may be silently dropped; this is where today's split brain lost 12 methods.
-2. **Master parity M2** — `pilot.run` vs `astrostack stack` on the same frames: median \|Δ\| = 0.000 ADU (the bar card 49 already achieved between engines), corr = 1.0.
+2. **Master parity M2** — `pilot.run` vs the engine, ONE plan and IDENTICAL kwargs: median AND max \|Δ\| = 0.000 ADU, corr = 1.0, NaN coverage patterns equal. The claim is about the *executor*, so tile geometry must be held equal on both sides — holding it unequal is what surfaced §5.3 / lesson S27.
 3. **Matrix regression** — the card-50 harness run per step, JSON diffed against `50_headtohead_*.json`; a metric moving beyond its golden tolerance fails the step, with the delta printed.
 4. **pinned contract** — a plan built with `pinned={"combine"}` never overrides combine, whatever the analysis says (this is the user's escape hatch; it must stay true after M3).
 5. **No-silent-fallback** — with `--engine fused` unavailable, or `stack_fits` raising, `pilot.run` propagates a typed error; there is no `except` that quietly calls the RAM pipeline (doctrine #5, and the exact failure mode of S23/S24).
 6. **Report honesty** — the run report's decision lines are generated from `Plan.reasons`; a test asserts every EngineChoice appears in the report text.
+
+### 5.3 M2 result: the executor is exact, and it exposed a defect underneath
+
+M2 landed as `src/astrostack/pilot/run.py`: `resolve_frames` (the CLI's own
+discovery, so parity starts before the combiner) → `analyze` → `plan_for` →
+`to_stack_kwargs` → `stack_fits` → read the header facts back → write
+`<master>.plan.json` holding value/reason/evidence for all 14 decision fields plus
+`deferred`/`pinned`.  No branch and no fallback: no frames, an unknown calibration
+key, or a missing master raise `StackError`, because "fall back to the RAM
+pipeline" is precisely the two-sources-of-truth bug M2 exists to end.
+
+**Parity achieved**: with one plan and identical kwargs the two doors agree
+bit-for-bit (median = max \|Δ\| = 0.000 ADU, identical NaN coverage, corr = 1.0).
+
+Three things M2 had to fix about *itself*, all found by measurement:
+
+1. **Invented header keys.** The audit read `COMBINE` and `NORMALIZ`; the engine
+   writes `STACKMTH`, and for normalization it wrote **nothing** — a decision that
+   rescales every pixel was unauditable from the master alone.  Fixed at the
+   writer: `NORMALIZ` is now stamped and `COMBINE_HEADER_CODES` was hoisted to
+   module scope so the auditor compares against the *writer's* table instead of
+   re-listing it (same reason `DECISION_FIELDS` now exists: the label
+   `registration` and the attribute `registration_model` were being conflated, and
+   a private dict was being imported across packages).
+2. **A broken assertion masquerading as a broken engine.** The parity line computed
+   `\|a[selected]\|` — with no subtraction of `b` — and reported 119.83 ADU, which
+   was simply the sky pedestal of the synthetic frames.  Difference first, then
+   mask.
+3. **Comparing two different tile geometries.** The test overrode `tile_mb` on one
+   side only.  That is not an executor difference — it is an engine property:
+
+> [!warning] Found while doing M2 — **the tiled engine is not tile-invariant**
+> (lesson **S27**, tripwire `test_tile_geometry_changes_pixels_tripwire_for_S27`).
+> Same plan, same frames, `tile_rows` 96 → 16 (1 tile → 6 tiles): **1503 differing
+> pixels, median \|Δ\| = 0.000 ADU, max \|Δ\| = 547.9 ADU.**  Contributors, isolated
+> by toggling one knob at a time: `virtual_dither=False` removes 43 % (1503 → 855);
+> `auto_exclude=False` removes none (1503); `combine="mean"` is *worse* (2386
+> pixels, max 817.6) — median robustness hides part of the effect instead of
+> causing it.  Side observation: with `warm_fraction=0` on these tiny frames the
+> star rung fails and the phase rung raises `PCRegistrationError` — typed and
+> loud, which is the required behaviour.
+>
+> Roadmap consequence: **AP-21's acceptance gate cannot be "median \|Δ\| = 0".**
+> Chronos turns tile size into a RAM-budget knob by design (Đ1), so a median-only
+> gate would report "no regression" while star cores move by hundreds of ADU.  AP-21
+> must demonstrate tile-invariance (or state a measured border policy), and when it
+> does, this tripwire test is inverted to max \|Δ\| = 0 and S27 closes.
 
 ## 6. Risks
 

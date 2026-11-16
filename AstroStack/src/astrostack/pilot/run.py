@@ -1,0 +1,304 @@
+"""Card 51 M2 (roadmap AP-4): a Plan, executed by the one real engine.
+
+Why this module exists
+----------------------
+The repo has two execution paths and the autonomy layer drives the wrong one:
+
+* ``fits_stack.stack_fits`` — the out-of-core engine that carries the gated
+  registration (cards 48b/49), the real rejection methods, tiled/fused routing
+  and drizzle v2.  This is where the quality lives.
+* ``integration/pipeline.py::IntegratedPipeline.process`` — the RAM pipeline the
+  GUI and ``cli_advanced stack`` actually call, and what ``ai/agent.py``'s
+  ``auto_configure`` tunes.  It holds whole sessions in memory and cannot reach
+  12 of the 22 collected methods (card 51 §2).
+
+``recommend_config`` produces 19 fields and ``auto_configure`` consumes 10, so the
+brain was steering the weaker engine with a partial map.  AP-4's M2 is the switch:
+**analysis -> recommend_config -> build_plan -> to_stack_kwargs -> stack_fits**,
+with every decision written down next to the master it produced.
+
+Contracts this module keeps
+---------------------------
+1. **One executor.**  ``run`` calls ``stack_fits`` and nothing else.  It never
+   falls back to the RAM pipeline: a silent engine downgrade is the failure mode
+   canon F48/doctrine #5 forbid, so an error here propagates as ``StackError``.
+2. **Nothing dropped silently.**  Fields the engine does not consume yet are
+   listed in ``Plan.deferred`` and land in the audit sidecar; a decision field
+   that would change pixels is only ever sent as ``to_stack_kwargs`` produces it.
+3. **Auditable output.**  Every run writes ``<master>.plan.json`` containing the
+   plan (value/reason/evidence per field), the exact kwargs handed to the engine,
+   the frame count, the wall time, and the header facts the engine recorded
+   (``STACKMTH``/``NORMALIZ``/``REGMETH``/``REGMODEL``/``WARPCON``/``NSTACK``…).
+   That is what makes a parity claim checkable after the fact — and it is why
+   ``NORMALIZ`` had to be added to the writer first: a decision that never reaches
+   the header cannot be audited without re-running the session.
+4. **Parity is the gate (card 51 §5.2).**  For the same frames,
+   ``run(inputs, out)`` and ``astrostack stack`` must produce the same pixels:
+   median |Δ| = 0.000 ADU and corr = 1.0, pinned by
+   ``tests/test_pilot_run.py`` on synthetic data and re-checked on real fields.
+
+Known debt, stated rather than hidden: ``analyze`` reads frames to build the
+analysis dict, which is a second pass over the data and therefore a Chronos law
+D4 violation of the kind card 52 §1b profiled (42 % of a 12-frame fused run).  It
+is inherited from ``auto_configure``'s existing behaviour, it does not affect
+pixels, and AP-21 (Chronos) is where it gets paid back: the screening statistics
+should ride the same stream as the stack.
+
+Usage
+-----
+    from astrostack.pilot.run import run, plan_for, analyze
+    res = run("path/to/lights", "master.fits", overwrite=True)
+    print(res.summary())
+"""
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from astrostack.errors import StackError
+from astrostack.fits_io import find_fits_files
+from astrostack.pilot.plan import DECISION_FIELDS, Plan, build_plan, to_stack_kwargs
+
+__all__ = [
+    "AUDIT_SUFFIX",
+    "RunResult",
+    "analyze",
+    "audit_path_for",
+    "format_audit",
+    "plan_for",
+    "resolve_frames",
+    "run",
+]
+
+#: Sidecar suffix holding the decisions that produced a master (card 51 §3.4).
+AUDIT_SUFFIX = ".plan.json"
+
+#: Header keys ``stack_fits`` really writes (verified against the writer,
+#: fits_stack.py:6590-6621, after card 51 M2 found that ``COMBINE``/``NORMALIZ``
+#: were names I had invented -- the engine writes ``STACKMTH`` and, until this
+#: commit, wrote nothing at all for normalization).  Reading facts back is not
+#: decoration: a plan that says one thing while the header says another is
+#: precisely the silent fallback this module must never do.
+_ENGINE_FACTS = (
+    "STACKMTH", "NORMALIZ", "STACKDEV", "REGMETH", "REGMODEL", "REGMAP",
+    "WARPCON", "NFRAMES", "NSTACK", "NEXCL", "EXCLPOL", "COSMWARM", "SATREJ",
+    "MODE", "TOTALEXP", "VDITHER", "CFASPLIT", "EQCFA", "DRKOPT",
+    "DRIZZLE", "DRIZSC", "DRZKRN", "DRZPFR",
+)
+
+#: Route-specific keys: ``ENGINE``/``REGGATE`` appear on the fused device route
+#: (card 49), ``REGCACHE`` on a replayed tiled run, and ``CLIP*`` only on the RAM
+#: pipeline -- which is exactly why M3 matters: today the same product goal is
+#: audited through three different header dialects.
+_ROUTE_FACTS = ("ENGINE", "REGGATE", "REGCACHE", "CLIPX", "CLIPY", "CLIPW",
+                "CLIPH")
+
+
+def resolve_frames(inputs: Any) -> list[Path]:
+    """Frames from a directory, a glob, or an explicit list — never a guess.
+
+    ``find_fits_files`` is the discovery the CLI uses, so ``run`` sees exactly the
+    frames ``astrostack stack`` would see (parity starts here, not in the
+    combiner).  An empty result raises: an empty session must not "succeed" by
+    stacking nothing.
+    """
+    if isinstance(inputs, (str, Path)):
+        p = Path(inputs)
+        files = find_fits_files(p) if p.is_dir() else (
+            [Path(f) for f in sorted(p.parent.glob(p.name))])
+    else:
+        files = [Path(f) for f in inputs]
+    files = [f for f in files if f.is_file()]
+    if not files:
+        raise StackError(
+            f"pilot.run: no FITS frames found for {inputs!r} — refusing to "
+            "produce an empty master (and refusing to fall back to another "
+            "engine)")
+    return files
+
+
+def analyze(frames: Sequence[Path], *, max_quality_files: int = 10) -> dict:
+    """The same analysis dict ``auto_configure`` consumes (no new statistics).
+
+    Kept separate so a caller that already measured the session (the GUI, or an
+    AP-21 stream pass) can hand the numbers in instead of paying for a read.
+    """
+    from astrostack.ai.agent import ImageAnalyzer
+
+    return ImageAnalyzer(max_quality_files=max_quality_files).analyze_files(
+        list(frames))
+
+
+def plan_for(analysis: Mapping[str, Any], *, pinned: Any = (),
+             recommendation: Mapping[str, Any] | None = None,
+             rotation_decision: Any = None) -> Plan:
+    """recommend_config -> build_plan, with the pin set carried through (F48)."""
+    from astrostack.ai.agent import recommend_config
+
+    rec = dict(recommendation) if recommendation is not None else dict(
+        recommend_config(dict(analysis)))
+    return build_plan(rec, pinned=pinned, rotation_decision=rotation_decision)
+
+
+def audit_path_for(output: Path) -> Path:
+    return output.with_suffix(AUDIT_SUFFIX)
+
+
+def _engine_facts(master: Path) -> dict[str, Any]:
+    from astropy.io import fits
+
+    with fits.open(master, memmap=False) as hd:
+        hdr = hd[0].header
+        facts = {k: hdr.get(k) for k in _ENGINE_FACTS if k in hdr}
+        facts.update({k: hdr.get(k) for k in _ROUTE_FACTS if k in hdr})
+        facts["_shape"] = list(hd[0].data.shape) if hd[0].data is not None else None
+    return facts
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """What actually happened, as data."""
+
+    plan: Plan
+    master: Path
+    audit: Path
+    kwargs: dict
+    n_frames: int
+    seconds: float
+    engine_facts: dict = field(default_factory=dict)
+
+    def summary(self) -> str:
+        return (f"{self.n_frames} frames -> {self.master.name} in "
+                f"{self.seconds:.1f} s | STACKMTH={self.engine_facts.get('STACKMTH')} "
+                f"normalize={self.engine_facts.get('NORMALIZ')} "
+                f"REGMETH={self.engine_facts.get('REGMETH')} "
+                f"REGMODEL={self.engine_facts.get('REGMODEL')} "
+                f"gate={self.engine_facts.get('REGGATE', 'tiled')}")
+
+    def as_dict(self) -> dict:
+        return {
+            "master": str(self.master),
+            "seconds": round(self.seconds, 2),
+            "frames": self.n_frames,
+            "engine_facts": self.engine_facts,
+            "plan": _plan_dict(self.plan),
+            "engine_kwargs": {k: (str(v) if isinstance(v, Path) else v)
+                              for k, v in self.kwargs.items()},
+        }
+
+
+def _plan_dict(plan: Plan) -> dict:
+    """label -> {value, reason, evidence}, walked through DECISION_FIELDS.
+
+    The label is what a report prints (``registration``) and the attribute is what
+    the dataclass holds (``registration_model``); conflating them once caused an
+    AttributeError here, which is why the label->attribute table in ``plan.py`` is
+    the only list either name should ever be read from.
+    """
+    out: dict[str, Any] = {}
+    for label, attr in DECISION_FIELDS.items():
+        choice = getattr(plan, attr)
+        out[label] = {"value": (str(choice.value) if isinstance(choice.value, Path)
+                                else choice.value),
+                      "reason": choice.reason, "evidence": choice.evidence}
+    out["deferred"] = list(plan.deferred)
+    out["pinned"] = sorted(plan.pinned)
+    return out
+
+
+def format_audit(plan: Plan) -> str:
+    """Human-readable decision log — one line per field, value + why."""
+    lines = [f"  {label:20s} = {getattr(plan, attr).as_line()}"
+             for label, attr in DECISION_FIELDS.items()]
+    lines += [f"  (deferred) {entry}" for entry in plan.deferred]
+    return "\n".join(lines)
+
+
+def run(inputs: Any, output: Any, *, plan: Plan | None = None,
+        analysis: Mapping[str, Any] | None = None,
+        recommendation: Mapping[str, Any] | None = None,
+        rotation_decision: Any = None, pinned: Any = (),
+        calib: Mapping[str, Any] | None = None, overwrite: bool = False,
+        resume: bool = False, tile_mb: int | None = None,
+        wcs_header: Mapping[str, Any] | None = None,
+        dry_run: bool = False) -> RunResult:
+    """Execute the session through ``stack_fits`` — the only engine here.
+
+    Parameters
+    ----------
+    inputs
+        Directory, glob, or explicit frame list.  Resolution uses
+        ``fits_io.find_fits_files``, i.e. the same discovery as the CLI.
+    plan / recommendation / analysis / rotation_decision / pinned
+        Give a prepared ``Plan`` (then the rest is ignored), or let ``run`` build
+        it from ``recommend_config`` over the analysis.  Passing a prepared
+        ``analysis`` avoids a second read pass — do that when the caller already
+        measured the session (Chronos D4).
+    calib
+        Calibration kwargs handed straight to the engine (``bias_path``,
+        ``dark_path``, ``flat_path``, ``dark_optim``, ``dark_bias_subtracted``).
+        Unknown keys raise: a typo must not quietly skip a calibration.
+    dry_run
+        Resolve and audit without touching pixels (``--dry-run`` parity with the
+        CLI's existing preflight, cli.py:746).
+
+    Raises
+    ------
+    StackError
+        No frames, no master written, or an unusable calibration key.  Never
+        caught and never re-routed: M2 exists to END the two-engine situation,
+        so falling back to ``IntegratedPipeline.process`` here would reintroduce
+        the bug in a new file.
+    """
+    frames = resolve_frames(inputs)
+    out = Path(output)
+
+    if plan is None:
+        an = dict(analysis) if analysis is not None else analyze(frames)
+        plan = plan_for(an, pinned=pinned, recommendation=recommendation,
+                        rotation_decision=rotation_decision)
+
+    kwargs = to_stack_kwargs(plan)
+    if tile_mb is not None:
+        kwargs["tile_mb"] = int(tile_mb)
+    if calib:
+        allowed = {"bias_path", "dark_path", "flat_path", "dark_optim",
+                   "dark_bias_subtracted"}
+        unknown = set(calib) - allowed
+        if unknown:
+            raise StackError(
+                f"pilot.run: calibration keys the engine does not take: "
+                f"{sorted(unknown)} — fix the caller, do not drop them")
+        kwargs.update({k: (Path(v) if v not in (None, False, True) else v)
+                       for k, v in calib.items()})
+    if wcs_header:
+        kwargs["wcs_header"] = dict(wcs_header)
+
+    if dry_run:
+        return RunResult(plan=plan, master=out, audit=audit_path_for(out),
+                         kwargs=kwargs, n_frames=len(frames), seconds=0.0,
+                         engine_facts={"_dry_run": True})
+
+    from astrostack.fits_stack import stack_fits
+
+    t0 = time.perf_counter()
+    stack_fits(input_paths=[str(f) for f in frames], output_path=str(out),
+               overwrite=overwrite, resume=resume, **kwargs)
+    seconds = time.perf_counter() - t0
+
+    if not out.exists():
+        raise StackError(
+            f"pilot.run: stack_fits returned without writing {out} — loud "
+            "failure, and no fallback to the RAM pipeline (card 51 §5 risk "
+            "'two sources of truth')")
+
+    facts = _engine_facts(out)
+    res = RunResult(plan=plan, master=out, audit=audit_path_for(out),
+                    kwargs=kwargs, n_frames=len(frames), seconds=seconds,
+                    engine_facts=facts)
+    audit_path_for(out).write_text(json.dumps(res.as_dict(), indent=1,
+                                              ensure_ascii=False), encoding="utf-8")
+    return res
