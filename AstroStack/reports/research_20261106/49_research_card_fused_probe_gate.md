@@ -265,7 +265,15 @@ stack with `--engine fused` (gate default), `--engine fused` with
 
 Gate line printed by the run: `fused registration gate (card 49): scored=5
 probe_ok=1 escalated=4 override=4 unreliable=0 unmeasured=0 downloaded=43.5 MB
-gate=2.73 s`.
+gate=2.73 s`.  The same facts went to the audit log, alongside the untouched
+tiled-route event:
+
+```json
+{"event": "registration_support", "ok": 1, "override": 4}
+{"event": "registration_support", "route": "fused", "probe_scale": 2, "scored": 5,
+ "probe_ok": 1, "probe_override": 4, "escalated": 4, "override": 4,
+ "bytes": 43545600, "ms": 2729}
+```
 
 **Cross-engine parity, which is the whole point of §5's two-stage shape:**
 
