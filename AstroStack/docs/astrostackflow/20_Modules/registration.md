@@ -8,7 +8,7 @@ nguon: [src/astrostack/registration/pipeline.py, src/astrostack/registration/pha
 # registration
 
 > [!summary] Ý chính
-> Registration là một **thang 4 nấc**: star RANSAC → lattice (chống fixed-pattern) → WCS bootstrap → phase correlation. Nấc thấp chỉ chạy khi nấc cao thất bại. **Ngoại lệ đã đo (card 48, 2026-11-16):** ở nấc phase-translation thuần (`--registration-model translation`, `cfa.estimate_translation_hierarchical`) **vẫn có `(0,0)` im lặng** — 53/139 cặp thật trên NGC 7293 LP bị trọng tài star-support bác, 49/53 là `(0,0)` chính xác. Xem mục "Card 48" bên dưới.
+> Registration là một **thang 4 nấc**: star RANSAC → lattice (chống fixed-pattern) → WCS bootstrap → phase correlation. Nấc thấp chỉ chạy khi nấc cao thất bại. **Ngoại lệ đã bịt (card 48, 2026-11-16):** nấc phase-translation thuần từng im lặng trả `(0,0)` (53/139 cặp thật trên NGC 7293 LP, 49/53 là `(0,0)` chính xác) — nay **star-support gate** chặn trên đường tiled (CPU+GPU) và drizzle v2; riêng **fused device vẫn là lỗ hổng có thông báo** (`REGGATE=NOT_APPLIED`). Xem mục "Card 48" bên dưới.
 
 ## Thang 4 nấc
 
@@ -62,7 +62,20 @@ Những gì **không** đủ làm trọng tài (đo trực tiếp, không suy lu
 - Candidate thắng trong 53 ca: `centroid_mode_shift` 31, `window_peak` 12, `star_map` 9, `global_peak` 1 ⇒ **không được** tin `star_map` một mình (đúng như phản đối "37.9 px trên field dày" từng ghi ở `fits_stack.py:3506-3519`); phải **chọn theo support**.
 - Nhạy tol: phát hiện lỗi không đổi ở tol 1/2/3, nhưng *nhãn* lớp đổi (5 cặp rơi từ contradicted → no_reliable ở tol 1.0) ⇒ `s_ok = 0.30` chỉ có nghĩa kèm `tol = 2.0 spx`.
 
-Gate đã spec ở card 48 §6 (module mới `registration/support.py`, state `ok|override|unreliable`); **chưa wire** vì `unreliable` đổi hành vi mà người dùng sẽ cảm nhận (frame đang xếp chồng hôm nay sẽ bị **từ chối**) — cần quyết định, xem [[Kế hoạch PCC, WCS và plate solving]] §2.0.1 (N-48) và S21 trong [[Nợ kỹ thuật và rủi ro]].
+Gate **đã implement cùng ngày** (card 48 §12) — `src/astrostack/registration/support.py` + 21 test `tests/test_registration_support.py`:
+
+| Đường | Có gate? | `unreliable` ⇒ |
+|---|---|---|
+| tiled CPU (`--engine tiled`, model=translation) | **có** | **cull frame** (`_cull_unsupported_frames`); nếu mọi frame đều không đặt được → `StackError` có hướng dẫn |
+| tiled GPU batch | **có** — cùng hàm, trên plane host mà `prepare_registration_luminance` đã download ⇒ parity do chia sẻ implementation, không do code thứ hai | như trên |
+| drizzle v2 (`--drizzle-engine v2`) | **có** | **dừng run** bằng `StackError` (pre-pass không được bỏ frame khỏi list) |
+| **fused device** (`--engine fused`) | **CHƯA** | một notice (`warn_fused_gate_not_applied`) + header `REGGATE=NOT_APPLIED` (hoặc `REPLAYED` khi nhận shift từ tiled cache qua `--fused-affine-cache`) |
+
+Provenance mới: `RegistrationEstimate.support/.reg_state`; `REGMETH=PHASE+SUPPORT` khi có override; HISTORY `REG nnnn support=0.957 state=override`; registration cache **v2** (support `null` → NaN, không phải 0.0); telemetry event `{"event":"registration_support", override=…, culled=…}`. Escape hatch: `ASTROSTACK_REG_GATE=off|warn` (mặc định `enforce`; `off` in đúng một notice lớn mỗi process).
+
+Chứng minh end-to-end (bộ 4 frame GRBG tổng hợp có pattern tĩnh đủ mạnh làm phase sập về `(0,0)`): gate bật → `REGMETH=PHASE+SUPPORT`, 49 đỉnh sao, `star_integrity` ok (peak/sky 4.32); gate tắt → 0 đỉnh, peak/sky ~0 → bị chính gate card 47 từ chối. Shift phục hồi đúng tới 0.02 px, support 96–98%, residual 0.16–0.20 px.
+
+**Việc còn mở**: port gate sang đường device của fused (đo trên chính vector tổng hợp: fused cho peak/sky 2.27, 0 đỉnh sao); lớp `no_reliable_translation` (11/139) hiện mới *khuyên* `--registration-model star` chứ chưa tự chuyển; `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; sweep ≥100 cặp trên field dày trước khi nói gate đã đạt chuẩn field dày.
 
 ## Bẫy
 
@@ -81,7 +94,7 @@ Gate đã spec ở card 48 §6 (module mới `registration/support.py`, state `o
 
 ## Test bảo vệ
 
-`test_registration.py`, `test_registration_phase.py`, `test_registration_lattice.py`, `test_registration_gpu_batch.py`, `test_fused_warp_parity.py`, `test_wcs_bootstrap.py`.
+`test_registration.py`, `test_registration_phase.py`, `test_registration_lattice.py`, `test_registration_support.py` (21 test gate card 48), `test_registration_gpu_batch.py`, `test_fused_warp_parity.py`, `test_wcs_bootstrap.py`, `test_sentinel_repair.py` (pin cache v2).
 
 ## Liên kết
 

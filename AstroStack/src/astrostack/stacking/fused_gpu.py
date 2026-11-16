@@ -488,6 +488,29 @@ def load_affine_cache(path: Path, n_frames: int) -> list[np.ndarray]:
     return maps
 
 
+def warn_fused_gate_not_applied(registration_model: str, *, replayed: bool) -> bool:
+    """State the card-48 gap on the fused route; return True when it was printed.
+
+    The star-support arbitration runs where the green planes already live on the
+    host (tiled engine, GPU batch path).  Fused correlates on device, and
+    re-downloading every frame just to arbitrate would multiply the very cost
+    this engine removes (measured fused steady state 1.8-1.9 s per 50 frames),
+    so until a device port exists the gap is announced, never implied.
+    ``replayed=True`` means the shifts came from the tiled registration cache,
+    which the gated pre-pass already arbitrated.
+    """
+    if registration_model != "translation" or replayed:
+        return False
+    print(
+        "astrostack: notice: fused engine registers on device WITHOUT the "
+        "star-support gate (card 48) - on fixed-pattern fields phase can answer "
+        "(0,0) and the master loses its stars. Run --engine tiled once and "
+        "replay with --fused-affine-cache, or use --registration-model star.",
+        file=sys.stderr, flush=True,
+    )
+    return True
+
+
 def _registration_shifts(cp, lum, prepared_reference, batch_size: int):
     """Shifts for one prepared batch against the fixed frame-0 reference."""
     from astrostack.gpu.registration_gpu import phase_translation_batch_device
@@ -1208,6 +1231,9 @@ def stack_fused_gpu(
         file=sys.stderr,
         flush=True,
     )
+    # Card 48 honesty: this route correlates on device without the star-support
+    # arbitration unless the shifts were replayed from the gated tiled cache.
+    warn_fused_gate_not_applied(registration_model, replayed=affine_maps is not None)
 
     def _snapshot(stage_name: str, completed: int, *, force: bool, last_save: float) -> float:
         """Persist accumulators (time-throttled; force at stage boundaries)."""
@@ -1550,6 +1576,10 @@ def stack_fused_gpu(
             )
     out_header["NSTACK"] = (n_used, "number of input frames")
     out_header["REGMETH"] = ("PHASE", "registration method")
+    out_header["REGGATE"] = (
+        "REPLAYED" if affine_maps is not None else "NOT_APPLIED",
+        "card48 gate: cache vs device-unarbitrated",
+    )
     # R6 provenance: stamp the model actually used — similarity/star runs
     # must not masquerade as TRANSLATION (the affine maps differ).
     out_header["REGMODEL"] = (

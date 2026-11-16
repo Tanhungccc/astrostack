@@ -1,0 +1,427 @@
+"""Card 48 — star-support arbitration for translation registration.
+
+Two things are pinned here.
+
+1. **The formula** (:func:`test_star_pair_support_matches_the_documented_formula`):
+   ``support``/``residual`` are defined in ``registration/support.py``'s module
+   docstring, and that docstring is the contract other code and the card quote.
+2. **The behaviour**: on a synthetic field whose fixed-pattern noise is strong
+   enough to make production phase correlation answer ``(0, 0)`` for a 18x-9 px
+   dither, the gate must (a) *notice* (``state != ok``), (b) *repair* it to the
+   true shift, and (c) end-to-end keep the stars in the master.  Measured with
+   ``ASTROSTACK_REG_GATE=off`` on the same pixels the master is flat
+   (``star_integrity`` refuses it) — that asymmetry is the whole point of the
+   gate, so it is asserted as an A/B pair inside one test.
+
+Real-field numbers (Helix LP: 53 contradicted pairs out of 139, margin 54x) are
+pinned by the probe instead of pytest, so the suite stays data-independent:
+``scripts/probe_registration_zerolag_20261116.py`` +
+``reports/research_20261106/48_registration_support_evidence.json``.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from astropy.io import fits
+
+from astrostack import cfa
+from astrostack.celestial.calib import star_integrity
+from astrostack.cli import main
+from astrostack.errors import StackError
+from astrostack.fits_stack import _cull_unsupported_frames
+from astrostack.registration import support
+from astrostack.registration.support import (
+    SupportGateParams,
+    gate_estimate,
+    gate_mode,
+    star_pair_support,
+)
+
+FPN_SIGMA = 200.0        # ADU: amplitude at which phase collapse was reproduced
+COLLAPSE_TRUTH = (18.0, -9.0)   # full-res mosaic px (dy, dx) of the sky dither
+
+
+def _scene(height=512, width=512, n_stars=60, seed=11, dy=0.0, dx=0.0,
+           pattern=None, read_noise=8.0) -> np.ndarray:
+    """GRBG mosaic of a star field whose sky moved by (dy, dx) mosaic px.
+
+    The star list is rendered at offset positions while the static pattern and
+    the CFA grid stay on the sensor — the situation that defeats phase
+    correlation (same construction as tests/test_registration_lattice.py).
+    """
+    rng = np.random.default_rng(seed)
+    stars = [
+        (rng.uniform(40, height - 40), rng.uniform(40, width - 40),
+         rng.uniform(400.0, 4000.0), rng.uniform(1.0, 1.4))
+        for _ in range(n_stars)
+    ]
+    yy, xx = np.mgrid[0:height, 0:width]
+    mosaic = np.full((height, width), 1000.0, dtype=np.float32)
+    for y, x, amp, sigma in stars:
+        mosaic += amp * np.exp(
+            -(((yy - (y + dy)) ** 2 + (xx - (x + dx)) ** 2) / (2 * sigma ** 2))
+        )
+    if pattern is not None:
+        mosaic = mosaic + pattern
+    if read_noise > 0:
+        mosaic = mosaic + rng.normal(0.0, read_noise, mosaic.shape).astype(np.float32)
+    return np.asarray(mosaic, dtype=np.float32)
+
+
+def _fpn(seed: int = 3) -> np.ndarray:
+    return np.random.default_rng(seed).normal(
+        0.0, FPN_SIGMA, (512, 512)).astype(np.float32)
+
+
+def _planes(dy: float, dx: float, *, pattern=None, **kw):
+    """Reference and moving green planes; a static pattern lives in BOTH."""
+    ref = cfa.grbg_green_superpixels(_scene(seed=11, pattern=pattern, **kw))
+    mov = cfa.grbg_green_superpixels(_scene(seed=11, dy=dy, dx=dx, pattern=pattern, **kw))
+    return ref, mov
+
+
+# --------------------------------------------------------------------------
+# formula
+# --------------------------------------------------------------------------
+def test_star_pair_support_matches_the_documented_formula() -> None:
+    ref = np.array([[0.0, 0.0], [0.0, 10.0], [10.0, 0.0]])
+    # moving = reference shifted by dy=5, dx=0, plus one extra source.
+    mov = ref + np.array([[5.0, 0.0]])
+    mov = np.vstack([mov, [[500.0, 500.0]]])
+
+    good = star_pair_support(ref, mov, 0.0, 5.0, tol_px=2.0)
+    assert good.support == pytest.approx(1.0)          # all 3 reference stars pair
+    assert good.support_fwd == pytest.approx(1.0)
+    assert good.residual_px == pytest.approx(0.0, abs=1e-9)
+    assert (good.n_ref, good.n_mov) == (3, 4)          # denominator = min(|R|,|M|)
+
+    wrong = star_pair_support(ref, mov, 0.0, 0.0, tol_px=2.0)
+    assert wrong.support == pytest.approx(0.0)         # nothing pairs at zero lag
+    assert np.isnan(wrong.residual_px)                 # and residual is undefined
+
+    # The max over both directions is what `support` reports; a one-sided
+    # answer must stay visible in the raw fields (sign-convention tripwire).
+    lopsided = star_pair_support(ref, mov[:1], 0.0, 5.0, tol_px=2.0)
+    assert lopsided.support_fwd == pytest.approx(1.0)
+    assert lopsided.support == pytest.approx(1.0)
+
+
+def test_gate_params_reject_nonsense() -> None:
+    with pytest.raises(ValueError):
+        SupportGateParams(s_min=0.0)
+    with pytest.raises(ValueError):
+        SupportGateParams(s_ok=1.5)
+    with pytest.raises(ValueError):
+        SupportGateParams(tol_px=0.0)
+    with pytest.raises(ValueError):
+        SupportGateParams(max_shift_frac=0.8)
+
+
+def test_gate_mode_env_is_loud_but_explicit(monkeypatch) -> None:
+    monkeypatch.delenv(support.MODE_ENV, raising=False)
+    assert gate_mode() == "enforce"
+    monkeypatch.setenv(support.MODE_ENV, "OFF")
+    assert gate_mode() == "off"
+    monkeypatch.setenv(support.MODE_ENV, "0")
+    assert gate_mode() == "off"
+    monkeypatch.setenv(support.MODE_ENV, "report")
+    assert gate_mode() == "warn"
+    monkeypatch.setenv(support.MODE_ENV, "bananas")   # unknown -> safest = enforce
+    assert gate_mode() == "enforce"
+
+
+# --------------------------------------------------------------------------
+# behaviour
+# --------------------------------------------------------------------------
+def test_premise_static_pattern_really_collapses_phase() -> None:
+    """Without this, the override test below would be vacuous.
+
+    Card 48 measured the same collapse on real Helix LP frames; here it is
+    reproduced from the FPN alone, so the test cannot rot silently.
+    """
+    ref, mov = _planes(*COLLAPSE_TRUTH, pattern=_fpn())
+    est = cfa.estimate_translation_hierarchical(ref, mov)
+    assert abs(est.dx) < 0.5 and abs(est.dy) < 0.5, (
+        f"phase no longer collapses on this vector (got {est.dx}, {est.dy}); "
+        "retune FPN_SIGMA — the gate test below needs a live failure"
+    )
+
+
+def test_collapse_is_detected_and_repaired_to_the_true_shift() -> None:
+    ref, mov = _planes(*COLLAPSE_TRUTH, pattern=_fpn())
+    est = cfa.estimate_translation_hierarchical(ref, mov)
+    verdict = support.arbitrate(ref, mov, est.dx, est.dy)
+
+    assert verdict.state == "override"
+    truth = (COLLAPSE_TRUTH[1] / 2.0, COLLAPSE_TRUTH[0] / 2.0)   # (dx, dy) superpx
+    assert verdict.support < 0.05                       # accepted answer pairs ~nothing
+    best = verdict.best
+    assert best is not None and best.support >= 0.9
+    assert abs(best.shift[0] - truth[0]) <= 0.5, best.shift
+    assert abs(best.shift[1] - truth[1]) <= 0.5, best.shift
+    assert best.residual_px <= 0.5                      # matched stars land sub-pixel
+
+
+def test_clean_field_needs_no_override() -> None:
+    ref, mov = _planes(*COLLAPSE_TRUTH)
+    est = cfa.estimate_translation_hierarchical(ref, mov)
+    verdict = support.arbitrate(ref, mov, est.dx, est.dy)
+    assert verdict.state == "ok"
+    assert verdict.support >= SupportGateParams().s_min
+
+
+def test_star_poor_field_is_declared_blind_not_verified() -> None:
+    """Fewer centroids than ``min_stars`` must never produce a confident verdict."""
+    ref, mov = _planes(30.0, -20.0, n_stars=2)
+    verdict = support.arbitrate(ref, mov, 0.0, 0.0)
+    assert verdict.state == "unmeasured"
+    assert verdict.best_key == "n/a"
+    assert verdict.candidates == {}
+
+
+def test_pure_rotation_is_refused_rather_than_guessed() -> None:
+    """No translation hypothesis pairs a rotated field -> ``unreliable``.
+
+    This is the class card 48 measured at 11/139 (long baselines): the honest
+    answer is "refuse the frame", not the best-fitting wrong shift.
+    """
+    import cv2
+
+    base = _scene(seed=21, n_stars=80)
+    matrix = cv2.getRotationMatrix2D((256, 256), 5.0, 1.0)
+    rotated = cv2.warpAffine(base, matrix, (512, 512), flags=cv2.INTER_LINEAR,
+                             borderMode=cv2.BORDER_REFLECT)
+    ref = cfa.grbg_green_superpixels(base)
+    mov = cfa.grbg_green_superpixels(rotated)
+    verdict = support.arbitrate(ref, mov, 0.0, 0.0)
+    assert verdict.state == "unreliable"
+
+
+@pytest.mark.parametrize("tol", [1.0, 2.0, 3.0])
+def test_verdict_is_invariant_to_the_matching_tolerance(tol: float) -> None:
+    """Card 48 §5.3: detection must not depend on tuning ``tol``."""
+    ref, mov = _planes(*COLLAPSE_TRUTH, pattern=_fpn())
+    params = SupportGateParams(tol_px=tol)
+    verdict = support.arbitrate(ref, mov, 0.0, 0.0, params=params)
+    assert verdict.state == "override"
+
+
+def test_warn_mode_measures_without_moving_pixels() -> None:
+    ref, mov = _planes(*COLLAPSE_TRUTH, pattern=_fpn())
+    est = cfa.estimate_translation_hierarchical(ref, mov)
+    gated, verdict = gate_estimate(ref, mov, est, mode="warn")
+    assert verdict.state == "ok"                     # would have overridden...
+    assert gated.dx == est.dx and gated.dy == est.dy  # ...but changed nothing
+    assert gated.reg_state == "ok"
+
+
+def test_gate_estimate_rewrites_source_map_in_full_resolution_units() -> None:
+    """The override must scale like every other translation branch (audit B-P1)."""
+    ref, mov = _planes(*COLLAPSE_TRUTH, pattern=_fpn())
+    est = cfa.estimate_translation_hierarchical(ref, mov)
+    gated, verdict = gate_estimate(ref, mov, est, scale=2.0)
+    assert verdict.state == "override"
+    assert gated.dx == pytest.approx(gated.source_map[0][2] / 2.0)
+    assert gated.dy == pytest.approx(gated.source_map[1][2] / 2.0)
+    assert gated.support >= 0.9
+    assert gated.reg_state == "override"
+    assert gated.method == est.method                 # telemetry contract unchanged
+
+
+def test_gate_off_is_loud_once(monkeypatch, capsys) -> None:
+    monkeypatch.setenv(support.MODE_ENV, "off")
+    monkeypatch.setattr(support, "_OFF_NOTICED", False)
+    ref, mov = _planes(*COLLAPSE_TRUTH, pattern=_fpn())
+    est = cfa.estimate_translation_hierarchical(ref, mov)
+    tally: dict[str, int] = {}
+    gated, verdict = support.gate_translation_estimate(
+        ref, mov, est, scale=2.0, name="x.fit", tally=tally)
+    again, _ = support.gate_translation_estimate(
+        ref, mov, est, scale=2.0, name="y.fit", tally=tally)
+    out = capsys.readouterr().err
+    assert verdict is None and gated is est            # untouched
+    assert out.count("star-support registration gate DISABLED") == 1
+    assert tally == {}
+    assert again is est
+
+
+def test_cull_keeps_reference_and_drops_only_unreliable() -> None:
+    def est(state: str, dx: float = 0.0) -> cfa.RegistrationEstimate:
+        return cfa.RegistrationEstimate(
+            source_map=((1.0, 0.0, dx), (0.0, 1.0, 0.0)), response=1.0,
+            method="PHASE_HIER", dx=dx, dy=0.0, support=0.0, reg_state=state)
+
+    paths = [f"f{i}.fit" for i in range(5)]
+    estimates = [est("unmeasured"), est("ok", 1.0), est("unreliable"),
+                 est("override", 4.5), est("ok", 2.0)]
+    tally: dict[str, int] = {}
+    kept = _cull_unsupported_frames(paths, estimates, tally)
+    assert [e.reg_state for e in kept] == ["unmeasured", "ok", "override", "ok"]
+    assert paths == ["f0.fit", "f1.fit", "f3.fit", "f4.fit"]   # reference survives
+    assert tally["culled"] == 1
+
+
+def test_cull_refuses_when_nothing_can_be_placed() -> None:
+    def est(state: str) -> cfa.RegistrationEstimate:
+        return cfa.RegistrationEstimate(
+            source_map=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), response=1.0,
+            method="PHASE_HIER", dx=0.0, dy=0.0, support=0.0, reg_state=state)
+
+    paths = ["f0.fit", "f1.fit", "f2.fit"]
+    estimates = [est("unmeasured"), est("unreliable"), est("unreliable")]
+    with pytest.raises(StackError, match="star-support registration gate refused"):
+        _cull_unsupported_frames(paths, estimates, {})
+
+
+# --------------------------------------------------------------------------
+# end to end
+# --------------------------------------------------------------------------
+def _write_frames(tmp_path, frames) -> list:
+    paths = []
+    for index, mosaic in enumerate(frames):
+        path = tmp_path / f"f{index}.fit"
+        hdu = fits.PrimaryHDU(data=np.asarray(mosaic, np.uint16))
+        hdu.header["BAYERPAT"] = "GRBG"
+        hdu.writeto(path, overwrite=True)
+        paths.append(path)
+    return paths
+
+
+def _stack(tmp_path, monkeypatch, gate: str):
+    monkeypatch.setenv(support.MODE_ENV, gate)
+    monkeypatch.setenv("ASTROSTACK_REG_DEVICE", "cpu")
+    output = tmp_path / f"stack_{gate}.fits"
+    assert main([
+        "stack", str(tmp_path / "frames"), str(output), "--engine", "tiled",
+        "--register", "--registration-model", "translation", "--combine", "mean",
+        "--overwrite",
+    ]) == 0
+    with fits.open(output, memmap=False) as hdus:
+        header = hdus[0].header
+        data = np.asarray(hdus[0].data, np.float32)
+    return header, star_integrity.measure_star_integrity(np.moveaxis(data, 0, -1))
+
+
+def test_gate_protects_stars_end_to_end(tmp_path, monkeypatch, capsys) -> None:
+    """Same pixels, gate on vs off: the difference is measured, not asserted."""
+    fpn = _fpn()
+    dy_dx = [(0.0, 0.0), (18.0, -9.0), (-12.0, 25.0), (30.0, 12.0)]
+    frames = [_scene(seed=11, pattern=fpn, dy=dy, dx=dx) for dy, dx in dy_dx]
+    capsys.readouterr()
+    (tmp_path / "frames").mkdir()
+    _write_frames(tmp_path / "frames", frames)
+    # The "gate disabled" notice is printed once per process by design, so the
+    # latch is cleared here rather than weakened in production.
+    monkeypatch.setattr(support, "_OFF_NOTICED", False)
+
+    header_off, integrity_off = _stack(tmp_path, monkeypatch, "off")
+    header_on, integrity_on = _stack(tmp_path, monkeypatch, "enforce")
+    err = capsys.readouterr().err
+
+    assert "DISABLED" in err
+    assert "registration star-support gate (card 48): override=3" in err
+    assert header_off["REGMETH"] == "PHASE"
+    assert header_on["REGMETH"] == "PHASE+SUPPORT"
+    assert any("state=override" in line for line in header_on["HISTORY"])
+    assert not any("state=" in line for line in header_off["HISTORY"])
+    # The proof: stars survive only with the gate.
+    assert integrity_on.ok and integrity_on.n_peaks > 0
+    assert integrity_on.n_peaks > 5 * max(integrity_off.n_peaks, 1)
+    assert integrity_on.peak_sky_ratio > integrity_off.peak_sky_ratio
+
+
+def test_registration_cache_roundtrip_preserves_gate_provenance(tmp_path) -> None:
+    from astrostack import fits_stack
+
+    estimate = cfa.RegistrationEstimate(
+        source_map=((1.0, 0.0, -9.16), (0.0, 1.0, 18.0)), response=203.5,
+        method="PHASE_HIER", dx=-4.58, dy=9.0, support=0.96, reg_state="override")
+    path = tmp_path / "registration.json"
+    fits_stack._write_registration_cache(
+        path, config_hash="abc", shape=(512, 512), estimates=[estimate])
+    loaded = fits_stack._load_registration_cache(path, config_hash="abc", n_frames=1)
+    assert loaded is not None and len(loaded) == 1
+    assert loaded[0].reg_state == "override"
+    assert loaded[0].support == pytest.approx(0.96)
+
+    # ``support: null`` (gate never ran on that frame) must survive as NaN.
+    # A silent 0.0 would read back as "gate says this shift pairs no stars".
+    unmeasured = cfa.RegistrationEstimate(
+        source_map=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), response=1.0,
+        method="IDENTITY", dx=0.0, dy=0.0)
+    fits_stack._write_registration_cache(
+        path, config_hash="abc", shape=(512, 512),
+        estimates=[estimate, unmeasured])
+    loaded = fits_stack._load_registration_cache(path, config_hash="abc", n_frames=2)
+    assert loaded is not None, "null support must not invalidate the cache"
+    assert np.isnan(loaded[1].support)
+    assert loaded[1].reg_state == "unmeasured"
+
+
+# --------------------------------------------------------------------------
+# the other engines must not be able to bypass the gate silently
+# --------------------------------------------------------------------------
+def _write_mosaics(dir_path, mosaics) -> list:
+    paths = []
+    for index, mosaic in enumerate(mosaics):
+        path = dir_path / f"f{index}.fit"
+        hdu = fits.PrimaryHDU(data=np.asarray(mosaic, np.uint16))
+        hdu.header["BAYERPAT"] = "GRBG"
+        hdu.writeto(path, overwrite=True)
+        paths.append(path)
+    return paths
+
+
+def test_drizzle_v2_prepass_uses_the_same_gate(tmp_path) -> None:
+    """``--drizzle-engine v2`` shares the arbitration, in superpixel units."""
+    from astrostack.stacking.drizzle_v2_stack import _estimate_registrations
+
+    fpn = _fpn()
+    paths = _write_mosaics(tmp_path, [
+        _scene(seed=11, pattern=fpn),
+        _scene(seed=11, pattern=fpn, dy=COLLAPSE_TRUTH[0], dx=COLLAPSE_TRUTH[1]),
+    ])
+    estimates, used = _estimate_registrations(list(paths), model="translation",
+                                              min_quality=0.0)
+    assert used == "translation"
+    gate = estimates[1]
+    assert gate.reg_state == "override"
+    # drizzle reports full-resolution sensor pixels (x2 superpixel shift).
+    assert gate.dx == pytest.approx(COLLAPSE_TRUTH[1], abs=1.5)
+    assert gate.dy == pytest.approx(COLLAPSE_TRUTH[0], abs=1.5)
+    assert gate.support >= 0.9
+
+
+def test_drizzle_v2_prepass_refuses_unplaceable_frames(tmp_path) -> None:
+    """Rotation-only session -> the pre-pass stops instead of stacking (0,0)."""
+    import cv2
+
+    from astrostack.stacking.drizzle_v2_stack import _estimate_registrations
+
+    base = _scene(seed=21, n_stars=80)
+    matrix = cv2.getRotationMatrix2D((256, 256), 5.0, 1.0)
+    rotated = cv2.warpAffine(base, matrix, (512, 512), flags=cv2.INTER_LINEAR,
+                             borderMode=cv2.BORDER_REFLECT)
+    paths = _write_mosaics(tmp_path, [base, rotated])
+    with pytest.raises(StackError, match="registration gate"):
+        _estimate_registrations(list(paths), model="translation", min_quality=0.0)
+
+
+def test_fused_route_announces_that_the_gate_is_not_applied(capsys) -> None:
+    """Fused registers on device; the gap must be stated, never implied.
+
+    A device port of the gate is card 48 §8 open work; until then running fused
+    on a fixed-pattern field silently loses stars (measured: peak/sky 2.27 with
+    0 star peaks on the synthetic collapse vector), so this notice plus the
+    ``REGGATE`` header stamp are the contract.
+    """
+    from astrostack.stacking.fused_gpu import warn_fused_gate_not_applied
+
+    assert warn_fused_gate_not_applied("translation", replayed=False) is True
+    text = capsys.readouterr().err
+    assert "WITHOUT the star-support gate (card 48)" in text
+    assert "--fused-affine-cache" in text
+    # …and it stays quiet when it would be a lie or noise.
+    assert warn_fused_gate_not_applied("translation", replayed=True) is False
+    assert warn_fused_gate_not_applied("star", replayed=False) is False
+    assert capsys.readouterr().err == ""

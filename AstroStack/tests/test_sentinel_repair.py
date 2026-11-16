@@ -246,7 +246,10 @@ def test_registration_cache_reused_and_invalidated(tmp_path, monkeypatch):
     assert cache_path.is_file()
     state = pytest.importorskip("json")
     payload = state.loads(cache_path.read_text(encoding="utf-8"))
-    assert payload["version"] == 1
+    assert payload["version"] == 2   # v2 = star-support gate provenance (card 48);
+    # bumping this literal deliberately is the review gate that forces stale
+    # caches on disk to be reconsidered instead of silently reused.
+    assert all("reg_state" in item for item in payload["estimates"])
     assert len(payload["estimates"]) == n
     # Second run to the SAME output (the rerun/repair scenario the cache
     # exists for): the pre-pass must be skipped (cache hit).

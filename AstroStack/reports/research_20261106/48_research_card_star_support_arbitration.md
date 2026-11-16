@@ -1,6 +1,7 @@
 # Card 48 — Star-support arbitration for translation registration (measurement)
 
-Date: 2026-11-16 · Status: **MEASURED — gate specified, not yet implemented**
+Date: 2026-11-16 · Status: **IMPLEMENTED** for the tiled (CPU+GPU) and drizzle-v2
+routes; the fused device route is measured, stamped and announced as a gap (§12)
 Author runtime: `py -3.13`, CPU only, `ASTROSTACK_GAIA_OFFLINE=1`
 Predecessor: card 47 (which found the stale masters and attributed them to a
 zero-lag collapse, but did not measure an arbiter).
@@ -279,11 +280,74 @@ PYTHONPATH=src PYTHONUTF8=1 py -3.13 scripts/probe_registration_zerolag_20261116
 
 Exit convention: 0 = measurements produced, 2 = no usable sample (same as card 47).
 
-## 11. Decision requested (before any code)
+## 11. Decision taken (2026-11-16)
 
-Gate outcome `unreliable` changes production behaviour in a way users will feel:
-frames that currently stack (badly) will be **refused**. Options, in order of my
-recommendation: (a) refuse the frame + telemetry + suggest `--registration-model
-star`; (b) refuse only when a rotation-capable model is not selected; (c) auto
-escalate to the star ladder (largest behaviour change, needs the parity work
-first). Nothing is implemented; this card is the evidence for choosing.
+User chose **policy (a)**: refuse the frame + telemetry + suggest
+`--registration-model star`, over (b) conditional refusal and (c) automatic
+escalation to the star ladder.  Implemented — see §12.
+
+## 12. Implementation record (same day)
+
+**Formula core** — `src/astrostack/registration/support.py` (pure, numpy, no I/O,
+device-agnostic): `star_pair_support` (the §3 formula, verbatim), `arbitrate`
+(state machine), `candidate_shifts` (zero / star_map / mode / window+global
+surface peaks), `gate_estimate` (rewrite `dx/dy` **and** `source_map` with the
+engine's own `scale`), `gate_translation_estimate` (notices + per-engine policy).
+Thresholds and their sources are in the module docstring, unchanged from §6.
+
+**Wiring** — one gate, called wherever the host green planes already exist:
+
+| Route | Call | Policy on `unreliable` |
+|---|---|---|
+| tiled CPU (`--engine tiled`, `model=translation`) | `fits_stack._estimate_registrations` → `_support_gate_translation` | **cull the frame** (`_cull_unsupported_frames`, same mechanism the lattice guard uses); if every mover is unplaceable the run stops with a typed `StackError` |
+| tiled GPU batch (`phase_translation_batch`) | same call, on the host planes `prepare_registration_luminance` already downloaded | same ⇒ **CPU/GPU parity by construction**, not by a second implementation |
+| drizzle v2 pre-pass (`--drizzle-engine v2`) | `stacking/drizzle_v2_stack._estimate_registrations` | **raise** — that pre-pass cannot drop a frame without desynchronising its caller |
+| **fused device route** (`--engine fused`) | **not arbitrated** | announces the gap: one stderr notice (`warn_fused_gate_not_applied`) + `REGGATE=NOT_APPLIED` header (`REPLAYED` when shifts come from the gated tiled cache via `--fused-affine-cache`) |
+
+**Provenance added**: `RegistrationEstimate.support` / `.reg_state`; `REGMETH`
+becomes `PHASE+SUPPORT` when any shift was replaced; HISTORY line
+`REG nnnn support=0.957 state=override` (only for overrides); registration cache
+bumped to **v2** carrying both fields (`null` support → NaN, never 0.0);
+telemetry event `{"event": "registration_support", "override": n, "culled": m, …}`.
+
+**Escape hatch**: `ASTROSTACK_REG_GATE=off|warn` (default `enforce`).  `off` prints
+one loud notice per process saying that (0,0) translations will be stacked
+unaligned; `warn` measures and reports but changes nothing (A/B mode).
+
+**Measured end-to-end effect** (synthetic 4-frame GRBG set with a static pattern
+strong enough to collapse phase — `tests/test_registration_support.py`):
+
+| Route | `REGMETH` | star peaks | `star_integrity` |
+|---|---|---|---|
+| tiled, gate enforced | `PHASE+SUPPORT` | **49** | ok (peak/sky 4.32) |
+| tiled, `ASTROSTACK_REG_GATE=off` | `PHASE` | **0** | refused by card 47's gate |
+| fused (device, no gate) | `PHASE` | **0** | peak/sky 2.27 — the gap the notice describes |
+
+Recovered shifts on that set: accepted `(0,0)` at 2 % star support replaced by
+`star_map` at 96–98 % with residual 0.16–0.20 px, error 0.02 px against truth on
+all three movers.
+
+**Tests** — `tests/test_registration_support.py`, 21 tests: formula pinned to the
+docstring (denominator `min(|R|,|M|)`, both directions, NaN residual), premise
+guard (the vector must still collapse phase, or the suite tells you to retune),
+override-to-truth within 0.5 px, clean field ⇒ `ok`, star-poor field ⇒
+`unmeasured` (blind, never confident), rotation ⇒ `unreliable`, tol 1/2/3
+invariance, `warn` never moves pixels, `off` loud once, cull keeps the reference
+and refuses when nothing can be placed, cache roundtrip incl. the `null`-support
+bug, and the two other engines' wiring (drizzle v2 override + raise, fused notice
+gating).  `tests/test_sentinel_repair.py` cache-version pin updated to v2 with
+the reason stated — that pin is what caught the `null`-support roundtrip defect.
+
+**Still open**
+* Fused device port (kernel or a cheap device-side support measure) — until then
+  `--engine auto` on fixed-pattern sessions must be told to run tiled first.
+* `no_reliable_translation` (11/139 measured) hands off to nothing today: the
+  notice suggests `--registration-model star` but does not switch to it.
+* Telemetry is one aggregate event per run; per-frame `REGSUP`/`REGSTATE` rows in
+  `status.jsonl` would let a supervisor watch the override rate climb.
+* `s_ok` false-alarm rate is measured on M45 (11 pairs) + NGC 7023 (14 pairs)
+  only; a ≥100-pair multi-field sweep should run before the gate is presented as
+  validated on dense fields (the class that broke `ASTROSTACK_STAR_GUARD`).
+* Card 47's stale masters stay stale; re-stacking Helix with the gate on is the
+  natural next acceptance run.
+

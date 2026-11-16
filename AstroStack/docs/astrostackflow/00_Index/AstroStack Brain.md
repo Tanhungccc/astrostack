@@ -14,7 +14,8 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > - **HEAD commit**: `937b7ce feat(pcc): card 47 — star-integrity gate refuses starless masters` (repo `AstroStack/`).
 > - **Full suite** (`py -3.13 -q`, 2026-11-16): **1589 passed / 23 skipped / 1 xfailed / 12 xpassed** trong 624 s. Mã PCC/astrometry của các phiên 11-14→11-16 đã commit sạch (`src/`, `tests/`, `scripts/` không còn sửa dở).
 > - **Working tree**: vẫn dirty (~45 untracked: `reports/` được gitignore, `test/` sandbox, `.obsidian/`) — phân biệt commit state vs working tree trước khi hứa "đã verify".
-> - **Hướng đi đang theo**: [[Kế hoạch PCC, WCS và plate solving]] — **§2.0 (reconcile 2026-11-16)** là trạng thái thật: P1 ≈ 3/4 (còn GUI/`cmd_spcc` nối engine v2), P4 thuật toán xong/dữ liệu chưa, P2 detector chung **chưa làm**, P3/P5 một phần. Backlog mới: N-47a…g.
+> - **Hướng đi đang theo**: [[Kế hoạch PCC, WCS và plate solving]] — **§2.0 (reconcile 2026-11-16)** là trạng thái thật: P1 ≈ 3/4 (còn GUI/`cmd_spcc` nối engine v2), P4 thuật toán xong/dữ liệu chưa, P2 detector chung **chưa làm**, P3/P5 một phần. Backlog mới: N-47a…g, **N-48 star-support gate = ĐÃ làm trên tiled(CPU+GPU)+drizzle v2** (policy "từ chối frame"), **N-48b port sang fused device = P0 còn lại**, N-48c auto-handoff lớp `no_reliable`.
+> - **Hành vi mới cần biết khi đọc log/header**: `REGMETH=PHASE+SUPPORT`, HISTORY `REG nnnn support=… state=override`, registration cache **v2**, telemetry event `registration_support`, escape `ASTROSTACK_REG_GATE=off|warn`; fused tự đăng ký trên device thì in notice + `REGGATE=NOT_APPLIED`.
 > - **Cảnh báo dữ liệu**: `astro_masters/NGC7293_master{,_v2,_v3}.fits` **không còn sao** — mọi benchmark cũ trên file đó đã rút lại; dùng `ngc7293_825_star_2key.fits`. Xem [[Dữ liệu thật và quy trình kiểm chứng]] · [[2026-11-16]].
 > - Mốc cũ (11-13): HEAD `14a75b6`, suite mốc 1474→1507, smoke 52 passed dirty tree. Xem [[Lịch sử và tiến trình]].
 
@@ -32,7 +33,7 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > 1. **Đóng nốt P1.4** (N-47d): GUI (`color_calib.apply_post_colour`) và `cli_advanced.cmd_spcc` chọn engine PCC v1/v2 + hiện `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` tới được v2.
 > 2. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ per-channel σ ↔ aperture r=kσ; gate scatter giảm ≥1.5× và |ΔK| ≤5%; thêm flag saturation/crowding cho path v2.
 > 3. **White reference thành output** (N-47b): spread `teff:6500` ↔ SED galaxy (đo 18% trên K_R) vào `sigma_gains`/provenance/UI.
-> 4. **S21 — registration silent zero-shift** (N-47g): frame dịch thật 60–80 px không được im lặng nhận (0,0); golden test + gate, không đổi default khi chưa có evidence.
+> 4. **N-48b — port star-support gate sang fused device route**: gate đã bật mặc định trên tiled CPU+GPU và drizzle v2 (card 48b, `registration/support.py`); `--engine fused` (và `auto` khi đủ điều kiện) mới chỉ in notice + `REGGATE=NOT_APPLIED` — đo trên vector-collapse tổng hợp: master fused peak/sky 2.27, 0 đỉnh sao. Việc còn lại: centroid + support phía device, không tải cả frame về host.
 > 5. **P2 detector chung** (`DetectedSource` + adapters) — chưa động.
 > 6. **Reconcile canon + handoff**: `reports/beauty_20261111/08_CANON.md` với F41–F47 + chuỗi PCC cards 40–47; `docs/09_HANDOFF.md` (còn ghi từ 2026-11-07) cập nhật HEAD `937b7ce`, suite, blocker.
 > 7. **Quyết định cần user (không tự đổi production)**: F44 exposure-strategy CLI/weighting vẫn probe-only; mọi default/CLI mới (kể cả mặc định engine PCC v2, estimator mới) cần evidence + quyết định. (ADR 33 amendment sigma auto-route đã ACCEPTED trong `docs/21_ADR_ENGINE_DEFAULT.md`.)
@@ -85,7 +86,7 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 | Drizzle v2 CPU/GPU | Trung bình–cao | similarity fixed, CUDA scatter, CPU kernel mean/median/`--drizzle-kernel`, acceptance 825 NGC7293; A/B data thật rộng hơn vẫn hữu ích |
 | Post-process | Cao | nhiều fix + S14/S18 + telemetry loud (S10) |
 | **Catalog / PCC / photometry** | **Trung bình — vừa bị hạ một bậc rồi dựng lại** | Catalog đã về một cổng (`GaiaCatalogProvider`, offline-first, preflight) + schema parity ⇒ cao. Photometry: gate đã chặn input rác (`no_stellar_signal`, card 47), nhưng **giá trị gain vẫn chưa ổn định**: estimator đổi K 10–25%, white reference đổi K_R ~18%, sample nông/sâu đổi K_B 1.12↔1.41 ⇒ chưa đạt "cao" cho tới N-47a/b |
-| **Registration (kết luận 2026-11-16)** | Trung bình–thấp cho **translation model trên field nền sáng** | S21 mở: `estimate_translation_hierarchical` (`cfa.py:325`) trả ~(0,0) cho 11/19 frame LP NGC 7293 có dither thật 58–79 px ⇒ master mất sao (peak/sky 1.14–1.75). Hệ quả: **mọi số photometry/benchmark cũ lấy từ các master đó đã rút lại** |
+| **Registration (kết luận 2026-11-16)** | **Cao vừa → cao** sau card 48b | S21 (`estimate_translation_hierarchical`, `cfa.py:325`) trả ~(0,0) trên 53/139 cặp session-scale ⇒ master mất sao (peak/sky 1.14–1.75). **Đã chặn bằng star-support gate** trên tiled CPU + GPU batch (cull frame) và drizzle v2 (raise); **còn lỗ hổng ở fused device route** (`REGGATE=NOT_APPLIED`). Hệ quả cũ vẫn đúng: **mọi số photometry/benchmark lấy từ các master đó đã rút lại** |
 | Sentinel / Alcyone | Trung bình–thấp | nhiều WIP, xem [[Nợ kỹ thuật và rủi ro]] |
 
 > [!tip] Cập nhật lần cuối

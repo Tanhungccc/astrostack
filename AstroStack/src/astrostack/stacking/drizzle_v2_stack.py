@@ -23,6 +23,7 @@ from astrostack.cfa import (
 )
 from astrostack.errors import StackError
 from astrostack.fits_io import detect_cfa_pattern, discover_fits_files, integer_saturation_limit
+from astrostack.registration.support import gate_translation_estimate
 from astrostack.stacking.drizzle_core import (
     DrizzleParams,
     forward_affine_from_source_map,
@@ -79,6 +80,7 @@ def _estimate_registrations(
     ]
     if len(paths) > 1:
         print("drizzle v2: registration start", file=sys.stderr, flush=True)
+    gate_tally: dict[str, int] = {}
     for index, path in enumerate(paths[1:], start=1):
         moving = np.asarray(fits.getdata(path, memmap=False), dtype=np.float32)
         moving_green = grbg_green_superpixels(moving)
@@ -135,6 +137,14 @@ def _estimate_registrations(
             )
         else:
             raw = estimate_translation(reference_green, moving_green)
+            # Card 48: the same arbitration the tiled engine applies, from the
+            # shared implementation in registration.support.  This pre-pass holds
+            # every frame in memory and cannot drop one without desynchronising
+            # its caller, so an unplaceable frame stops the run loudly.
+            raw, _verdict = gate_translation_estimate(
+                reference_green, moving_green, raw, scale=1.0, name=path.name,
+                tally=gate_tally, on_unreliable="raise",
+            )
             tx, ty = 2.0 * float(raw.dx), 2.0 * float(raw.dy)
             estimate = RegistrationEstimate(
                 source_map=((1.0, 0.0, tx), (0.0, 1.0, ty)),
@@ -142,8 +152,17 @@ def _estimate_registrations(
                 method="PHASE",
                 dx=tx,
                 dy=ty,
+                support=raw.support,
+                reg_state=raw.reg_state,
             )
         estimates.append(estimate)
+
+    if gate_tally:
+        print(
+            "drizzle v2: registration star-support gate (card 48): "
+            + ", ".join(f"{key}={value}" for key, value in sorted(gate_tally.items())),
+            file=sys.stderr, flush=True,
+        )
 
     if model == "similarity" and min_quality > 0.0 and len(estimates) > 1:
         mean_quality = float(np.mean([e.response for e in estimates[1:]]))

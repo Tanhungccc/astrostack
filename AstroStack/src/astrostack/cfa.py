@@ -87,6 +87,12 @@ class RegistrationEstimate:
     dx: float
     dy: float
     homography: np.ndarray | None = None
+    #: star-pair support of ``dx/dy`` measured by ``registration.support``
+    #: (card 48); ``nan`` until the gate has run on this estimate.
+    support: float = float("nan")
+    #: one of ``registration.support.STATES`` = ok | override | unreliable |
+    #: unmeasured.  ``unmeasured`` means the gate never scored this estimate.
+    reg_state: str = "unmeasured"
 
 
 def grbg_green_superpixels(

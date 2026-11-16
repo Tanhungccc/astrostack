@@ -3224,6 +3224,58 @@ def _lattice_registrations(paths, estimates, *, pattern, read_image):
     return estimates
 
 
+def _support_gate_translation(reference, moving, estimate, *, scale, name, tally):
+    """Apply the card-48 star-support gate to one translation estimate.
+
+    Thin engine-side wrapper: the arithmetic *and* the per-frame notices live in
+    ``astrostack.registration.support.gate_translation_estimate``, which the
+    fused/drizzle pre-pass calls with ``on_unreliable="raise"`` — one gate for
+    every backend, so CPU and GPU cannot drift (doctrine #7).
+
+    Policy here is ``"cull"``: the tiled stacker can still drop a frame from
+    ``paths`` and keep stacking the rest (card 48 policy (a)); the drop itself
+    happens in :func:`_cull_unsupported_frames`, once every estimate exists.
+    """
+    from astrostack.registration.support import gate_translation_estimate
+
+    return gate_translation_estimate(
+        reference, moving, estimate, scale=scale, name=name, tally=tally,
+        on_unreliable="cull",
+    )
+
+
+def _cull_unsupported_frames(paths, estimates, tally):
+    """Refuse to stack frames the star-support gate could not place (card 48).
+
+    Same mechanism the lattice guard already uses (see
+    :func:`_lattice_registrations`): a frame that cannot be placed must not be
+    stacked at a wrong shift, because a misaligned frame does not merely add
+    noise — it deletes the stars of every other frame.
+    """
+    keep = [index for index, est in enumerate(estimates)
+            if index == 0 or est.reg_state != "unreliable"]
+    culled = len(estimates) - len(keep)
+    if not culled:
+        return estimates
+    if len(keep) < 2:
+        raise StackError(
+            f"star-support registration gate refused all {culled} moving frame(s): "
+            "no translation hypothesis pairs up stars on this session. This "
+            "usually means rotation/exposure drift too large for a translation "
+            "model — use --registration-model star (or a shorter session), or set "
+            "ASTROSTACK_REG_GATE=off to stack unaligned knowingly."
+        )
+    tally["culled"] = int(tally.get("culled", 0)) + culled
+    total = len(paths)
+    paths[:] = [paths[index] for index in keep]
+    print(
+        f"astrostack: registration gate: culled {culled} unsupported frame(s); "
+        f"stacking {len(keep)} of {total}",
+        file=sys.stderr, flush=True,
+    )
+    return [estimates[index] for index in keep]
+
+
 def _estimate_registrations(
     paths: Sequence[Path],
     shape: tuple[int, int],
@@ -3236,7 +3288,9 @@ def _estimate_registrations(
     workers: int = 1,
     use_gpu: bool = False,
     min_quality: float = 0.25,
+    on_telemetry: Callable[[dict], None] | None = None,
 ) -> list[RegistrationEstimate]:
+    gate_tally: dict[str, int] = {}
 
     def read_green(path: Path) -> np.ndarray:
         if rgb_input:
@@ -3439,6 +3493,13 @@ def _estimate_registrations(
                 dx=raw.dx,
                 dy=raw.dy,
             )
+            # Card 48: a phase answer that pairs no stars is a static-pattern
+            # collapse, not a measurement.  Arbitrate it against the star
+            # evidence before it can reach the stacker.
+            estimate, _ = _support_gate_translation(
+                reference, moving, estimate,
+                scale=raw_scale, name=path.name, tally=gate_tally,
+            )
         return path, estimate
 
     pending = paths[1:]
@@ -3512,6 +3573,10 @@ def _estimate_registrations(
                 # (measured 37.9 px disagreement on NGC7293).  Opt back in
                 # with ASTROSTACK_STAR_GUARD=1 once the CPU path has the
                 # same guard and both are parity-tested.
+                # Parity-first (card 48 §8): this legacy env guard predates the
+                # star-support gate and trusts a single star-map answer.  The
+                # default gate now arbitrates BOTH backends by measured support
+                # (registration.support), so this path is kept only for A/B.
                 if os.environ.get("ASTROSTACK_STAR_GUARD", "").strip().lower() in {
                     "1", "true", "on", "yes"
                 }:
@@ -3521,22 +3586,27 @@ def _estimate_registrations(
                         for (dx, dy, response), prepared
                         in zip(translations, batch_prepared)
                     ]
-                gpu_results.extend(
-                    (
-                        path,
-                        RegistrationEstimate(
-                            source_map=(
-                                (1.0, 0.0, dx * 2.0),
-                                (0.0, 1.0, dy * 2.0),
-                            ),
-                            response=response,
-                            method="PHASE",
-                            dx=dx,
-                            dy=dy,
+                for path, (dx, dy, response), prepared in zip(
+                    batch_paths, translations, batch_prepared
+                ):
+                    estimate = RegistrationEstimate(
+                        source_map=(
+                            (1.0, 0.0, dx * 2.0),
+                            (0.0, 1.0, dy * 2.0),
                         ),
+                        response=response,
+                        method="PHASE",
+                        dx=dx,
+                        dy=dy,
                     )
-                    for path, (dx, dy, response) in zip(batch_paths, translations)
-                )
+                    # Same gate as the CPU path, on the same host green planes
+                    # that prepare_registration_luminance downloaded: one
+                    # implementation, both backends (doctrine #7 + card 48).
+                    estimate, _ = _support_gate_translation(
+                        reference_prepared, prepared, estimate,
+                        scale=2.0, name=path.name, tally=gate_tally,
+                    )
+                    gpu_results.append((path, estimate))
             results = gpu_results
         except Exception as exc:
             print(
@@ -3563,6 +3633,19 @@ def _estimate_registrations(
             f"dx={estimate.dx:.3f}, dy={estimate.dy:.3f}, "
             f"quality={estimate.response:.3f}",
             flush=True,
+        )
+    if model == "translation" and gate_tally:
+        # Card 48 policy: "override" rewrites the shift in place (already done,
+        # loudly, per frame); "unreliable" refuses the frame.  Refusal happens
+        # here, after every estimate exists, so the reference frame is never
+        # dropped and the tally printed once per run.
+        estimates = _cull_unsupported_frames(paths, estimates, gate_tally)
+        if on_telemetry is not None:
+            on_telemetry({"event": "registration_support", **gate_tally})
+        print(
+            "astrostack: registration star-support gate (card 48): "
+            + ", ".join(f"{key}={value}" for key, value in sorted(gate_tally.items())),
+            file=sys.stderr, flush=True,
         )
     if (os.environ.get("ASTROSTACK_REG", "").strip().lower() == "lattice"
             and not rgb_input
@@ -4443,7 +4526,7 @@ def _file_fingerprint(path: Path) -> dict[str, int | str]:
 
 # Registration-cache JSON schema version.  Bump when the estimate payload
 # meaning changes so stale sidecars are rejected on load.
-_REGISTRATION_CACHE_VERSION = 1
+_REGISTRATION_CACHE_VERSION = 2  # v2 adds star-support gate provenance (card 48)
 
 
 def _registration_cache_config(
@@ -4540,11 +4623,21 @@ def _load_registration_cache(
                     method=str(item.get("method", "")),
                     dx=float(item.get("dx", 0.0)),
                     dy=float(item.get("dy", 0.0)),
+                    # ``null`` means "never measured" and must load back as NaN,
+                    # not as 0.0: a fabricated zero support would read as a
+                    # gate failure in provenance (card 48).
+                    support=_support_or_nan(item.get("support")),
+                    reg_state=str(item.get("reg_state", "unmeasured")),
                 )
             )
     except (KeyError, TypeError, ValueError):
         return None
     return loaded
+
+
+def _support_or_nan(value) -> float:
+    """JSON ``null`` (gate never ran) -> NaN; anything numeric -> float."""
+    return float(value) if value is not None else float("nan")
 
 
 def _write_registration_cache(
@@ -4565,6 +4658,11 @@ def _write_registration_cache(
                 "dy": float(estimate.dy),
                 "response": float(estimate.response),
                 "method": str(estimate.method),
+                # Card 48: the star-support verdict must survive a --resume, or a
+                # resumed run would report ungated provenance for gated work.
+                "support": float(estimate.support)
+                if np.isfinite(estimate.support) else None,
+                "reg_state": str(estimate.reg_state),
                 "source_map": [
                     [float(value) for value in row]
                     for row in np.asarray(estimate.source_map, dtype=np.float64)
@@ -6318,6 +6416,7 @@ def stack_fits(
                 workers=min(registration_workers, 8),
                 use_gpu=isinstance(backend, CudaBackend),
                 min_quality=registration_min_quality,
+                on_telemetry=lambda event: _telemetry(event, output_path),
             )
             _write_registration_cache(
                 registration_cache_path,
@@ -6783,6 +6882,11 @@ def stack_fits(
         reg_method = "ECC" if registration_model == "similarity" else "PHASE"
         if any(getattr(est, "method", "") == "LATTICE" for est in registrations):
             reg_method = "LATTICE"
+        elif any(getattr(est, "reg_state", "") == "override" for est in registrations):
+            # Card 48: a phase shift the star-support gate replaced is no longer
+            # a phase result.  Same lesson as the 2026-11-11 LATTICE audit — the
+            # header must describe what the pixels actually got.
+            reg_method = "PHASE+SUPPORT"
         header["REGMETH"] = (
             reg_method,
             "Registration estimation method",
@@ -6829,6 +6933,14 @@ def stack_fits(
                 f"dx={estimate.dx:.4f} dy={estimate.dy:.4f} "
                 f"response={estimate.response:.5f}"
             )
+            if estimate.reg_state == "override":
+                # Only a *replaced* shift gets a line: "unreliable" frames are
+                # culled before they reach the header, and "unmeasured"/"ok"
+                # would grow the HISTORY blob of every healthy run.
+                header.add_history(
+                    f"REG {index:04d} support={estimate.support:.3f} "
+                    f"state={estimate.reg_state}"
+                )
             header.add_history(
                 f"REG {index:04d} map0="
                 f"{estimate.source_map[0][0]:.7f},"
