@@ -97,7 +97,7 @@ Cột quyết định: một thuật toán chỉ có giá trị khi nó nằm tr
 | 22 | Guard từ chối master không sao (`calib/star_integrity.py`, card 47) | ✅ | ✅ | ❌ | đo 5 field + S22 | **AP-8** |
 | — | BM3D, StarNet star-removal, AI deconv M1/M2, coverage-aware coadd, X-Trans/Malvar/VNG, input RAW/SER | ❌ | ❌ | ❌ | — | **chưa tồn tại** ⇒ không phải việc wiring; muốn làm phải mở card |
 
-Đọc bảng kiểu này: **cột autopilot mới là cột quyết định**. Hôm nay nó đang ❌ ở đúng những thứ làm nên chất lượng ảnh: IKSS (3), auto-exclude (4), star-support gate (6), 5/9 combine (9), fused/tiled (10), **drizzle v2 (11)**, PCC (16–19), star-integrity guard (22) ⇒ 8/22 phương pháp thật sự chạy tự động. Đó là lý do AP-4 (nối não vào `fits_stack`) là việc có đòn bẩy lớn nhất, và AP-1/AP-2 chỉ là đường dẫn tới nó.
+Đọc bảng kiểu này: **cột autopilot mới là cột quyết định**. Hôm nay nó chạm được **7/22** phương pháp (✅ 7 · 🟡 2 phải bật tay/opt-in · ❌ **13 bị khóa**), tức thiếu đúng những thứ làm nên chất lượng ảnh: IKSS (3), auto-exclude (4), star-support gate (6), 5/9 combine (9), fused/tiled (10), **drizzle v2 (11)**, PCC v1/v2/SPCC (16–18), white-ref tự chọn (19), RL deconv (20), star-integrity guard (22) ⇒ AP-4 (nối não vào `fits_stack`) là việc có đòn bẩy lớn nhất, còn AP-1/AP-2 là đường dẫn tới nó.
 
 ## 3. Ánh xạ ID cũ → AP (không bỏ sót gì)
 
@@ -156,7 +156,7 @@ Trạng thái: ✅ xong · 🔵 mở (làm được ngay) · ⚪ chờ (có ph�
 ## 6. Đang đứng ở đâu (cập nhật 2026-11-16, cuối phiên 6)
 
 - Đã đóng hôm nay: **S21** (gate registration cả 3 route — card 48/48b/49), **S22** (`star_integrity` NaN), **S23** (`staged_upload` device twin). Suite **1625 passed / 23 skipped / 0 failed**.
-- Việc **kế tiếp được chọn sẵn**: **AP-1** (mô tả đã đính chính — xem S24), rồi **AP-2** (mở card 50 = thước đo chỉ tiêu). Đòn bẩy lớn nhất của cả chương trình là **AP-4** (bảng §2.5 cho thấy autopilot chỉ chạm được 8/22 phương pháp).
+- Việc **kế tiếp được chọn sẵn**: **AP-1** (mô tả đã đính chính — xem S24), rồi **AP-2** (mở card 50 = thước đo chỉ tiêu). Đòn bẩy lớn nhất của cả chương trình là **AP-4** (§2.5: autopilot chỉ chạm 7/22 phương pháp).
 - Ràng buộc đang áp dụng: CPU trước — GPU sau (doctrine #10) ⇒ AP-12 🔒; GUI sau cùng (user directive) ⇒ AP-14 🔒.
 
 ## 7. Liên kết
