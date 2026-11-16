@@ -10,9 +10,11 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > [!summary] Một câu để nhớ
 > AstroStack là pipeline stack ảnh thiên văn bằng Python 3.13: đọc FITS → calibrate → register → tile-stack/reject → mosaic → post-process. Hiện có **3 engine stacking song song** (gốc, tiled-GPU, fused frame-major) — đây là cả sức mạnh lẫn nợ.
 
-> [!info] Trạng thái (cập nhật 2026-11-16, phiên 4)
-> - **HEAD**: `feat(registration): card 48b — star-support gate in production` + sửa S22 (`star_integrity` NaN) — xem `git log -1`; trang này không tự ghi hash của commit chứa nó.
-> - **Full suite** gần nhất **nguyên vẹn**: 1610 passed / 23 skipped / 0 failed (636 s, ngay sau card 48b). **Sau bản sửa S22 mới chỉ chạy 33 test liên quan** → cần chạy lại full suite.
+> [!info] Trạng thái (cập nhật 2026-11-16, phiên 5)
+> - **HEAD**: `feat(registration): card 49 — two-stage star-support gate on the fused device route` + `fix(gpu): S23` (lấy hash bằng `git log -1`; trang này không tự ghi hash của commit chứa nó).
+> - **Full suite**: **1625 passed / 23 skipped / 0 failed** trong 684 s (2026-11-16, sau S22 + card 49 + S23). Chuỗi: 1589 (card 47) → 1610 (48b) → 1612 (S22) → 1625 (49 + S23).
+> - **Registration gate đã phủ cả ba route**: tiled CPU, tiled GPU batch, drizzle v2 (48b) + **fused device** (49). Parity đo thật trên Helix: fused-on vs tiled median \|Δ\| **0.000 ADU**, corr 0.99999; peak/sky 9.02 ↔ 5.56 khi tắt gate.
+> - **Cảnh báo coverage (S23)**: `test_fused_warp_parity.py` tự skip khi tiến trình khác giữ GPU (máy này `steam.exe`) ⇒ section GPU của suite **không chạy**, và đó là lỗ làm S23 lọt. Muốn bằng chứng GPU: tắt app giữ GPU rồi chạy lại file đó.
 > - **Working tree**: vẫn dirty (~45 untracked: `reports/` gitignore một phần, `test/` sandbox, `.obsidian/`) — phân biệt commit state vs working tree trước khi hứa "đã verify".
 > - **Hướng đi đang theo**: [[Kế hoạch PCC, WCS và plate solving]] — **§2.0 (reconcile 2026-11-16)** là trạng thái thật: P1 ≈ 3/4 (còn GUI/`cmd_spcc` nối engine v2), P4 thuật toán xong/dữ liệu chưa, P2 detector chung **chưa làm**, P3/P5 một phần. Backlog mới: N-47a…g, **N-48 star-support gate = ĐÃ làm trên tiled(CPU+GPU)+drizzle v2** (policy "từ chối frame"), **N-48b port sang fused device = P0 còn lại**, N-48c auto-handoff lớp `no_reliable`.
 > - **Hành vi mới cần biết khi đọc log/header**: `REGMETH=PHASE+SUPPORT`, HISTORY `REG nnnn support=… state=override`, registration cache **v2**, telemetry event `registration_support`, escape `ASTROSTACK_REG_GATE=off|warn`; fused tự đăng ký trên device thì in notice + `REGGATE=NOT_APPLIED`.
@@ -21,7 +23,7 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 
 ## Bắt đầu nhanh
 
-1. [[Welcome]] → [[Kiến trúc tổng quan]] → [[Các lệnh thường dùng]]
+1. [[Welcome]] → [[Kiến trúc tổng thể]] → [[Lệnh chạy thường dùng]]
 2. Muốn hiểu một quyết định? → [[Canon — Đã chốt]] và `docs/08_PROGRESS.md`
 3. Muốn biết lịch sử? → [[Lịch sử và tiến trình]] và daily notes [[2026-11-16]], [[2026-11-15]], [[2026-11-13]]
 4. Muốn sửa bug? → [[Coding doctrine]] → [[Bài học điều tra]]
@@ -30,13 +32,13 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 ## Bước kế tiếp khả thi (2026-11-16)
 
 > [!todo] Ưu tiên để tiếp tục nhanh, an toàn
-> 1. **Chạy lại full suite** — `star_integrity` vừa sửa lỗi từ chối oan master có NaN border (S22, phiên 4/11-16); mới chỉ 33 test liên quan xanh.
+> 1. **N-49a** — nghiệm thu gate fused trên ≥16 frame (budget card 49 §9); mới chạy 6 frame, và timing buổi chiều chạy song song pytest nên cần số sạch.
 > 2. **Đóng nốt P1.4** (N-47d): GUI (`color_calib.apply_post_colour`) và `cli_advanced.cmd_spcc` chọn engine PCC v1/v2 + hiện `fallback_reason`; hiện chỉ CLI `color-calibrate --pcc-engine v2` tới được v2.
 > 3. **Estimator A/B trong production** (N-47a): PSF σ-chung ↔ per-channel σ ↔ aperture r=kσ; gate scatter giảm ≥1.5× và |ΔK| ≤5%; thêm flag saturation/crowding cho path v2.
 > 4. **White reference thành output** (N-47b): spread `teff:6500` ↔ SED galaxy (đo 18% trên K_R) vào `sigma_gains`/provenance/UI.
-> 5. **N-48b — port star-support gate sang fused device route**: gate đã bật mặc định trên tiled CPU+GPU và drizzle v2, **đã kiểm chứng trên Helix thật** (peak/sky 8.97 & NaN 124 ↔ gate tắt 7.82 & NaN 4320); `--engine fused` mới chỉ notice + `REGGATE=NOT_APPLIED` (đo trên vector-collapse tổng hợp: 2.27, 0 đỉnh). Việc còn lại: centroid + support phía device, không tải cả frame về host.
+> 5. **Đóng S23 bằng bằng chứng GPU**: chạy `tests/test_fused_warp_parity.py` khi GPU thật rảnh (pin CPU-only mới chứng minh `staged_upload`, chưa chứng minh cả device twin). S21 đã đóng ở cả ba route (card 49).
 > 6. **P2 detector chung** (`DetectedSource` + adapters) — chưa động.
-> 7. **Reconcile canon + handoff**: `reports/beauty_20261111/08_CANON.md` với F41–F47 + chuỗi card 40–48; `docs/09_HANDOFF.md` (còn ghi từ 2026-11-07) cập nhật HEAD, suite, blocker.
+> 7. **Reconcile canon + handoff**: `reports/beauty_20261111/08_CANON.md` với F41–F47 + chuỗi card 40–49; `docs/09_HANDOFF.md` (còn ghi từ 2026-11-07) cập nhật HEAD, suite, blocker.
 > 8. **Quyết định cần user (không tự đổi production)**: F44 exposure-strategy CLI/weighting vẫn probe-only; mọi default/CLI mới (mặc định engine PCC v2, estimator mới) cần evidence + quyết định. (ADR 33 amendment sigma auto-route đã ACCEPTED trong `docs/21_ADR_ENGINE_DEFAULT.md`.)
 >
 > Mốc cũ (11-13): "ổn định dirty tree" + "làm mới handoff" — phần lớn đã xong qua các commit 11-14→11-16.
@@ -44,27 +46,26 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 ## Bản đồ tri thức
 
 ### 10 — Kiến trúc
-- [[Kiến trúc tổng quan]] — luồng từ CLI đến master stack
+- [[Kiến trúc tổng thể]] — luồng từ CLI đến master stack
 - [[Fused engine (frame-major)]] — engine mới, O(1) RAM
-- [[Hai chế độ stacking]] — per-channel RGB vs CFA mosaic
-- [[Luồng dữ liệu I/O]] — FITS, Zarr cache, memory-mapped
+- [[Hai layout ảnh]] — per-channel RGB vs CFA mosaic
+- [[fits_io]] — FITS, tile reads, memory-mapped
 - [[Drizzle]] — drizzle integration v2, trajectory, GPU/CPU parity, canvas
-- [[Dependency graph modules]] — phụ thuộc giữa các package
 
 ### 20 — Module
-- [[CLI stack]] · [[CLI subcommands]] · [[GUI]] · [[ASIFitsView]] · [[Registration]] · [[Stacking]] · [[Quality]] · [[Mosaic]] · [[Post-processing]] · [[PCC]] · [[Plate solve]] · [[BGE và photometric]] · [[Sentinel module]] · [[Alcyone]] · [[Config và logging]]
+- [[Bản đồ module]] · [[ai]] · [[backends]] · [[celestial]] · [[cfa]] · [[fits_io]] · [[fits_stack]] · [[gpu]] · [[gui]] · [[postprocess và background]] · [[preview]] · [[quality]] · [[registration]] · [[sentinel]] · [[star_recovery]] · [[stretch và export]] · [[TileStacker]]
 
 ### 30 — Thuật toán
-- [[Drizzle integration]] · [[Winsorized sigma clip]] · [[Local normalization]] · [[Phase correlation]] · [[Quality metrics]] · [[DBE]] · [[SPCC]] · [[Deconvolution]]
+- [[Bản đồ thuật toán]] · [[CFA debayer và pattern]] · [[Chuẩn hoá IKSS]] · [[Công thức stretch]] · [[Drizzle]] · [[Plate solve quad-hash]] · [[Sigma clipping và rejection]]
 
 ### 40 — Vận hành
-- [[Các lệnh thường dùng]] · [[Chạy test]] · [[Benchmark]] · [[Môi trường build]]
+- [[Bản đồ vận hành]] · [[Lệnh chạy thường dùng]] · [[Kiểm thử và golden tests]] · [[Runtime và môi trường]] · [[Dữ liệu thật và quy trình kiểm chứng]] · [[Telemetry và chẩn đoán]]
 
 ### 50 — Bài học
 - [[Coding doctrine]] · [[Silent bugs và fallback]] · [[Bài học điều tra]] · [[Nợ kỹ thuật và rủi ro]]
 
 ### 60 — Nghiên cứu
-- [[Lịch sử và tiến trình]] · [[Chương trình 2026-11]] · [[Chương trình ảnh đẹp 2026-11]] · [[Sentinel v2]] · [[Beat Siril — tham vọng]] · [[Kiểm kê thuật toán và kế hoạch vượt Siril]] · [[Kế hoạch PCC, WCS và plate solving]]
+- [[Lịch sử và tiến trình]] · [[Chương trình 2026-11]] · [[Chương trình ảnh đẹp 2026-11]] · [[sentinel]] (Sentinel v2) · [[Kiểm kê thuật toán và kế hoạch vượt Siril]] · [[Kế hoạch PCC, WCS và plate solving]]
 
 ### 00 — Nguồn chuẩn
 - [[Canon — Đã chốt]] — **nguồn duy nhất** cho số liệu, quyết định, tiêu chí
@@ -91,7 +92,7 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 | Sentinel / Alcyone | Trung bình–thấp | nhiều WIP, xem [[Nợ kỹ thuật và rủi ro]] |
 
 > [!tip] Cập nhật lần cuối
-> Vault tạo 2026-11-11. 2026-11-12: drizzle/canvas, audit + [[Kiểm kê thuật toán và kế hoạch vượt Siril]], canon/fused/registration updates. 2026-11-13: P0.2c/F41–F45, R6/F43, P2 R1/R2/R3/S10 + F47, S14/S18, ADR33 sigma auto-route accepted; corpus P0.5 artifacts + ADR 32/33 context. **Bảo trì vault (các phiên)**: Brain/Canon/Lịch sử/Fused/Kiểm kê/Nợ kỹ thuật đã được cập nhật theo HEAD `14a75b6` + dirty working tree + smoke 52-test; phiên bảo trì tiếp theo đã rà soát `nguon`/phân loại các file hiện tại và cập nhật [[Bản đồ báo cáo và research]], [[Bản đồ module]] để nối rõ `reports/` (beauty/program/audit/acceptance/validation/cards), docs hiện hành (`08_PROGRESS`, `09_HANDOFF`, ADR/gates) và module stacking/drizzle/fused vào bộ não. Full suite dirty-tree gần nhất (11-13): `1510 passed, 3 failed, 23 skipped` (`tests/test_sigma_clip_global_parity.py`, CUDA parity/determinism) — cần triage trước claim commit-ready. **2026-11-14→11-16:** P1 closure (`7c0ee70`, `71bd774`, `d8b9267`) → chuỗi card 41–47 (catalog offline-first, B2 triangle matcher, PCC v2 synphot, head-to-head Siril, scorecard, phán quyết PSF/sắc sai) → `star_integrity` gate (`937b7ce`). Brain/Lịch sử/celestial/Nợ kỹ thuật/Bản đồ/[[Kế hoạch PCC, WCS và plate solving]] đã reconcile theo §2.0 + backlog N-47a…g; nhật ký: [[2026-11-16]]. Full suite hiện tại **1589 passed / 23 skipped / 1 xfailed / 12 xpassed, 0 failed** — 3 fail sigma-clip CUDA parity của 11-13 không còn xuất hiện.
+> Vault tạo 2026-11-11. 2026-11-12: drizzle/canvas, audit + [[Kiểm kê thuật toán và kế hoạch vượt Siril]], canon/fused/registration updates. 2026-11-13: P0.2c/F41–F45, R6/F43, P2 R1/R2/R3/S10 + F47, S14/S18, ADR33 sigma auto-route accepted; corpus P0.5 artifacts + ADR 32/33 context. **Bảo trì vault (các phiên)**: Brain/Canon/Lịch sử/Fused/Kiểm kê/Nợ kỹ thuật đã được cập nhật theo HEAD `14a75b6` + dirty working tree + smoke 52-test; phiên bảo trì tiếp theo đã rà soát `nguon`/phân loại các file hiện tại và cập nhật [[Bản đồ báo cáo và research]], [[Bản đồ module]] để nối rõ `reports/` (beauty/program/audit/acceptance/validation/cards), docs hiện hành (`08_PROGRESS`, `09_HANDOFF`, ADR/gates) và module stacking/drizzle/fused vào bộ não. Full suite dirty-tree gần nhất (11-13): `1510 passed, 3 failed, 23 skipped` (`tests/test_sigma_clip_global_parity.py`, CUDA parity/determinism) — cần triage trước claim commit-ready. **2026-11-14→11-16:** P1 closure (`7c0ee70`, `71bd774`, `d8b9267`) → chuỗi card 41–47 (catalog offline-first, B2 triangle matcher, PCC v2 synphot, head-to-head Siril, scorecard, phán quyết PSF/sắc sai) → `star_integrity` gate (`937b7ce`). Brain/Lịch sử/celestial/Nợ kỹ thuật/Bản đồ/[[Kế hoạch PCC, WCS và plate solving]] đã reconcile theo §2.0 + backlog N-47a…g; nhật ký: [[2026-11-16]]. Full suite hiện tại **1589 passed / 23 skipped / 1 xfailed / 12 xpassed, 0 failed** — 3 fail sigma-clip CUDA parity của 11-13 không còn xuất hiện. **Bảo trì vault 2026-11-16 (phiên dọn vault):** xoá 5 file rỗng ở root (`Chạy test`, `Alcyone`, `Beat Siril — tham vọng`, `Untitled.canvas`, `Untitled.base`); chuyển daily notes vào `70_Daily/`; sửa 41 wikilink gãy bằng map về tên note thật ([[Kiến trúc tổng thể]], [[Lệnh chạy thường dùng]], [[Hai layout ảnh]], [[Sigma clipping và rejection]], [[Drizzle]], [[Chuẩn hoá IKSS]], [[postprocess và background]], [[Kế hoạch PCC, WCS và plate solving]]…) và ghi lại danh sách module/thuật toán/vận hành khớp note tồn tại — scan: 553 link / 0 gãy.
 
 > [!warning] Đừng tin trí nhớ, hãy tin mã
 > Mọi note ở đây là bản đồ, không phải bản sao. Trước khi sửa code, mở đúng file và đọc lại — trạng thái có thể đã trôi so với note.

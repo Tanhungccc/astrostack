@@ -8,7 +8,7 @@ nguon: [src/astrostack/registration/pipeline.py, src/astrostack/registration/pha
 # registration
 
 > [!summary] Ý chính
-> Registration là một **thang 4 nấc**: star RANSAC → lattice (chống fixed-pattern) → WCS bootstrap → phase correlation. Nấc thấp chỉ chạy khi nấc cao thất bại. **Ngoại lệ đã bịt (card 48, 2026-11-16):** nấc phase-translation thuần từng im lặng trả `(0,0)` (53/139 cặp thật trên NGC 7293 LP, 49/53 là `(0,0)` chính xác) — nay **star-support gate** chặn trên đường tiled (CPU+GPU) và drizzle v2; riêng **fused device vẫn là lỗ hổng có thông báo** (`REGGATE=NOT_APPLIED`). Xem mục "Card 48" bên dưới.
+> Registration là một **thang 4 nấc**: star RANSAC → lattice (chống fixed-pattern) → WCS bootstrap → phase correlation. Nấc thấp chỉ chạy khi nấc cao thất bại. **Ngoại lệ đã bịt (card 48, 2026-11-16):** nấc phase-translation thuần từng im lặng trả `(0,0)` (53/139 cặp thật trên NGC 7293 LP, 49/53 là `(0,0)` chính xác) — nay **star-support gate** chặn trên đường tiled (CPU+GPU), drizzle v2 **và fused device** (card 49 — probe 2 nấc, `REGGATE=PROBE|PROBE+SUPPORT`). Xem mục "Card 48/49" bên dưới.
 
 ## Thang 4 nấc
 
@@ -62,22 +62,26 @@ Những gì **không** đủ làm trọng tài (đo trực tiếp, không suy lu
 - Candidate thắng trong 53 ca: `centroid_mode_shift` 31, `window_peak` 12, `star_map` 9, `global_peak` 1 ⇒ **không được** tin `star_map` một mình (đúng như phản đối "37.9 px trên field dày" từng ghi ở `fits_stack.py:3506-3519`); phải **chọn theo support**.
 - Nhạy tol: phát hiện lỗi không đổi ở tol 1/2/3, nhưng *nhãn* lớp đổi (5 cặp rơi từ contradicted → no_reliable ở tol 1.0) ⇒ `s_ok = 0.30` chỉ có nghĩa kèm `tol = 2.0 spx`.
 
-Gate **đã implement cùng ngày** (card 48 §12) — `src/astrostack/registration/support.py` + 21 test `tests/test_registration_support.py`:
+Gate **đã implement cùng ngày** (card 48 §12) và **bịt nốt lỗ fused bằng card 49** — `src/astrostack/registration/support.py` + 29 test `tests/test_registration_support.py`:
 
 | Đường | Có gate? | `unreliable` ⇒ |
 |---|---|---|
 | tiled CPU (`--engine tiled`, model=translation) | **có** | **cull frame** (`_cull_unsupported_frames`); nếu mọi frame đều không đặt được → `StackError` có hướng dẫn |
 | tiled GPU batch | **có** — cùng hàm, trên plane host mà `prepare_registration_luminance` đã download ⇒ parity do chia sẻ implementation, không do code thứ hai | như trên |
 | drizzle v2 (`--drizzle-engine v2`) | **có** | **dừng run** bằng `StackError` (pre-pass không được bỏ frame khỏi list) |
-| **fused device** (`--engine fused`) | **CHƯA** | một notice (`warn_fused_gate_not_applied`) + header `REGGATE=NOT_APPLIED` (hoặc `REPLAYED` khi nhận shift từ tiled cache qua `--fused-affine-cache`) |
+| **fused device** (`--engine fused`) | **có** (card 49) — 2 nấc: probe block-mean s=2 (2.1 MB/frame) quyết định; frame nào probe không thông qua mới download plane native để chạy **đúng hàm gate của tiled** | **dừng run** bằng `StackError` (fused không được bỏ frame khỏi path list — resume/checkpoint sẽ lệch); `REPLAYED` khi nhận shift từ tiled cache |
 
-Provenance mới: `RegistrationEstimate.support/.reg_state`; `REGMETH=PHASE+SUPPORT` khi có override; HISTORY `REG nnnn support=0.957 state=override`; registration cache **v2** (support `null` → NaN, không phải 0.0); telemetry event `{"event":"registration_support", override=…, culled=…}`. Escape hatch: `ASTROSTACK_REG_GATE=off|warn` (mặc định `enforce`; `off` in đúng một notice lớn mỗi process).
+Provenance mới: `RegistrationEstimate.support/.reg_state`; `REGMETH=PHASE+SUPPORT` khi có override; HISTORY `REG nnnn support=0.957 state=override`; `REGGATE` = `PROBE` \| `PROBE+SUPPORT` \| `REPLAYED` \| `OFF` \| `NOT_APPLIED`; registration cache **v2** (support `null` → NaN, không phải 0.0); telemetry event `{"event":"registration_support", "route":"fused", …}`. Escape hatch: `ASTROSTACK_REG_GATE=off|warn` (mặc định `enforce`; `off` in đúng một notice lớn mỗi process).
 
 Chứng minh end-to-end (bộ 4 frame GRBG tổng hợp có pattern tĩnh đủ mạnh làm phase sập về `(0,0)`): gate bật → `REGMETH=PHASE+SUPPORT`, 49 đỉnh sao, `star_integrity` ok (peak/sky 4.32); gate tắt → 0 đỉnh, peak/sky ~0 → bị chính gate card 47 từ chối. Shift phục hồi đúng tới 0.02 px, support 96–98%, residual 0.16–0.20 px.
 
 **Kiểm chứng trên dữ liệu thật** (4 frame Helix LP stride 25, `--engine tiled --device cpu`): gate bật → `REGMETH=PHASE+SUPPORT`, peak/sky **8.97**, NaN 124 px; `ASTROSTACK_REG_GATE=off` → `PHASE`, peak/sky 7.82, NaN 4320 px. Gate sửa đúng hai ca `(0,0)`: `star_map (30.85,10.99)` support 79% residual 0.76 px, và `mode (17.37,−20.37)` support 77% residual 1.01 px. Đếm đỉnh **tăng** khi gate tắt (160 > 126) — chứng cứ `n_peaks` không dùng được làm thước chất lượng đăng ký.
 
-**Việc còn mở**: port gate sang **fused device route** (`REGGATE=NOT_APPLIED`, đo trên vector-collapse tổng hợp: peak/sky 2.27, 0 đỉnh sao); lớp `no_reliable_translation` (11/139) hiện mới *khuyên* `--registration-model star` chứ chưa tự chuyển; `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; sweep ≥100 cặp trên field dày trước khi nói gate đã đạt chuẩn field dày.
+**Card 49 — vì sao fused không được tự trả lời shift** (đo trên 77 cặp thật, 5 cấu hình field/stride; `reports/research_20261106/49_research_card_fused_probe_gate.md`): probe block-mean s=2 tol 4 px tách hai lớp **0.611…1.000 vs 0.000…0.052** (margin 12×), 0 nhầm trên 46 cặp đặt được, 0 lọt trên 31 cặp hỏng — nhưng *shift* nó chọn lệch tới 2.8 px (s=4: 5.5 px) so với native ⇒ probe chỉ được **quyết định**, không được **trả lời**. Striding (`plane[::s]`) bị bác: mất 72% centroid ở s=4, 97% ở s=8 → gate mù.
+
+**Nghiệm thu thật của gate fused** (6 frame Helix LP stride 25, 3840×2160): fused-có-gate `REGGATE=PROBE+SUPPORT` peak/sky **9.02** \| fused `REG_GATE=off` 5.56 \| tiled 9.02. So master: **fused-on vs tiled median \|Δ\| 0.000 ADU, p99 0.00, corr 0.99999**; fused-off vs tiled median 22.1 ADU, corr 0.316. Bốn frame escalate tái hiện đáp số tiled *chính xác từng chữ số*. Run in: `scored=5 probe_ok=1 escalated=4 downloaded=43.5 MB gate=2.73 s`.
+
+**Việc còn mở**: N-49a — gate fused mới nghiệm thu trên 6 frame, budget §9 yêu cầu ≥16 frame để đóng cửa perf; lớp `no_reliable_translation` (11/139) hiện mới *khuyên* `--registration-model star` chứ chưa tự chuyển; `REGSUP`/`REGSTATE` per-frame trong `status.jsonl`; sweep ≥100 cặp trên field dày trước khi nói gate đã đạt chuẩn field dày.
 
 ## Bẫy
 
@@ -96,7 +100,7 @@ Chứng minh end-to-end (bộ 4 frame GRBG tổng hợp có pattern tĩnh đủ 
 
 ## Test bảo vệ
 
-`test_registration.py`, `test_registration_phase.py`, `test_registration_lattice.py`, `test_registration_support.py` (21 test gate card 48), `test_registration_gpu_batch.py`, `test_fused_warp_parity.py`, `test_wcs_bootstrap.py`, `test_sentinel_repair.py` (pin cache v2).
+`test_registration.py`, `test_registration_phase.py`, `test_registration_lattice.py`, `test_registration_support.py` (29 test gate card 48+49), `test_registration_gpu_batch.py`, `test_fused_warp_parity.py`, `test_staged_upload_device_passthrough.py` (pin S23, chạy không cần GPU), `test_wcs_bootstrap.py`, `test_sentinel_repair.py` (pin cache v2).
 
 ## Liên kết
 
