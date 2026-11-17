@@ -1,0 +1,632 @@
+"""File-level post-stack services (AP-4 M3b · card 57).
+
+The RAM pipeline (``IntegratedPipeline.process``) applied the narrowband
+palette, colour calibration, RL deconvolution and deblending to the in-memory
+stack and exported previews from it; M3a moved the autonomous door onto
+``pilot.run`` → ``stack_fits``, which writes only the linear master, so those
+services were lost there (card 51 §1, recorded as ``NOT APPLIED``).  This
+module lifts them onto the master FITS file so every door composes the same
+two stages: **plan → gated engine → services**.
+
+Rules the chain obeys (card 57):
+
+* one algorithm, one implementation — palette/colour/RL/deblend call the same
+  libraries the RAM path calls (``narrowband.map_planes``,
+  ``color_calib.color_calibrate``, ``pipeline.improved_rl_deconvolution``,
+  ``deblending.pais``); the colour-gain guard here is the one the RAM path
+  used to hold inline; ``run_auto_finish`` is ``IntegratedPipeline._auto_finish``
+  extracted verbatim (the method delegates here);
+* the master is written back **atomically** (tmp + ``os.replace``; S32) and
+  only when pixels changed; side files keep their historical names
+  (``<stem>_sources.fits``, ``<stem>_finish.fits``) and the master keeps its
+  provenance header plus ``PALETTE``/``RLITER``/``RLPSF``/``DEBLND``/
+  ``SERVICES`` cards;
+* layout: ``stack_fits`` masters are channels-first ``(3, H, W)``; the array
+  services run on channels-last ``(H, W, 3)`` — the layout the shared
+  libraries were written against — and the master is converted back on write.
+  Mono (2-D) masters pass through; a colour-only service requested on a mono
+  master is skipped **loudly** (a notice in the report and on stderr), never
+  silently misapplied.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+
+from astrostack.errors import StackError
+from astrostack.fits_io import open_fits
+
+logger = logging.getLogger(__name__)
+
+PALETTES = ("SHO", "HOO", "FORAXX")
+
+
+@dataclass(frozen=True)
+class ServiceOptions:
+    """What the caller wants done to the master after the stack (card 57 §2).
+
+    Field semantics mirror the ``ProcessingConfig`` fields the RAM path used,
+    so a door can translate its flags one-to-one.
+    """
+
+    palette: Optional[str] = None            # SHO / HOO / FORAXX; None = no mapping
+    color_calibrate: bool = False            # bg neutralisation + star white balance
+    rl_iters: Optional[int] = None           # None = off; Richardson-Lucy 1..200
+    rl_psf_size: int = 15                    # RL Gaussian PSF size (odd, 3..61)
+    deblend: bool = False                    # PAIS watershed + <stem>_sources.fits
+    deblend_min_distance: int = 5            # watershed marker separation (px)
+    auto_finish: bool = False                # BE -> WB -> SCNR -> denoise -> <stem>_finish.fits
+    finish_scnr: float = 0.6
+    finish_denoiser: str = "auto"            # "auto" / "onnx" / "nlmeans"
+    finish_denoise_luma: bool = True
+    finish_chroma_flatten: bool = True
+    export_format: str = "none"              # none / jpg / png / both
+    export_saturation_boost: float = 1.15
+
+
+@dataclass(frozen=True)
+class ServiceResult:
+    """What actually ran — decided ≠ applied (S31), so say what ran."""
+
+    master: Path
+    palette: Optional[str] = None
+    color_cal: Optional[dict] = None
+    rl: Optional[dict] = None
+    deblend: Optional[dict] = None
+    finish_path: Optional[Path] = None
+    export_paths: tuple[Path, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict:
+        return {
+            "palette": self.palette,
+            "color_cal": self.color_cal,
+            "rl": self.rl,
+            "deblend": self.deblend,
+            "finish_path": str(self.finish_path) if self.finish_path else None,
+            "export_paths": [str(p) for p in self.export_paths],
+            "warnings": list(self.warnings),
+        }
+
+
+# ── shared array services (the RAM path calls these too) ─────────────────────
+
+
+def apply_palette(arr: np.ndarray, palette: str) -> np.ndarray:
+    """Scientific false-colour mapping — the one ``narrowband.map_planes``."""
+    from astrostack.narrowband import map_planes
+
+    return map_planes(np.asarray(arr, dtype=np.float32), palette)
+
+
+def _finite_fill(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Replace non-finite pixels by the finite median for MEASUREMENT inputs.
+
+    Real tiled-engine masters carry NaN where no input frame covered the
+    pixel (AGENTS: "treat NaN as a state, not a value").  Estimators that
+    reduce the whole array (medians, global stats) silently return NaN
+    there, so measurement passes see a filled copy — pixel passes keep the
+    state (see :func:`apply_rl`).
+    """
+    work = np.asarray(arr, dtype=np.float32)
+    bad = ~np.isfinite(work)
+    if not bad.any():
+        return work, bad
+    finite = work[~bad]
+    fill = float(np.median(finite)) if finite.size else 0.0
+    return np.where(bad, fill, work).astype(np.float32), bad
+
+
+def guarded_color_calibrate(arr: np.ndarray) -> tuple[np.ndarray, dict]:
+    """Colour calibration with the RAM path's never-invent-signal guard.
+
+    Background neutralisation + star white balance
+    (``color_calib.color_calibrate``).  Gains must be finite and inside
+    (0.25, 4); a broken fit falls back to the neutralised stack and says so —
+    exactly the guard ``pipeline.process`` held inline before card 57 moved it
+    here so both paths share one copy.  ``arr`` is channels-last (H, W, 3).
+    Non-finite pixels are a coverage state: they are filled for the
+    estimation and restored afterwards, never invented (card 57 §2).
+    """
+    from astrostack.color_calib import color_calibrate, neutralize_background
+
+    work, bad = _finite_fill(np.asarray(arr, dtype=np.float32))
+
+    def _restore(out):
+        out = np.asarray(out, dtype=np.float32)
+        return np.where(bad, np.nan, out).astype(np.float32) if bad.any() else out
+
+    cal = color_calibrate(work)
+    gains = np.asarray(cal.white_balance_gains, dtype=np.float64)
+    ok = (
+        np.all(np.isfinite(gains))
+        and float(np.min(gains)) > 0.25
+        and float(np.max(gains)) < 4.0
+        and np.all(np.isfinite(cal.rgb))
+    )
+    if ok:
+        info = {
+            "background": [float(v) for v in cal.background_per_channel],
+            "gains": [float(v) for v in cal.white_balance_gains],
+            "n_stars_used": int(cal.n_stars_used),
+            "applied": True,
+        }
+        return _restore(cal.rgb), info
+    neutral, _ped = neutralize_background(work)
+    info = {
+        "gains": [float(v) for v in gains],
+        "applied": False,
+        "fallback": "gains out of range; kept neutralised stack",
+    }
+    return _restore(neutral), info
+
+
+def apply_rl(
+    arr: np.ndarray, iterations: int, psf_size: int
+) -> tuple[np.ndarray, Optional[dict], Optional[str]]:
+    """Richardson-Lucy (TV-damped) with a NaN-state-aware finite guard.
+
+    Returns (image, info, warning).  The RAM path's guard reverted on ANY
+    non-finite output, but real tiled masters carry NaN coverage borders
+    ("treat NaN as a state, not a value") — reverting on those would make
+    the service dead on every real master.  The guard now fires only when
+    NEW non-finiteness appears where the input was finite; a NaN border
+    pixel stays NaN (nothing was there to deconvolve).
+    """
+    from astrostack.integration.pipeline import improved_rl_deconvolution
+
+    src = np.asarray(arr, dtype=np.float32)
+    improved, used = improved_rl_deconvolution(
+        src,
+        iterations=int(iterations),
+        psf_size=int(psf_size),
+    )
+    bad = ~np.isfinite(improved) & np.isfinite(src)
+    if not bad.any():
+        return improved, {
+            "requested": int(iterations),
+            "iterations_used": int(used),
+            "psf_size": int(psf_size),
+        }, None
+    return arr, None, (
+        "RL deconvolution produced non-finite output; kept the original stack"
+    )
+
+
+def apply_deblend(
+    arr: np.ndarray, min_distance: int, sources_path: Optional[Path] = None
+) -> Optional[dict]:
+    """PAIS watershed deblending — segmentation only, never edits ``arr``.
+
+    Writes the label image to ``sources_path`` (``<stem>_sources.fits``) with
+    the RAM path's ``DEBLND``/``NDBSRC`` cards.  Returns the info dict the
+    RAM path put in its result metadata, or None when no source segmented.
+    """
+    from astrostack.deblending.pais import (
+        partial_attribution_masks,
+        watershed_deblend,
+    )
+
+    work, _bad = _finite_fill(np.asarray(arr, dtype=np.float32))
+    lum = work[..., 1] if work.ndim == 3 else work
+    seg = watershed_deblend(lum, min_distance=max(1, int(min_distance)))
+    labels, _ = np.unique(seg, return_counts=True)
+    src_labels = labels[labels != 0]
+    # Full per-source attribution masks are h*w*n_sources; cap the source
+    # count used for the (expensive) mask pass (same cap as the RAM path).
+    max_attr_sources = 24
+    sources = []
+    for lab in src_labels[:max_attr_sources]:
+        ys, xs = np.nonzero(seg == lab)
+        if ys.size:
+            sources.append(
+                (int(round(float(ys.mean()))), int(round(float(xs.mean()))))
+            )
+    max_attr = 0.0
+    if sources:
+        _, masks = partial_attribution_masks(lum, sources, n_nearest=3)
+        max_attr = float(masks.max(axis=-1).mean())
+    info = {
+        "sources": int(len(src_labels)),
+        "pixels_labeled": int(np.count_nonzero(seg)),
+        "max_attribution": float(max_attr),
+    }
+    if sources_path is not None:
+        from astropy.io import fits
+
+        hdu = fits.PrimaryHDU(data=seg.astype(np.int32))
+        hdu.header["DEBLND"] = (1, "PAIS watershed deblending")
+        hdu.header["NDBSRC"] = (
+            int(len(src_labels)), "number of deblended sources",
+        )
+        hdu.writeto(sources_path, overwrite=True)
+    return info
+
+
+# ── auto-finish: extracted verbatim from IntegratedPipeline._auto_finish ─────
+
+
+def run_auto_finish(
+    main_stack: Path,
+    shape,
+    *,
+    finish_scnr: float = 0.6,
+    finish_denoiser: str = "auto",
+    finish_denoise_luma: bool = True,
+    finish_chroma_flatten: bool = True,
+    export_saturation_boost: float = 1.15,
+    log: Optional[logging.Logger] = None,
+) -> Path:
+    """One-button post-stack finish: BE → neutralize → SCNR → denoise.
+
+    The main linear FITS is never modified — the finished image is
+    written next to it as ``<stem>_finish.fits`` with full provenance
+    header plus AUTOFIN cards.
+
+    This is ``IntegratedPipeline._auto_finish`` moved here verbatim (card 57)
+    so the pilot door and the RAM pipeline share one implementation; the
+    method delegates.  Only the parameter plumbing changed
+    (``self.config.*`` → keyword arguments, ``self.logger`` → ``log``).
+    """
+    import atexit
+    import shutil as _shutil
+    import tempfile
+
+    from astropy.io import fits as _fits
+
+    from astrostack.postprocess import process_background_and_noise
+    from astrostack.stretch import background_neutralization, scnr_green
+
+    log = log or logger
+    main_stack = Path(main_stack)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="astrostack-finish-"))
+    atexit.register(_shutil.rmtree, tmp_dir, ignore_errors=True)
+    be_tmp = tmp_dir / "be.fits"
+
+    # 1. Background surface removal.
+    process_background_and_noise(
+        main_stack, be_tmp, tile_mb=256, denoise=False,
+    )
+    with open_fits(be_tmp, memmap=False) as hdus:
+        data = np.asarray(hdus[0].data, dtype=np.float32)
+        header = hdus[0].header.copy()
+
+    # 4. Denoise: Noise2Astro N2V (ONNX, trained on the user's own
+    # stack) when a model is installed; NL-means fallback.
+    chain_tag = "BE(low-order)"
+    channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
+    work = np.moveaxis(data, 0, -1) if channels_first else data
+    denoiser = None
+    denoiser_note = None
+    if finish_denoiser in ("auto", "onnx"):
+        from astrostack.ai.onnx_denoise import try_create_denoiser
+
+        try:
+            denoiser = try_create_denoiser()
+        except Exception as exc:
+            if finish_denoiser == "onnx":
+                raise  # explicit "onnx": the user demanded the model — loud
+            # S25 / AP-17 (fixed here, card 57): a missing CUDA EP must not
+            # kill a finished stack at the last cosmetic step.  Named
+            # fallbacks only — the reason is printed and stamped into
+            # FINCHAIN, never swallowed (doctrine #5).
+            try:
+                denoiser = try_create_denoiser(use_gpu=False)
+                denoiser_note = f"N2V fell back to CPU: {exc}"
+            except Exception as exc2:
+                denoiser = None
+                denoiser_note = (
+                    f"N2V unavailable: {exc}; CPU attempt also failed: {exc2}"
+                )
+        if denoiser is not None and finish_denoiser == "auto":
+            # N2V is self-trained: a model trained on a DIFFERENT stack
+            # sees this stack's noise statistics as out-of-distribution
+            # and either flattens structure or ADDS high-frequency noise
+            # (measured on a 48-frame stack with the 825-frame model).
+            # "auto" therefore only trusts a model trained on THIS stack
+            # (sidecar "source" == the stack file); anything else falls
+            # back to NL-means.  Explicit "onnx" still forces the model.
+            try:
+                import json as _json
+
+                _sidecar = Path(denoiser.model_path).with_suffix(".json")
+                _src = (
+                    _json.loads(_sidecar.read_text()).get("source", "")
+                    if _sidecar.exists() else ""
+                )
+                if Path(_src).resolve() != main_stack.resolve():
+                    log.info(
+                        "Finish denoiser: N2V model was trained on %s, "
+                        "not this stack — falling back to NL-means "
+                        "(use finish_denoiser='onnx' to force it)",
+                        _src or "<unknown>",
+                    )
+                    denoiser = None
+            except Exception:
+                denoiser = None
+    if denoiser is not None:
+        from astrostack.ai.onnx_denoise import normalisation_from_sidecar
+
+        _mode = "luma" if finish_denoise_luma else "rgb"
+        norm, value = normalisation_from_sidecar(denoiser.model_path)
+        if norm == "sigma":
+            work = denoiser.denoise_tiled(
+                work, tile=512, overlap=32, sigma=value, mode=_mode,
+            )
+        else:
+            work = denoiser.denoise_tiled(
+                work, tile=512, overlap=32, scale=value, mode=_mode,
+            )
+        chain_tag += "+N2V-ONNX" + ("-L" if _mode == "luma" else "")
+        if denoiser_note:
+            chain_tag += "-CPU"
+            log.warning("Finish denoiser: %s", denoiser_note)
+        log.info("Finish denoiser: N2V ONNX (%s, mode=%s)",
+                 denoiser.model_path, _mode)
+    else:
+        from astrostack.postprocess import nlmeans_denoise
+
+        work = nlmeans_denoise(work)
+        chain_tag += "+NLmeans"
+        if denoiser_note:
+            chain_tag += "+S25-FALLBACK"
+            log.warning("Finish denoiser: %s — using NL-means", denoiser_note)
+
+    # GUIDED PASS (catalog + photon-recurrence): protect real signal
+    # (Gaia stars + >2.8-sigma stack detections), denoise everything
+    # else, then multiplicative WB from Gaia white stars.  All
+    # offline; silently skipped when no cache solves the field.
+    channels_first_pass = work.ndim == 3 and work.shape[0] == 3 and work.shape[-1] != 3
+    work_hwc = np.moveaxis(work, 0, -1) if channels_first_pass else work
+    try:
+        from astrostack.finish_guided import (
+            build_protect_mask, guided_finish_pass, solve_stack_wcs,
+            white_balance_from_catalog,
+        )
+
+        _lum = 0.299 * work_hwc[..., 0] + 0.587 * work_hwc[..., 1] \
+            + 0.114 * work_hwc[..., 2]
+        sol = solve_stack_wcs(_lum)
+        if sol is not None:
+            wcs, rms, cache_path = sol
+            protect, ginfo = build_protect_mask(_lum, wcs, cache_path)
+            work_hwc = guided_finish_pass(work_hwc, protect)
+            work_hwc, _gains, n_white = white_balance_from_catalog(
+                work_hwc, wcs, cache_path
+            )
+            chain_tag += "+GUIDED"
+            log.info(
+                "Guided finish: rms %.2f\" | %s | WB stars %d | gains %s",
+                rms, ginfo, n_white,
+                tuple(round(g, 4) for g in _gains),
+            )
+        else:
+            log.info(
+                "Guided finish skipped: no Gaia cache solves this field"
+            )
+    except Exception as exc:
+        log.warning("Guided finish failed (continuing): %s", exc)
+    work = work_hwc
+    data = np.moveaxis(work, -1, 0) if channels_first else work
+
+    # 2+3. Equalize residual per-channel sky, then gentle green
+    # reduction (LP skyglow is strongest in G).  The saved stack is
+    # channels-first; the in-memory colour ops want channels-last.
+    channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
+    if channels_first:
+        data = np.moveaxis(data, 0, -1)
+    data, _ped = background_neutralization(
+        np.where(np.isfinite(data), data, np.nan)
+    )
+    data = np.where(np.isfinite(data), data, 0.0).astype(np.float32)
+    data = scnr_green(data, amount=finish_scnr)
+    # Chroma flattening (Siril-ColorCalibration look): remove the
+    # large-scale R-G / B-G field from the sky background.  Post-BE
+    # backgrounds still mottle ~1 ADU at 100-500 px scales — invisible
+    # linearly, glaring after the 20-40x display stretch.
+    if finish_chroma_flatten and data.ndim == 3 and data.shape[2] == 3:
+        try:
+            from astrostack.stretch import flatten_background_chroma
+
+            data, _chroma = flatten_background_chroma(data)
+            log.info(
+                "Auto-finish chroma flatten: %s", _chroma
+            )
+        except Exception as exc:
+            log.warning("chroma flatten skipped: %s", exc)
+    if channels_first:
+        data = np.moveaxis(data, -1, 0)
+
+    finish_path = main_stack.with_name(main_stack.stem + "_finish.fits")
+    hdu = _fits.PrimaryHDU(data=data.astype(np.float32), header=header)
+    hdu.header["AUTOFIN"] = (True, "Auto-finish chain applied")
+    hdu.header["FINCHAIN"] = (
+        f"{chain_tag}+WB+SCNR{finish_scnr:g}",
+        "Auto-finish chain",
+    )
+    hdu.header["SCNRAMT"] = (finish_scnr, "SCNR green amount")
+    hdu.writeto(finish_path, overwrite=True)
+    log.info("Auto-finish written to %s", finish_path)
+
+    # Display preview from the finished image, next to the main one.
+    try:
+        from astrostack.export import save_jpg_preview
+
+        save_jpg_preview(
+            np.moveaxis(data, 0, -1) if channels_first else data,
+            finish_path.with_suffix(".jpg"),
+            saturation_boost=export_saturation_boost,
+        )
+    except Exception:
+        log.debug("finish preview export failed", exc_info=True)
+    return finish_path
+
+
+# ── the file-level chain ─────────────────────────────────────────────────────
+
+
+def _atomic_save_fits(path: Path, data: np.ndarray, header) -> None:
+    """Write a FITS next to the target, then swap it in (S32: no truncate-on-
+    open; the master is either the old one or the new one, never a torn file)."""
+    from astropy.io import fits
+
+    tmp = path.with_name(path.name + ".services-tmp")
+    hdu = fits.PrimaryHDU(data=np.asarray(data, dtype=np.float32), header=header)
+    hdu.writeto(tmp, overwrite=True)
+    os.replace(tmp, path)
+
+
+def apply_services(
+    master: Path,
+    options: ServiceOptions,
+) -> ServiceResult:
+    """Run the requested post-stack chain on the master file (card 57 §2).
+
+    Order matches the RAM pipeline exactly: palette → colour calibration →
+    RL deconvolution (pre-save there, here master write-back), deblending
+    (aux file only), auto-finish (its own file), preview export.  Only the
+    palette/colour/RL stages touch the master's pixels, and only they trigger
+    the atomic write-back.
+    """
+    master = Path(master)
+    if not master.is_file():
+        raise StackError(f"post-stack services: master not found: {master}")
+
+    with open_fits(master, memmap=False) as hdus:
+        data = np.asarray(hdus[0].data, dtype=np.float32)
+        header = hdus[0].header.copy()
+
+    channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
+    work = np.moveaxis(data, 0, -1) if channels_first else data
+    is_rgb = work.ndim == 3 and work.shape[-1] == 3
+    warnings: list[str] = []
+    changed = False
+    palette_applied = None
+    color_info = None
+    rl_info = None
+    deblend_info = None
+    applied: list[str] = []
+
+    if options.palette:
+        if not is_rgb:
+            msg = (f"palette {options.palette} skipped: the master is "
+                   "mono — there are no band planes to map")
+            warnings.append(msg)
+            print(f"astrostack: notice: {msg}", file=sys.stderr, flush=True)
+        else:
+            work = apply_palette(work, str(options.palette).upper())
+            palette_applied = str(options.palette).upper()
+            header["PALETTE"] = (palette_applied, "Narrowband palette mapping")
+            applied.append("palette")
+            changed = True
+
+    if options.color_calibrate:
+        if not is_rgb:
+            msg = "colour calibration skipped: the master is mono"
+            warnings.append(msg)
+            print(f"astrostack: notice: {msg}", file=sys.stderr, flush=True)
+        else:
+            work, color_info = guarded_color_calibrate(work)
+            applied.append("color_calibrate")
+            changed = True
+
+    if options.rl_iters is not None:
+        improved, rl_info, warning = apply_rl(
+            work, options.rl_iters, options.rl_psf_size
+        )
+        if warning is not None:
+            warnings.append(warning)
+            print(f"astrostack: warning: {warning}", file=sys.stderr, flush=True)
+        else:
+            work = improved
+            header["RLITER"] = (
+                int(options.rl_iters),
+                "Richardson-Lucy iterations (TV-damped)",
+            )
+            header["RLPSF"] = (int(options.rl_psf_size), "RL Gaussian PSF size")
+            applied.append("rl_deconv")
+            changed = True
+
+    if options.deblend:
+        deblend_info = apply_deblend(
+            work,
+            options.deblend_min_distance,
+            sources_path=master.with_name(master.stem + "_sources.fits"),
+        )
+        header["DEBLND"] = (1, "PAIS watershed deblending (see *_sources.fits)")
+        applied.append("deblend")
+        changed = True  # pixels identical, but the provenance card must land
+
+    if changed:
+        out = np.moveaxis(work, -1, 0) if channels_first else work
+        header["SERVICES"] = (
+            ",".join(applied), "post-stack services applied (card 57)",
+        )
+        _atomic_save_fits(master, out, header)
+
+    finish_path = None
+    if options.auto_finish:
+        palette_name = (options.palette or "").strip().upper()
+        if palette_name in PALETTES and palette_applied:
+            msg = (f"auto-finish skipped: palette {palette_name} is the "
+                   "colour convention — BE/SCNR would un-map it")
+            warnings.append(msg)
+            print(f"astrostack: notice: {msg}", file=sys.stderr, flush=True)
+        else:
+            try:
+                finish_path = run_auto_finish(
+                    master,
+                    data.shape,
+                    finish_scnr=options.finish_scnr,
+                    finish_denoiser=options.finish_denoiser,
+                    finish_denoise_luma=options.finish_denoise_luma,
+                    finish_chroma_flatten=options.finish_chroma_flatten,
+                    export_saturation_boost=options.export_saturation_boost,
+                )
+                applied.append("auto_finish")
+            except Exception as exc:
+                # Parity with the RAM door (process() caught _auto_finish
+                # failures and continued): the stack is DONE — a cosmetic
+                # chain must never take it down.  Loud and named, not silent.
+                msg = f"auto-finish failed: {exc} — master is unchanged"
+                warnings.append(msg)
+                print(f"astrostack: warning: {msg}", file=sys.stderr, flush=True)
+
+    export_paths: list[Path] = []
+    fmt = str(options.export_format or "none").lower()
+    if fmt in {"jpg", "png", "both"}:
+        from astrostack.export import save_jpg_preview, save_png_preview
+
+        final = work
+        if fmt in {"jpg", "both"}:
+            path = master.with_suffix(".jpg")
+            save_jpg_preview(
+                final, path,
+                saturation_boost=options.export_saturation_boost,
+            )
+            export_paths.append(path)
+        if fmt in {"png", "both"}:
+            path = master.with_suffix(".png")
+            save_png_preview(
+                final, path,
+                saturation_boost=options.export_saturation_boost,
+            )
+            export_paths.append(path)
+
+    return ServiceResult(
+        master=master,
+        palette=palette_applied,
+        color_cal=color_info,
+        rl=rl_info,
+        deblend=deblend_info,
+        finish_path=finish_path,
+        export_paths=tuple(export_paths),
+        warnings=tuple(warnings),
+    )

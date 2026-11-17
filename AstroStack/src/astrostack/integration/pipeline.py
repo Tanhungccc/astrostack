@@ -1190,37 +1190,22 @@ class IntegratedPipeline:
                 and stacked.ndim == 3 and stacked.shape[2] == 3):
             report("Color calibration", 0.97)
             try:
-                from astrostack.color_calib import color_calibrate
-
-                cal = color_calibrate(stacked)
-                # Guard: calibration must never invent signal.  Gains are
-                # bounded (WB on real stars); a broken fit (NaN/gain > 4x or
-                # a collapsed channel) keeps the neutralised stack instead.
-                gains = np.asarray(cal.white_balance_gains, dtype=np.float64)
-                ok = (
-                    np.all(np.isfinite(gains))
-                    and float(np.min(gains)) > 0.25
-                    and float(np.max(gains)) < 4.0
-                    and np.all(np.isfinite(cal.rgb))
+                from astrostack.integration.services import (
+                    guarded_color_calibrate,
                 )
-                if ok:
-                    stacked = cal.rgb
-                else:
-                    from astrostack.color_calib import neutralize_background
 
-                    stacked, _ = neutralize_background(
-                        np.asarray(stacked, dtype=np.float32)
-                    )
+                # One guard, one implementation (card 57): the same
+                # never-invent-signal gate the file-level pilot service runs.
+                stacked, info = guarded_color_calibrate(stacked)
+                if not info.get("applied", True):
                     self.logger.warning(
                         "Color gains out of range %s; kept neutralised stack",
-                        cal.white_balance_gains,
+                        info.get("gains"),
                     )
                 self.logger.info(
-                    "Color calibrated: bg=(%.1f, %.1f, %.1f), "
-                    "gains=(%.3f, %.3f, %.3f), %d stars",
-                    *cal.background_per_channel,
-                    *cal.white_balance_gains,
-                    cal.n_stars_used,
+                    "Color calibrated: bg=%s gains=%s stars=%s",
+                    info.get("background"), info.get("gains"),
+                    info.get("n_stars_used", 0),
                 )
             except Exception as exc:
                 self.logger.warning("Color calibration failed: %s", exc)
@@ -1918,176 +1903,25 @@ class IntegratedPipeline:
 
     # -- output -------------------------------------------------------------
     def _auto_finish(self, main_stack: Path, shape) -> Path:
-        """One-button post-stack finish: BE → neutralize → SCNR → denoise.
+        """One-button post-stack finish: BE -> neutralize -> SCNR -> denoise.
 
-        The main linear FITS is never modified — the finished image is
-        written next to it as ``<stem>_finish.fits`` with full provenance
-        header plus AUTOFIN cards.
+        The implementation lives in ``integration.services.run_auto_finish``
+        (card 57): the pilot door runs the SAME chain on the master file, so
+        the algorithm has one home and this method is the RAM pipeline's
+        delegate.  The main linear FITS is never modified -- the finished
+        image is written next to it as ``<stem>_finish.fits``.
         """
-        import shutil as _shutil
+        from astrostack.integration.services import run_auto_finish
 
-        from astropy.io import fits as _fits
-
-        from astrostack.postprocess import process_background_and_noise
-        from astrostack.stretch import background_neutralization, scnr_green
-
-        tmp_dir = Path(tempfile.mkdtemp(prefix="astrostack-finish-"))
-        atexit.register(_shutil.rmtree, tmp_dir, ignore_errors=True)
-        be_tmp = tmp_dir / "be.fits"
-
-        # 1. Background surface removal.
-        process_background_and_noise(
-            main_stack, be_tmp, tile_mb=256, denoise=False,
+        return run_auto_finish(
+            main_stack, shape,
+            finish_scnr=self.config.finish_scnr,
+            finish_denoiser=self.config.finish_denoiser,
+            finish_denoise_luma=self.config.finish_denoise_luma,
+            finish_chroma_flatten=self.config.finish_chroma_flatten,
+            export_saturation_boost=self.config.export_saturation_boost,
+            log=self.logger,
         )
-        with open_fits(be_tmp, memmap=False) as hdus:
-            data = np.asarray(hdus[0].data, dtype=np.float32)
-            header = hdus[0].header.copy()
-
-        # 4. Denoise: Noise2Astro N2V (ONNX, trained on the user's own
-        # stack) when a model is installed; NL-means fallback.
-        chain_tag = "BE(low-order)"
-        channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
-        work = np.moveaxis(data, 0, -1) if channels_first else data
-        denoiser = None
-        if self.config.finish_denoiser in ("auto", "onnx"):
-            from astrostack.ai.onnx_denoise import try_create_denoiser
-
-            denoiser = try_create_denoiser()
-            if denoiser is not None and self.config.finish_denoiser == "auto":
-                # N2V is self-trained: a model trained on a DIFFERENT stack
-                # sees this stack's noise statistics as out-of-distribution
-                # and either flattens structure or ADDS high-frequency noise
-                # (measured on a 48-frame stack with the 825-frame model).
-                # "auto" therefore only trusts a model trained on THIS stack
-                # (sidecar "source" == the stack file); anything else falls
-                # back to NL-means.  Explicit "onnx" still forces the model.
-                try:
-                    import json as _json
-
-                    _sidecar = Path(denoiser.model_path).with_suffix(".json")
-                    _src = (
-                        _json.loads(_sidecar.read_text()).get("source", "")
-                        if _sidecar.exists() else ""
-                    )
-                    if Path(_src).resolve() != Path(main_stack).resolve():
-                        self.logger.info(
-                            "Finish denoiser: N2V model was trained on %s, "
-                            "not this stack — falling back to NL-means "
-                            "(use finish_denoiser='onnx' to force it)",
-                            _src or "<unknown>",
-                        )
-                        denoiser = None
-                except Exception:
-                    denoiser = None
-        if denoiser is not None:
-            from astrostack.ai.onnx_denoise import normalisation_from_sidecar
-
-            _mode = "luma" if self.config.finish_denoise_luma else "rgb"
-            norm, value = normalisation_from_sidecar(denoiser.model_path)
-            if norm == "sigma":
-                work = denoiser.denoise_tiled(
-                    work, tile=512, overlap=32, sigma=value, mode=_mode,
-                )
-            else:
-                work = denoiser.denoise_tiled(
-                    work, tile=512, overlap=32, scale=value, mode=_mode,
-                )
-            chain_tag += "+N2V-ONNX" + ("-L" if _mode == "luma" else "")
-            self.logger.info("Finish denoiser: N2V ONNX (%s, mode=%s)",
-                             denoiser.model_path, _mode)
-        else:
-            from astrostack.postprocess import nlmeans_denoise
-
-            work = nlmeans_denoise(work)
-            chain_tag += "+NLmeans"
-
-        # GUIDED PASS (catalog + photon-recurrence): protect real signal
-        # (Gaia stars + >2.8-sigma stack detections), denoise everything
-        # else, then multiplicative WB from Gaia white stars.  All
-        # offline; silently skipped when no cache solves the field.
-        channels_first_pass = work.ndim == 3 and work.shape[0] == 3 and work.shape[-1] != 3
-        work_hwc = np.moveaxis(work, 0, -1) if channels_first_pass else work
-        try:
-            from astrostack.finish_guided import (
-                build_protect_mask, guided_finish_pass, solve_stack_wcs,
-                white_balance_from_catalog,
-            )
-
-            _lum = 0.299 * work_hwc[..., 0] + 0.587 * work_hwc[..., 1]                 + 0.114 * work_hwc[..., 2]
-            sol = solve_stack_wcs(_lum)
-            if sol is not None:
-                wcs, rms, cache_path = sol
-                protect, ginfo = build_protect_mask(_lum, wcs, cache_path)
-                work_hwc = guided_finish_pass(work_hwc, protect)
-                work_hwc, _gains, n_white = white_balance_from_catalog(
-                    work_hwc, wcs, cache_path
-                )
-                chain_tag += "+GUIDED"
-                self.logger.info(
-                    "Guided finish: rms %.2f\" | %s | WB stars %d | gains %s",
-                    rms, ginfo, n_white,
-                    tuple(round(g, 4) for g in _gains),
-                )
-            else:
-                self.logger.info(
-                    "Guided finish skipped: no Gaia cache solves this field"
-                )
-        except Exception as exc:
-            self.logger.warning("Guided finish failed (continuing): %s", exc)
-        work = work_hwc
-        data = np.moveaxis(work, -1, 0) if channels_first else work
-
-        # 2+3. Equalize residual per-channel sky, then gentle green
-        # reduction (LP skyglow is strongest in G).  The saved stack is
-        # channels-first; the in-memory colour ops want channels-last.
-        channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
-        if channels_first:
-            data = np.moveaxis(data, 0, -1)
-        data, _ped = background_neutralization(
-            np.where(np.isfinite(data), data, np.nan)
-        )
-        data = np.where(np.isfinite(data), data, 0.0).astype(np.float32)
-        data = scnr_green(data, amount=self.config.finish_scnr)
-        # Chroma flattening (Siril-ColorCalibration look): remove the
-        # large-scale R-G / B-G field from the sky background.  Post-BE
-        # backgrounds still mottle ~1 ADU at 100-500 px scales — invisible
-        # linearly, glaring after the 20-40x display stretch.
-        if self.config.finish_chroma_flatten and data.ndim == 3 and data.shape[2] == 3:
-            try:
-                from astrostack.stretch import flatten_background_chroma
-
-                data, _chroma = flatten_background_chroma(data)
-                self.logger.info(
-                    "Auto-finish chroma flatten: %s", _chroma
-                )
-            except Exception as exc:
-                self.logger.warning("chroma flatten skipped: %s", exc)
-        if channels_first:
-            data = np.moveaxis(data, -1, 0)
-
-        finish_path = main_stack.with_name(main_stack.stem + "_finish.fits")
-        hdu = _fits.PrimaryHDU(data=data.astype(np.float32), header=header)
-        hdu.header["AUTOFIN"] = (True, "Auto-finish chain applied")
-        hdu.header["FINCHAIN"] = (
-            f"{chain_tag}+WB+SCNR{self.config.finish_scnr:g}",
-            "Auto-finish chain",
-        )
-        hdu.header["SCNRAMT"] = (self.config.finish_scnr, "SCNR green amount")
-        hdu.writeto(finish_path, overwrite=True)
-        self.logger.info("Auto-finish written to %s", finish_path)
-
-        # Display preview from the finished image, next to the main one.
-        try:
-            from astrostack.export import save_jpg_preview
-
-            save_jpg_preview(
-                np.moveaxis(data, 0, -1) if channels_first else data,
-                finish_path.with_suffix(".jpg"),
-                saturation_boost=self.config.export_saturation_boost,
-            )
-        except Exception:
-            self.logger.debug("finish preview export failed", exc_info=True)
-        return finish_path
 
     @staticmethod
     def _frame_valid_rect(

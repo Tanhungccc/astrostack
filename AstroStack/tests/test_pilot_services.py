@@ -1,0 +1,302 @@
+"""AP-4 M3b (card 57): file-level post-stack services and the pilot door.
+
+The services must be pixel-identical to the RAM path's application of the
+same libraries (they ARE the same libraries — the parity here pins the
+layout conversion and the shared guards), the doors must compose
+plan → gated engine → services, and anything unmoved must be refused loudly
+(the refusal pins live in tests/test_adv_stack_method_loud.py).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+
+import numpy as np
+import pytest
+from astropy.io import fits
+
+from astrostack.errors import StackError
+from astrostack.integration import services as svc
+from astrostack.integration.services import ServiceOptions, apply_services
+
+
+# ── fixtures ────────────────────────────────────────────────────────────────
+
+
+def _star_frame(rng, size=128):
+    yy, xx = np.mgrid[0:size, 0:size]
+    sky = 1200.0 + 40.0 * (yy / size) + 25.0 * (xx / size)
+    arr = (sky + rng.normal(0, 30, (size, size))).clip(0, 65535)
+    for cy, cx in ((30, 30), (85, 95), (60, 25)):
+        arr = (arr + 3000 * np.exp(-(((yy - cy) ** 2 + (xx - cx) ** 2) / 8.0)))
+    return arr.clip(0, 65535).astype(np.uint16)
+
+
+def _session(tmp_path, n=4, size=128):
+    rng = np.random.default_rng(7)
+    session = tmp_path / "in"
+    session.mkdir()
+    frames = []
+    for i in range(n):
+        p = session / f"f{i}.fit"
+        hdu = fits.PrimaryHDU(data=_star_frame(rng, size))
+        hdu.header["BAYERPAT"] = "GRBG"  # the pilot route stacks Bayer mosaics
+        hdu.writeto(p, overwrite=True)
+        frames.append(p)
+    return session, frames
+
+
+def _write_master(tmp_path, data, name="master.fits"):
+    p = tmp_path / name
+    fits.PrimaryHDU(data=np.asarray(data, dtype=np.float32)).writeto(
+        p, overwrite=True
+    )
+    return p
+
+
+def _rgb(seed=3, size=48):
+    rng = np.random.default_rng(seed)
+    return (1000 + 200 * rng.random((size, size, 3))).astype(np.float32)
+
+
+def _sky_master(seed=3, size=256):
+    """A sky-like RGB cube: smooth background + noise + a few stars.
+
+    ``process_background_and_noise`` refuses a field with too few valid
+    (background-dominated) regions, so the auto-finish smoke needs a
+    realistic field, not uniform noise.
+    """
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:size, 0:size]
+    sky = 800.0 + 60.0 * (yy / size) + 40.0 * (xx / size)
+    planes = []
+    for c in range(3):
+        plane = sky + rng.normal(0, 15, (size, size))
+        for cy, cx in ((60, 60), (180, 120), (120, 200)):
+            plane += 3000 * np.exp(-(((yy - cy) ** 2 + (xx - cx) ** 2) / 18.0))
+        planes.append(plane)
+    return np.stack(planes).astype(np.float32)
+
+
+# ── service parity: the file path must equal the direct library call ────────
+
+
+def test_palette_service_matches_the_direct_call(tmp_path):
+    hwc = _rgb()
+    master = _write_master(tmp_path, np.moveaxis(hwc, -1, 0))
+    res = apply_services(master, ServiceOptions(palette="HOO"))
+    assert res.palette == "HOO"
+    got = np.moveaxis(
+        np.asarray(fits.getdata(master), dtype=np.float32), 0, -1
+    )
+    from astrostack.narrowband import map_planes
+
+    np.testing.assert_array_equal(got, map_planes(hwc, "HOO"))
+    assert fits.getheader(master)["PALETTE"] == "HOO"
+
+
+def test_rl_service_matches_the_direct_call(tmp_path):
+    from astrostack.integration.pipeline import improved_rl_deconvolution
+
+    hwc = _rgb(seed=5)
+    expected, used = improved_rl_deconvolution(hwc, iterations=2, psf_size=5)
+    master = _write_master(tmp_path, np.moveaxis(hwc, -1, 0))
+    res = apply_services(master, ServiceOptions(rl_iters=2, rl_psf_size=5))
+    assert res.rl == {"requested": 2, "iterations_used": int(used), "psf_size": 5}
+    got = np.moveaxis(
+        np.asarray(fits.getdata(master), dtype=np.float32), 0, -1
+    )
+    np.testing.assert_array_equal(got, expected)
+    hdr = fits.getheader(master)
+    assert hdr["RLITER"] == 2 and hdr["RLPSF"] == 5
+
+
+def test_rl_guard_keeps_the_original_on_nonfinite(monkeypatch):
+    import astrostack.integration.pipeline as pipe
+
+    def bad(im, iterations, psf_size):
+        return np.full_like(im, np.nan), iterations
+
+    monkeypatch.setattr(pipe, "improved_rl_deconvolution", bad)
+    arr = _rgb(seed=9)
+    out, info, warning = svc.apply_rl(arr, 3, 5)
+    assert info is None and warning and "non-finite" in warning
+    np.testing.assert_array_equal(out, arr)
+
+
+def test_color_guard_reject_path_never_invents_signal(monkeypatch):
+    class FakeCal:
+        rgb = np.ones((8, 8, 3), dtype=np.float32)
+        white_balance_gains = (0.1, 1.0, 9.0)  # out of range -> reject
+        background_per_channel = (1.0, 1.0, 1.0)
+        n_stars_used = 3
+
+    import astrostack.color_calib as cc
+
+    monkeypatch.setattr(cc, "color_calibrate", lambda im: FakeCal())
+    arr = _rgb(seed=11, size=8)
+    out, info = svc.guarded_color_calibrate(arr)
+    assert info["applied"] is False and "neutralised" in info["fallback"]
+    from astrostack.color_calib import neutralize_background
+
+    want, _ = neutralize_background(arr)
+    np.testing.assert_array_equal(out, want)
+
+
+def test_deblend_writes_sources_and_keeps_the_master(tmp_path):
+    rng = np.random.default_rng(2)
+    size = 64
+    yy, xx = np.mgrid[0:size, 0:size]
+    lum = (1200 + rng.normal(0, 20, (size, size))).astype(np.float32)
+    for cy, cx in ((20, 20), (44, 44)):
+        lum += 5000 * np.exp(-(((yy - cy) ** 2 + (xx - cx) ** 2) / 8.0))
+    master = _write_master(tmp_path, lum)
+    before = np.asarray(fits.getdata(master), dtype=np.float32).copy()
+    res = apply_services(master, ServiceOptions(deblend=True))
+    assert res.deblend is not None and res.deblend["sources"] >= 1
+    sources = tmp_path / "master_sources.fits"
+    assert sources.is_file()
+    assert fits.getheader(sources)["DEBLND"] == 1
+    np.testing.assert_array_equal(
+        np.asarray(fits.getdata(master), dtype=np.float32), before,
+        err_msg="deblend must not edit the master's pixels",
+    )
+    assert fits.getheader(master)["DEBLND"] == 1, (
+        "deblend is metadata-only, but its provenance card must land "
+        "(the RAM path stamped DEBLND in _save_result)"
+    )
+
+
+def test_auto_finish_smoke_master_untouched(tmp_path):
+    master = _write_master(tmp_path, _sky_master(), name="stack.fits")
+    before = hashlib.sha256(master.read_bytes()).hexdigest()
+    out = svc.run_auto_finish(master, (3, 256, 256))
+    assert out.name == "stack_finish.fits" and out.is_file()
+    hdr = fits.getheader(out)
+    assert hdr["AUTOFIN"] and "FINCHAIN" in hdr
+    assert hashlib.sha256(master.read_bytes()).hexdigest() == before, (
+        "auto-finish must never modify the main linear FITS"
+    )
+
+
+# ── the chain, atomic write-back, and the honesty invariants ───────────────
+
+
+def test_chain_writeback_is_atomic_and_stamped(tmp_path):
+    hwc = _rgb(seed=13)
+    master = _write_master(tmp_path, np.moveaxis(hwc, -1, 0))
+    res = apply_services(
+        master, ServiceOptions(palette="HOO", export_format="jpg")
+    )
+    hdr = fits.getheader(master)
+    assert hdr["SERVICES"] == "palette" and hdr["PALETTE"] == "HOO"
+    assert res.export_paths == (master.with_suffix(".jpg"),)
+    assert not list(tmp_path.glob("*.services-tmp")), "tmp file leaked"
+
+
+def test_service_requests_on_mono_master_warn_and_skip(tmp_path):
+    master = _write_master(tmp_path, np.zeros((32, 32), np.float32))
+    res = apply_services(
+        master, ServiceOptions(palette="SHO", color_calibrate=True)
+    )
+    assert res.palette is None and res.color_cal is None
+    assert len(res.warnings) == 2
+
+
+def test_missing_master_raises_loudly(tmp_path):
+    with pytest.raises(StackError, match="master not found"):
+        apply_services(tmp_path / "nope.fits", ServiceOptions(palette="HOO"))
+
+
+# ── the doors ───────────────────────────────────────────────────────────────
+
+
+def test_pilot_run_services_record_and_shrink_not_applied(tmp_path):
+    from astrostack.pilot.run import run as pilot_run
+
+    session, frames = _session(tmp_path)
+    out = tmp_path / "master.fits"
+    res = pilot_run(
+        frames, out,
+        recommendation=_rec(),
+        services=ServiceOptions(export_format="jpg"),
+        overwrite=True,
+    )
+    assert res.services is not None
+    assert res.services.export_paths == (out.with_suffix(".jpg"),)
+    # export alone covers no decision label; colour/finish stay honest
+    assert "colour" in res.not_applied and "finish" in res.not_applied
+    audit = json.loads(res.audit.read_text(encoding="utf-8"))
+    assert audit["services"]["export_paths"] == [str(out.with_suffix(".jpg"))]
+
+    # a finish run removes `finish` from the not-applied set
+    res2 = pilot_run(
+        frames, tmp_path / "m2.fits",
+        recommendation=_rec(),
+        services=ServiceOptions(auto_finish=True),
+        overwrite=True,
+    )
+    assert res2.services.finish_path is not None
+    assert "finish" not in res2.not_applied
+
+
+def test_pilot_run_rejects_a_wrong_services_type(tmp_path):
+    from astrostack.pilot.run import run as pilot_run
+
+    session, frames = _session(tmp_path, n=2)
+    with pytest.raises(StackError, match="ServiceOptions"):
+        pilot_run(frames, tmp_path / "m.fits", recommendation=_rec(),
+                  services={"palette": "HOO"}, overwrite=True)
+
+
+def _rec():
+    from astrostack.ai.agent import recommend_config
+
+    return recommend_config({"n_lights": 4, "mean_star_count": 30,
+                             "median_snr": 5.0, "mean_quality": 50.0,
+                             "quality_scores": [50.0] * 4, "shape": [64, 64],
+                             "files": []})
+
+
+def test_cmd_stack_pilot_door_end_to_end(tmp_path):
+    from astrostack.cli_advanced import main
+
+    session, frames = _session(tmp_path)
+    out = tmp_path / "out.fits"
+    rc = main([
+        "stack", str(session), "-o", str(out),
+        "--stack-method", "winsorized",   # the flipped contract: routed now
+        "--export", "jpg", "--quiet",
+    ])
+    assert rc == 0
+    assert out.is_file()
+    with fits.open(out) as hdus:
+        from astrostack.fits_stack import COMBINE_HEADER_CODES
+
+        assert int(hdus[0].header.get("NFRAMES", 0)) == 4
+        assert hdus[0].header.get("STACKMTH") == COMBINE_HEADER_CODES["winsorized-sigma"]
+    audit = json.loads((tmp_path / "out.plan.json").read_text(encoding="utf-8"))
+    assert audit["services"] is not None
+    assert audit["services"]["export_paths"] == [str(out.with_suffix(".jpg"))]
+    # auto-finish is ON by default on this door: either it ran or it said why not
+    assert audit["services"]["finish_path"] or audit["services"]["warnings"]
+    # winsorized reached the engine kwargs — the plan must say applied
+    assert audit["engine_kwargs"]["combine"] == "winsorized-sigma"
+    assert audit["plan"]["combine"]["applied"] is True
+
+
+def test_agent_summary_honest_about_services(tmp_path):
+    """Environment-independent honesty invariant (card 57 §5.5): `finish` is
+    not-applied iff the finish chain did not write its file."""
+    from astrostack.ai.agent import AstroStackAgent
+
+    session, frames = _session(tmp_path)
+    summary = AstroStackAgent().auto_process(session, tmp_path / "out")
+    assert summary["status"] == "ok", summary.get("error")
+    s = summary.get("services")
+    assert s is not None, "the agent door must run the service chain"
+    finish_ran = bool(s.get("finish_path"))
+    assert ("finish" in summary["not_applied"]) != finish_ran
+    assert ("colour" in summary["not_applied"]) != bool(
+        s.get("palette") or s.get("color_cal") is not None
+    )

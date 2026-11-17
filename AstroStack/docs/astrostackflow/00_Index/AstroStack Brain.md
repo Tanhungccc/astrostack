@@ -33,7 +33,7 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 ## Bước kế tiếp khả thi (2026-11-17)
 
 > [!todo] **Điểm resume cho phiên sau (viết 2026-11-17, sau phiên 19 = C1b)**
-> **C1b ĐÃ LÀM (card 56)** — đọc gạch đầu dòng là đủ:
+> **C1b + M3b ĐÃ LÀM (card 56 + 57)** — đọc gạch đầu dòng là đủ:
 > * Guard khung-đen + gate E25 gộp về **một** lượt đọc contiguous ngay tại chỗ sàng
 >   lọc cũ ⇒ đọc **4,01 → 3,01 frame-equivalents/frame**. ⚠️ bản đồ "3,01" cũ là
 >   **sai**: probe chỉ bọc `fits_stack._read_tile`, không thấy binding `read_tile`
@@ -52,14 +52,24 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 >   **ngoài lề** = `test_perf_60x60_under_budget` (budget 2 s đo 1,84–2,10 s trên
 >   CẢ engine cũ lẫn mới khi máy đang tải — flake tải, không liên quan).
 >
-> **Việc kế tiếp = AP-4 M3b** (Roadmap §4): nâng palette/PCC/RL deblend/auto-finish/
-> export thành service cấp-file rồi mới nối `cli_advanced stack` vào `pilot.run`
-> (M3a đã làm cửa agent đi `pilot.run` và **mất** các dịch vụ đó — đã kể tên trong
-> audit); rồi **M3c** (GUI worker). Song song theo số: **AP-19** `n_stars` −20 %/−18 %
-> trên Helix — axis thua duy nhất chưa có nguyên nhân; **AP-18b** residual ΔE ở
-> helix_825 = vignetting pha sắc ở biên (cần flat hoặc sky 2-D theo kênh);
-> **AP-27** gỡ việc `equalize_cfa` chặn fused + drizzle v2 (kèm C2' gains riding);
-> **AP-7b** đường cong FWHM-vs-smear (gate mở drizzle v2).
+> * **M3b (card 57)**: post-stack services (palette/colour/RL/deblend/auto-finish/
+>   export) đã là **service cấp-file** (`integration/services.py`) và
+>   `cli_advanced stack` đã đi qua `pilot.run` — cùng một đường với cửa agent.
+>   Thứ chưa chuyển được thì **từ chối lớn** (lucky, sigma, drizzle-scale,
+>   cfa-pattern), không phục vụ ngầm từ RAM path. Kèm: **S25/AP-17 sửa** (fallback
+>   N2V-GPU→N2V-CPU→NL-means có tên) và services đã sống sót trên master tiled
+>   thật có NaN biên (measurement fill + giữ trạng thái). `colour`/`finish` chỉ
+>   rời `not_applied` khi service thật sự chạy. Suite **1852 passed / 0 failed**.
+>
+> **Việc kế tiếp = AP-4 M3c** (Roadmap §4): GUI worker → `pilot.run`,
+> `IntegratedPipeline.process` chỉ còn cho preview/quality (docstring nói rõ);
+> offscreen smoke test vẫn phải ra master, không fallback ngầm. Lưu ý ràng buộc
+> "GUI làm sau cùng" (user, AP-14 🔒) — M3c là nối dây, không phải làm GUI mới.
+> Song song theo số: **AP-19** `n_stars` −20 %/−18 % trên Helix — axis thua duy
+> nhất chưa có nguyên nhân; **AP-18b** residual ΔE ở helix_825 = vignetting pha
+> sắc ở biên (cần flat hoặc sky 2-D theo kênh); **AP-27** gỡ việc `equalize_cfa`
+> chặn fused + drizzle v2 (kèm C2' gains riding); **AP-7b** đường cong
+> FWHM-vs-smear (gate mở drizzle v2).
 
 > [!info] Ba luật mới của năm hôm nay (2026-11-17) — đọc trước khi tối ưu tiếp
 > * **S32**: `open(path,'w')` **cắt ngắn file ngay khi mở**; một `UnicodeEncodeError`

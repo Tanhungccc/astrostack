@@ -41,6 +41,7 @@ def _write_synthetic_frames(tmp_path, n=4, blur_first=True):
             img, (i % 3, (i // 3) % 3), axis=(0, 1)
         ).astype(np.float32)
         hdu = pyfits.PrimaryHDU(data=shifted)
+        hdu.header["BAYERPAT"] = "GRBG"  # the pilot door stacks Bayer mosaics (card 57)
         hdu.writeto(d / f"frame{i:02d}.fits", overwrite=True)
     return d
 

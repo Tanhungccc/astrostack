@@ -903,14 +903,36 @@ class AstroStackAgent:
             #    (cards 48b/49), sentinel repair and drizzle.  A pilot failure
             #    returns status=error below; it never re-runs the RAM path.
             from astrostack.pilot.run import run as pilot_run
+            from astrostack.integration.services import ServiceOptions
 
             output_path = output_dir / "stacked_result.fits"
             report("execute", 0.18, "plan -> stack_fits (gated engine)")
+            # Card 57 / M3b: the post-stack services the agent door lost in
+            # M3a are file-level now and run on the master after the engine.
+            # Selected from the same recommendation the plan audited: palette
+            # only on cfa_split planes (auto_configure's rule), auto-finish
+            # when the brain's finish decision says noise2astro (the chain
+            # always denoises — running it under finish=none would apply work
+            # the plan refused), preview export like every door.
+            _palette = str(recommendation.get("palette", "RGB")).upper()
+            services = ServiceOptions(
+                palette=(
+                    _palette
+                    if (recommendation.get("cfa_split")
+                        and _palette in ("SHO", "HOO", "FORAXX"))
+                    else None
+                ),
+                auto_finish=(
+                    str(recommendation.get("denoise_method")) == "noise2astro"
+                ),
+                export_format="jpg",
+            )
             result = pilot_run(
                 light_files,
                 output_path,
                 analysis=analysis,        # Chronos D4: do not read the frames twice
                 recommendation=recommendation,
+                services=services,
                 overwrite=True,
                 progress_callback=lambda msg, frac: report(
                     "execute", 0.18 + float(frac) * 0.75, str(msg)),
@@ -935,10 +957,13 @@ class AstroStackAgent:
                 "decisions": {label: entry["value"]
                               for label, entry in plan_view.items()
                               if isinstance(entry, dict)},
-                # Decided != done.  Post-stack services (colour/PCC, denoise
-                # finish) and the fused/drizzle-v2 route selection still live in
-                # other doors, so say which choices never touched the pixels
-                # instead of letting a reader assume they did.
+                # Decided != done.  The fused/drizzle-v2 route selection still
+                # lives in other doors; the post-stack services ran HERE on the
+                # master (card 57) and shrink not_applied accordingly.  Say
+                # which choices never touched the pixels instead of letting a
+                # reader assume they did.
+                "services": (result.services.as_dict()
+                             if result.services is not None else None),
                 "not_applied": result.not_applied,
                 "deferred": list(plan_view.get("deferred", [])),
                 "pinned": list(plan_view.get("pinned", [])),

@@ -38,6 +38,7 @@ def _write_synthetic_frames(tmp_path, n=4, blur_first=True):
             img, (i % 3, (i // 3) % 3), axis=(0, 1)
         ).astype(np.float32)
         hdu = pyfits.PrimaryHDU(data=shifted)
+        hdu.header["BAYERPAT"] = "GRBG"  # the pilot door stacks Bayer mosaics (card 57)
         hdu.writeto(d / f"frame{i:02d}.fits", overwrite=True)
     return d
 
@@ -131,15 +132,16 @@ def test_cli_stack_flags_off_and_on(tmp_path, capsys):
     ) == 0
     assert out0.exists()
     assert not (tmp_path / "off_sources.fits").exists()
-    # --lucky selects the 2 sharpest of 4 frames
-    out1 = tmp_path / "lucky.fits"
-    assert _run_cli(
-        ["stack", str(d), "-o", str(out1),
-         "--lucky", "--lucky-fraction", "0.5",
-         "--no-auto-config", "--no-gpu"]
-    ) == 0
-    assert out1.exists()
-    assert "kept 2/4" in capsys.readouterr().out
+    # --lucky selects frames on the RAM StreamingStack only: the pilot door
+    # refuses it loudly instead of serving it from the old path (card 57 §3)
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(
+            ["stack", str(d), "-o", str(tmp_path / "lucky.fits"),
+             "--lucky", "--lucky-fraction", "0.5",
+             "--no-auto-config", "--no-gpu"]
+        )
+    assert "pilot door" in str(exc.value) and "--lucky" in str(exc.value)
+    assert not (tmp_path / "lucky.fits").exists(), "refusal must fire before I/O"
     # --deconv-rl applies the improved RL
     out2 = tmp_path / "rl.fits"
     assert _run_cli(

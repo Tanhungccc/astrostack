@@ -67,29 +67,6 @@ def _find_fits(patterns: List[str]) -> List[Path]:
     return sorted(set(files))
 
 
-def _parse_lucky_inputs(args, input_files):
-    """Resolve --lucky/--lucky-fraction into a config value (None = off).
-
-    Falls back to the plain combination (with a printed notice) when the
-    fraction is >= 1 (keep everything) or there are fewer than 2 frames;
-    raises for a non-positive fraction (meaningless).
-    """
-    if not args.lucky:
-        return None
-    fraction = args.lucky_fraction if args.lucky_fraction is not None else 0.5
-    if fraction >= 1.0:
-        print("Notice: --lucky-fraction >= 1 keeps every frame; falling back "
-              "to the plain combination")
-        return None
-    if fraction <= 0.0:
-        raise ValueError("--lucky-fraction must be in (0, 1)")
-    if len(input_files) < 2:
-        print(f"Notice: lucky imaging needs at least 2 frames (got "
-              f"{len(input_files)}); falling back to the plain combination")
-        return None
-    return fraction
-
-
 def _parse_rl_args(iters, psf):
     """Validate --deconv-iters/--deconv-psf; raises ValueError when out of range."""
     if iters is None:
@@ -297,24 +274,89 @@ def cmd_info(args):
     return 0
 
 
+def _recommendation_from_args(args) -> dict:
+    """--no-auto-config: the plan's inputs are the command line itself.
+
+    Returns the full key set ``plan.build_plan`` requires (it raises on a
+    missing key by design) with the values the pre-pilot ``ProcessingConfig``
+    path used for this door, and the caller pins every decision so the plan
+    reasons say "pinned by the user" — never "the agent recommended".
+    """
+    device, tile_mb = "cpu", 64
+    try:
+        from astrostack.device import adaptive_config
+
+        dev = adaptive_config()
+        device = dev["device"]
+        tile_mb = dev["tile_mb"]
+    except Exception:
+        pass
+    palette = "RGB"
+    if args.palette in ("SHO", "HOO", "FORAXX"):
+        palette = args.palette.upper()
+    return {
+        "mode": "fast" if args.fast else "best" if args.best else "balanced",
+        "stacking": args.stack_method or "sigma_clip",
+        "registration": args.reg_method or "auto",
+        "quality_threshold": float(
+            args.quality_threshold if args.quality_threshold is not None else 0.0
+        ),
+        "warm_fraction": 0.0,
+        "equalize_cfa": False,
+        "cfa_split": False,
+        "palette": palette,
+        "drizzle": bool(args.drizzle),
+        "drizzle_cfa": False,
+        "catalog_assisted_registration": False,
+        "device": "cpu" if not args.gpu else device,
+        "tile_mb": tile_mb,
+        "debayer_method": "vng",
+        "denoise_method": "none",
+        "deconv_method": "none",
+        "source_extraction": "sextractor",
+        "quality_mask": "none",
+        "reasons": ["--no-auto-config: values from the command line"],
+    }
+
+
 def cmd_stack(args):
     """Stack images with quality filtering and registration."""
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
 
-    # F2 (AUDIT_WIRING §2-F2): the in-memory GUI pipeline (StreamingStack)
-    # supports mean/weighted/sigma_clip only — accepting winsorized/linear_fit
-    # here silently degraded them to sigma_clip (doctrine 26 rule 5).  The
-    # out-of-core CLI implements both natively; reject loudly BEFORE any
-    # input I/O, with the exact command to use instead.
-    if getattr(args, "stack_method", None) in {"winsorized", "linear_fit"}:
+    # Card 51 M3b rule (card 57 §3): this door is the pilot now — anything the
+    # pilot/services path cannot express is REFUSED loudly before any input
+    # I/O, never silently served by the old RAM path.  (--stack-method
+    # winsorized/linear_fit used to be refused here for a different reason —
+    # StreamingStack could not express them; stack_fits implements all 9
+    # combines natively, so they are routed now.)
+    refusals = []
+    if getattr(args, "lucky", False):
+        frac = getattr(args, "lucky_fraction", None)
+        if frac is not None and frac >= 1.0:
+            # Historical no-op semantics kept (card 57 §3): a fraction >= 1
+            # means "keep every frame", i.e. the plain combination — no
+            # unmoved feature is being requested here.
+            print("Notice: --lucky-fraction >= 1 keeps every frame; falling "
+                  "back to the plain combination")
+        else:
+            refusals.append(
+                "--lucky: lucky imaging is a RAM StreamingStack "
+                "selection and has no file-level form yet (card 57 §3)")
+    if args.sigma != 4.0:
+        refusals.append(
+            f"--sigma {args.sigma}: the Plan has no sigma decision field yet, "
+            "so the pilot could not audit it (card 57 §3)")
+    if args.drizzle_scale != 2.0:
+        refusals.append(
+            f"--drizzle-scale {args.drizzle_scale}: the Plan has no "
+            "drizzle-scale decision field yet (card 57 §3)")
+    if args.cfa_pattern:
+        refusals.append(
+            "--cfa-pattern: the Plan has no cfa-pattern decision field yet "
+            "(card 57 §3)")
+    if refusals:
         raise SystemExit(
-            "astrostack-adv: --stack-method "
-            f"{args.stack_method} is not supported by the in-memory GUI "
-            "pipeline (StreamingStack supports mean/weighted/sigma_clip "
-            "only).  Use the out-of-core CLI instead: astrostack stack ... "
-            "--combine "
-            + ("winsorized-sigma" if args.stack_method == "winsorized" else "linear-fit")
-        )
+            "astrostack-adv stack (pilot door): " + "; ".join(refusals))
 
     input_files = _find_fits(args.input)
     if not input_files:
@@ -323,9 +365,10 @@ def cmd_stack(args):
 
     print(f"Found {len(input_files)} input files")
 
-    # Wave-3 optional stages (deblend / lucky / RL) — all OFF by default.
+    # Post-stack stages: RL/deblend ride the file-level services (card 57);
+    # the card-35 --bg-* and card-36 --deconv-mode passes stay file-level
+    # after the services.  All optional and OFF by default.
     try:
-        lucky_fraction = _parse_lucky_inputs(args, input_files)
         rl_iters, rl_psf = None, 15
         if args.deconv_rl:
             rl_iters, rl_psf = _parse_rl_args(
@@ -356,78 +399,82 @@ def cmd_stack(args):
     else:
         print("GPU acceleration disabled (--no-gpu)")
 
-    from astrostack.integration.pipeline import (
-        IntegratedPipeline,
-        ProcessingConfig,
-        ProcessingMode,
-        StackingMethod,
-        RegistrationMethod,
-    )
+    from astrostack.integration.services import ServiceOptions
+    from astrostack.pilot.plan import DECISION_FIELDS
+    from astrostack.pilot.run import analyze as pilot_analyze
+    from astrostack.pilot.run import run as pilot_run
 
-    mode = ProcessingMode.BALANCED
-    if args.fast:
-        mode = ProcessingMode.FAST
-    elif args.best:
-        mode = ProcessingMode.BEST
-
-    # "dft" = phase correlation, the last-resort translation-only rung of
-    # the registration ladder (peak/secondary ratio >= 1.5 + z > 0 gates;
-    # card 41 A.7).  "auto" runs star first and only falls to PC when the
-    # star path fails.
-    reg_map = {
-        "auto": RegistrationMethod.AUTO,
-        "dft": RegistrationMethod.DFT,
-        "star": RegistrationMethod.STAR_BASED,
-    }
-    stack_map = {"average": StackingMethod.AVERAGE, "median": StackingMethod.MEDIAN,
-                 "sigma_clip": StackingMethod.SIGMA_CLIP, "weighted": StackingMethod.WEIGHTED}
-
-    # AI agent pre-stack analysis: on by default. Parameters the user
-    # explicitly passed are pinned and never overridden by the agent.
+    # The brain recommends, the user overrides and pins (card 51 §3.3): an
+    # explicit flag becomes a recommendation override PLUS a pin, so the
+    # plan's reason says "pinned by the user" instead of pretending the
+    # brain chose it.
     pinned = set()
-    if args.fast or args.best:
-        pinned.add("mode")
+    overrides = {}
     if args.stack_method:
-        pinned.add("stacking_method")
+        overrides["stacking"] = args.stack_method
+        pinned.add("combine")
     if args.reg_method:
-        pinned.add("registration_method")
+        overrides["registration"] = args.reg_method
+        pinned.add("registration_model")
     if args.quality_threshold is not None:
+        overrides["quality_threshold"] = float(args.quality_threshold)
         pinned.add("quality_threshold")
     if args.drizzle:
-        pinned.add("use_drizzle")
-    if args.palette != "auto":
-        pinned.add("narrowband_palette")
+        overrides["drizzle"] = True
+        pinned.add("drizzle")
+    if not use_gpu:
+        overrides["device"] = "cpu"
+        pinned.add("device")
+    if args.fast or args.best:
+        # --fast/--best keep quick_stack's documented mode semantics
+        # (pipeline.quick_stack): fast = mean + Q30; best = sigma-clip + Q70
+        # and no drizzle.  Explicit user flags win over the mode default.
+        if not args.stack_method:
+            overrides["stacking"] = "average" if args.fast else "sigma_clip"
+            pinned.add("combine")
+        if args.quality_threshold is None:
+            overrides["quality_threshold"] = 30.0 if args.fast else 70.0
+            pinned.add("quality_threshold")
+        if args.best and not args.drizzle:
+            overrides["drizzle"] = False
+            pinned.add("drizzle")
+
+    analysis = None
+    if args.no_auto_config:
+        # "No brain": the plan's inputs are the command line itself, and
+        # every decision is pinned (the plan reasons then say "pinned by the
+        # user", never "the agent recommended").
+        recommendation = _recommendation_from_args(args)
+        pinned |= set(DECISION_FIELDS)
+    else:
+        print("AI agent: auto-analyzing dataset before stacking "
+              "(--no-auto-config to disable)")
+        analysis = pilot_analyze(input_files)
+        from astrostack.ai.agent import recommend_config
+
+        recommendation = recommend_config(analysis)
+    recommendation = dict(recommendation)
+    recommendation.update(overrides)
     if pinned:
         print(f"User-pinned (AI won't override): {', '.join(sorted(pinned))}")
-    elif not args.no_auto_config:
-        print("AI agent: auto-analyzing dataset before stacking (--no-auto-config to disable)")
 
-    config = ProcessingConfig(
-        mode=mode,
-        stacking_method=stack_map.get(args.stack_method or "sigma_clip", StackingMethod.SIGMA_CLIP),
-        registration_method=reg_map.get(args.reg_method or "auto", RegistrationMethod.AUTO),
-        quality_threshold=(
-            args.quality_threshold if args.quality_threshold is not None else 0.0
-        ),
-        sigma_threshold=args.sigma,
-        use_drizzle=args.drizzle,
-        drizzle_scale=args.drizzle_scale,
-        cfa_pattern_override=args.cfa_pattern,
-        color_calibrate=getattr(args, "color_cal", False),
-        narrowband_palette=(
-            None if args.palette == "auto"
-            else args.palette.upper()  # "NONE" = explicitly disabled
-        ),
+    palette_arg = None
+    if args.palette == "auto":
+        _p = str(recommendation.get("palette", "RGB")).upper()
+        if _p in ("SHO", "HOO", "FORAXX") and recommendation.get("cfa_split"):
+            palette_arg = _p
+    elif args.palette != "none":
+        palette_arg = args.palette.upper()
+
+    services = ServiceOptions(
+        palette=palette_arg,
+        color_calibrate=bool(args.color_cal),
+        rl_iters=rl_iters,
+        rl_psf_size=rl_psf or 15,
+        deblend=args.deblend,
         auto_finish=not args.no_auto_finish,
         export_format=args.export,
         export_saturation_boost=args.saturation_boost,
-        use_cuda=use_gpu,
-        auto_config=not args.no_auto_config,
-        pinned=pinned,
-        deblend=args.deblend,
-        lucky_fraction=lucky_fraction,
-        rl_iters=rl_iters,
-        rl_psf_size=rl_psf,
     )
 
     def progress(msg, frac):
@@ -437,9 +484,15 @@ def cmd_stack(args):
         print(f"\r  [{bar}] {frac:.0%}  {msg:<50}", end="", flush=True)
 
     try:
-        pipeline = IntegratedPipeline(config)
-        result = pipeline.process(input_files, output_path=Path(args.output),
-                                  progress_callback=progress if not args.quiet else None)
+        result = pilot_run(
+            input_files, Path(args.output),
+            analysis=analysis,
+            recommendation=recommendation,
+            pinned=pinned,
+            services=services,
+            overwrite=True,
+            progress_callback=progress if not args.quiet else None,
+        )
         # Card 35 (C35/item 22): opt-in post-stack background extraction on
         # the main output.  With every --bg-* flag at its default nothing
         # runs here — the output is byte-identical to the pre-card behaviour.
@@ -482,23 +535,33 @@ def cmd_stack(args):
             )
         print()
         print("\n=== Processing Complete ===")
-        print(f"  Used:    {result.processed_count} frames")
-        print(f"  Rejected:{result.rejected_count} frames")
-        print(f"  Time:    {result.processing_time:.1f}s")
-        if result.quality_scores:
-            print(f"  Quality: {min(result.quality_scores):.1f} – {max(result.quality_scores):.1f}")
+        print(f"  Used:    {result.frames_kept} frames")
+        if result.frames_excluded:
+            print(f"  Excluded (auto-exclude gate): {result.frames_excluded}")
+        print(f"  Time:    {result.seconds:.1f}s (stack)")
         print(f"  Output:  {args.output}")
-        deblend = result.metadata.get("deblend")
-        if deblend:
-            print(f"  Deblend: {deblend['sources']} sources "
-                  f"({deblend['pixels_labeled']} px labeled) → "
-                  f"{Path(args.output).stem}_sources.fits")
-        rl = result.metadata.get("rl_deconv")
-        if rl:
-            print(f"  RL deconvolution: {rl['iterations_used']}/{rl['requested']} "
-                  f"iterations used (TV-damped, PSF {rl['psf_size']})")
-        for w in result.warnings:
-            print(f"  NOTE: {w}")
+        if result.not_applied:
+            print(f"  NOT APPLIED: {', '.join(result.not_applied)}")
+        if result.services is not None:
+            s = result.services
+            if s.palette:
+                print(f"  Palette: {s.palette}")
+            if s.color_cal is not None:
+                print(f"  Colour calibration: gains={s.color_cal.get('gains')} "
+                      f"stars={s.color_cal.get('n_stars_used', 0)}")
+            if s.deblend is not None:
+                print(f"  Deblend: {s.deblend['sources']} sources "
+                      f"({s.deblend['pixels_labeled']} px labeled) → "
+                      f"{Path(args.output).stem}_sources.fits")
+            if s.rl is not None:
+                print(f"  RL deconvolution: {s.rl['iterations_used']}/{s.rl['requested']} "
+                      f"iterations used (TV-damped, PSF {s.rl['psf_size']})")
+            if s.finish_path:
+                print(f"  Auto-finish: {s.finish_path}")
+            for preview in s.export_paths:
+                print(f"  Preview: {preview}")
+            for w in s.warnings:
+                print(f"  NOTE: {w}")
         return 0
     except Exception as exc:
         print(f"\nError: {exc}", file=sys.stderr)

@@ -494,37 +494,33 @@ def test_abe_background_subtract_byte_identical():
 # ---------------------------------------------------------------------------
 
 def _stub_pipeline(monkeypatch, written):
-    """Replace IntegratedPipeline with a stub that "stacks" by writing a
-    fixed synthetic FITS, so cmd_stack's default-path and bg-pass wiring can
-    be tested end-to-end without the real pipeline.  ``written`` collects
-    (sha256 of the raw file bytes, float32 data copy) per run."""
-    from astrostack.integration import pipeline as plmod
+    """Replace the ENGINE seam (``pilot.run.run``) with a stub that "stacks"
+    by writing a fixed synthetic FITS, so cmd_stack's default-path and
+    bg-pass wiring can be tested end-to-end without a real stack.  (Card 57:
+    the door is the pilot now — the old stub replaced ``IntegratedPipeline``,
+    which this door no longer calls.)  ``written`` collects (sha256 of the
+    raw file bytes, float32 data copy) per run."""
+    import astrostack.pilot.run as prun
+    from astrostack.pilot.run import RunResult
 
-    class _StubResult:
-        processed_count = 2
-        rejected_count = 0
-        processing_time = 0.1
-        quality_scores = None
-        warnings: list = []
-        metadata: dict = {}
+    def fake_run(inputs, output, **kwargs):
+        # 128x192: the 25px sample patches fit a 5x5 grid without
+        # dedupe collapse, so both bg models can actually fit.
+        output = Path(output)
+        img, _ = _vignette_scene(stars=False)
+        fits.PrimaryHDU(data=img).writeto(output, overwrite=True)
+        raw = output.read_bytes()
+        written.append(
+            (hashlib.sha256(raw).hexdigest(),
+             np.asarray(img, dtype=np.float32).copy())
+        )
+        return RunResult(
+            plan=None, master=output, audit=prun.audit_path_for(output),
+            kwargs={}, n_frames=len(inputs), seconds=0.1,
+            engine_facts={}, services=None,
+        )
 
-    class _StubPipeline:
-        def __init__(self, config):
-            self.config = config
-
-        def process(self, input_files, output_path=None, progress_callback=None):
-            # 128x192: the 25px sample patches fit a 5x5 grid without
-            # dedupe collapse, so both bg models can actually fit.
-            img, _ = _vignette_scene(stars=False)
-            fits.PrimaryHDU(data=img).writeto(output_path, overwrite=True)
-            raw = Path(output_path).read_bytes()
-            written.append(
-                (hashlib.sha256(raw).hexdigest(),
-                 np.asarray(img, dtype=np.float32).copy())
-            )
-            return _StubResult()
-
-    monkeypatch.setattr(plmod, "IntegratedPipeline", _StubPipeline)
+    monkeypatch.setattr(prun, "run", fake_run)
 
 
 def _two_input_fits(tmp_path):

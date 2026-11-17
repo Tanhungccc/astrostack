@@ -193,6 +193,9 @@ class RunResult:
     n_frames: int
     seconds: float
     engine_facts: dict = field(default_factory=dict)
+    #: ``integration.services.ServiceResult`` when the caller requested the
+    #: file-level post-stack chain (card 57); None otherwise.
+    services: Any = None
 
     def summary(self) -> str:
         excluded = self.frames_excluded
@@ -247,8 +250,20 @@ class RunResult:
         """Decisions this executor recorded but did not act on.
 
         Callers print it; nobody may read ``plan.finish`` as "denoise ran".
+        Post-stack services act OUTSIDE ``to_stack_kwargs`` (card 57), so a
+        label leaves this list only when the service that would apply it
+        actually ran on the master: ``colour`` by a palette mapping or the
+        colour calibration, ``finish`` by ``<stem>_finish.fits``.
         """
-        return [label for label in DECISION_FIELDS if label not in EXECUTED_LABELS]
+        base = [label for label in DECISION_FIELDS if label not in EXECUTED_LABELS]
+        if self.services is None:
+            return base
+        covered: set = set()
+        if self.services.palette or self.services.color_cal is not None:
+            covered.add("colour")
+        if self.services.finish_path is not None:
+            covered.add("finish")
+        return [label for label in base if label not in covered]
 
     def as_dict(self) -> dict:
         return {
@@ -256,6 +271,8 @@ class RunResult:
             "seconds": round(self.seconds, 2),
             "frames": self.n_frames,
             "engine_facts": self.engine_facts,
+            "services": (self.services.as_dict()
+                         if self.services is not None else None),
             "plan": _plan_dict(self.plan),
             "engine_kwargs": {k: (str(v) if isinstance(v, Path) else v)
                               for k, v in self.kwargs.items()},
@@ -307,6 +324,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         calib: Mapping[str, Any] | None = None, overwrite: bool = False,
         resume: bool = False, tile_mb: int | None = None,
         wcs_header: Mapping[str, Any] | None = None,
+        services: Any = None,
         progress_callback=None,
         dry_run: bool = False) -> RunResult:
     """Execute the session through ``stack_fits`` — the only engine here.
@@ -328,6 +346,12 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     dry_run
         Resolve and audit without touching pixels (``--dry-run`` parity with the
         CLI's existing preflight, cli.py:746).
+    services
+        An ``integration.services.ServiceOptions`` (or None): the file-level
+        post-stack chain (palette, colour/PCC, RL, deblend, auto-finish,
+        export) applied to the master after the engine wrote it (card 57).
+        It runs HERE, never in a fallback engine — the master is always the
+        gated engine's, and the audit records what actually ran.
 
     Raises
     ------
@@ -339,6 +363,13 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     """
     frames = resolve_frames(inputs)
     out = Path(output)
+    if services is not None:
+        from astrostack.integration.services import ServiceOptions
+
+        if not isinstance(services, ServiceOptions):
+            raise StackError(
+                "pilot.run: services must be a services.ServiceOptions, got "
+                f"{type(services).__name__} — fix the caller")
 
     if plan is None:
         _report(progress_callback, "Analyzing dataset", 0.02)
@@ -386,9 +417,15 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
 
     facts = _engine_facts(out)
     _report(progress_callback, "Reading engine provenance from the master header", 0.97)
+    services_result = None
+    if services is not None:
+        from astrostack.integration.services import apply_services
+
+        _report(progress_callback, "Post-stack services", 0.98)
+        services_result = apply_services(out, services)
     res = RunResult(plan=plan, master=out, audit=audit_path_for(out),
                     kwargs=kwargs, n_frames=len(frames), seconds=seconds,
-                    engine_facts=facts)
+                    engine_facts=facts, services=services_result)
     audit_path_for(out).write_text(json.dumps(res.as_dict(), indent=1,
                                               ensure_ascii=False), encoding="utf-8")
     _report(progress_callback, res.summary(), 1.0)
