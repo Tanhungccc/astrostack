@@ -15,6 +15,11 @@ number in an earlier version):
 3. **reads are the primary evidence, wall time secondary** -- read counts are
    deterministic, timing on this machine is not.
 4. scratch goes to ``TMPDIR`` (D: drive here; C: is nearly full).
+5. **wrap EVERY binding of the pixel readers, identity-based** (card 56 §1) --
+   patching ``fits_stack._read_tile`` alone missed ``auto_exclusion``'s own
+   ``from ... import read_tile``: its whole-frame gate read was invisible and
+   the map said 3.01 frame-equivalents when the truth was 4.01.  A monkeypatch
+   of one module's name does not see other modules' bindings.
 
 Usage:
     TMPDIR=D:/tapcode/AstroStack/.zzscratch PYTHONPATH=src PYTHONUTF8=1 py -3.13 \
@@ -41,6 +46,36 @@ from astropy.io import fits  # noqa: E402
 
 HERE = Path(__file__).name
 WRAPPERS = {"_read_tile", "counted_read_tile", "_call_site", "_read_bytes"}
+READER_ATTRS = ("read_tile", "read_tile_strided", "read_rgb_channel", "read_rgb_tile")
+
+
+def wrap_all_bindings(make_wrapper):
+    """Patch EVERY astrostack binding of the fits_io pixel readers.
+
+    Identity-based (hygiene rule 5): any attribute of any loaded astrostack
+    module that IS one of the reader function objects gets its own wrapper.
+    Each wrapper calls the ORIGINAL object directly, so overlapping bindings
+    (``fits_stack._read_tile`` is ``fits_io.read_tile``) cannot double count.
+    Returns an ordered [(module, attr, original)] list for exact restore.
+    """
+    import astrostack.fits_io as fio
+
+    targets = {getattr(fio, name) for name in READER_ATTRS if hasattr(fio, name)}
+    patched = []
+    for mod_name, mod in list(sys.modules.items()):
+        if mod_name != "astrostack" and not mod_name.startswith("astrostack."):
+            continue
+        for attr in list(vars(mod)):
+            fn = getattr(mod, attr, None)
+            if callable(fn) and fn in targets:
+                setattr(mod, attr, make_wrapper(fn))
+                patched.append((mod_name, attr, fn))
+    return patched
+
+
+def unwrap_all_bindings(patched):
+    for mod_name, attr, fn in patched:
+        setattr(sys.modules[mod_name], attr, fn)
 
 
 def _call_site() -> str:
@@ -70,19 +105,23 @@ def one_run(paths: list[str], *, equalize: bool, workers: int) -> dict:
     orig = fs._read_tile
     names = {Path(p).name: p for p in paths}
 
-    def counted(path, y_start, y_end, *a, **kw):
-        data = orig(path, y_start, y_end, *a, **kw)
-        key = names.get(Path(str(path)).name)
-        if key is not None:
-            reads[key] += 1
-            # keyed by CALL SITE, not by file: the per-site table below looks up
-            # site strings, and keying bytes by file made every row print 0.00 eq
-            # while only the grand total stayed correct.
-            site_bytes[_call_site()] += int(np.size(data)) * 4
-            sites[_call_site()] += 1
-        return data
+    def make_counted(orig_fn):
+        def counted(*a, **kw):
+            data = orig_fn(*a, **kw)
+            name = a[0] if a else kw.get("path")
+            key = names.get(Path(str(name)).name)
+            if key is not None:
+                reads[key] += 1
+                # keyed by CALL SITE, not by file: the per-site table below looks up
+                # site strings, and keying bytes by file made every row print 0.00 eq
+                # while only the grand total stayed correct.
+                site = _call_site()
+                site_bytes[site] += int(np.size(data)) * 4
+                sites[site] += 1
+            return data
+        return counted
 
-    fs._read_tile = counted
+    patched = wrap_all_bindings(make_counted)
     try:
         t0 = time.perf_counter()
         fs.stack_fits(paths, str(out), register_grbg=True, device="cpu",
@@ -90,7 +129,8 @@ def one_run(paths: list[str], *, equalize: bool, workers: int) -> dict:
                       normalize="addscale", equalize_cfa=equalize, overwrite=True)
         wall = time.perf_counter() - t0
     finally:
-        fs._read_tile = orig
+        unwrap_all_bindings(patched)
+    del orig
 
     per = [reads[p] for p in paths]
     return {"wall": wall, "reads": per, "bytes": sum(site_bytes.values()),

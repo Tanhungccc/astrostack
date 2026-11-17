@@ -200,31 +200,21 @@ def mad_to_sigma_fallback(mad: float, finite: np.ndarray) -> float:
     return 1.4826 * mad if mad > 0 else float(np.std(finite))
 
 
-def _frame_stat(
+def frame_stats_from_data(
     path: Path,
-    shape: tuple[int, int],
+    data: np.ndarray,
     policy: ExclusionPolicy,
 ) -> FrameStat:
-    """Read one frame's 1/4 downsample and derive all gate/normalize stats.
+    """Pure: derive all gate/normalize stats from one pre-read frame (C1b).
 
-    I/O pattern copied from ``fits_stack._estimate_frame_normalization``:
-    one full-frame ``read_tile`` + stride-4 subsample (1/16 the samples),
-    per-channel median + 1.4826*MAD with the identical degenerate guards.
-    Any read failure yields NaN statistics (the frame stays; the upstream
-    black/corrupt reject and the normalize fallback own that failure).
+    The statistics half of :func:`_frame_stat`, minus the read, so a caller
+    that already holds the full frame (AP-21/C1b: the black/corrupt guard's
+    shared contiguous read, card 56) computes the SAME numbers without a
+    second traversal.  ``data`` is the full frame as ``read_tile`` returns
+    it (float32, 2-D mosaic or 3-D RGB).  Field-for-field identical to
+    ``_frame_stat`` on the same pixels — pinned by
+    ``tests/test_frame_stats_pass.py``.
     """
-    try:
-        data = read_tile(path, 0, shape[0])
-    except Exception:
-        return FrameStat(
-            name=path.name,
-            path=path,
-            raw_median=math.nan,
-            star_masked_median=math.nan,
-            n_samples=0,
-            locations=(math.nan,),
-            scales=(math.nan,),
-        )
     if data.ndim == 3:
         sub = data[:, ::4, ::4]
         channels = [np.asarray(c).ravel() for c in sub]
@@ -272,6 +262,34 @@ def _frame_stat(
         locations=tuple(float(v) for v in locations),
         scales=tuple(float(v) for v in scales),
     )
+
+
+def _frame_stat(
+    path: Path,
+    shape: tuple[int, int],
+    policy: ExclusionPolicy,
+) -> FrameStat:
+    """Read one frame's 1/4 downsample and derive all gate/normalize stats.
+
+    I/O pattern copied from ``fits_stack._estimate_frame_normalization``:
+    one full-frame ``read_tile`` + stride-4 subsample (1/16 the samples),
+    per-channel median + 1.4826*MAD with the identical degenerate guards.
+    Any read failure yields NaN statistics (the frame stays; the upstream
+    black/corrupt reject and the normalize fallback own that failure).
+    """
+    try:
+        data = read_tile(path, 0, shape[0])
+    except Exception:
+        return FrameStat(
+            name=path.name,
+            path=path,
+            raw_median=math.nan,
+            star_masked_median=math.nan,
+            n_samples=0,
+            locations=(math.nan,),
+            scales=(math.nan,),
+        )
+    return frame_stats_from_data(path, data, policy)
 
 
 def collect_ramp_stats(

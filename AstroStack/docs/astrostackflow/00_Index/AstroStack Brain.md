@@ -11,8 +11,8 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > AstroStack là pipeline stack ảnh thiên văn bằng Python 3.13: đọc FITS → calibrate → register → tile-stack/reject → mosaic → post-process. Hiện có **3 engine stacking song song** (gốc, tiled-GPU, fused frame-major) — đây là cả sức mạnh lẫn nợ.
 
 > [!info] Trạng thái (cập nhật 2026-11-16, phiên 8)
-> - **Việc đã ghi gần nhất**: card 50 (AP-2) → `feat(qc): beauty metrics + head-to-head Siril harness`; trước đó AP-1 `c08164f`, card 49 `6dd107b`, S23 `4ae3058`. Hash thật: `git log -1`.
-> - **Full suite**: **1644 passed / 23 skipped / 0 failed** (621 s). Chuỗi: 1589 (47) → 1610 (48b) → 1612 (S22) → 1625 (49+S23) → 1632 (AP-1) → 1644 (AP-2).
+> - **Việc đã ghi gần nhất**: **AP-21/C1b** (card 56) — guard + gate E25 gộp một lượt đọc, 4,01 → 3,01 eq, `max |Δ| = 0` giữ trọn; trước đó phiên 17–18 (card 54/55, S32/S33). Hash thật: `git log -1`.
+> - **Full suite**: **1832 passed / 23 skipped** (phiên 19; 1 fail ngoài lề = perf-budget flake `test_perf_60x60_under_budget`, đo 1,84–2,10 s vs budget 2 s trên cả engine cũ/mới khi máy tải). Chuỗi: 1589 (47) → 1610 (48b) → 1612 (S22) → 1625 (49+S23) → 1632 (AP-1) → 1644 (AP-2) → 1809 (phiên 17–18) → 1832 (C1b).
 > - **Cái thước đã có** (card 50): `qc/beauty_metrics.py` + `scripts/bench_vs_siril_20261116.py`, 12 golden test, 4 field. Kết luận trung thực: **chưa vượt Siril về ảnh** — thắng `fwhm_px` 3/3, `bg_gradient_pct` 3/3, robustness (NGC 7023: Siril không đăng ký được); thua `delta_e_sky` 3–8× (**AP-18**) và `n_stars` −19…−25% (**AP-19**); `snr_per_sqrt_s` hòa. Matrix: Roadmap §4.1.
 > - **Registration gate phủ cả bốn đường**: tiled CPU, tiled GPU batch, drizzle v2 (48b), fused device (49), RAM autopilot veto (AP-1). Parity đo thật trên Helix: fused-on vs tiled median \|Δ\| **0.000 ADU**, corr 0.99999; peak/sky 9.02 ↔ 5.56 khi tắt gate.
 > - **Cảnh báo coverage (S23)**: `test_fused_warp_parity.py` tự skip khi tiến trình khác giữ GPU (máy này `steam.exe`) ⇒ section GPU của suite **không chạy**, và đó là lỗ làm S23 lọt. Muốn bằng chứng GPU: tắt app giữ GPU rồi chạy lại file đó.
@@ -32,29 +32,34 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 
 ## Bước kế tiếp khả thi (2026-11-17)
 
-> [!todo] **Điểm resume cho phiên sau (viết 2026-11-17, sau phiên 18)**
-> **Việc kế tiếp = AP-21 / C1b**: gộp thống kê của guard khung-đen vào **lượt duyệt
-> tuần tự mà registration vốn đã chạy** (`_estimate_registrations.read_green` đọc cả
-> frame → cosmetic → plane xanh), tiết kiệm **cả một traversal** (3,01 → ~2,0
-> frame-equivalents/frame).
-> * **Gate**: `max |Δ| = 0` so với hiện tại (không phải median — S27 đã chỉ ra median
->   0,000 đi kèm 1503 pixel khác ở max 548 ADU).
-> * **Hai bất biến phải giữ**: (1) sàng lọc chạy **trước** registration; (2) **frame
->   tham chiếu là frame đầu tiên được giữ** — gộp ẩu thì một frame rác thành
->   reference mà mọi shift đo theo nó.
-> * **Cấm re-sampling**: C1 đã chết vì `read_tile_strided` ¼ pixel **chậm hơn**
->   full sequential (S33; 24,5 ms ↔ 33,7 ms, chỉ hoà ở 1/9). Lưới an toàn đã đặt sẵn:
->   `tests/test_frame_rejection_parity.py` (5 test, xanh trên engine HEAD, trong đó có
->   chứng minh dtype và tính site-exact của strided reader).
-> * **Engine hiện không đổi so với HEAD** (C1 đã revert trọn vẹn, `git status src` sạch).
+> [!todo] **Điểm resume cho phiên sau (viết 2026-11-17, sau phiên 19 = C1b)**
+> **C1b ĐÃ LÀM (card 56)** — đọc gạch đầu dòng là đủ:
+> * Guard khung-đen + gate E25 gộp về **một** lượt đọc contiguous ngay tại chỗ sàng
+>   lọc cũ ⇒ đọc **4,01 → 3,01 frame-equivalents/frame**. ⚠️ bản đồ "3,01" cũ là
+>   **sai**: probe chỉ bọc `fits_stack._read_tile`, không thấy binding `read_tile`
+>   của `auto_exclusion` (gate E25 đọc cả frame mà bản đồ không thấy) — probe đã vá
+>   (bọc mọi binding theo identity), luật mới **S34**.
+> * **Fold vào `read_green` đã bị BÁC** — đó là plan của phiên trước: đo lại thứ tự
+>   pipeline cho thấy `read_green` chạy SAU gate/normalize/auto-weight ⇒ frame rác
+>   lọt vào `M*` và thành reference của normalize — vi phạm chính hai bất biến.
+>   Fold thật đánh vào lượt đọc của gate E25: verdict vẫn ra ở đúng vị trí sàng lọc
+>   cũ ⇒ hai bất biến (sàng lọc trước registration; reference = frame giữ đầu tiên)
+>   giữ nguyên mà không cần đổi thứ tự pipeline.
+> * Gate giữ trọn: **`max |Δ| = 0`** — golden master A–D giống hệt trước sửa
+>   (`tests/test_frame_stats_pass.py`, có ca black frame đứng **ĐẦU** danh sách),
+>   master 8 frame thật Helix LP (có registration) giống hệt HEAD engine `50b873cb…`;
+>   wall −2…−5 % nằm trong dải nhiễu (4 cặp xen kẽ). Suite: 1832 passed; 1 fail
+>   **ngoài lề** = `test_perf_60x60_under_budget` (budget 2 s đo 1,84–2,10 s trên
+>   CẢ engine cũ lẫn mới khi máy đang tải — flake tải, không liên quan).
 >
-> **Hàng đợi song song** (theo số, không theo cảm giác): **AP-19** `n_stars` −20 %/−18 %
+> **Việc kế tiếp = AP-4 M3b** (Roadmap §4): nâng palette/PCC/RL deblend/auto-finish/
+> export thành service cấp-file rồi mới nối `cli_advanced stack` vào `pilot.run`
+> (M3a đã làm cửa agent đi `pilot.run` và **mất** các dịch vụ đó — đã kể tên trong
+> audit); rồi **M3c** (GUI worker). Song song theo số: **AP-19** `n_stars` −20 %/−18 %
 > trên Helix — axis thua duy nhất chưa có nguyên nhân; **AP-18b** residual ΔE ở
 > helix_825 = vignetting pha sắc ở biên (cần flat hoặc sky 2-D theo kênh);
-> **AP-27** gỡ việc `equalize_cfa` chặn fused + drizzle v2; **AP-7b** đường cong
-> FWHM-vs-smear; **AP-4 M3b/M3c** (post-stack services lên cấp-file rồi mới nối
-> `cli_advanced`/GUI — M3a đã làm cửa agent đi `pilot.run` và **mất**
-> palette/PCC/RL/deblend/finish/export, đã kể tên trong audit).
+> **AP-27** gỡ việc `equalize_cfa` chặn fused + drizzle v2 (kèm C2' gains riding);
+> **AP-7b** đường cong FWHM-vs-smear (gate mở drizzle v2).
 
 > [!info] Ba luật mới của năm hôm nay (2026-11-17) — đọc trước khi tối ưu tiếp
 > * **S32**: `open(path,'w')` **cắt ngắn file ngay khi mở**; một `UnicodeEncodeError`
@@ -130,7 +135,7 @@ Ràng buộc đang áp dụng: **CPU trước, GPU sau** (doctrine #10) ⇒ AP-1
 |---|---|---|
 | **Chất lượng ảnh vs Siril** | **Cao (có số, 2026-11-17)** | thắng 4/6 axis; `delta_e_sky` đã **đảo** nhờ card 54; `n_stars` còn nợ −20 % (AP-19, chưa rõ nguyên nhân). Bảng mới ở [[Chiến lược vượt Siril]] §1C |
 | **Cosmetic gate** | Cao (vừa sửa) | hai guard đo được (`WARM_MIN_EXCESS_SIGMA=4.0`, `SPIKE_ISOLATION_RATIO=0.75`), **bốn bản sao** phải khớp (numpy/CuPy đơn/CuPy batch/NVRTC) — xem [[fits_stack]] |
-| **Tầng I/O (Chronos/AP-21)** | Trung bình — **mới đo xong, chưa sửa** | bản đồ lượt đọc = **3,01 frame-equivalents/frame** (card 55); C1 **đã thử → revert** (S33); việc kế tiếp là **C1b** |
+| **Tầng I/O (Chronos/AP-21)** | Cao (đo + sửa, 2026-11-17) | bản đồ thật = **4,01 eq/frame** (probe cũ thiếu gate E25 — S34) → C1b gộp guard+gate ⇒ **3,01** (card 56); C1 chết (S33); fold `read_green` bị bác (card 56 §2); còn C2'/C3/C4/C5 |
 | Kiến trúc / data flow | Cao | đọc từ mã + docs có nguồn |
 | Stacking core / tiled | Cao | parity/benchmark liên tục; pool FD-cap + provenance/RAII hardening (P2 2026-11-13) |
 | Fused engine | Cao vừa → cao dần | mean+sigma auto-route (ADR 33 accepted), parity winsorized/kappa-sigma/splice, provenance + mask RAII; nhiều fix normalization/exposure guard — theo dõi edge cases data thật |

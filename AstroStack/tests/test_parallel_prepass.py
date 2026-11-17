@@ -79,11 +79,18 @@ def test_auto_weight_and_normalize_prepasses_run_concurrently(tmp_path, monkeypa
     assert hdr["NSTACK"] == 4
 
 
-def test_auto_weight_and_ramp_gate_stats_run_concurrently(tmp_path, monkeypatch):
-    """E25 era: the gate's 1/4-downsample stats pass IS the normalize pre-pass
-    (card 41 §B.1 dedup), so the P1.4 overlap contract now pairs auto-weight
-    with ``collect_ramp_stats``.  Barrier stubs deadlock on sequential
-    execution — passes only when the two genuinely overlap."""
+def test_gate_stats_ride_the_screening_pass_before_auto_weight(tmp_path, monkeypatch):
+    """C1b (card 56): the P1.4 gate/auto-weight OVERLAP became a MERGE.
+
+    The overlap existed only because the E25 gate re-read every frame and
+    had something to hide behind auto-weight; the fold DELETED that read —
+    the gate/normalize statistics now ride the black/corrupt guard's single
+    contiguous read, which must finish before --filter-*, the E25 rule and
+    the auto-weight pre-pass see the frame list (screening-before-registration
+    invariant).  Pinned here as strict ordering: every gate stat call
+    precedes the auto-weight pass, both still run, the series is stable
+    (zero exclusions).  The read count itself is pinned by
+    tests/test_frame_stats_pass.py::test_gate_reader_is_never_called_on_the_merged_pass."""
     import astrostack.fits_stack as fs
     import astrostack.quality.auto_exclusion as ax
 
@@ -96,35 +103,20 @@ def test_auto_weight_and_ramp_gate_stats_run_concurrently(tmp_path, monkeypatch)
         _write_mono32(p, rng)
         paths.append(p)
 
-    ev_weight = threading.Event()
-    ev_gate = threading.Event()
+    events: list[str] = []
+    real_frame_stats = ax.frame_stats_from_data
+
+    def recording_frame_stats(path, data, policy):
+        events.append("gate-stat")
+        return real_frame_stats(path, data, policy)
 
     def fake_auto_weights(paths_, shape_, clip_percentile=0.02, telemetry_path=None):
-        ev_weight.set()
-        assert ev_gate.wait(PASS_TIMEOUT_S), "gate stats pass did not start concurrently"
+        events.append("auto-weight")
         n = len(paths_)
         return np.ones(n, dtype=np.float64), np.ones(n, dtype=np.float64)
 
-    def fake_collect_ramp_stats(paths_, shape_, policy=None, workers=1):
-        ev_gate.set()
-        assert ev_weight.wait(PASS_TIMEOUT_S), "auto-weight pass did not start concurrently"
-        stats = []
-        for p in paths_:
-            stats.append(
-                ax.FrameStat(
-                    name=p.name,
-                    path=p,
-                    raw_median=100.0,
-                    star_masked_median=100.0,
-                    n_samples=64,
-                    locations=(100.0,),
-                    scales=(5.0,),
-                )
-            )
-        return stats
-
+    monkeypatch.setattr(ax, "frame_stats_from_data", recording_frame_stats)
     monkeypatch.setattr(fs, "_compute_auto_weights", fake_auto_weights)
-    monkeypatch.setattr(ax, "collect_ramp_stats", fake_collect_ramp_stats)
 
     out = tmp_path / "stack.fits"
     main(
@@ -135,7 +127,11 @@ def test_auto_weight_and_ramp_gate_stats_run_concurrently(tmp_path, monkeypatch)
         ]
     )
     assert out.exists()
-    assert ev_weight.is_set() and ev_gate.is_set()
+    assert events.count("gate-stat") == len(paths), events
+    assert events.index("auto-weight") == len(paths), (
+        f"gate stats and auto-weight interleaved: {events} — the stats ride "
+        "the screening pass and must all precede the auto-weight pre-pass"
+    )
     hdr = fits.getheader(out)
     assert hdr["NSTACK"] == 4
     assert "NEXCL" not in hdr  # stable series -> zero exclusions

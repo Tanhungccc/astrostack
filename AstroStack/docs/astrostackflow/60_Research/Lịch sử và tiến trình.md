@@ -133,6 +133,12 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 > * Để lại vĩnh viễn `tests/test_frame_rejection_parity.py` (5 test xanh trên HEAD): chứng minh dtype, site-exactness của strided reader, guard bắt frame đen qua `stack_fits`, guard **không oan** sky/bias/hằng-khác-đen/đen-kèm-hot.
 > * Phối hợp: ba peer council đang review **zephyr** (chỉ-đọc, `.zscratch/council/*`); theo chỉ đạo user ⇒ **không import/không nối/không sửa zephyr** (đã xác minh `src/astrostack` không có `import zephyr`, 0 commit của tôi đụng nó). Scratch chuyển về `D:/tapcode/AstroStack/.zzscratch` vì **C: gần đầy**; đã dọn 1,4 GB. Suite **1809 passed / 0 failed**.
 
+> [!info] 2026-11-17 (phiên 19) — **AP-21/C1b: guard + gate E25 gộp một lượt đọc**
+> * Đo lại bằng probe đã vá (bọc mọi binding — **S34**): bản đồ "3,01 eq" của card 55 **thiếu** lượt đọc-full-frame của gate E25 (`auto_exclusion` import `read_tile` thẳng từ `fits_io`) ⇒ sự thật **4,01** eq/frame. Sau C1b: **3,01** (guard+gate = `_screen_frames._one` 1,00).
+> * **C1b lệch chỗ so với plan cũ**: fold vào `read_green` (card 55 §7.3) vi phạm 2 bất biến vì `read_green` chạy SAU gate/normalize/auto-weight — frame rác lọt `M*`/reference normalize. Fold thật: một lượt đọc contiguous tại chỗ sàng lọc, verdict vẫn ra đúng vị trí ⇒ bất biến giữ nguyên.
+> * Gate: **max |Δ\| = 0** — golden master A–D (`tests/test_frame_stats_pass.py`, có ca black frame đứng ĐẦU) + master 8 frame thật Helix LP giống hệt HEAD (`50b873cb…`); wall −2…−5 % trong nhiễu (4 cặp xen kẽ).
+> * Nợ mới **S34**. Suite: 1832 passed; 1 fail ngoài lề = `test_perf_60x60_under_budget` (budget 2 s, đo 1,84–2,10 s trên CẢ engine cũ lẫn mới khi máy tải — flake tải).
+
 > [!info] 2026-11-16 (phiên 14) — **AP-4 M3a: cửa tự hành đi qua engine thật**
 > * `AstroStackAgent.auto_process` → `pilot.run` → `stack_fits`; trước đó nó gọi ống RAM (S24) và **chưa từng có test**.
 > * 5 test đỏ-trước-xanh-sau (stash `agent.py` để chứng minh), fixture chặn `IntegratedPipeline.process` = fail.

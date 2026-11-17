@@ -2867,6 +2867,7 @@ def _frame_rejection_reason(
     shape: tuple[int, int],
     *,
     rgb_input: bool = False,
+    data: np.ndarray | None = None,
 ) -> str | None:
     """Return why a frame is black/corrupt garbage, or None when usable.
 
@@ -2878,6 +2879,12 @@ def _frame_rejection_reason(
     only an all-black constant (truncated or dead input) is garbage.
     Frames smaller than 32x32 are exempt: content statistics are not
     meaningful for tiny test or probe frames.
+
+    ``data`` supplies the already-read frame (float32 mosaic, or the green
+    plane for ``rgb_input``) and the identical banded rule then runs on
+    in-memory slices with zero I/O — AP-21/C1b rides this on the E25 stats
+    read (card 56); the values are byte-for-byte what the banded reads
+    return, so verdicts cannot differ between the two routes.
     """
     height, width = shape
     if height * width < _FRAME_REJECTION_MIN_PIXELS:
@@ -2892,9 +2899,13 @@ def _frame_rejection_reason(
     for y_start in range(0, height, band_rows):
         y_end = min(height, y_start + band_rows)
         tile = np.asarray(
-            read_rgb_channel(path, 1, y_start, y_end, 0, width)
-            if rgb_input
-            else _read_tile(path, y_start, y_end),
+            data[y_start:y_end]
+            if data is not None
+            else (
+                read_rgb_channel(path, 1, y_start, y_end, 0, width)
+                if rgb_input
+                else _read_tile(path, y_start, y_end)
+            ),
             dtype=np.float32,
         )
         finite += int(np.count_nonzero(np.isfinite(tile)))
@@ -2919,6 +2930,86 @@ def _frame_rejection_reason(
         ):
             return "constant (all-black) frame"
     return None
+
+
+def _screen_frames(
+    paths: Sequence[Path],
+    shape: tuple[int, int],
+    *,
+    rgb_input: bool = False,
+    stat_policy: "ExclusionPolicy | None" = None,
+    workers: int | None = 1,
+) -> tuple[list[tuple[Path, str]], dict[Path, "FrameStat"]]:
+    """Black/corrupt screening riding ONE contiguous read per frame (C1b).
+
+    AP-21 / card 56: with ``stat_policy`` set (auto-exclusion gate active)
+    each frame is read exactly once (``read_tile(path, 0, height)``) and
+    that array feeds BOTH the guard's statistics (the unchanged banded rule
+    of :func:`_frame_rejection_reason` on in-memory slices) and the E25
+    gate/normalize ``frame_stats_from_data`` — the gate's own whole-frame
+    read is gone (Chronos law Đ4: one frame is read once, every statistic
+    rides the same stream).  Per frame the verdict resolves BEFORE its stats
+    are computed and the pass runs at the old screening pipeline position,
+    so every later consumer sees the same frame lists and the registration
+    reference stays the first *kept* frame (the two invariants of the fold).
+
+    Without ``stat_policy`` (gate off), for ``rgb_input`` (the guard reads
+    the green plane via ``read_rgb_channel``; ``read_tile`` section
+    semantics differ on 3-D HDUs, so the gate keeps its own read there) and
+    for tiny frames (below the 32x32 statistics floor) this degenerates to
+    standalone ``_frame_rejection_reason`` screening with its banded reads.
+
+    Returns ``(rejected, stats)``: ordered ``[(path, reason)]`` plus the
+    kept paths' :class:`FrameStat` map (empty without ``stat_policy``).
+    """
+    height, width = shape
+    rejected: list[tuple[Path, str]] = []
+    stats: dict[Path, "FrameStat"] = {}
+    if height * width < _FRAME_REJECTION_MIN_PIXELS:
+        return rejected, stats
+    if stat_policy is None:
+        for path in paths:
+            reason = _frame_rejection_reason(path, shape, rgb_input=rgb_input)
+            if reason is not None:
+                rejected.append((path, reason))
+        return rejected, stats
+    if rgb_input:
+        from astrostack.quality.auto_exclusion import _frame_stat
+
+        for path in paths:
+            reason = _frame_rejection_reason(path, shape, rgb_input=True)
+            if reason is not None:
+                rejected.append((path, reason))
+            else:
+                stats[path] = _frame_stat(path, shape, stat_policy)
+        return rejected, stats
+
+    from astrostack.quality.auto_exclusion import frame_stats_from_data
+
+    def _one(path: Path) -> tuple[Path, str | None, "FrameStat | None"]:
+        data = _read_tile(path, 0, height)
+        reason = _frame_rejection_reason(path, shape, data=data)
+        stat = (
+            None
+            if reason is not None
+            else frame_stats_from_data(path, data, stat_policy)
+        )
+        return path, reason, stat
+
+    workers = workers if workers and workers > 0 else _cpu_worker_count()
+    if len(paths) <= 1 or workers <= 1:
+        results = [_one(path) for path in paths]
+    else:
+        with ThreadPoolExecutor(
+            max_workers=min(workers, _OPEN_FITS_LIMIT.capacity)
+        ) as pool:
+            results = list(pool.map(_one, paths))
+    for path, reason, stat in results:
+        if reason is not None:
+            rejected.append((path, reason))
+        else:
+            stats[path] = stat
+    return rejected, stats
 
 
 def _bayer_pattern(path: Path, override: str | None = None) -> str | None:
@@ -5565,13 +5656,28 @@ def stack_fits(
         raise StackError("GRBG registration requires even image width and height.")
     if cfa_split and (shape[0] % 2 or shape[1] % 2):
         raise StackError("CFA split stacking requires even image width and height.")
-    rejected_frames = [
-        (path, reason)
-        for path in paths
-        if (reason := _frame_rejection_reason(
-            path, shape, rgb_input=rgb_input
-        )) is not None
-    ]
+    # AP-21/C1b (card 56): the black/corrupt guard and the E25 gate/normalize
+    # statistics ride ONE contiguous read per frame.  The gate policy is built
+    # here (the gate's own condition) so the merged pass can derive both
+    # statistics sets from the same array.  Verdicts still resolve at this
+    # pipeline point — before --filter-*, the E25 rule, normalize and the
+    # paths[0] registration reference see the frame list (the two invariants
+    # of the fold: screening precedes registration; the reference is the
+    # first KEPT frame).
+    ramp_gate_policy_id = "ramp-v1"
+    _ramp_policy = None
+    if auto_exclude and shape[0] * shape[1] >= _FRAME_REJECTION_MIN_PIXELS:
+        from astrostack.quality.auto_exclusion import ExclusionPolicy
+
+        _ramp_policy = ExclusionPolicy()
+        ramp_gate_policy_id = _ramp_policy.policy_id
+    _t_ramp = time.perf_counter()
+    rejected_frames, ramp_stats_by_path = _screen_frames(
+        paths, shape,
+        rgb_input=rgb_input,
+        stat_policy=_ramp_policy,
+        workers=workers,
+    )
     if rejected_frames:
         rejected_paths = {path for path, _reason in rejected_frames}
         kept = [
@@ -5699,38 +5805,23 @@ def stack_fits(
     # tiny test or probe frames") — a 1/4 downsample of a 2x2 probe frame
     # holds one sample and no ramp rule is defined over it.
     ramp_gate_excluded: list[tuple[str, str, float, float]] = []
-    ramp_gate_policy_id = "ramp-v1"
     ramp_norm_cache: tuple[np.ndarray, np.ndarray] | None = None
-    _gate_future = None
-    _gate_pool = None
-    _ramp_policy = None
-    if auto_exclude and shape[0] * shape[1] >= _FRAME_REJECTION_MIN_PIXELS:
-        _t_ramp = time.perf_counter()
+    gate_stats: list | None = None
+    if _ramp_policy is not None:
         try:
-            from astrostack.quality.auto_exclusion import (
-                ExclusionPolicy,
-                collect_ramp_stats,
-            )
-
-            policy = ExclusionPolicy()
-            ramp_gate_policy_id = policy.policy_id
-            # P1.4 (restored post-PR3): the gate's 1/4-downsample statistics
-            # pass IS the normalize pre-pass (card 41 §B.1 dedup) — submit it
-            # concurrently with the auto-weight pre-pass instead of running it
-            # serially, so one full read of the set stays hidden behind the
-            # other.  The decision/splice resolves at the join below, before
-            # normalize and reference selection consume the frame list.
-            _ramp_policy = policy
-            _gate_pool = ThreadPoolExecutor(max_workers=1)
-            _gate_future = _gate_pool.submit(
-                collect_ramp_stats, paths, shape, policy=policy, workers=workers
-            )
+            # C1b (card 56): the gate's per-frame statistics were already
+            # computed by the merged screening pass on the same contiguous
+            # read as the black/corrupt guard (the old collect_ramp_stats
+            # submission here was a second whole-frame read of every frame).
+            # Rebuilt against the CURRENT paths: --filter-* may have spliced
+            # since screening, and kept_indices below index into this list.
+            gate_stats = [ramp_stats_by_path[path] for path in paths]
         except StackError:
             raise
         except Exception as exc:
-            # No silent fallback (doctrine 26 rule 5): a gate that cannot be
-            # scheduled must stop the run loudly, never degrade to warn-only
-            # exclusion (adjudication 25 §3).
+            # No silent fallback (doctrine 26 rule 5): a gate that cannot
+            # deliver its statistics must stop the run loudly, never degrade
+            # to warn-only exclusion (adjudication 25 §3).
             raise StackError(f"auto-exclusion gate failed: {exc}") from exc
     # P1.4: the full-image normalization pre-pass and the auto-weight pre-pass
     # are independent CPU/I-O passes over the same frame set — run them
@@ -5741,11 +5832,12 @@ def stack_fits(
     _norm_future = None
     if normalize != "none":
         _t_norm = time.perf_counter()
-        if _gate_future is not None and not normalize.endswith("-rgb"):
-            # E25 dedup: the gate's concurrent stats pass (submitted above)
-            # already reads the kept frames' 1/4 downsample and caches the
-            # per-channel median/MAD pairs; normalize consumes that cache at
-            # the P1.1 site below — no second full read, no second dispatch.
+        if gate_stats is not None and not normalize.endswith("-rgb"):
+            # E25 dedup: the merged screening pass (card 56 / C1b) already
+            # measured every kept frame's 1/4 downsample ON the guard's read
+            # and cached the per-channel median/MAD pairs; normalize consumes
+            # that cache at the P1.1 site below — no second full read, no
+            # second dispatch.
             # rgb modes bypass: the gate pools the CFA mosaic into one
             # scalar per frame, which cannot feed per-channel coefficients.
             pass
@@ -5819,11 +5911,11 @@ def stack_fits(
     # pre-pass completed, so the two independent I/O pre-passes overlapped
     # (P1.4).  Auto-weight above ran over the pre-splice set; excluded frames
     # are typically a small tail, and their weights are sliced off here.
-    if _gate_future is not None:
+    if gate_stats is not None:
         try:
             from astrostack.quality.auto_exclusion import decide_exclusions
 
-            ramp_stats = _gate_future.result()
+            ramp_stats = gate_stats
             decision = decide_exclusions(
                 stats=ramp_stats, policy=_ramp_policy, apply=not keep_ramp_frames
             )
@@ -5942,12 +6034,9 @@ def stack_fits(
             # No silent fallback (doctrine 26 rule 5): a crashed gate that
             # proceeded would be warn-only exclusion — exactly what the
             # adjudication forbids.  Per-frame read failures are already
-            # NaN statistics inside collect_ramp_stats; anything escaping
+            # NaN statistics inside frame_stats_from_data; anything escaping
             # here is a gate failure and must stop the run loudly.
             raise StackError(f"auto-exclusion gate failed: {exc}") from exc
-        finally:
-            if _gate_pool is not None:
-                _gate_pool.shutdown(wait=True)
         _phases["phase_ramp_gate_s"] = time.perf_counter() - _t_ramp
     # P1.1: global full-image normalization (Siril -norm=addscale class).
     # Replaces per-tile statistics with per-frame location/scale estimated

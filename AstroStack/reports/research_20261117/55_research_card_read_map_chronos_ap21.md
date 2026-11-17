@@ -194,6 +194,18 @@ they are worth recording rather than fixing silently:
   *traversal* (the combine pass makes 9 calls that together move ~1 frame).  §2 of this
   card now reads in frame-equivalents, and the probe prints both units with the
   distinction spelled out, because "reads/frame" invited exactly the wrong reading.
+* **and the probe could not see other modules' bindings** (found 2026-11-17 while
+  designing C1b, card 56 §1): it wrapped `fits_stack._read_tile` only, while the
+  E25 gate pass (`quality/auto_exclusion.py:_frame_stat`) imports `read_tile`
+  straight from `fits_io` — a different name for the same function object.  The
+  gate's whole-frame read was invisible, the map said **3.01** and the truth was
+  **4.01** frame-equivalents.  The probe now wraps **every** astrostack binding of
+  the pixel readers, identity-based (hygiene rule 5).  Consequence for this card's
+  §7.3: C1b's fold target `read_green` was chosen from that incomplete map — card 56
+  re-targets the fold at the E25 pass (which §2 of this card never listed) because
+  a `read_green` fold would let garbage frames reach `M*` and the normalize
+  reference.  Lesson: **a monkeypatch of one module's name is not a measurement of
+  the program** (Nợ S34).
 
 The wall column now labels itself: with a run-to-run spread of 1.9–3.2 s, a −1.4 % to
 −7.7 % median difference is **WITHIN NOISE — do not quote it**, and the deterministic

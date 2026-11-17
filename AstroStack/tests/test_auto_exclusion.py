@@ -525,21 +525,22 @@ def test_all_frames_ramping_raises_stack_error(
         prefix="ar",
     )
 
-    def unmeasurable(paths_arg, shape, **kwargs):
-        return [
-            FrameStat(
-                name=path.name,
-                path=path,
-                raw_median=math.nan,
-                star_masked_median=math.nan,
-                n_samples=0,
-                locations=(math.nan,),
-                scales=(math.nan,),
-            )
-            for path in paths_arg
-        ]
+    def unmeasurable(path_arg, data, policy):
+        # C1b (card 56): the gate's stats seam is the pure
+        # frame_stats_from_data — stack_fits no longer calls
+        # collect_ramp_stats (that call WAS the redundant whole-frame read the
+        # fold removed).  Same "measured nothing" contract, new seam.
+        return FrameStat(
+            name=path_arg.name,
+            path=path_arg,
+            raw_median=math.nan,
+            star_masked_median=math.nan,
+            n_samples=0,
+            locations=(math.nan,),
+            scales=(math.nan,),
+        )
 
-    monkeypatch.setattr(ae_module, "collect_ramp_stats", unmeasurable)
+    monkeypatch.setattr(ae_module, "frame_stats_from_data", unmeasurable)
     with pytest.raises(StackError, match="auto-exclusion would reject every frame"):
         run_stack(paths, tmp_path / "stack.fits")
     assert not (tmp_path / "stack.fits").exists()
