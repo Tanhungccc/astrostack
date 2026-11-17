@@ -129,9 +129,82 @@ differences below ~10 % are noise.
 4. Only after 1: choose the AP-19 path-2 item (matched filter is the
    favourite — it is both the fair metric and the literature-standard one).
 
-## 5. Reproduce
+## 5. Results of the recommended measurements (2026-11-17 evening)
+
+### AP-19 H1/H2/H4/H5 — measured verdict (`.zzscratch/diag_h1_noise_knobs.py`)
+
+Same 4 real frames, ours V1→V4 (mean/none → +addscale → +equalize →
+sigma-clip) vs **Siril headless** s1 (`stack r_ngc sum`, no rej, no norm) and
+s2 (`rej 3 3 -norm=addscale`); scale-free σ_rel = robust sky σ / median
+bright-star peak:
+
+| config | σ_rel | rel. to ours-V1 | snr_bright | lag1 |
+|---|---|---|---|---|
+| ours V1 mean/none | 1,22e-2 | 1,000 | 82 | 0,554 |
+| ours V2 +addscale | 1,21e-2 | 0,998 | 82 | 0,552 |
+| ours V3 +equalize | 1,21e-2 | 0,998 | 82 | 0,552 |
+| ours V4 sigma-clip | 1,21e-2 | 0,997 | 83 | — |
+| siril s1 (vanilla) | 8,88e-3 | **0,730** | 113 | **0,758** |
+| siril s2 (rej+addscale) | 8,74e-3 | **0,719** | 114 | 0,443 |
+
+**H2/H5 REFUTED**: our knobs move σ_rel by < 0,3 % — no amplification
+anywhere in normalize/equalize/combine.  **Siril's vanilla run already sits
+at 0,73× our noise-vs-stars** with strongly smoothed grain (lag1 0,758 vs
+0,554) — the difference is structural (resampling), not stacking knobs.
+
+**Then H4 (plane condition) — the decisive follow-up**: compare both sides on
+their **green planes at matched half sampling with NO interpolation** (our
+`cfa_split=True` superpixel-G vs the harness's green-mean of Siril's mosaic):
+
+| plane (no debayer anywhere) | σ_rel | n_peaks @ sky+10σ |
+|---|---|---|
+| ours superpixel-G | **1,18e-2** | **171** |
+| siril s1 mosaic green-mean | 1,26e-2 | 158 |
+| siril s2 mosaic green-mean | 1,21e-2 | 161 |
+
+**At matched sampling the deficit VANISHES — ours is parity-to-better on
+both noise-vs-stars and peak counts.**  The matrix's −18…−20 % (and this
+morning's 0,56 detection ratio) live on the **full-res bilinear-debayered**
+comparison plane, where Siril's smoothed mosaic gains detectable maxima
+through its own debayer.  So AP-19 is now: **mostly a comparison-condition
+effect (H4 + the resampling-smoothing side of H1), NOT lost stars and NOT a
+noise bug in our engine** — one field/4 frames measured; the §1C matrix must
+be re-run under the green-plane condition on all 3 fields before the axis is
+re-anchored (S29 discipline).
+
+Consequences: the honest `n_stars` reporting condition is the non-interpolated
+matched-sampling plane (or the path-2 matched filter); our pipeline does not
+lose faint stars.
+
+### S27 T2 — accumulator order REFUTED (bisect on the tripwire fixture)
+
+| case (tile_rows 96 vs 16) | n_diff | max \|Δ\| |
+|---|---|---|
+| 1 frame mono, mean, norm=none | **0** | 0 |
+| 1 frame mono, mean, norm=addscale | **0** | 0 |
+| 4 frames mono, mean, norm=none | **0** | 0 |
+| 4 frames mono, mean, norm=addscale | **0** | 0 |
+| 4 frames GRBG **registered**, mean, addscale | 18 | 1251,9 |
+
+The combine/normalize accumulation is **perfectly tile-invariant**; the
+defect appears **only on the registered warp/debayer path** — differing
+pixels are star cores (max ~1252 ADU).  **T1 (warp/debayer seam context:
+`_prepare_aligned_tile` source windows differ per tile geometry, and the
+border rows of a window are interpolated against different neighbours — the
+Bayer-phase variant is a special case) is now the prime suspect.**  Next
+experiment: diff only seam rows of the 96-vs-16 outputs and check whether
+forcing source windows to Bayer-cell multiples (path 2's padding) zeroes the
+diff — that would fix S27 by construction and close C4's gate.
+
+### `snr_se`
+
+Not reached this round (follow-up: MAD-based median SE mirroring
+`fwhm_se`, deterministic — keeps golden tests RNG-free).
+
+## 6. Reproduce (round 2)
 
 ```
 PYTHONUTF8=1 py -3.13 .zzscratch/diag_ap19_faint_stars.py
+PYTHONUTF8=1 py -3.13 .zzscratch/diag_h1_noise_knobs.py
 py -3.13 -m pytest tests/test_beauty_metrics.py -q   # golden vectors stay green
 ```
