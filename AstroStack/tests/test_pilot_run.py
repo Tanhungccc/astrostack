@@ -157,6 +157,18 @@ def test_tile_geometry_changes_pixels_tripwire_for_S27(tmp_path):
     assertion is therefore deliberately the opposite of parity: when the tiled
     engine becomes tile-invariant this test fails, and the correct response is to
     invert it to max |Δ| = 0 and close lesson S27.
+
+    **S27 CLOSED (2026-11-18, card 61 §7)** — the trigger happened and the
+    inversion below is the designed response.  Mechanism (measured, not
+    guessed): with cosmetic repair OFF the 96-vs-16 diff was exactly 0 —
+    the defect was ``_cosmetic_tile`` running on tile source WINDOWS whose
+    border rows saw clamped neighbours instead of the real ones, so repair
+    decisions changed with tile geometry (star cores: max 1252 ADU in the
+    round-3 probe).  Fix: ``_COSMETIC_HALO = 2`` context on every registered
+    source window (the same-colour median radius of ``cosmetic.py``'s K=8
+    footprint), even-snapped so the Bayer phase holds.  The golden C1b
+    sessions (single-tile) are bit-unchanged by the fix — only seam-context
+    pixels were ever wrong.
     """
     frames = _grbg_session(tmp_path, n=4)
     plan = plan_for(_analysis(frames))
@@ -178,19 +190,16 @@ def test_tile_geometry_changes_pixels_tripwire_for_S27(tmp_path):
     n_off, max_off = spread(False)
     n_on, max_on = spread(True)
 
-    assert n_off > 0 and n_on > 0, (
-        "tile geometry no longer changes pixels — S27 is fixed: invert this test "
-        "to require max |Δ| = 0 and close the lesson")
-    assert max_off > 100.0, (
-        f"max |Δ| with equalise off = {max_off}: re-measure and re-document the "
-        "bound, do not delete the tripwire")
-    assert max_on < max_off / 10.0, (
-        f"the card 54 lead (equalise collapses the tile dependence {max_off:.1f} -> "
-        f"{max_on:.2f} ADU) no longer reproduces; AP-21 either found the mechanism "
-        "or something masked it — find out before touching the bound")
-    assert max_on > 0.0, (
-        "equalise alone made the engine tile-invariant: that closes S27, say so "
-        "in the lesson instead of leaving the tripwire inverted")
+    # Inverted per this test's own contract (S27 closed): tile geometry is
+    # now required to be pixel-identical, with equalise on AND off.
+    for equalise, (n, max_d) in ((False, (n_off, max_off)),
+                                 (True, (n_on, max_on))):
+        assert n == 0 and max_d == 0.0, (
+            f"tile_rows 96 vs 16 moved pixels (equalise={equalise}): "
+            f"{n} px, max |Δ| = {max_d} — the cosmetic-halo contract is "
+            "broken again (card 61 §7); find the window whose context is "
+            "truncated before touching this assertion"
+        )
 
 
 def test_run_records_the_plan_that_produced_the_master(tmp_path):

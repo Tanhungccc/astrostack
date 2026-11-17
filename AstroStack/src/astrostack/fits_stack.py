@@ -2849,6 +2849,18 @@ def _is_programming_error(exc: BaseException) -> bool:
 
 
 _FRAME_REJECTION_FINITE_FRACTION = 0.95
+
+#: Cosmetic-repair context halo (S27 root cause, card 61 §7): the repair
+#: decision in :func:`astrostack.cosmetic.cosmetic_correction` runs on the
+#: same-colour neighbour median over the 8 sites at ±2 mosaic px (K=8 in
+#: ``cosmetic.py``).  Applied to a tile's source WINDOW it saw clamped
+#: neighbours at the window border and repaired different pixels for
+#: different tile geometries — the engine's tile non-invariance (S27: 1503
+#: px, max 548 ADU) was this, not the warp.  Every source window for the
+#: registered/CFA route therefore carries this halo, so the repair decision
+#: is byte-identical to full-frame processing; the even snap below keeps the
+#: Bayer phase.  Exposed for the tests that pin the radius to the kernel.
+_COSMETIC_HALO = 2
 _FRAME_REJECTION_SAMPLE_TARGET = 1_000_000
 _FRAME_REJECTION_MIN_PIXELS = 1024
 _OOM_MAX_HALVINGS = 4
@@ -4005,14 +4017,15 @@ def _prepare_aligned_tile(
         max_source_x = float(np.max(source_corners[:, 0]))
         min_source_y = float(np.min(source_corners[:, 1]))
         max_source_y = float(np.max(source_corners[:, 1]))
-        source_x_start = max(0, math.floor(min_source_x) - 2)
+        halo = _COSMETIC_HALO if register_grbg else 0
+        source_x_start = max(0, math.floor(min_source_x) - 2 - halo)
         source_x_start -= source_x_start % 2
-        source_x_end = min(width, math.ceil(max_source_x) + 3)
+        source_x_end = min(width, math.ceil(max_source_x) + 3 + halo)
         if source_x_end < width and source_x_end % 2:
             source_x_end += 1
-        source_y_start = max(0, math.floor(min_source_y) - 2)
+        source_y_start = max(0, math.floor(min_source_y) - 2 - halo)
         source_y_start -= source_y_start % 2
-        source_y_end = min(height, math.ceil(max_source_y) + 3)
+        source_y_end = min(height, math.ceil(max_source_y) + 3 + halo)
         if source_y_end < height and source_y_end % 2:
             source_y_end += 1
         source_y_start = min(source_y_start, height)

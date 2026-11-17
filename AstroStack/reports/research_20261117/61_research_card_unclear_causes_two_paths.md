@@ -223,7 +223,40 @@ regenerated via the documented `ASTROSTACK_WRITE_GOLDEN=1` procedure; pinned
 by `test_snr_se_follows_the_fwhm_se_contract` (finiteness, NaN-without-
 exposure, 1/√t scaling).  The matrix can now report `snr_per_sqrt_s ± se`.
 
-## 6. Reproduce (round 2)
+## 6. Round 4 — S27 mechanism FOUND and FIXED (same night)
+
+**Decisive experiment**: re-ran the 96-vs-16 bisect with `_cosmetic_tile`
+monkeypatched to identity → **n_diff = 0, max |Δ| = 0**.  The tile
+non-invariance was the **cosmetic repair running on tile source WINDOWS**:
+at a window border its same-colour median (K=8 sites at ±2 mosaic px) saw
+clamped neighbours instead of the real ones, so repair decisions — and the
+repaired values at star cores — changed with tile geometry.  Not the warp
+(the even Bayer snap and the cubic-tap margins were already correct), not
+the accumulator (T2), not normalize.
+
+**Fix (path 2 "by construction")**: `_COSMETIC_HALO = 2` context on every
+registered source window (fits_stack), even-snapped afterwards so the Bayer
+phase holds — the repair decision is now byte-identical to full-frame
+processing at every pixel the warp can sample.
+
+**Gates** (all held):
+* 96-vs-16 = **0 px** at mean / median / sigma-clip / equalize-on;
+* the S27 tripwire inverted to `max |Δ| = 0` per its own contract (test name
+  kept — the docs reference it);
+* C1b golden A–D **bit-unchanged** (single-tile sessions — only seam-context
+  pixels were ever wrong);
+* real-data A/B, 8 Helix LP frames: **2 px of 24 883 200 changed, max
+  |Δ| = 1,8 ADU** — the fix's blast radius is the seam contexts and nothing
+  else; wall 32,5 → 33,7 s (single runs, noise band);
+* full suite green.
+
+**Consequences**: S27 closes; C4's gate ("tile-invariance before tile size
+becomes a RAM knob") is now held by the engine, so C3/C4 of AP-21 are
+unblocked; `virtual_dither`'s old 43 % share of the diffs was collateral
+(the dither shifted samples into the broken border context), not a second
+mechanism.
+
+## 7. Reproduce (all rounds)
 
 ```
 PYTHONUTF8=1 py -3.13 .zzscratch/diag_ap19_faint_stars.py
