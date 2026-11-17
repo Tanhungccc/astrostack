@@ -347,3 +347,49 @@ def test_unexecuted_decisions_are_named_by_the_run_result(tmp_path):
     unapplied = [label for label in _DF if label not in _EX]
     assert "finish" in unapplied and "colour" in unapplied and "engine" in unapplied
     assert plan is not None
+
+
+def test_route_user_choices_copies_values_and_pins_labels():
+    """Card 60 §2: a pinned control copies its VALUE onto the recommendation
+    and pins the mapped plan label — the plan then says "pinned by the user"
+    instead of pretending the brain chose it."""
+    from astrostack.pilot.plan import route_user_choices
+
+    rec = recommend_config(_analysis())
+    routed, pins = route_user_choices(
+        rec,
+        {"stacking": "winsorized", "quality_threshold": 42.0, "device": "cpu"},
+        {"stacking", "quality_threshold", "device"},
+    )
+    assert routed["stacking"] == "winsorized"
+    assert routed["quality_threshold"] == 42.0
+    assert routed["device"] == "cpu"
+    assert pins == frozenset({"combine", "quality_threshold", "device"})
+    # untouched controls keep the brain's values
+    assert routed["warm_fraction"] == rec["warm_fraction"]
+
+
+def test_route_user_choices_mode_loses_to_explicit_controls():
+    """quick_stack's fast/best semantics fill only what the user did NOT
+    choose (card 60 §2 / pipeline.quick_stack)."""
+    from astrostack.pilot.plan import route_user_choices
+
+    rec = recommend_config(_analysis())
+    routed, pins = route_user_choices(
+        rec, {"stacking": "median"}, {"stacking"}, mode="best",
+    )
+    assert routed["stacking"] == "median"          # explicit wins
+    assert routed["quality_threshold"] == 70.0     # from the mode
+    assert routed["drizzle"] is False              # from the mode
+    assert "combine" in pins and "quality_threshold" in pins and "drizzle" in pins
+
+
+def test_route_user_choices_refuses_an_unknown_control():
+    """A control no map covers must raise, never be silently dropped
+    (the failure mode ``pilot.plan`` exists to prevent)."""
+    from astrostack.pilot.plan import route_user_choices
+
+    with pytest.raises(KeyError, match="unknown control"):
+        route_user_choices({}, {}, {"lucky_fraction"})
+    with pytest.raises(KeyError, match="no value"):
+        route_user_choices({}, {}, {"stacking"})

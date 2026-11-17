@@ -11,8 +11,8 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > AstroStack là pipeline stack ảnh thiên văn bằng Python 3.13: đọc FITS → calibrate → register → tile-stack/reject → mosaic → post-process. Hiện có **3 engine stacking song song** (gốc, tiled-GPU, fused frame-major) — đây là cả sức mạnh lẫn nợ.
 
 > [!info] Trạng thái (cập nhật 2026-11-16, phiên 8)
-> - **Việc đã ghi gần nhất**: **AP-21/C1b** (card 56) — guard + gate E25 gộp một lượt đọc, 4,01 → 3,01 eq, `max |Δ| = 0` giữ trọn; trước đó phiên 17–18 (card 54/55, S32/S33). Hash thật: `git log -1`.
-> - **Full suite**: **1832 passed / 23 skipped** (phiên 19; 1 fail ngoài lề = perf-budget flake `test_perf_60x60_under_budget`, đo 1,84–2,10 s vs budget 2 s trên cả engine cũ/mới khi máy tải). Chuỗi: 1589 (47) → 1610 (48b) → 1612 (S22) → 1625 (49+S23) → 1632 (AP-1) → 1644 (AP-2) → 1809 (phiên 17–18) → 1832 (C1b).
+> - **Việc đã ghi gần nhất**: **AP-4 M3b+M3c** (card 57/60) — services cấp-file + mọi cửa đi qua pilot; trước đó **AP-21/C1b** (card 56). Hash thật: `git log -1`.
+> - **Full suite**: **1858 passed / 23 skipped / 0 failed** (sau M3c; chuỗi: … 1809 (phiên 17–18) → 1832 (C1b) → 1852 (M3b) → 1858 (M3c)).
 > - **Cái thước đã có** (card 50): `qc/beauty_metrics.py` + `scripts/bench_vs_siril_20261116.py`, 12 golden test, 4 field. Kết luận trung thực: **chưa vượt Siril về ảnh** — thắng `fwhm_px` 3/3, `bg_gradient_pct` 3/3, robustness (NGC 7023: Siril không đăng ký được); thua `delta_e_sky` 3–8× (**AP-18**) và `n_stars` −19…−25% (**AP-19**); `snr_per_sqrt_s` hòa. Matrix: Roadmap §4.1.
 > - **Registration gate phủ cả bốn đường**: tiled CPU, tiled GPU batch, drizzle v2 (48b), fused device (49), RAM autopilot veto (AP-1). Parity đo thật trên Helix: fused-on vs tiled median \|Δ\| **0.000 ADU**, corr 0.99999; peak/sky 9.02 ↔ 5.56 khi tắt gate.
 > - **Cảnh báo coverage (S23)**: `test_fused_warp_parity.py` tự skip khi tiến trình khác giữ GPU (máy này `steam.exe`) ⇒ section GPU của suite **không chạy**, và đó là lỗ làm S23 lọt. Muốn bằng chứng GPU: tắt app giữ GPU rồi chạy lại file đó.
@@ -61,15 +61,20 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 >   thật có NaN biên (measurement fill + giữ trạng thái). `colour`/`finish` chỉ
 >   rời `not_applied` khi service thật sự chạy. Suite **1852 passed / 0 failed**.
 >
-> **Việc kế tiếp = AP-4 M3c** (Roadmap §4): GUI worker → `pilot.run`,
-> `IntegratedPipeline.process` chỉ còn cho preview/quality (docstring nói rõ);
-> offscreen smoke test vẫn phải ra master, không fallback ngầm. Lưu ý ràng buộc
-> "GUI làm sau cùng" (user, AP-14 🔒) — M3c là nối dây, không phải làm GUI mới.
-> Song song theo số: **AP-19** `n_stars` −20 %/−18 % trên Helix — axis thua duy
-> nhất chưa có nguyên nhân; **AP-18b** residual ΔE ở helix_825 = vignetting pha
-> sắc ở biên (cần flat hoặc sky 2-D theo kênh); **AP-27** gỡ việc `equalize_cfa`
-> chặn fused + drizzle v2 (kèm C2' gains riding); **AP-7b** đường cong
-> FWHM-vs-smear (gate mở drizzle v2).
+> **AP-4/M3c ĐÃ LÀM (card 60)** — GUI `ProcessWorker` → `pilot.run` + services
+> (offscreen smoke ra master, không fallback ngầm); panel controls đi qua
+> `route_user_choices` (một từ vựng với cmd_stack, `pilot.plan.PANEL_PINS`);
+> calibration list → median master (mang header CFA — engine từ chối master
+> calibration thiếu metadata); `process()` chỉ còn cho preview/quality.
+> **AP-4 (M1→M3c) XONG**: mọi cửa (agent, cli_advanced, GUI) đi
+> plan → engine có gate → services; audit chỉ còn `NOT APPLIED` đúng sự thật
+> (`engine` fused, `drizzle_engine`, `quality_threshold`). Suite **1858 / 0 fail**.
+>
+> **Việc kế tiếp = AP-7b** (hàng đợi theo số): đo đường cong FWHM-vs-smear
+> (gate mở drizzle v2 và AP-5); rồi **AP-18b** vignetting pha sắc ở biên (cần
+> flat hoặc sky 2-D theo kênh); **AP-19** `n_stars` −20 %/−18 % trên Helix —
+> axis thua duy nhất chưa có nguyên nhân; **AP-27** gỡ việc `equalize_cfa`
+> chặn fused + drizzle v2 (kèm C2' gains riding).
 
 > [!info] Ba luật mới của năm hôm nay (2026-11-17) — đọc trước khi tối ưu tiếp
 > * **S32**: `open(path,'w')` **cắt ngắn file ngay khi mở**; một `UnicodeEncodeError`

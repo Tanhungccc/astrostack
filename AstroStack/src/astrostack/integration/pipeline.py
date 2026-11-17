@@ -978,7 +978,14 @@ class IntegratedPipeline:
         calibration_frames: Optional[Dict[str, List[Path]]] = None,
         progress_callback=None,
     ) -> ProcessingResult:
-        """Execute the complete processing pipeline (memory-bounded)."""
+        """Execute the complete processing pipeline (memory-bounded).
+
+        M3c (card 60): the stacking doors (agent, ``cli_advanced``, GUI
+        worker) drive ``pilot.run`` + the file-level services now; this
+        pipeline is kept for **preview/quality scoring** and the in-memory
+        flows only.  It must never become a silent fallback engine for a
+        pilot failure (card 51 §5 risk "two sources of truth").
+        """
         start_time = _time.time()
         self._artifact_stats = {
             "cosmetic_repairs": 0,

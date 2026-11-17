@@ -405,39 +405,26 @@ def cmd_stack(args):
     from astrostack.pilot.run import run as pilot_run
 
     # The brain recommends, the user overrides and pins (card 51 §3.3): an
-    # explicit flag becomes a recommendation override PLUS a pin, so the
-    # plan's reason says "pinned by the user" instead of pretending the
-    # brain chose it.
-    pinned = set()
-    overrides = {}
+    # explicit flag becomes a recommendation override PLUS a pin, through the
+    # single door vocabulary (pilot.plan.PANEL_PINS / route_user_choices,
+    # card 60 §2 — the GUI worker routes through the same map).
+    choices = {}
+    pinned_keys = set()
     if args.stack_method:
-        overrides["stacking"] = args.stack_method
-        pinned.add("combine")
+        choices["stacking"] = args.stack_method
+        pinned_keys.add("stacking")
     if args.reg_method:
-        overrides["registration"] = args.reg_method
-        pinned.add("registration_model")
+        choices["registration"] = args.reg_method
+        pinned_keys.add("registration")
     if args.quality_threshold is not None:
-        overrides["quality_threshold"] = float(args.quality_threshold)
-        pinned.add("quality_threshold")
+        choices["quality_threshold"] = float(args.quality_threshold)
+        pinned_keys.add("quality_threshold")
     if args.drizzle:
-        overrides["drizzle"] = True
-        pinned.add("drizzle")
+        choices["drizzle"] = True
+        pinned_keys.add("drizzle")
     if not use_gpu:
-        overrides["device"] = "cpu"
-        pinned.add("device")
-    if args.fast or args.best:
-        # --fast/--best keep quick_stack's documented mode semantics
-        # (pipeline.quick_stack): fast = mean + Q30; best = sigma-clip + Q70
-        # and no drizzle.  Explicit user flags win over the mode default.
-        if not args.stack_method:
-            overrides["stacking"] = "average" if args.fast else "sigma_clip"
-            pinned.add("combine")
-        if args.quality_threshold is None:
-            overrides["quality_threshold"] = 30.0 if args.fast else 70.0
-            pinned.add("quality_threshold")
-        if args.best and not args.drizzle:
-            overrides["drizzle"] = False
-            pinned.add("drizzle")
+        choices["device"] = "cpu"
+        pinned_keys.add("device")
 
     analysis = None
     if args.no_auto_config:
@@ -445,7 +432,6 @@ def cmd_stack(args):
         # every decision is pinned (the plan reasons then say "pinned by the
         # user", never "the agent recommended").
         recommendation = _recommendation_from_args(args)
-        pinned |= set(DECISION_FIELDS)
     else:
         print("AI agent: auto-analyzing dataset before stacking "
               "(--no-auto-config to disable)")
@@ -453,8 +439,15 @@ def cmd_stack(args):
         from astrostack.ai.agent import recommend_config
 
         recommendation = recommend_config(analysis)
-    recommendation = dict(recommendation)
-    recommendation.update(overrides)
+    from astrostack.pilot.plan import route_user_choices
+
+    recommendation, plan_pins = route_user_choices(
+        recommendation, choices, pinned_keys,
+        mode="fast" if args.fast else "best" if args.best else None,
+    )
+    pinned = set(plan_pins)
+    if args.no_auto_config:
+        pinned |= set(DECISION_FIELDS)
     if pinned:
         print(f"User-pinned (AI won't override): {', '.join(sorted(pinned))}")
 

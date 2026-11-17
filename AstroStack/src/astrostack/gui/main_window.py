@@ -47,6 +47,7 @@ import logging
 import sys
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional, List, Tuple
 
 import numpy as np
@@ -300,7 +301,14 @@ class QualityWorker(QThread):
 
 
 class ProcessWorker(QThread):
-    """Background thread: run the integrated pipeline."""
+    """Background thread: stack through the pilot (card 60 / AP-4 M3c).
+
+    One brain, one pipe: plan → gated engine (``pilot.run``) → file-level
+    post-stack services.  ``IntegratedPipeline`` is NOT reachable from here —
+    a pilot failure emits ``failed`` and never re-runs the RAM path (card 51
+    §5 risk "two sources of truth").  Panel controls the pilot cannot
+    express are refused loudly (card 51's rule), never silently dropped.
+    """
 
     progress = Signal(str, float)
     finished_ok = Signal(object)
@@ -348,47 +356,31 @@ class ProcessWorker(QThread):
 
     def run(self):
         try:
-            from astrostack.integration.pipeline import (
-                IntegratedPipeline, ProcessingConfig, ProcessingMode,
-                StackingMethod, RegistrationMethod,
+            from astrostack.ai.agent import recommend_config
+            from astrostack.integration.services import ServiceOptions
+            from astrostack.pilot.plan import PANEL_PINS, route_user_choices
+            from astrostack.pilot.run import (
+                analyze as pilot_analyze,
+                calibration_master,
+                run as pilot_run,
             )
 
-            mode_map = {
-                "fast": ProcessingMode.FAST,
-                "balanced": ProcessingMode.BALANCED,
-                "best": ProcessingMode.BEST,
-            }
-            stack_map = {
-                "average": StackingMethod.AVERAGE,
-                "median": StackingMethod.MEDIAN,
-                "sigma_clip": StackingMethod.SIGMA_CLIP,
-                "weighted": StackingMethod.WEIGHTED,
-            }
-            reg_map = {
-                "auto": RegistrationMethod.AUTO,
-                "dft": RegistrationMethod.DFT,
-                "star": RegistrationMethod.STAR_BASED,
-            }
-
-            config = ProcessingConfig(
-                mode=mode_map.get(self._mode, ProcessingMode.BALANCED),
-                stacking_method=stack_map.get(self._stacking_method, StackingMethod.SIGMA_CLIP),
-                registration_method=reg_map.get(self._registration_method, RegistrationMethod.AUTO),
-                quality_threshold=self._quality_threshold,
-                cfa_pattern_override=self._cfa_pattern,
-                export_format=self._export_format,
-                use_drizzle=self._use_drizzle,
-                use_cuda=self._use_gpu,
-                warm_fraction=self._warm_fraction,
-                cfa_split=self._cfa_split,
-                narrowband_palette=self._narrowband_palette,
-                catalog_assisted_registration=self._catalog_assisted_registration,
-                auto_finish=self._auto_finish,
-                finish_denoiser=self._finish_denoiser,
-                auto_config=True,  # AI agent analyzes dataset before stacking
-                pinned=self._pinned,  # user-changed controls are never overridden
-            )
-            pipeline = IntegratedPipeline(config)
+            # Card 51's rule at the GUI door (card 60 §3): anything the
+            # pilot/services path cannot express is refused loudly here —
+            # never silently served by the old RAM path.
+            if self._cfa_pattern:
+                raise RuntimeError(
+                    "CFA pattern override is not routable through the pilot "
+                    "door yet (the Plan has no cfa-pattern decision field, "
+                    "card 60 §3). Set BAYERPAT in the FITS headers, or use "
+                    "'astrostack stack --cfa-pattern' on the manual CLI."
+                )
+            if self._catalog_assisted_registration:
+                raise RuntimeError(
+                    "Catalog-assisted registration is a RAM-path feature "
+                    "with no pilot form yet (card 60 §3). Disable the "
+                    "checkbox to stack through the pilot."
+                )
 
             def cb(msg, frac):
                 if self.isInterruptionRequested():
@@ -399,7 +391,7 @@ class ProcessWorker(QThread):
                 except Exception as e:
                     logger.warning(f"Progress callback error: {e}")
 
-            logger.info(f"Starting pipeline with {len(self._files)} files")
+            logger.info(f"Starting pilot run with {len(self._files)} files")
             calibration = self._discover_calibration(self._files)
             if calibration:
                 summary = ", ".join(
@@ -408,6 +400,12 @@ class ProcessWorker(QThread):
                 )
                 logger.info(f"Calibration frames found — {summary}")
                 self.progress.emit(f"Calibration: {summary}", 0.01)
+                calib = {
+                    f"{kind}_path": calibration_master(
+                        kind, paths, Path(self._output).parent
+                    )
+                    for kind, paths in calibration.items()
+                }
             else:
                 logger.info(
                     "No bias/dark/flat frames found — stacking WITHOUT "
@@ -416,14 +414,57 @@ class ProcessWorker(QThread):
                 self.progress.emit(
                     "No bias/dark/flat found — stacking uncalibrated", 0.01
                 )
-            result = pipeline.process(
-                self._files,
-                output_path=self._output,
-                calibration_frames=calibration,
+                calib = {}
+
+            # User-chosen controls ride the single panel→plan map
+            # (pilot.plan.PANEL_PINS / route_user_choices, card 60 §2).
+            choices = {
+                "stacking": self._stacking_method,
+                "registration": self._registration_method,
+                "quality_threshold": float(self._quality_threshold),
+                "drizzle": bool(self._use_drizzle),
+                "warm_fraction": float(self._warm_fraction),
+                "cfa_split": bool(self._cfa_split),
+            }
+            if not self._use_gpu:
+                choices["device"] = "cpu"
+            pinned_keys = {
+                key for key in self._pinned
+                if key in PANEL_PINS or key == "mode"
+            }
+            analysis = pilot_analyze(self._files)
+            recommendation, plan_pins = route_user_choices(
+                recommend_config(analysis), choices, pinned_keys,
+                mode=self._mode,
+            )
+            palette = (
+                self._narrowband_palette
+                if self._narrowband_palette in ("SHO", "HOO", "FORAXX")
+                else None
+            )
+            services = ServiceOptions(
+                palette=palette,
+                auto_finish=bool(self._auto_finish),
+                finish_denoiser=str(self._finish_denoiser or "auto"),
+                export_format=str(self._export_format or "jpg"),
+            )
+            result = pilot_run(
+                self._files, self._output,
+                analysis=analysis,
+                recommendation=recommendation,
+                pinned=plan_pins,
+                calib=calib,
+                services=services,
+                overwrite=True,
                 progress_callback=cb,
             )
-            logger.info(f"Pipeline complete: {result.processed_count} processed")
-            self.finished_ok.emit(result)
+            logger.info(f"Pilot run complete: {result.frames_kept} kept")
+            self.finished_ok.emit(SimpleNamespace(
+                processed_count=result.frames_kept,
+                rejected_count=max(0, result.n_frames - result.frames_kept),
+                processing_time=result.seconds,
+                warnings=[],
+            ))
         except Exception as e:
             logger.exception("Pipeline failed")
             self.failed.emit(traceback.format_exc())

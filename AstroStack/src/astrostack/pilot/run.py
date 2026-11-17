@@ -171,6 +171,42 @@ def audit_path_for(output: Path) -> Path:
     return output.with_suffix(AUDIT_SUFFIX)
 
 
+def calibration_master(kind: str, frames: Sequence[Path], out_dir: Path) -> Path:
+    """Median master for one calibration kind (card 60 §3).
+
+    Same rule as ``cli_advanced.cmd_calibrate``: per-pixel median of the
+    frames, stamped ``FRAMTYPE``.  A single frame IS its median and is passed
+    through untouched.  Masters land in ``out_dir`` as ``master_<kind>.fits``
+    (atomic write; S32) so the run is auditable and repeatable.
+    """
+    import os
+
+    import numpy as np
+    from astropy.io import fits
+
+    frames = [Path(f) for f in frames]
+    if not frames:
+        raise StackError(f"calibration_master: no frames for kind {kind!r}")
+    if len(frames) == 1:
+        return frames[0]
+    out = Path(out_dir) / f"master_{kind}.fits"
+    data = np.median(
+        np.stack([
+            np.asarray(fits.getdata(f), dtype=np.float32) for f in frames
+        ]),
+        axis=0,
+    ).astype(np.float32)
+    # The first frame's header is the base (CFA metadata BAYERPAT/XBAY*/
+    # YBAY* travels to the master — the engine refuses calibration masters
+    # without it, same as the lights).
+    hdu = fits.PrimaryHDU(data=data, header=fits.getheader(frames[0]))
+    hdu.header["FRAMTYPE"] = (str(kind).upper(), "calibration frame kind")
+    tmp = out.with_name(out.name + ".tmp")
+    hdu.writeto(tmp, overwrite=True)
+    os.replace(tmp, out)
+    return out
+
+
 def _engine_facts(master: Path) -> dict[str, Any]:
     from astropy.io import fits
 

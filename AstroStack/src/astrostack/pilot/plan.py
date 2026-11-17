@@ -32,7 +32,8 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 __all__ = ["EngineChoice", "Plan", "RECOMMENDATION_KEYS", "DEFERRED_KEYS",
-           "DECISION_FIELDS", "build_plan", "to_stack_kwargs",
+           "DECISION_FIELDS", "PANEL_PINS", "route_user_choices",
+           "build_plan", "to_stack_kwargs",
            "choose_drizzle_engine"]
 
 #: Keys ``recommend_config`` returns (agent.py:616-635, verified 2026-11-16).
@@ -193,6 +194,79 @@ def _choice(name: str, value: Any, why: str, *, pinned: frozenset[str],
         return EngineChoice(value, f"{name} pinned by the user; not overridden",
                             "card 51 §3.3 (pinned contract)")
     return EngineChoice(value, why, evidence)
+
+
+#: Door-level panel/flag vocabulary → ``(recommendation key, plan label)``,
+#: listed ONCE (card 60 §2 / doctrine #7): ``cli_advanced.cmd_stack`` and the
+#: GUI ``ProcessWorker`` translate their user controls through this map, so a
+#: new door cannot invent a second, diverging translation.  ``use_gpu`` is a
+#: door bool and deliberately absent — the door resolves it to a ``device``
+#: token ("cpu"/"cuda") before routing.
+PANEL_PINS: dict[str, tuple[str, str]] = {
+    "stacking": ("stacking", "combine"),
+    "stacking_method": ("stacking", "combine"),
+    "registration": ("registration", "registration_model"),
+    "registration_method": ("registration", "registration_model"),
+    "quality_threshold": ("quality_threshold", "quality_threshold"),
+    "drizzle": ("drizzle", "drizzle"),
+    "use_drizzle": ("drizzle", "drizzle"),
+    "warm_fraction": ("warm_fraction", "warm_fraction"),
+    "cfa_split": ("cfa_split", "cfa_split"),
+    "device": ("device", "device"),
+}
+
+#: ``quick_stack``'s documented mode semantics (pipeline.quick_stack): used
+#: by both doors' fast/best controls, applied ONLY to controls the user did
+#: not choose.
+_MODE_DEFAULTS: dict[str, dict[str, Any]] = {
+    "fast": {"stacking": "average", "quality_threshold": 30.0},
+    "best": {"stacking": "sigma_clip", "quality_threshold": 70.0,
+             "drizzle": False},
+}
+
+
+def route_user_choices(recommendation: Mapping[str, Any],
+                       choices: Mapping[str, Any],
+                       pinned: Any = (),
+                       *,
+                       mode: str | None = None) -> tuple[dict, frozenset]:
+    """Apply a door's user decisions onto a recommendation (card 60 §2).
+
+    For every pinned control the VALUE copies onto the recommendation and the
+    mapped plan label is pinned — card 51 §3.3: a pin is the user deciding,
+    so the plan's reason must say so instead of pretending the brain chose
+    the value.  ``mode`` (fast/best) fills only the controls the user did NOT
+    choose, from ``_MODE_DEFAULTS``.  An unknown control raises (extend
+    ``PANEL_PINS`` consciously; never drop a decision silently).
+
+    Returns ``(recommendation copy, plan-label pin set)``.
+    """
+    rec = dict(recommendation)
+    pins: set[str] = set()
+    chosen = set(pinned or ())
+    mode = (mode or "").strip().lower() or None
+    if mode in _MODE_DEFAULTS:
+        for key, value in _MODE_DEFAULTS[mode].items():
+            if key in chosen:
+                continue  # an explicit control always wins over the mode
+            rec_key, label = PANEL_PINS[key]
+            rec[rec_key] = value
+            pins.add(label)
+    for key in chosen:
+        if key == "mode":
+            continue  # its effects arrive through _MODE_DEFAULTS above
+        if key not in PANEL_PINS:
+            raise KeyError(
+                f"route_user_choices: unknown control {key!r} — extend "
+                "PANEL_PINS (card 60 §2), do not drop it")
+        if key not in choices:
+            raise KeyError(
+                f"route_user_choices: control {key!r} is pinned but no value "
+                "was given — fix the caller")
+        rec_key, label = PANEL_PINS[key]
+        rec[rec_key] = choices[key]
+        pins.add(label)
+    return rec, frozenset(pins)
 
 
 def build_plan(recommendation: Mapping[str, Any], *,
