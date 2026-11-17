@@ -81,6 +81,11 @@ class BeautyMetrics:
     elongation: float = float("nan")
     n_stars: int = 0
     snr_per_sqrt_s: float = float("nan")
+    #: MAD-based SE of the median star S/N, same construction as ``fwhm_se``
+    #: (deterministic, no bootstrap RNG — golden vectors stay exact; card 61
+    #: §3 closes the "±5,7 % with no standard error" gap).  Same exposure
+    #: contract as ``snr_per_sqrt_s``: NaN without ``exposure_s``.
+    snr_se: float = float("nan")
     delta_e_sky: float = float("nan")
     hot_residue: int = 0
     bg_gradient: float = float("nan")     # ADU, tile-centre half peak-to-peak
@@ -303,7 +308,7 @@ def measure_master(data: np.ndarray, *, pattern: str = "GRBG",
     metrics_note = list(notes)
     if len(rows) < MIN_STARS_FOR_STAT:
         metrics_note.append(f"insufficient_stars({len(rows)}<{MIN_STARS_FOR_STAT})")
-        fwhm = fwhm_se = elong = snr = float("nan")
+        fwhm = fwhm_se = elong = snr = snr_se = float("nan")
     else:
         values = np.asarray(rows, dtype=np.float64)
         fwhm = float(np.median(values[:, 0]))
@@ -313,6 +318,10 @@ def measure_master(data: np.ndarray, *, pattern: str = "GRBG",
         snr_median = float(np.median(values[:, 2]) / max(sky.sigma, 1e-6))
         snr = (snr_median / math.sqrt(exposure_s) if exposure_s and exposure_s > 0
                else float("nan"))
+        mad_snr = float(np.median(np.abs(values[:, 2] - np.median(values[:, 2]))))
+        snr_se = (float(SE_MEDIAN_FACTOR * mad_snr / math.sqrt(values.shape[0])
+                        / max(sky.sigma, 1e-6) / math.sqrt(exposure_s))
+                  if exposure_s and exposure_s > 0 else float("nan"))
         if exposure_s is None:
             metrics_note.append("snr=per-frame(no exposure_s)")
         if fwhm >= 0.45 * FIXED_WINDOW:
@@ -335,7 +344,7 @@ def measure_master(data: np.ndarray, *, pattern: str = "GRBG",
 
     return BeautyMetrics(
         fwhm_px=fwhm, fwhm_se=fwhm_se, elongation=elong, n_stars=len(rows),
-        snr_per_sqrt_s=snr, delta_e_sky=delta_e, hot_residue=unresolved,
+        snr_per_sqrt_s=snr, snr_se=snr_se, delta_e_sky=delta_e, hot_residue=unresolved,
         bg_gradient=gradient, bg_gradient_pct=pct, sky_level=sky.median,
         nan_fraction=sky.nan_fraction,
         frames_kept=frames_kept, frames_dropped=frames_dropped,

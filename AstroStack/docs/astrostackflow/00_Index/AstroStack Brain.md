@@ -72,7 +72,7 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 >
 > **Việc kế tiếp = AP-7b** (hàng đợi theo số): đo đường cong FWHM-vs-smear
 > (gate mở drizzle v2 và AP-5); rồi **AP-18b** vignetting pha sắc ở biên (cần
-> flat hoặc sky 2-D theo kênh); **AP-19** đã đo phân biệt (card 61 §5, 17-11 tối): phần lớn là điều kiện so sánh — plane xanh cùng sampling thì ta đạt/giỏi hơn (σ_rel 1,18e-2; đỉnh 171 vs 158–161); còn việc: đo lại matrix 3 field trên plane xanh + cân nhắc matched-filter; **AP-27** gỡ việc `equalize_cfa`
+> flat hoặc sky 2-D theo kênh); **AP-19** đo xong 3 vòng (card 61 §5, 17-11): còn **−8…−11 % trên plane xanh khớp site G** (m45 0,92 / helix 0,89; plane debayer khuếch đại +8 pp) — nghi can sống = warp-kernel (H1, tăng theo dither); S27: T2 bác, **T1 xác nhận** (14/18 px lệch ở seam tile); `snr_se` đã có. ⚠️ lời "thiếu hụt biến mất" đã rút lại (probe so nhầm site); **AP-27** gỡ việc `equalize_cfa`
 > chặn fused + drizzle v2 (kèm C2' gains riding).
 
 > [!info] Ba luật mới của năm hôm nay (2026-11-17) — đọc trước khi tối ưu tiếp

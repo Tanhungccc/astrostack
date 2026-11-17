@@ -162,15 +162,33 @@ their **green planes at matched half sampling with NO interpolation** (our
 | siril s1 mosaic green-mean | 1,26e-2 | 158 |
 | siril s2 mosaic green-mean | 1,21e-2 | 161 |
 
-**At matched sampling the deficit VANISHES — ours is parity-to-better on
-both noise-vs-stars and peak counts.**  The matrix's −18…−20 % (and this
-morning's 0,56 detection ratio) live on the **full-res bilinear-debayered**
-comparison plane, where Siril's smoothed mosaic gains detectable maxima
-through its own debayer.  So AP-19 is now: **mostly a comparison-condition
-effect (H4 + the resampling-smoothing side of H1), NOT lost stars and NOT a
-noise bug in our engine** — one field/4 frames measured; the §1C matrix must
-be re-run under the green-plane condition on all 3 fields before the axis is
-re-anchored (S29 discipline).
+**~~At matched sampling the deficit VANISHES — ours is parity-to-better on
+both noise-vs-stars and peak counts.~~  RETRACTED (round 3, same evening):
+this probe's "green" plane averaged the (0,1)+(1,0) sites of the GRBG mosaic
+— the R+B classes — while our side used true-G superpixels: an ASYMMETRIC
+site comparison, the same disease as the card-50 first-run table (and the
+third instance of the instrument being wrong: card 55 §7.5, S34, now this).
+The corrected matched-G comparison is below.**
+
+#### Corrected: matched TRUE-G planes (both sites pooled, no interpolation)
+
+`.zzscratch/diag_matrix_green_plane.py` — ours = `cfa_split` superpixel-G
+vs the green-mean of Siril's mosaic over the SAME input frames (the exact
+copies inside the siril work dirs), N matched per pair:
+
+| field | ours/siril n@10 | σ_rel ratio (ours/siril) | snr_bright ratio |
+|---|---|---|---|
+| m45 (20 f) | **0,919** | 1,023 | 0,977 |
+| helix (50 f) | **0,886** | 1,227 | 0,815 |
+
+**Corrected verdict**: the deficit does NOT vanish — it **shrinks from
+−18…−20 % (debayered full-res plane) to −8…−11 % (fair green plane)**.
+Two components: the comparison condition (the bilinear-debayered plane
+amplifies the gap by ~+8 pp) **and a real residual** — a small peak-amplitude
+deficit (2…18 %, larger on the big-dither 825-session field) with m45's
+noise-vs-stars at parity and helix's at 1,23×.  The real residual correlates
+with shift magnitude → the warp-kernel family (H1) is the live suspect for
+what remains; the matrix must be re-run in BOTH conditions on all 3 fields.
 
 Consequences: the honest `n_stars` reporting condition is the non-interpolated
 matched-sampling plane (or the path-2 matched filter); our pipeline does not
@@ -188,18 +206,22 @@ lose faint stars.
 
 The combine/normalize accumulation is **perfectly tile-invariant**; the
 defect appears **only on the registered warp/debayer path** — differing
-pixels are star cores (max ~1252 ADU).  **T1 (warp/debayer seam context:
-`_prepare_aligned_tile` source windows differ per tile geometry, and the
-border rows of a window are interpolated against different neighbours — the
-Bayer-phase variant is a special case) is now the prime suspect.**  Next
-experiment: diff only seam rows of the 96-vs-16 outputs and check whether
-forcing source windows to Bayer-cell multiples (path 2's padding) zeroes the
-diff — that would fix S27 by construction and close C4's gate.
+pixels are star cores (max ~1252 ADU).  **T1 CONFIRMED as the mechanism
+family (round 3)**: on the same fixture the differing pixels sit
+**14/18 within ±1 row of a tile-16 seam** (rows 46–47, 64; uniform-spread
+expectation ≈ 10 %) — the warp/debayer output depends on the source
+window's seam context, which differs per tile geometry.  The Bayer-phase
+variant is a special case of this.  Next: pad source windows to Bayer-cell
+multiples (path 2) and check the tripwire flips to max |Δ| = 0.
 
-### `snr_se`
+### `snr_se` — DONE (round 3)
 
-Not reached this round (follow-up: MAD-based median SE mirroring
-`fwhm_se`, deterministic — keeps golden tests RNG-free).
+`BeautyMetrics.snr_se` landed: MAD-based SE of the median star S/N, the same
+construction as ``fwhm_se`` (deterministic — no bootstrap RNG, golden stays
+exact), same exposure contract as ``snr_per_sqrt_s``.  Golden JSON
+regenerated via the documented `ASTROSTACK_WRITE_GOLDEN=1` procedure; pinned
+by `test_snr_se_follows_the_fwhm_se_contract` (finiteness, NaN-without-
+exposure, 1/√t scaling).  The matrix can now report `snr_per_sqrt_s ± se`.
 
 ## 6. Reproduce (round 2)
 

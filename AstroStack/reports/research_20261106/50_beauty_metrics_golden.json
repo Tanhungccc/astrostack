@@ -16,7 +16,8 @@
    "plane=green_channel(rgb)"
   ],
   "sky_level": 1000.0570373535156,
-  "snr_per_sqrt_s": 49.71564995033593
+  "snr_per_sqrt_s": 49.71564995033593,
+  "snr_se": 0.018043151608547612
  },
  "clean": {
   "bg_gradient": 0.04930241902661692,
@@ -35,7 +36,8 @@
    "plane=green_channel(rgb)"
   ],
   "sky_level": 1000.0570373535156,
-  "snr_per_sqrt_s": 49.71564995033593
+  "snr_per_sqrt_s": 49.71564995033593,
+  "snr_se": 0.018043151608547612
  },
  "fwhm_response": {
   "2.6": 2.6219367502939663,
@@ -60,7 +62,8 @@
    "plane=green_channel(rgb)"
   ],
   "sky_level": 1000.0631713867188,
-  "snr_per_sqrt_s": 27.858093211305015
+  "snr_per_sqrt_s": 27.858093211305015,
+  "snr_se": 0.029316500496095944
  },
  "spikes_12": {
   "bg_gradient": 0.04819679260248222,
@@ -79,7 +82,8 @@
    "plane=green_channel(rgb)"
   ],
   "sky_level": 1000.0571594238281,
-  "snr_per_sqrt_s": 49.712293128525694
+  "snr_per_sqrt_s": 49.712293128525694,
+  "snr_se": 0.018041933327283953
  },
  "tilt_0p4": {
   "bg_gradient": 83.92232767740887,
@@ -98,7 +102,8 @@
    "plane=green_channel(rgb)"
   ],
   "sky_level": 999.9773864746094,
-  "snr_per_sqrt_s": 5.6131057651221905
+  "snr_per_sqrt_s": 5.6131057651221905,
+  "snr_se": 0.002256832794024696
  },
  "window": 9
 }

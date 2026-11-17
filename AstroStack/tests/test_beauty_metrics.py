@@ -215,3 +215,19 @@ def test_golden_vectors_match_the_pinned_file() -> None:
                 assert got == pytest.approx(want, abs=0.05), (name, key)
         assert vectors[name]["hot_residue"] == stored[name]["hot_residue"]
         assert vectors[name]["n_stars"] == stored[name]["n_stars"]
+
+
+def test_snr_se_follows_the_fwhm_se_contract() -> None:
+    """Card 61 §3: ``snr_se`` is the MAD-based SE of the median star S/N.
+
+    Same construction as ``fwhm_se`` (deterministic, no bootstrap RNG), same
+    exposure contract as ``snr_per_sqrt_s`` (NaN without an exposure), and the
+    same 1/sqrt(exposure) scaling.
+    """
+    m10 = measure_master(_field(), pattern="GRBG", exposure_s=10.0)
+    assert np.isfinite(m10.snr_se) and m10.snr_se > 0.0
+    m40 = measure_master(_field(), pattern="GRBG", exposure_s=40.0)
+    assert np.isfinite(m40.snr_se)
+    assert abs(m40.snr_se * 2.0 - m10.snr_se) / m10.snr_se < 0.02
+    m_noexp = measure_master(_field(), pattern="GRBG")
+    assert not np.isfinite(m_noexp.snr_se)
