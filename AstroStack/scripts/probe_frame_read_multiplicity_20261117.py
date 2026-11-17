@@ -37,6 +37,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 
 import astrostack.fits_stack as fs  # noqa: E402
+from astropy.io import fits  # noqa: E402
 
 HERE = Path(__file__).name
 WRAPPERS = {"_read_tile", "counted_read_tile", "_call_site", "_read_bytes"}
@@ -64,7 +65,7 @@ def one_run(paths: list[str], *, equalize: bool, workers: int) -> dict:
     out = work / "master.fits"
     reads: Counter[str] = Counter()
     sites: Counter[str] = Counter()
-    moved: defaultdict[str, int] = defaultdict(int)
+    site_bytes: defaultdict[str, int] = defaultdict(int)
 
     orig = fs._read_tile
     names = {Path(p).name: p for p in paths}
@@ -74,7 +75,10 @@ def one_run(paths: list[str], *, equalize: bool, workers: int) -> dict:
         key = names.get(Path(str(path)).name)
         if key is not None:
             reads[key] += 1
-            moved[key] += int(np.size(data)) * 4
+            # keyed by CALL SITE, not by file: the per-site table below looks up
+            # site strings, and keying bytes by file made every row print 0.00 eq
+            # while only the grand total stayed correct.
+            site_bytes[_call_site()] += int(np.size(data)) * 4
             sites[_call_site()] += 1
         return data
 
@@ -89,8 +93,8 @@ def one_run(paths: list[str], *, equalize: bool, workers: int) -> dict:
         fs._read_tile = orig
 
     per = [reads[p] for p in paths]
-    return {"wall": wall, "reads": per, "bytes": sum(moved.values()),
-            "sites": dict(sites)}
+    return {"wall": wall, "reads": per, "bytes": sum(site_bytes.values()),
+            "site_bytes": dict(site_bytes), "sites": dict(sites)}
 
 
 def main(glob_str: str, n_frames: int, repeats: int, workers: int) -> None:
@@ -99,8 +103,14 @@ def main(glob_str: str, n_frames: int, repeats: int, workers: int) -> None:
         raise SystemExit(f"no frames match {glob_str!r}")
     disk = sum(Path(p).stat().st_size for p in paths)
     one_frame_mb = Path(paths[0]).stat().st_size / 1e6
+    # The honest unit.  A call is not a traversal and bytes-on-disk is not bytes
+    # read: FITS stores uint16 (16.6 MB here) while the engine materialises
+    # float32 (33.2 MB), so "6.0x the disk" really means 3.0 frame-equivalents.
+    # Card 55 §7.2: report both, and let the equivalence decide.
+    h, w = fits.getdata(paths[0]).shape[:2]
+    frame_eq = h * w
     print(f"{len(paths)} frames | {disk / 1e6:.1f} MB on disk ({one_frame_mb:.1f} MB/frame) "
-          f"| CPU, workers={workers}, tile_mb=64")
+          f"| {w}x{h} = {frame_eq / 1e6:.2f} Mpx/frame | CPU, workers={workers}, tile_mb=64")
     print(f"scratch under: {tempfile.gettempdir()}")
 
     runs: dict[bool, list[dict]] = {False: [], True: []}
@@ -121,23 +131,43 @@ def main(glob_str: str, n_frames: int, repeats: int, workers: int) -> None:
         moved = statistics.median([r["bytes"] for r in runs[eq]]) / 1e6
         print(f"  {n_med} reads/frame | {moved:7.1f} MB moved = "
               f"{moved / (disk / 1e6):4.1f}x the bytes on disk")
-        print("  call sites (reads each):")
+        print("  call sites (calls | frame-equivalents per frame):")
         agg: Counter[str] = Counter()
+        px: dict[str, int] = defaultdict(int)
         for r in runs[eq]:
             agg.update(r["sites"])
+            for site, n in r["site_bytes"].items():
+                px[site] += n
+        # px[] holds BYTES (float32 = 4 B/px) while frame_eq holds PIXELS.
+        # Dividing one by the other reported 0.00 eq and a 4x-inflated TOTAL in
+        # the first version of this probe -- the exact unit confusion the card
+        # had to correct, so it is corrected here instead of silently.
+        denom = frame_eq * 4 * len(paths) * repeats
         for site, c in agg.most_common(9):
-            print(f"    {c / repeats:6.1f}  {site}")
+            print(f"    {c / repeats:6.1f} calls  {px[site] / denom:5.2f} eq  {site}")
+        total_eq = sum(px.values()) / denom
+        print(f"  TOTAL {total_eq:.2f} frame-equivalents read per frame"
+              f"   (D4 ideal ~1.0 stats + ~1.0 combine; a CALL is not a traversal)")
 
     a = statistics.median([r["wall"] for r in runs[False]])
     b = statistics.median([r["wall"] for r in runs[True]])
     ra = int(np.median([x for r in runs[False] for x in r["reads"]]))
     rb = int(np.median([x for r in runs[True] for x in r["reads"]]))
+    lo = min(min(r["wall"] for r in runs[False]), min(r["wall"] for r in runs[True]))
+    hi = max(max(r["wall"] for r in runs[False]), max(r["wall"] for r in runs[True]))
+    spread, delta = hi - lo, b - a
+    verdict = ("WITHIN NOISE - do not quote it" if abs(delta) < spread else
+               ("equalise costs wall" if delta > 0 else "equalise saves wall"))
+    mb_off = sum(sum(x["site_bytes"].values()) for x in runs[False]) / len(paths) / repeats / 1e6
+    mb_on = sum(sum(x["site_bytes"].values()) for x in runs[True]) / len(paths) / repeats / 1e6
     print(f"\n=== Chronos budget")
-    print(f"  equalise: {ra} -> {rb} reads/frame ({rb - ra:+d}), "
-          f"wall {a:.2f} -> {b:.2f} s ({(b / a - 1) * 100:+.1f} %), "
-          f"{(b - a) / len(paths) * 1000:+.0f} ms/frame")
-    print(f"  D4 says 1 read of the pixel data for statistics + the combine pass; "
-          f"today every frame is read {ra} times without equalise.")
+    print(f"  reads/frame {ra} -> {rb} ({rb - ra:+d} call) | MB moved/frame "
+          f"{mb_off:.1f} -> {mb_on:.1f} ({mb_on - mb_off:+.1f} MB)")
+    print(f"  wall medians {a:.2f} -> {b:.2f} s ({100 * delta / a:+.1f} %), "
+          f"run-to-run spread {spread:.2f} s -> {verdict}")
+    print("  cite the MB/eq figures (deterministic); resolving a ~100 ms/frame effect "
+          "needs >=5 interleaved repeats, and blocked repeats have already produced "
+          "two false readings here (-36 % from a cache reuse, +8.5 % from cold pages).")
 
 
 if __name__ == "__main__":
