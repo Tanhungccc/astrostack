@@ -103,9 +103,16 @@ that will actually run — the same self-lock shape card 51 §1 caught for
 3 repeats each, same 20 frames, same machine, medians (first run of each batch is
 warm-up: 24,2 s then 14,07/14,10):
 
+> **Corrected 2026-11-17 by card 55.**  The figure below was measured with CUDA on 20
+> frames.  Re-measured CPU, with interleaved repeats and per-run isolated output dirs,
+> the same comparison gives **21,41 → 21,34 s (−0,3 %)**: the extra 33 MB/frame is
+> served from the OS page cache and costs no wall time.  Both numbers are honest for
+> their conditions; only the architectural one generalises, so quote card 55 for cost.
+
 ```
-equalise OFF   median 14,10 s   (705,0 ms/frame)
-equalise ON    median 15,95 s   (797,6 ms/frame)   -> +92,5 ms/frame, +13,1 % wall
+CUDA, 20 frames, blocked repeats :  median 14,10 s -> 15,95 s   (+92,5 ms/frame, +13,1 %)
+CPU,  4 frames, interleaved x3    :  median 21,41 s -> 21,34 s   (-0,3 %)   [card 55]
+reads/frame (deterministic)       :  12 -> 13 = +1 whole-frame read (33,2 MB float32)
 ```
 
 The reason is visible in the code and it is a **Đ4 violation**:
