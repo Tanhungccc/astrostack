@@ -94,7 +94,7 @@ Module mới: `src/astrostack/registration/model.py` (pure, không I/O).
 | API | Dùng gì | Chi phí |
 |---|---|---|
 | `rotation_from_paired_centroids(ref_pts, mov_pts, dx, dy)` | similarity fit (Procrustes/Umeyama) trên **chính centroid list mà support gate đã trích** ⇒ đo rotation của 1 cặp mà không đọc khung lần hai (luật Đ4 của Chronos). 8 px *catch* ở vòng 1, 4 px *accept* từ vòng 2, một lượt MAD k_sigma=6 | ~µs trên ≤120 điểm, **0 lần đọc thêm** |
-| `corner_displacement_px(rot, H, W)` | đổi góc ra **thứ thật sự phá ảnh**: `hypot(H/2,W/2)·|rad|`, tính bằng **plane px** (1 plane px = 2 mosaic px) | pure |
+| `corner_displacement_px(rot, H, W)` | đổi góc ra **thứ thật sự phá ảnh**: `hypot(H/2,W/2)·\|rad\|`, tính bằng **plane px** (1 plane px = 2 mosaic px) | pure |
 | `choose_registration_model(corners, max_corner_px=SAFE_CORNER_PX)` | `ModelDecision(value, reason, evidence)` | pure |
 
 **Số đã đo** (probe `scripts/probe_registration_model_20261116.py`, 4 field):
