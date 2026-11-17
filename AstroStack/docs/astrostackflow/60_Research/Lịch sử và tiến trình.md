@@ -117,6 +117,22 @@ nguon: [docs/08_PROGRESS.md, docs/09_HANDOFF.md, git log]
 > * **S29**: `--reuse-siril` từng so 3 field với master Siril của field khác (temp cố định) — nay cần manifest danh tính, khớp mới dùng.
 > * Mở **AP-24** (bản đồ warm từ site lặp lại, không cần dark, hợp Đ4). Full suite **1733 passed / 0 failed**.
 
+> [!info] 2026-11-17 (phiên 17) — **AP-21 mở bằng đo (card 55)** + tôi suýt xoá mất Roadmap
+> * Bản đồ lượt đọc, tất định 3 lần lặp xen kẽ: **3,01 frame-equivalents/frame** = `prepare` 1,01 + `_read_image` 1,00 + screening 1,00; equalise **+1,00** (4,01).
+> * Tự hiệu đính đơn vị của chính mình: "12 reads" là **lượt gọi**, "6,0× bytes" là vì đĩa uint16 ↔ engine float32 — **một cuộc gọi không phải một lượt duyệt**.
+> * **Sửa card 54**: "+92,5 ms/frame" không tái lập trên CPU (**−0,3 %**, page cache); ⇒ chỉ tiêu AP-21 là **reads/frame**, không phải ms.
+> * Ba lỗi đo đạc tự bắt, mỗi cái từng sinh **kết luận sai**: dùng lại output dir (cache registration ⇒ equalise "nhanh 36 %"), lặp theo blok (run lạnh chui vào median), và walk stack loại nhầm `fits_stack.py` ⇒ mọi read gán `?`.
+> * **Sự cố**: `io.open(roadmap,'w')` cắt file rồi `.write()` nổ `UnicodeEncodeError` ⇒ **Roadmap 0 byte**; cứu bằng `git checkout --` vì may vừa commit (`47d5862`). ⇒ **S32**: file tracked dùng công cụ edit; nếu script thì ghi tạm + `os.replace`; encode trước khi mở.
+
+> [!info] 2026-11-17 (phiên 18) — **C1 đã build, đã đo, rồi REVERT**: đọc ít hơn 4× mà vẫn chậm hơn
+> * Đã làm: probe BITPIX header (0,55 ms) ⇒ HDU nguyên bỏ lượt đếm finite (**chứng minh được** NaN không biểu diễn nổi); thay duyệt toàn frame bằng `read_tile_strided`.
+> * Bằng chứng lẽ ra là “xong”: **max |Δ| = 0,0 trên 24.883.200 sample**, frame đen vẫn bị loại end-to-end, I/O screening 1,00 → 0,25 eq.
+> * Wall nói khác: 4 cặp xen kẽ ⇒ **+2,5 % (106 ms/frame) chậm hơn**, trong dải 31,8–37,2 s. Vi mô: sequential 8,29 Mpx **24,5 ms** ↔ strided ¼ pixel **33,7 ms (1,38× chậm hơn)**, chỉ hoà ở 1/9 (18,9 ms). ⇒ **LUẬT (S33): đọc ÍT pixel ≠ đọc RẺ hơn**; strided đổi một lượt tuần tự lấy nhiều seek.
+> * **Revert trọn vẹn engine** (`src/astrostack` sạch, `620526d`) — giữ thay đổi trung-tới-tồi hơn vì cột byte đẹp là tự lừa dối kiểu doctrine #8 cấm.
+> * buying được thật: **C1b** là hình dạng đúng (gộp guard vào `read_green` của registration, **contiguous**, tiết kiệm cả traversal) + hai bất biến (sàng lọc trước registration; **reference = frame được giữ đầu tiên**) + C2 phải xét lại cùng lăng kính.
+> * Để lại vĩnh viễn `tests/test_frame_rejection_parity.py` (5 test xanh trên HEAD): chứng minh dtype, site-exactness của strided reader, guard bắt frame đen qua `stack_fits`, guard **không oan** sky/bias/hằng-khác-đen/đen-kèm-hot.
+> * Phối hợp: ba peer council đang review **zephyr** (chỉ-đọc, `.zscratch/council/*`); theo chỉ đạo user ⇒ **không import/không nối/không sửa zephyr** (đã xác minh `src/astrostack` không có `import zephyr`, 0 commit của tôi đụng nó). Scratch chuyển về `D:/tapcode/AstroStack/.zzscratch` vì **C: gần đầy**; đã dọn 1,4 GB. Suite **1809 passed / 0 failed**.
+
 > [!info] 2026-11-16 (phiên 14) — **AP-4 M3a: cửa tự hành đi qua engine thật**
 > * `AstroStackAgent.auto_process` → `pilot.run` → `stack_fits`; trước đó nó gọi ống RAM (S24) và **chưa từng có test**.
 > * 5 test đỏ-trước-xanh-sau (stash `agent.py` để chứng minh), fixture chặn `IntegratedPipeline.process` = fail.

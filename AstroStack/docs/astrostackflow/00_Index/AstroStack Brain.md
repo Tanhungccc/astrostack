@@ -30,7 +30,42 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 4. Muốn sửa bug? → [[Coding doctrine]] → [[Bài học điều tra]]
 5. Muốn biết đang thiếu gì / làm gì tiếp? → **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (`AP##`) → [[Nợ kỹ thuật và rủi ro]] (`S##`) → [[Kiểm kê thuật toán và kế hoạch vượt Siril]]
 
-## Bước kế tiếp khả thi (2026-11-16)
+## Bước kế tiếp khả thi (2026-11-17)
+
+> [!todo] **Điểm resume cho phiên sau (viết 2026-11-17, sau phiên 18)**
+> **Việc kế tiếp = AP-21 / C1b**: gộp thống kê của guard khung-đen vào **lượt duyệt
+> tuần tự mà registration vốn đã chạy** (`_estimate_registrations.read_green` đọc cả
+> frame → cosmetic → plane xanh), tiết kiệm **cả một traversal** (3,01 → ~2,0
+> frame-equivalents/frame).
+> * **Gate**: `max |Δ| = 0` so với hiện tại (không phải median — S27 đã chỉ ra median
+>   0,000 đi kèm 1503 pixel khác ở max 548 ADU).
+> * **Hai bất biến phải giữ**: (1) sàng lọc chạy **trước** registration; (2) **frame
+>   tham chiếu là frame đầu tiên được giữ** — gộp ẩu thì một frame rác thành
+>   reference mà mọi shift đo theo nó.
+> * **Cấm re-sampling**: C1 đã chết vì `read_tile_strided` ¼ pixel **chậm hơn**
+>   full sequential (S33; 24,5 ms ↔ 33,7 ms, chỉ hoà ở 1/9). Lưới an toàn đã đặt sẵn:
+>   `tests/test_frame_rejection_parity.py` (5 test, xanh trên engine HEAD, trong đó có
+>   chứng minh dtype và tính site-exact của strided reader).
+> * **Engine hiện không đổi so với HEAD** (C1 đã revert trọn vẹn, `git status src` sạch).
+>
+> **Hàng đợi song song** (theo số, không theo cảm giác): **AP-19** `n_stars` −20 %/−18 %
+> trên Helix — axis thua duy nhất chưa có nguyên nhân; **AP-18b** residual ΔE ở
+> helix_825 = vignetting pha sắc ở biên (cần flat hoặc sky 2-D theo kênh);
+> **AP-27** gỡ việc `equalize_cfa` chặn fused + drizzle v2; **AP-7b** đường cong
+> FWHM-vs-smear; **AP-4 M3b/M3c** (post-stack services lên cấp-file rồi mới nối
+> `cli_advanced`/GUI — M3a đã làm cửa agent đi `pilot.run` và **mất**
+> palette/PCC/RL/deblend/finish/export, đã kể tên trong audit).
+
+> [!info] Ba luật mới của năm hôm nay (2026-11-17) — đọc trước khi tối ưu tiếp
+> * **S32**: `open(path,'w')` **cắt ngắn file ngay khi mở**; một `UnicodeEncodeError`
+>   trong lần ghi tiếp đã để lại **Roadmap 0 byte**. Cứu nhờ vừa commit. Kỷ luật: file
+>   tracked thì **dùng công cụ edit**; nếu script thì **ghi tạm + `os.replace`**, và
+>   encode thử trước khi mở.
+> * **S33**: **đọc ÍT pixel ≠ đọc RẺ hơn**. C1 giảm I/O screening 4× mà wall **+2,5 %**;
+>   đơn vị phải là **frame-equivalents** + wall đo **xen kẽ** (blocked repeats đã sinh
+>   ra hai số sai: −36 % vì cache registration, +8,5 % vì trang lạnh).
+> * **S31**: **quyết định ≠ đã áp dụng** — `EXECUTED_LABELS` + `applied=false` +
+>   `[NOT APPLIED]`; sidecar từng ghi `finish=noise2astro` trên master chưa hề denoise.
 
 > [!info] 2026-11-16 (phiên 11) — **AP-4 M2 xong** (`pilot/run.py`): một plan + kwargs giống nhau ⇒ `run` vs `stack_fits` trực tiếp trúng **bit-for-bit** (median = max |Δ| = 0,000 ADU, corr = 1), mỗi lần chạy ghi `<master>.plan.json` (14 quyết định + reason + evidence). M2 còn đào ra **S27**: engine tiled **không bất biến theo tile** (1503 pixel khác, max 547,9 ADU trong khi median = 0) ⇒ **AP-21 không được dùng "median = 0" làm gate**. Và sửa tại engine: `NORMALIZ` giờ mới thực sự được ghi, vì trước đó master không tự khai hình thức normalization.
 
@@ -89,10 +124,13 @@ Ràng buộc đang áp dụng: **CPU trước, GPU sau** (doctrine #10) ⇒ AP-1
 - Gom [[Canon — Đã chốt]] từ `reports/beauty_20261111/08_CANON.md` làm hub quyết định.
 - Chạy `pytest --collect-only`: 1287 test collect (5,1 s).
 
-## Trạng thái tri thức (2026-11-16)
+## Trạng thái tri thức (2026-11-17)
 
 | Vùng | Mức tin cậy | Ghi chú |
 |---|---|---|
+| **Chất lượng ảnh vs Siril** | **Cao (có số, 2026-11-17)** | thắng 4/6 axis; `delta_e_sky` đã **đảo** nhờ card 54; `n_stars` còn nợ −20 % (AP-19, chưa rõ nguyên nhân). Bảng mới ở [[Chiến lược vượt Siril]] §1C |
+| **Cosmetic gate** | Cao (vừa sửa) | hai guard đo được (`WARM_MIN_EXCESS_SIGMA=4.0`, `SPIKE_ISOLATION_RATIO=0.75`), **bốn bản sao** phải khớp (numpy/CuPy đơn/CuPy batch/NVRTC) — xem [[fits_stack]] |
+| **Tầng I/O (Chronos/AP-21)** | Trung bình — **mới đo xong, chưa sửa** | bản đồ lượt đọc = **3,01 frame-equivalents/frame** (card 55); C1 **đã thử → revert** (S33); việc kế tiếp là **C1b** |
 | Kiến trúc / data flow | Cao | đọc từ mã + docs có nguồn |
 | Stacking core / tiled | Cao | parity/benchmark liên tục; pool FD-cap + provenance/RAII hardening (P2 2026-11-13) |
 | Fused engine | Cao vừa → cao dần | mean+sigma auto-route (ADR 33 accepted), parity winsorized/kappa-sigma/splice, provenance + mask RAII; nhiều fix normalization/exposure guard — theo dõi edge cases data thật |

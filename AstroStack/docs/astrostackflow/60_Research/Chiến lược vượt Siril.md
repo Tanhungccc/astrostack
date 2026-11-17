@@ -5,7 +5,7 @@ cap-nhat: 2026-11-16
 nguon: [docs/03_PARITY/SIRIL_PARITY.md, reports/research_20261106/43_research_card_b2_triangle_matcher.md, reports/research_20261106/44_research_card_pcc_v2_xp_spectra_physics.md, reports/research_20261106/45_research_card_blind_solve_poc.md, reports/research_20261106/47_research_card_psf_chromatism_verdict.md, reports/research_20261106/bench_pcc_offline_20261115.json, reports/research_20261106/bench_spcc_reimpl_20261115.json, siril_src (shallow clone 1.4.5)]
 ---
 
-# Chiến lược vượt Siril — scorecard & lộ trình (2026-11-15)
+# Chiến lược vượt Siril — scorecard & lộ trình (2026-11-15, cập nhật 2026-11-17)
 
 > [!abstract] Trả lời một câu
 > Vượt Siril **không phải ở việc clone feature list** (87 dòng parity: 25✅/25🟡/20❌/17➕) mà ở
@@ -44,15 +44,52 @@ Cùng máy, cùng frame, mỗi bên chạy **default của mình** (chỉ ghim `
 | `elongation` | **1.127** / 1.140 | **1.108** / 1.143 | 1.144 / **1.142** | Siril 2/3 |
 | `n_stars` (lớn = giữ sao tốt) | **350** / 261 | **842** / 826 | **276** / 224 | **Siril 3/3** |
 | `snr_per_sqrt_s` | 1.396 / **1.595** | **2.168** / 2.034 | 1.524 / 1.512 | hòa |
-| `delta_e_sky` (nhỏ = nền trung tính) | **0.335** / 1.243 | **0.655** / 1.696 | **0.108** / 0.825 | **Siril 3/3, 3–8×** |
+| `delta_e_sky` (nhỏ = nền trung tính) | **0.335** / 1.243 | **0.655** / 1.696 | **0.108** / 0.825 | ~~**Siril 3/3, 3–8×**~~ **→ đã đảo: xem §1C (card 54)** |
 | `bg_gradient_pct` | 0.164 / **0.067** | 0.544 / **0.338** | 0.641 / **0.317** | **ta 3/3** |
 | `hot_residue` | 0/0 | 0/0 | 0/0 | hòa |
 
 **Cứng cỏi (không phải số đo ảnh):** trên NGC 7023, Siril **không tạo được master** — `atRecalcTrans: only 5 stars in list(s), require at least 6` (bộ asterism matcher của nó đòi ≥6 sao); ta NSTACK=20, 6.1 s. Siril 1.2.6 cũng **từ chối sequence trộn exposure** theo cách khác; ta báo lỗi có chủ đích (`light exposure mismatch … Exposure normalization is not implemented`).
 
-**Tuyên bố trung thực: chưa vượt Siril về ảnh.** Thắng độ nét, độ phẳng nền, và khả năng chạy được ở field mà đối thủ bó tay; thua **độ trung tính màu của master linear** (AP-18) và **số sao giữ được** (AP-19). Hai chỗ thua đó giờ là *gate nghiệm thu* của AP-5 và AP-7 — không còn là cảm nhận.
+**Tuyên bố trung thực (bản 2026-11-16): chưa vượt Siril về ảnh.** Thắng độ nét, độ phẳng nền, và khả năng chạy được ở field mà đối thủ bó tay; thua **độ trung tính màu của master linear** (AP-18) và **số sao giữ được** (AP-19). Hai chỗ thua đó giờ là *gate nghiệm thu* của AP-5 và AP-7 — không còn là cảm nhận.
 
-**Kỷ luật khi đọc bảng này:** bản chạy đầu tiên của harness so một plane **green-mean (½ sampling)** với plane RGB (đủ sampling) ⇒ Table 4× số sao sai; và card 50 từng ghi thời gian *chưa đo*. Cả hai bị chính artifact của harness bắt ra (card 50 §2.3, §6). Trước khi trích số ở đâu, kiểm tra JSON có `colour_condition` + `layout` như trên.
+> [!important] §1B đã bị hai phiên sau vượt (2026-11-17) — xem **§1C** bên dưới
+> Hàng `delta_e_sky` và `n_stars` ở bảng trên là số của **code trước** AP-23 và AP-18.
+> Đừng trích lại chúng: `warm_fraction` (card 53) và `equalize_cfa` (card 54) mỗi cái
+> là một biến bậc nhất, và cả hai từng ở sai trạng thái trong mặc định.
+
+## 1C. Cùng bảng, đo lại sau AP-23 + AP-18 (2026-11-17, 4 field × 20 frame, **cả hai phía chạy mới**, không reuse)
+
+| Trục | helix_lp (Siril / ta) | m45 | helix_825 | Ai thắng |
+|---|---|---|---|---|
+| `fwhm_px` | 3,663 / **3,473** | 3,638 / **3,552** | 3,570 / **3,449** | **ta 3/3** (0,95 / 0,98 / 0,97) |
+| `n_stars` | **350** / 279 | **842** / 827 (ngang) | **276** / 225 | Siril 2/3 — **−20 % / −18 %**, đã khá hơn −25 %/−19 % |
+| `delta_e_sky` | **0,335** / 1,243 → **0,0795** | **0,655** / 1,739 → **0,2551** | **0,108** / 0,827 → **0,2121** | **ta 2/3, thắng 4,2× và 2,6×** |
+| `snr_per_sqrt_s` | 1,396 / **1,503→1,518** | **2,168** / 2,024→2,061 | 1,524 / **1,598→1,646** | dao động; ±5,7 % giữa hai run ⇒ **chưa có SE**, đừng kết luận dưới ~10 % |
+| `bg_gradient_pct` | 0,164 / **0,066** | 0,544 / **0,340** | 0,641 / **0,316** | **ta 3/3** |
+| robustness (NGC 7023) | Siril **không ra master** | — | — | ta (NSTACK=20) |
+
+**Bốn axis thắng / hai axis còn nợ**: thắng fwhm, nền phẳng, robustness, và giờ thêm
+màu **trên 2/3 field**; còn nợ `n_stars` (AP-19 −20 %, chưa rõ nguyên nhân) và
+`delta_e_sky` trên **helix_825** (AP-18b — xem dưới).
+
+**Hai nguyên nhân đã bị diệt tận gốc (không phải chỉnh ngưỡng):**
+* **card 53 / S28**: bước sửa cosmetic ăn **nhân sao** vì sao ở dữ liệu này
+  **undersampled** (FWHM mosaic ~2 px), nên mọi ngưỡng tuyệt đối đều bó tay; thuốc là
+  hai guard đo được (sàn 4 MAD + tỉ số dạng-spike ρ ≥ 0,75), và `warm_fraction` mặc
+  định **0.0**. Ngay ở warm=0, chặn gate hot cho **peak/sky +66 %**.
+* **card 54 / AP-18**: sky của sensor **thiếu đỏ 2,1 % từ frame gốc** (R/G=0,97922);
+  `addscale` chỉ bù nửa; Siril chạy `calibrate -equalize_cfa` — bước **đã có trong
+  engine ta** nhưng **không cửa tự động nào bật**. Bật qua plan ⇒ ΔE giảm 15–20×.
+
+**Phần còn lại của AP-18 không phải lỗi màu**: sau equalise, **tỉ số trung bình** của ta
+trung tính *hơn* Siril (R/G 0,99955 vs 0,99890); residual là **phân tán theo vị trí, dồn
+ở biên** (B/G sd edge 0,00246 vs centre 0,00176; góc (0,7) lệch 3,6× sd) = vignetting
+pha sắc/bụi ⇒ **AP-18b** cần flat hoặc mô hình sky 2-D riêng từng kênh. **Nói thẳng
+chi phí**: equalise thêm đúng 1 lượt đọc-cả-frame/frame (33,2 MB) và **chặn fused +
+drizzle v2** (**AP-27**); wall của nó *không phải hằng số* (CUDA +13,1 % ↔ CPU
+−0,3 %, tuỳ page cache).
+
+**Kỷ luật khi đọc bảng này:** bản chạy đầu tiên của harness so một plane **green-mean (½ sampling)** với plane RGB (đủ sampling) ⇒ Table 4× số sao sai; và card 50 từng ghi thời gian *chưa đo*. Cả hai bị chính artifact của harness bắt ra (card 50 §2.3, §6). Trước khi trích số ở đâu, kiểm tra JSON có `colour_condition`, `warm_fraction` và `equalize_cfa` được nêu **và** master Siril không đến từ cache khác (S29: `--reuse-siril` từng so 3 field với master của field khác). + `layout` như trên.
 
 ## 2. Điểm yếu cấu trúc của Siril (khó vá — không phải bug lẻ)
 

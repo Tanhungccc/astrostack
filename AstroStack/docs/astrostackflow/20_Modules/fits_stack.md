@@ -84,6 +84,42 @@ Chọn ở `_make_tile_combiner`; danh sách hợp lệ ở `_STACK_COMBINE_METH
 > **đọc lại cả frame** (`_read_tile(path, 0, shape[0])`) — phạm Đ4, và AP-21 sẽ
 > gộp vào stream.  Nó cũng chặn fused + drizzle v2 → **AP-27**.
 
+## Bản đồ lượt đọc của engine (card 55, đo 2026-11-17 — đơn vị là **frame-equivalents**)
+
+`stack_fits`, CPU, `tile_mb=64`, `workers=1`, 4 frame Helix LP; kết quả tất định qua 3
+lặp xen kẽ:
+
+| call site | eq/frame | bản chất |
+|---|---|---|
+| `_prepare_aligned_tile` (36 lượt gọi) | **1,01** | producer tile của lượt combine |
+| `_frame_rejection_reason` (8 lượt gọi) | **1,00** | guard khung-đen / thiếu finite |
+| `_read_image` (4 lượt gọi) | **1,00** | đọc frame đầu / reference |
+| `_estimate_frame_cfa_gains` (4, chỉ khi equalise) | **+1,00** | 33,2 MB float32 mỗi frame |
+| **TỔNG** | **3,01 → 4,01** | **Đ4** ideal: ~1 cho thống kê + ~1 cho combine |
+
+> [!warning] Ba bẫy đơn vị đã từng làm hồ sơ nói sai
+> * **Một lượt gọi ≠ một lượt duyệt**: 36 lượt gọi của `_prepare_aligned_tile` **cộng
+>   lại** chỉ di chuyển ~1 frame. Đọc "12 reads/frame" thành "12 lượt duyệt" là
+>   over-claim 4×.
+> * **"6,0× bytes trên đĩa" ≠ 6 lượt duyệt**: FITS lưu uint16 (16,6 MB) còn engine
+>   vật chất hoá float32 (33,2 MB) ⇒ hệ số 2 chỉ là dtype. Đơn vị so sánh được là
+>   **frame-equivalents**.
+> * **Giảm số byte không đảm bảo giảm thời gian**: C1 (strided ¼ pixel) giảm I/O của
+>   screening đi 4× mà wall vẫn **+2,5 %** — vi mô: sequential 24,5 ms ↔ strided
+>   33,7 ms, chỉ hoà ở 1/9 (S33). Muốn tiết kiệm thật thì **gộp thống kê vào lượt duyệt
+>   tuần tự vốn đã phải chạy** (C1b: `read_green` của registration), không re-sampling.
+
+Tái lập:
+
+```
+TMPDIR=D:/tapcode/AstroStack/.zzscratch PYTHONPATH=src PYTHONUTF8=1 py -3.13 \
+  scripts/probe_frame_read_multiplicity_20261117.py "bench_siril/in/*.fit" 4 4
+```
+
+Script in **cả hai đơn vị** (calls + eq) và tự gắn nhãn *WITHIN NOISE* cho cột wall khi
+delta nhỏ hơn spread giữa các run — vì hai số sai (−36 % do cache registration dùng
+lại, +8,5 % do trang lạnh) đều từng sinh từ việc chỉ nhìn median.
+
 ## Liên kết
 
 - [[Mô hình tile out-of-core]] · [[Sigma clipping và rejection]] · [[Ba engine xếp chồng]]
