@@ -56,6 +56,8 @@ from __future__ import annotations
 
 import math
 
+import warnings
+
 import numpy as np
 
 from zephyr.blot import blot_gate, blot_reference
@@ -170,6 +172,20 @@ def drizzle_accumulate(
     with the weight map zeroed outside it — ``_accumulate_frame`` does that, and
     the shared ``ncont`` then counts every sample exactly once (audit M1).
     """
+    if params.backend != "numpy":
+        from zephyr.drizzle_numba import (
+            drizzle_accumulate_fused, numba_available)
+        if numba_available():
+            return drizzle_accumulate_fused(
+                img, wht, ncont, frame, weight_map, params, dx, dy,
+                pixfrac=pixfrac, frame_weight=frame_weight, out_y0=out_y0)
+        if params.backend == "numba":
+            raise ZephyrError(
+                "backend='numba' but the numba toolchain is not available "
+                "(refusing to pretend — doctrine #5)")
+        warnings.warn(
+            "zephyr: numba unavailable — drizzle_accumulate falls back to the "
+            "NumPy reference (loud by contract, card 04 §9.1)", stacklevel=2)
     a = np.asarray(frame, dtype=np.float64)
     wm = np.asarray(weight_map, dtype=np.float64) * float(frame_weight)
     if a.ndim != 2:

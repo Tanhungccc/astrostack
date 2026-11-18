@@ -334,7 +334,7 @@ class ZephyrConfig:
     steering_infill: bool = True
     steering: SteeringConfig = field(default_factory=SteeringConfig)
     post: PostConfig = field(default_factory=PostConfig)
-    backend: str = "auto"          # auto|reference|numba
+    backend: str = "auto"          # auto|numpy|numba (numpy = reference)
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.scale) or self.scale <= 0.0:
@@ -359,9 +359,9 @@ class ZephyrConfig:
             raise ZephyrError("beta_deriv must be >= 0")
         if self.gamma_shot < 0.0 or not math.isfinite(self.gamma_shot):
             raise ZephyrError(f"gamma_shot must be >= 0, got {self.gamma_shot!r}")
-        if self.backend not in {"auto", "reference", "numba"}:
+        if self.backend not in {"auto", "numpy", "numba"}:
             raise ZephyrError(
-                f"backend must be auto/reference/numba, got {self.backend!r}")
+                f"backend must be auto/numpy/numba, got {self.backend!r}")
 
 
 @dataclass(frozen=True)

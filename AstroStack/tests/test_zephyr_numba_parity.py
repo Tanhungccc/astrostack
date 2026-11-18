@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from zephyr.weno import resample_axis, shift2d
-from zephyr.types import WarpConfig, ZephyrError
+from zephyr.types import WarpConfig, ZephyrConfig, ZephyrError
 
 try:
     import numba  # noqa: F401
@@ -130,3 +130,93 @@ def test_fused_rejects_bad_inputs():
         resample_axis(np.zeros((4,)), np.zeros((4,)), TWIN, axis=0)  # 1-D
     with pytest.raises(ZephyrError):
         resample_axis(np.zeros((4, 4)), np.zeros((4, 4)), TWIN, axis=7)
+
+
+# --------------------------- drizzle_accumulate twin (card 04 §9.1, step 1)
+from zephyr.drizzle import drizzle_accumulate, zephyr_stack
+
+
+def _accum_pair(cfa, scale, pixfrac, seed, out_y0=0, poison=False):
+    """Same accumulation through both backends; returns the deltas."""
+    rng = np.random.default_rng(seed)
+    h = w = 32
+    frame = rng.normal(scale=50.0, size=(h, w)) + 1200.0
+    wmap = rng.uniform(0.2, 1.5, size=(h, w))
+    if poison:
+        frame[3, 4] = np.nan
+        wmap[5, 6] = 0.0
+        wmap[7, 8] = np.nan
+    params_n = ZephyrConfig(cfa=cfa, scale=scale, pixfrac=pixfrac,
+                            backend="numpy")
+    params_t = ZephyrConfig(cfa=cfa, scale=scale, pixfrac=pixfrac,
+                            backend="numba")
+    channels = 3 if cfa else 1
+    out_h, out_w = int(np.ceil(h * scale)), int(np.ceil(w * scale))
+    band = out_h - out_y0
+    img1 = np.zeros((channels, band, out_w)); wht1 = np.zeros_like(img1)
+    nc1 = np.zeros((band, out_w), dtype=np.int32)
+    img2 = np.zeros((channels, band, out_w)); wht2 = np.zeros_like(img2)
+    nc2 = np.zeros((band, out_w), dtype=np.int32)
+    r1 = drizzle_accumulate(img1, wht1, nc1, frame, wmap, params_n,
+                            0.31, -0.22, out_y0=out_y0)
+    r2 = drizzle_accumulate(img2, wht2, nc2, frame, wmap, params_t,
+                            0.31, -0.22, out_y0=out_y0)
+    return (img1, wht1, nc1, r1), (img2, wht2, nc2, r2)
+
+
+@pytest.mark.parametrize("cfa,scale,pixfrac,poison",
+                         [(None, 1.0, 0.8, False), (None, 2.0, 1.0, False),
+                          ("GRBG", 1.0, 0.45, True), ("GRBG", 2.0, 0.8, True)])
+def test_drizzle_accumulate_parity(cfa, scale, pixfrac, poison):
+    (i1, w1, n1, r1), (i2, w2, n2, r2) = _accum_pair(
+        cfa, scale, pixfrac, seed=91, out_y0=3, poison=poison)
+    assert np.array_equal(n1, n2)                       # counts are exact
+    assert r1["nmiss"] == r2["nmiss"] and r1["nhit"] == r2["nhit"]
+    assert np.max(np.abs(i1 - i2)) <= 1e-11, np.max(np.abs(i1 - i2))
+    assert np.max(np.abs(w1 - w2)) <= 1e-11, np.max(np.abs(w1 - w2))
+
+
+def test_drizzle_accumulate_twin_is_deterministic():
+    (i1, w1, n1, _), (i2, w2, n2, _) = _accum_pair("GRBG", 1.0, 0.6, seed=92)
+    assert np.array_equal(i1, i2) and np.array_equal(w1, w2)
+    # and a second twin run reproduces bit-for-bit (order-deterministic
+    # gather: one owner per output slot, fixed (iy, ix) sum order)
+    (i3, w3, n3, _), (i4, w4, n4, _) = _accum_pair("GRBG", 1.0, 0.6, seed=92)
+    assert np.array_equal(i4, i2) and np.array_equal(w4, w2)
+
+
+def test_drizzle_accumulate_fallback_is_loud(monkeypatch):
+    import zephyr.drizzle_numba as dn
+    monkeypatch.setattr(dn, "numba_available", lambda: False)
+    params_auto = ZephyrConfig(pixfrac=0.8, backend="auto")
+    params_num = ZephyrConfig(pixfrac=0.8, backend="numba")
+    frame = np.full((8, 8), 5.0)
+    wmap = np.ones((8, 8))
+    img = np.zeros((1, 8, 8)); wht = np.zeros_like(img)
+    nc = np.zeros((8, 8), dtype=np.int32)
+    with pytest.raises(ZephyrError):
+        drizzle_accumulate(img.copy(), wht.copy(), nc.copy(), frame, wmap,
+                           params_num, 0.1, 0.1)
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        drizzle_accumulate(img.copy(), wht.copy(), nc.copy(), frame, wmap,
+                           params_auto, 0.1, 0.1)
+    assert any("falls back" in str(w.message) or "falling back" in str(w.message)
+               for w in rec)
+
+
+def test_stack_end_to_end_parity_both_backends():
+    """The whole stack (warp + blot + accumulate) on the numba chain must
+    reproduce the numpy chain within the parity contract."""
+    rng = np.random.default_rng(93)
+    frames = [rng.normal(scale=8.0, size=(48, 48)) + 1200.0 for _ in range(5)]
+    shifts = [(float(rng.uniform(-0.5, 0.5)), float(rng.uniform(-0.5, 0.5)))
+              for _ in range(5)]
+    rn = zephyr_stack(frames, shifts, ZephyrConfig(backend="numpy"),
+                      cfg_warp=WarpConfig(backend="numpy"))
+    rt = zephyr_stack(frames, shifts, ZephyrConfig(backend="numba"),
+                      cfg_warp=WarpConfig(backend="numba"))
+    ok = np.isfinite(rn.image)
+    assert np.array_equal(np.isnan(rn.image), np.isnan(rt.image))
+    assert np.max(np.abs(rn.image[ok] - rt.image[ok])) <= 1e-11
+    assert np.array_equal(rn.ncont, rt.ncont)
