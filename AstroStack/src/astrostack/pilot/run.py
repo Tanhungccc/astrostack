@@ -322,6 +322,8 @@ class RunResult:
             covered.add("colour")
         if self.services.finish_path is not None:
             covered.add("finish")
+        if getattr(self.services, "rl", None) is not None:
+            covered.add("deconv")
         return [label for label in base if label not in covered]
 
     def as_dict(self) -> dict:

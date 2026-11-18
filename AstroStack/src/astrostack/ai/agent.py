@@ -683,6 +683,10 @@ def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
         "deconv_method": deconv_method,
         "source_extraction": source_extraction,
         "quality_mask": quality_mask,
+        # card 68 / AP-16: measurements the post-process policy reasons over
+        "mean_star_count": float(analysis.get("mean_star_count") or 0.0),
+        "median_fwhm": (float(fwhm)
+                        if isinstance(fwhm, (int, float)) and fwhm else None),
         "reasons": reasons,
     }
 
@@ -905,17 +909,17 @@ class AstroStackAgent:
             #    returns status=error below; it never re-runs the RAM path.
             from astrostack.pilot.run import run as pilot_run
             from astrostack.integration.services import ServiceOptions
+            from astrostack.pilot.plan import recommend_postprocess
 
             output_path = output_dir / "stacked_result.fits"
             report("execute", 0.18, "plan -> stack_fits (gated engine)")
-            # Card 57 / M3b: the post-stack services the agent door lost in
-            # M3a are file-level now and run on the master after the engine.
-            # Selected from the same recommendation the plan audited: palette
-            # only on cfa_split planes (auto_configure's rule), auto-finish
-            # when the brain's finish decision says noise2astro (the chain
-            # always denoises — running it under finish=none would apply work
-            # the plan refused), preview export like every door.
+            # Card 57 / M3b + card 68 / AP-16: the post-stack services are
+            # file-level and chosen by ONE policy — recommend_postprocess —
+            # the same one that feeds the plan's colour/finish decisions,
+            # so the audit and the pixels cannot drift apart (S31).  Every
+            # choice carries its reason and is reported in the summary.
             _palette = str(recommendation.get("palette", "RGB")).upper()
+            post = recommend_postprocess(recommendation)
             services = ServiceOptions(
                 palette=(
                     _palette
@@ -923,9 +927,9 @@ class AstroStackAgent:
                         and _palette in ("SHO", "HOO", "FORAXX"))
                     else None
                 ),
-                auto_finish=(
-                    str(recommendation.get("denoise_method")) == "noise2astro"
-                ),
+                color_calibrate=(post["colour"][0] == "star_wb"),
+                rl_iters=post["rl"][0],
+                auto_finish=(post["finish"][0] == "noise2astro"),
                 export_format="jpg",
             )
             result = pilot_run(
@@ -963,6 +967,11 @@ class AstroStackAgent:
                 "decisions": {label: entry["value"]
                               for label, entry in plan_view.items()
                               if isinstance(entry, dict)},
+                # AP-16 / card 68: every post-process choice and WHY.
+                "postprocess": {
+                    name: {"value": value, "reason": reason}
+                    for name, (value, reason) in post.items()
+                },
                 # Decided != done.  The fused/drizzle-v2 route selection still
                 # lives in other doors; the post-stack services ran HERE on the
                 # master (card 57) and shrink not_applied accordingly.  Say

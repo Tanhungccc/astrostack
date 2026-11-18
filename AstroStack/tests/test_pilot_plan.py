@@ -60,6 +60,10 @@ def test_every_key_is_routed_or_deferred():
         "registration": "registration_model",
         "palette": "colour",
         "denoise_method": "finish",
+        "deconv_method": "deconv",
+        # card 68 / AP-16: measurements the post-process policy reasons over
+        "mean_star_count": "colour",
+        "median_fwhm": "deconv",
         "drizzle_cfa": "drizzle",
         "catalog_assisted_registration": "registration_model",
         "reasons": "reasons",

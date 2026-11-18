@@ -184,7 +184,7 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
 | **AP-14** | **Giai đoạn GUI**: nối GUI vào AP-9, 30 widget xuống *advanced/collapsible*, mặc định ẩn | GUI | AP-9 + AP-2 đạt | user không phải chạm knob nào mà vẫn ra ảnh đạt | 🔒 (user: GUI làm sau) |
 | **AP-15** | P2 detector chung (`DetectedSource` + adapters cho quality/registration/detection) | code | — | một detector, ba nơi dùng, parity chứng minh | 🔵 (tuỳ chọn) |
 
-| **AP-16** | Post-process policy: não tự quyết colour (star-WB ↔ PCC), khi nào được bật RL/deconv (guard MTF/PSF), denoise, stretch — theo số đo §1 | code | AP-2, AP-5 | 3 field, 0 tham số, ảnh ra không cần `auto_finish` thủ công; mỗi lựa chọn có reason | 🔵 (mới, từ §2.5) |
+| **AP-16** | Post-process policy: não tự quyết colour (star-WB ↔ PCC), khi nào được bật RL/deconv (guard MTF/PSF), denoise, stretch — theo số đo §1 | code | AP-2, AP-5 | 3 field, 0 tham số, ảnh ra không cần `auto_finish` thủ công; mỗi lựa chọn có reason | ✅ **card 68 (18-11)** — `recommend_postprocess`: một policy một nguồn sự thật cho colour/finish/rl/denoise/stretch, mỗi lựa chọn kèm reason (summary.postprocess); `deconv_method` hết produced-and-dropped (nhãn `deconv` mới, applied khi service RL chạy); `colour` = star-WB khi đủ sao (provisional, acceptance-sourced) |
 
 ## 5. Ba đợt, theo thứ tự
 

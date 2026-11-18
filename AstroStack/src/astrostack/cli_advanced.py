@@ -315,6 +315,11 @@ def _recommendation_from_args(args) -> dict:
         "deconv_method": "none",
         "source_extraction": "sextractor",
         "quality_mask": "none",
+        # card 68 / AP-16 policy inputs: unmeasured here (no analysis runs),
+        # so the policy's colour/deconv choices fall to their honest defaults
+        # (user pins override everything anyway).
+        "mean_star_count": 0.0,
+        "median_fwhm": None,
         "reasons": ["--no-auto-config: values from the command line"],
     }
 

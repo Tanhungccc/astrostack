@@ -45,12 +45,13 @@ RECOMMENDATION_KEYS = frozenset({
     "catalog_assisted_registration", "device", "tile_mb", "debayer_method",
     "denoise_method", "deconv_method", "source_extraction", "quality_mask",
     "reasons",
+    # card 68 / AP-16: measurements the post-process policy reasons over
+    "mean_star_count", "median_fwhm",
 })
 
 #: Routed by a later step of card 51, not by M1.  Each entry says which step.
 DEFERRED_KEYS: dict[str, str] = {
     "debayer_method": "M4 (post-stack debayer policy; RAM path only today)",
-    "deconv_method": "M4 (AP-16: deconv needs its guard before auto-enabling)",
     "source_extraction": "M4 (AP-15 detector contract)",
     "quality_mask": "M4 (needs an out-of-core consumer in stack_fits)",
 }
@@ -119,6 +120,7 @@ DECISION_FIELDS: dict[str, str] = {
     "drizzle_engine": "drizzle_engine",
     "colour": "colour",
     "finish": "finish",
+    "deconv": "deconv",
 }
 
 
@@ -163,6 +165,73 @@ PILOT_EXECUTED_LABELS: tuple[str, ...] = (
     "quality_threshold",
     "drizzle_engine",
 )
+
+
+# ---------------------------------------------------------------- AP-16
+# ---------------------------------------------------------------- card 68
+
+#: Star white balance needs a star sample to be trustworthy.  PROVISIONAL —
+#: source: the AP-16 acceptance run (3 fields, 0 parameters, every choice
+#: reasoned).  ``color_calib.star_white_balance`` samples n_stars=200 and
+#: falls back on its own, so this floor only guards the MEANING of the gain.
+STAR_WB_MIN_STARS = 5.0
+#: RL iteration count when the policy enables deconvolution — the engine's
+#: own default (``pipeline.improved_rl_deconvolution``, iterations=15).
+RL_ITERS_DEFAULT = 15
+
+
+def recommend_postprocess(
+    recommendation: Mapping[str, Any],
+) -> dict[str, tuple[Any, str]]:
+    """AP-16 post-process policy: measured choices, every one with a reason.
+
+    Single source of truth for ``build_plan`` (the ``colour``/``finish``
+    decisions) AND the doors (``ServiceOptions`` mapping).  The brain's own
+    measured rules decide — ``deconv_method`` (``recommend_config``:
+    ``richardson_lucy`` only when the measured PSF fwhm > 4 px) is consumed
+    here instead of being produced-and-dropped (card 51 §1).  Returns
+    ``{name: (value, reason)}`` for ``colour``, ``finish``, ``rl``,
+    ``denoise``, ``stretch``.
+    """
+    stars = float(recommendation.get("mean_star_count") or 0.0)
+    fwhm = recommendation.get("median_fwhm")
+    deconv = str(recommendation.get("deconv_method") or "none")
+    denoise = str(recommendation.get("denoise_method") or "none")
+
+    if stars >= STAR_WB_MIN_STARS:
+        colour = ("star_wb",
+                  f"star white balance: {stars:g} stars >= {STAR_WB_MIN_STARS:g} "
+                  "sample; PCC needs WCS+catalog (auto-PCC policy, card 65)")
+    else:
+        colour = ("none",
+                  f"too few stars for a trustworthy star-WB "
+                  f"({stars:g} < {STAR_WB_MIN_STARS:g})")
+
+    if deconv == "richardson_lucy":
+        rl = (RL_ITERS_DEFAULT,
+              f"measured PSF fwhm {fwhm} > 4 px (recommend_config's rule): "
+              "RL sharpens a well-sampled PSF; TV-regularised with early stop")
+    else:
+        rl = (None,
+              f"PSF fwhm {fwhm} <= 4 px or unmeasured: RL on a thin or "
+              "undersampled PSF sharpens artifacts, not stars")
+
+    finish = ("noise2astro",
+              "the finish chain always denoises with named fallbacks "
+              "(N2V-GPU -> N2V-CPU -> NL-means, S25/card 57): the AP-16 "
+              "acceptance demands output that needs no manual finishing")
+    denoise_out = (denoise,
+                   "brain's denoise recommendation reaches the executor "
+                   "through the finish chain")
+    stretch = ("mtf",
+               "display stretch on EXPORT only — the master stays linear")
+    return {
+        "colour": colour,
+        "finish": finish,
+        "rl": rl,
+        "denoise": denoise_out,
+        "stretch": stretch,
+    }
 
 
 def select_frames_by_quality(
@@ -220,6 +289,9 @@ class Plan:
     drizzle_engine: EngineChoice
     colour: EngineChoice
     finish: EngineChoice
+    #: card 68 / AP-16: post-process deconvolution (rl_iters reached the
+    #: executor via the RL service — decided AND applied, S31).
+    deconv: EngineChoice
     pinned: frozenset[str] = frozenset()
     deferred: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
@@ -452,15 +524,16 @@ def build_plan(recommendation: Mapping[str, Any], *,
     }
     drizzle_engine = choose_drizzle_engine(request)
     palette = str(palette_hint or recommendation.get("palette") or "RGB").upper()
+    post = recommend_postprocess(recommendation)
     colour = _choice(
-        "colour", "none",
-        "today's autopilot reaches only star-WB; PCC selection is AP-5",
-        pinned=pins, evidence="pipeline.py:1183; AP-5/AP-18")
+        "colour", post["colour"][0], post["colour"][1],
+        pinned=pins, evidence="card 68 / AP-16; pipeline.py:1183")
     finish = _choice(
-        "finish", recommendation["denoise_method"],
-        "denoise recommendation now reaches the executor (was dropped); the "
-        "ONNX/CUDA fallback must be labelled, not fatal",
-        pinned=pins, evidence="card 51 §1; AP-17")
+        "finish", post["finish"][0], post["finish"][1],
+        pinned=pins, evidence="card 51 §1; AP-17; card 68 / AP-16")
+    deconv = _choice(
+        "deconv", post["rl"][0], post["rl"][1],
+        pinned=pins, evidence="card 68 / AP-16; pipeline.improved_rl_deconvolution")
 
     notes = []
     if palette in ("SHO", "HOO") and not cfa_split.value:
@@ -473,6 +546,7 @@ def build_plan(recommendation: Mapping[str, Any], *,
                 cfa_split=cfa_split, quality_threshold=quality,
                 auto_exclude=auto_exclude, drizzle=drizzle,
                 drizzle_engine=drizzle_engine, colour=colour, finish=finish,
+                deconv=deconv,
                 pinned=frozenset(pins), deferred=deferred,
                 notes=tuple(notes))
 
