@@ -799,7 +799,7 @@ def cmd_spcc(args):
     from pathlib import Path
     import numpy as np
     from astropy.io import fits
-    from astrostack.photometric_calib import photometric_color_calibration
+    from astrostack.celestial.calib.auto_pcc import auto_pcc
 
     path = Path(args.input)
     out = Path(args.output)
@@ -815,7 +815,7 @@ def cmd_spcc(args):
         rgb = None
     if rgb is None:
         _save_fits(data, out, {"SPCC": "SKIPPED"})
-        print(f"SPCC skipped: input is not RGB (mono/other layout); output unchanged -> {out}")
+        print(f"SPCC skipped: input is not RGB (mono/other layout); output unchanged -> {out}")  # noqa: E501
         return 0
 
     # WCS from header
@@ -839,10 +839,14 @@ def cmd_spcc(args):
         return 1
 
     try:
-        res = photometric_color_calibration(rgb, wcs)
+        # Auto-PCC policy (card 65 / AP-5): v2 when star integrity + catalog
+        # readiness pass, else v1 — no user selector.  PCCFALLBACK/PCCWHITE
+        # are stamped below so the master tells which engine ran and why not.
+        res = auto_pcc(rgb, wcs)
     except Exception as exc:
         logger.warning("SPCC calibration failed (%s); writing input unchanged", exc)
-        _save_fits(data, out, {"SPCC": "SKIPPED"})
+        _save_fits(data, out, {"SPCC": "SKIPPED",
+                               "PCCFALLBACK": f"engine_error ({exc})"[:67]})
         print(f"SPCC skipped: calibration failed ({exc}); output unchanged -> {out}")
         return 0
 
@@ -852,13 +856,20 @@ def cmd_spcc(args):
     out_img = np.asarray(res.rgb, dtype=np.float32)
     applied = out_img.shape == rgb.shape and bool(np.max(np.abs(out_img - rgb)) > 0)
     if not applied:
-        _save_fits(data, out, {"SPCC": "SKIPPED"})
+        _save_fits(data, out, {"SPCC": "SKIPPED",
+                               "SPCCMETHOD": str(res.method),
+                               "PCCFALLBACK": str(res.fallback_reason or "NONE")[:67]})
         print(f"SPCC skipped: calibration produced no change; output unchanged -> {out}")
         return 0
     # save channels-first
     if out_img.ndim == 3 and out_img.shape[2] == 3:
         out_img = np.transpose(out_img, (2, 0, 1))
-    _save_fits(out_img, out, {"SPCC": "APPLIED"})
+    prov = res.provenance
+    stamps = {"SPCC": "APPLIED", "SPCCMETHOD": str(res.method),
+              "PCCFALLBACK": str(res.fallback_reason or "NONE")[:67]}
+    if prov is not None and prov.white_ref:
+        stamps["PCCWHITE"] = str(prov.white_ref)
+    _save_fits(out_img, out, stamps)
     print(f"SPCC applied ({res.method}, {res.n_matches} matches) -> {out}")
     return 0
 

@@ -134,3 +134,26 @@ def test_spcc_calibration_failure_skipped(tmp_path, monkeypatch):
         np.testing.assert_array_equal(
             hdul[0].data, np.transpose(rgb_hwc, (2, 0, 1))
         )
+
+
+def test_spcc_stamps_pccfallback_and_method(tmp_path):
+    """Auto-PCC (card 65 / AP-5): the master records WHICH engine ran and
+    why it was not a clean v2 — whatever the policy decides on this field."""
+    rng = np.random.default_rng(11)
+    yy, xx = np.mgrid[0:64, 0:64]
+    img = 1200 + rng.normal(0, 30, (64, 64))
+    for cy, cx in ((16, 16), (48, 40)):
+        img = img + 3000 * np.exp(-(((yy - cy) ** 2 + (xx - cx) ** 2) / 8.0))
+    data = np.stack([img] * 3).astype(np.float32)  # channels-first (3, H, W)
+    src = tmp_path / "stars.fits"
+    _write_fits(src, data)
+    rc, out = _run_spcc(tmp_path, src)
+    assert rc == 0
+    with fits.open(out) as hd:
+        hdr = hd[0].header
+    assert "PCCFALLBACK" in hdr, "the decision must be stamped, whatever it was"
+    assert hdr["PCCFALLBACK"] != ""
+    assert "SPCCMETHOD" in hdr
+    if hdr["SPCC"] == "APPLIED" and hdr["PCCFALLBACK"] == "NONE":
+        assert hdr["SPCCMETHOD"] == "photometric_spcc_v2", \
+            "a clean stamp may only accompany a clean v2"
