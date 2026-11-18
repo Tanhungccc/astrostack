@@ -256,6 +256,43 @@ unblocked; `virtual_dither`'s old 43 % share of the diffs was collateral
 (the dither shifted samples into the broken border context), not a second
 mechanism.
 
+## 6b. Round 5 — H1 decomposed (ground-truth synthetic + real A/B)
+
+Fixture debts caught by sanity checks first (recorded because they produced
+wrong answers first): `scipy.ndimage.fourier_shift` returns the shifted
+**spectrum** — without the `ifft2` the "frames" were garbage (caught by
+printing a block-max map); a uniform star grid ALIASES both engines' star
+matchers (both failed to register); the Siril side of a synthetic needs
+cross-correlation canvas alignment (its registered canvas does not share
+the truth origin).  Side finding flagged for later: the 3-layer RGB input
+route showed a constant (+4,+4) px canvas offset at ≥2 px shifts — verify
+before trusting that route for measurements.
+
+**Measured (our engine, truth-scored at known star centres):**
+
+| condition | peak vs oracle | FWHM | σ_rel | FPN residual corr |
+|---|---|---|---|---|
+| warp at 2–6 px real shifts (dither off) | **0,987** | 9,6 | — | — |
+| virtual dither, all-identity session | **0,864…0,896** | +6 % | 0,86× | −0,141 vs −0,014 |
+| **real m45 A/B, dither ON vs OFF** | **−0,37 %** | — | — | — |
+
+* **H1's "interpolation loses peaks" is REJECTED**: the warp preserves peaks
+  to ~1 % at real sub-pixel shifts.
+* **Virtual dither is a quantified trade, not the residual**: on an
+  all-identity session it costs −8…−14 % peak + 6 % FWHM for −14 % σ_rel and
+  FPN suppression (its documented purpose) — but on REAL m45 frames it fires
+  rarely (only estimates < 0,25 px are identity) and measures **≤ 1 %**.
+* **The residual is therefore metric amplification**: a small (≤ 2 %)
+  interpolation-family peak deficit moves faint stars across the steep
+  count-vs-threshold curve (in the dense m45 field a 2 % peak shift moves
+  ~8 % of counts).  No bug class left to fix on this axis.
+
+**Verdict for AP-19**: cause identified and quantified — close the
+"chưa rõ nguyên nhân"; the improvement levers are path-2 only (matched-filter
+detection, or a flux-conserving kernel à la drizzle/zephyr if the last 2 %
+of peak matters).  Virtual-dither amplitude (0,75 px) is a regime knob for
+**AP-20** (FPN-heavy cameras want it, peak-hungry science wants it down).
+
 ## 7. Reproduce (all rounds)
 
 ```
