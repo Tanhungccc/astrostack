@@ -3369,6 +3369,16 @@ def _support_gate_translation(reference, moving, estimate, *, scale, name, tally
     )
 
 
+# AP-6 auto switch (card 66): fraction of moving frames the star-support gate
+# may mark "unreliable" before the session switches to the star model.  Source
+# = the AP-6 acceptance criterion itself ("Helix 825 stride 25: tự đổi model,
+# giữ ≥95% sao, không raise đột ngột"): at more than 5 % lost frames the
+# retention budget is spent and the translation model is wrong for the
+# session (card 48 session-scale zero-lag collapse).  Frame retention is the
+# operational proxy for star retention — a culled frame deletes its own stars.
+AUTO_STAR_SWITCH_FRACTION = 0.05
+
+
 def _cull_unsupported_frames(paths, estimates, tally):
     """Refuse to stack frames the star-support gate could not place (card 48).
 
@@ -3760,10 +3770,34 @@ def _estimate_registrations(
             flush=True,
         )
     if model == "translation" and gate_tally:
-        # Card 48 policy: "override" rewrites the shift in place (already done,
-        # loudly, per frame); "unreliable" refuses the frame.  Refusal happens
-        # here, after every estimate exists, so the reference frame is never
-        # dropped and the tally printed once per run.
+        # AP-6 auto switch (card 66): when the star-support gate marks more
+        # than AUTO_STAR_SWITCH_FRACTION of the moving frames unreliable, the
+        # translation model is wrong for this session (card 48's session-scale
+        # zero-lag collapse).  Re-estimate the whole pre-pass with the STAR
+        # model INSTEAD of culling the session down or raising below 2 frames:
+        # one pre-pass, one model, no sudden raise.  The header then derives
+        # REGMODEL=AUTO->STAR from the estimates (S31: describe the pixels).
+        moving_n = max(len(paths) - 1, 1)
+        unreliable = int(gate_tally.get("unreliable", 0))
+        if unreliable / moving_n > AUTO_STAR_SWITCH_FRACTION:
+            print(
+                f"astrostack: registration gate marked {unreliable}/{moving_n} "
+                f"frames unreliable > {AUTO_STAR_SWITCH_FRACTION:.0%}; "
+                "auto-switching the session to the star model (AP-6)",
+                file=sys.stderr, flush=True,
+            )
+            gate_tally["model_switch"] = "star"
+            if on_telemetry is not None:
+                on_telemetry({"event": "registration_support", **gate_tally})
+            return _estimate_registrations(
+                paths, shape,
+                rgb_input=rgb_input, model="star",
+                saturation_limits=saturation_limits,
+                cfa_patterns=cfa_patterns,
+                warm_fraction=warm_fraction,
+                workers=workers, use_gpu=use_gpu,
+                on_telemetry=on_telemetry,
+            )
         estimates = _cull_unsupported_frames(paths, estimates, gate_tally)
         if on_telemetry is not None:
             on_telemetry({"event": "registration_support", **gate_tally})
@@ -7005,8 +7039,15 @@ def stack_fits(
             "Registration estimation method",
         )
         header["REGMODEL"] = (
-            registration_model.upper(),
-            "Registration transform model",
+            # AP-6 / S31 honesty: an auto-switched session must say so.  The
+            # estimates carry what actually ran — when the caller asked for
+            # translation and the star pre-pass answered, the pixels are STAR.
+            "AUTO->STAR"
+            if (registration_model == "translation" and any(
+                str(getattr(est, "method", "")).upper() == "STAR"
+                for est in registrations))
+            else registration_model.upper(),
+            "Registration transform model (AUTO->STAR = AP-6 auto switch)",
         )
         header["REGMAP"] = (
             "OUTPUT-TO-SOURCE",
