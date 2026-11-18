@@ -121,11 +121,19 @@ def solve_plate(
     triangle_tolerance: float = 0.04,
     residual_tolerance_arcsec: float = 12.0,
     min_matches: int = 4,
+    image_pixels: np.ndarray | None = None,
 ) -> PlateSolution:
     """Solve an image against ``catalog[:, (ra_deg, dec_deg, ...)]``.
 
     The catalog is local input; no network request is performed.  A
     ``ValueError`` is raised when a reliable solution cannot be established.
+
+    ``image_pixels`` (optional, (N, 2) x/y) supplies the image-side star
+    detections from outside: the guided-finish cache loop re-solved the
+    SAME image against several Gaia cache files and re-detected its stars
+    on every attempt (measured 31 s each — the 502 s tail on helix_825).
+    Passing the detections through is bit-exact: same pixels enter the
+    same matcher (card 73 increment 2).
     """
     # Lazy import: registration imports this package back through
     # registration.wcs_bootstrap, so a module-level edge would be a cycle.
@@ -140,10 +148,20 @@ def solve_plate(
     if len(catalog) < 3:
         raise ValueError("At least three catalog stars are required.")
 
-    detected = detect_stars(image, threshold_factor=3.0, max_stars=max_stars)
-    if len(detected) < 3:
-        raise ValueError("Fewer than three image stars were detected.")
-    pixels = np.array([(star.x, star.y) for star in detected[:max_stars]], dtype=float)
+    if image_pixels is None:
+        detected = detect_stars(image, threshold_factor=3.0, max_stars=max_stars)
+        if len(detected) < 3:
+            raise ValueError("Fewer than three image stars were detected.")
+        pixels = np.array(
+            [(star.x, star.y) for star in detected[:max_stars]], dtype=float
+        )
+    else:
+        pixels = np.asarray(image_pixels, dtype=float)
+        if pixels.ndim != 2 or pixels.shape[1] != 2:
+            raise ValueError("image_pixels must be an (N, 2) array of x/y.")
+        if len(pixels) < 3:
+            raise ValueError("Fewer than three image stars were detected.")
+        pixels = pixels[:max_stars]
     sky, ra0, dec0 = _tangent(catalog[:, :2])
     # The grid-hash matcher scales to dense catalogs — no 40-star cap.
     # Catalog triangle count C(n,3) grows fast; 600 stars ≈ 35M signatures

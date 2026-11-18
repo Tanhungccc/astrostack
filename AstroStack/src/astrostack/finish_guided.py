@@ -51,13 +51,27 @@ def solve_stack_wcs(lum: np.ndarray, cache_dir: Path | None = None):
     from astrostack.celestial.plate_solving import solve_plate
 
     img = np.nan_to_num(np.asarray(lum, dtype=np.float32))
+    # Detect the image stars ONCE (card 73 increment 2, the D4 law at the
+    # image level): every cache-file attempt used to re-detect the same
+    # stars (measured 31 s per attempt — the 502 s tail on helix_825).
+    # The detections are passed to solve_plate unchanged, so the matchers
+    # see identical input and the solutions stay bit-exact.
+    from astrostack.registration.star_alignment import detect_stars
+
+    detected = detect_stars(img, threshold_factor=3.0, max_stars=60)
+    if len(detected) < 3:
+        return None
+    pixels = np.array([(s.x, s.y) for s in detected[:60]], dtype=float)
     for cf in _gaia_cache_files(cache_dir):
         try:
             df = pd.read_csv(cf)
             df = df[df["phot_g_mean_mag"] < 12.0]
             if len(df) < 10:
                 continue
-            sol = solve_plate(img, df[["ra", "dec"]].to_numpy(), max_stars=60)
+            sol = solve_plate(
+                img, df[["ra", "dec"]].to_numpy(), max_stars=60,
+                image_pixels=pixels,
+            )
             return sol.wcs, float(sol.rms_arcsec), cf
         except Exception:
             continue

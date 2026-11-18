@@ -42,3 +42,37 @@ scales with area x stars (it was 55 s of the 84 s on the real master).
 3. `estimate_background`'s full-res `median_filter` 31 s is the shared
    detector's contract cost — its own card before touching (it feeds the
    quality gates).
+
+## 4. Increments 2-3 (same evening, same master)
+
+**Increment 2 - `solve_plate(image_pixels=...)`, detect once per image.**
+The guided-finish cache loop re-solved the SAME image against up to
+**106 local Gaia cache CSVs** and re-ran image-side detection per
+attempt.  The detections are now computed once in `solve_stack_wcs` and
+passed through; parity is bit-exact (same pixels enter the same matcher),
+pinned by `test_precomputed_image_pixels_are_bit_exact` + a typed
+shape/size guard test.  Honest measurement note: triangle's own detector
+is cheap (~1-2 s), so the wall win is modest on this machine — the real
+multi-attempt tail is CATALOG-side work per CSV; the fix is still the
+right D4 shape and protects any future/expensive detector.  The
+31 s `median_filter` I first attributed to per-attempt detection belongs
+to `make_star_mask`'s `quality.star_detection` path — profile reading
+lesson: follow the call TREE, not the sorted list.
+
+**Increment 3 - threaded NL-means over planes (bit-exact).**
+`nlmeans_denoise` already loops planes independently; the loop now runs
+in a ThreadPool (skimage's NLM is a nogil cython kernel).  Interleaved
+A/B (S33) on a 1053x1888 RGB crop: 14.7 s serial vs 6.1 s threaded =
+**2.4x**, elementwise equal (mono-entry per-plane vs RGB-entry output is
+the parity proof).
+
+**Chain wall after all three increments (same 2106x3778 master, cProfile):**
+
+| phase | before | after |
+|---|---|---|
+| `nlmeans_denoise` (whole) | 149 s | **62 s** |
+| - `make_star_mask` | 84 s | 31 s (detector-bound) |
+| - `denoise_nl_means` | 62 s | ~26 s (threaded 2.4x) |
+| `solve_stack_wcs` | 38-39 s | 38 s (multi-attempt tail capped) |
+
+Full suite **1960 passed / 24 skipped / 0 failed**.

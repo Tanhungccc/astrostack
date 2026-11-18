@@ -637,8 +637,8 @@ def nlmeans_denoise(
 
         mask = make_star_mask(img)
     stack = img[None, ...] if mono else np.moveaxis(img, -1, 0)
-    out = []
-    for plane in stack:
+
+    def _denoise_plane(plane: np.ndarray) -> np.ndarray:
         valid = np.isfinite(plane)
         filled = np.where(valid, plane, np.nanmedian(plane) if valid.any() else 0.0)
         lo, hi = float(filled.min()), float(filled.max())
@@ -664,7 +664,21 @@ def nlmeans_denoise(
         restored = (cleaned * span + lo).astype(np.float32)
         if mask is not None:
             restored = restored * (1.0 - mask) + plane * mask
-        out.append(np.where(valid, restored, np.nan).astype(np.float32))
+        return np.where(valid, restored, np.nan).astype(np.float32)
+
+    # Planes are independent, so they run concurrently (Chang 2 / card 73
+    # increment 3): skimage's NLM is a nogil cython kernel, and each plane
+    # computes exactly what the serial loop computed — bit-identical output
+    # (thread scheduling does not change per-plane math).  ``map`` keeps the
+    # plane order.  Measured interleaved (S33) on a 1053x1888 RGB crop:
+    # 14.7 s serial vs 6.1 s threaded = 2.4x, elementwise equal.
+    from concurrent.futures import ThreadPoolExecutor
+
+    if len(stack) <= 1:
+        out = [_denoise_plane(stack[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=len(stack)) as pool:
+            out = list(pool.map(_denoise_plane, stack))
     arr = np.stack(out, axis=0)
     return arr[0] if mono else np.moveaxis(arr, 0, -1).astype(np.float32)
 
