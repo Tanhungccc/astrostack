@@ -304,13 +304,104 @@ def main() -> int:
     for c, name in enumerate("RGB"):
         gzc = measure_master(np.stack([zimg[c]] * 3), exposure_s=exptime)
         gsc = measure_master(np.stack([simg[c]] * 3), exposure_s=exptime)
-        k = f"bg_gradient_{name}"
+        k = f"bg_gradient_{name}"   # RETRACTED row (kept for history; see sky_tilt below)
         ratio = (gzc.bg_gradient_pct / gsc.bg_gradient_pct
                  if gsc.bg_gradient_pct else float("nan"))
         table[k] = {"zephyr": gzc.bg_gradient_pct, "siril": gsc.bg_gradient_pct,
                     "ratio": ratio}
         print(f"{k:18s} {gzc.bg_gradient_pct:12.4f} "
               f"{gsc.bg_gradient_pct:12.4f} {ratio:10.4f}")
+
+    print("\\nsky_tilt (pct of sky, absolute + bootstrap SE): the AUTHORITATIVE "
+          "background rows — bg_gradient* above are RETRACTED "
+          "(card 04 §8.6)")
+    # (c) sky_tilt: the bg_gradient_pct REPLACEMENT (absolute + bootstrap SE,
+    #     user directive 2026-11-18).  The ratio row was unstable across
+    #     rounds (0.055..0.081 — a spread wider than the effects it
+    #     adjudicated) and carried no uncertainty; and a ratio alone hides
+    #     that both engines carry the DATA's own sky tilt.  The RAW_REF row
+    #     states that data tilt so the question reads "what did the pipeline
+    #     ADD", not "who smoothed the estimator more".
+    from zephyr.psf_qa import sky_tilt
+
+    def tilt_row(plane):
+        t = sky_tilt(plane)
+        return {"tilt_adu": t.tilt_adu, "tilt_pct": t.tilt_pct,
+                "se_adu": t.se_adu, "se_pct": t.se_pct, "sky": t.sky}
+
+    raw_planes = []
+    for i in range(min(len(frames), 20)):
+        try:
+            with fits.open(in_dir / f"raw_{i:05d}.fit") as h:
+                d = np.asarray(h[0].data, dtype=np.float64)
+            raw_planes.append(0.5 * (d[0::2, 1::2] + d[1::2, 0::2]))
+        except Exception:
+            pass
+    if raw_planes:
+        raw_tilts = [tilt_row(pl) for pl in raw_planes]
+        r_tilt = float(np.median([t["tilt_pct"] for t in raw_tilts]))
+        r_se = float(np.median([t["se_pct"] for t in raw_tilts]))
+        table["sky_tilt_RAW_REF"] = {
+            "zephyr": r_tilt, "siril": r_tilt, "se_zephyr": r_se,
+            "se_siril": r_se, "ratio": 1.0,
+            "note": "the data's own tilt (median over raw G classes)"}
+        print(f"{'sky_tilt_RAW_REF':18s} zephyr {r_tilt:7.4f}+-{r_se:.4f}"
+              f"  siril {r_tilt:7.4f}+-{r_se:.4f}  ratio  1.000")
+
+    for c, name in enumerate(("R", "G", "B")):
+        tz, ts = tilt_row(zimg[c]), tilt_row(simg[c])
+        k = f"sky_tilt_{name}"
+        table[k] = {"zephyr": tz["tilt_pct"], "siril": ts["tilt_pct"],
+                    "se_zephyr": tz["se_pct"], "se_siril": ts["se_pct"],
+                    "adu_zephyr": tz["tilt_adu"], "adu_siril": ts["tilt_adu"],
+                    "ratio": tz["tilt_pct"] / ts["tilt_pct"]
+                    if ts["tilt_pct"] else float("nan")}
+        print(f"{k:18s} zephyr {tz['tilt_pct']:7.4f}+-{tz['se_pct']:.4f}"
+              f"  siril {ts['tilt_pct']:7.4f}+-{ts['se_pct']:.4f}"
+              f"  ratio {table[k]['ratio']:6.3f}")
+    # (d) peak/sky (star_integrity's definition: top-star peak excess / sky
+    #     sigma) — decomposed in card 04 §8.8: the deficit vs Siril lives in
+    #     the NOISE denominator (3.75x), not in the peaks (ours are 2.8x
+    #     brighter in ADU).  Both components are reported so no future reader
+    #     mistakes the ratio for lost light.
+    def peak_sky_row(img2d, n=50):
+        st = mz.sky_level, None
+        from zephyr.psf_qa import robust_sky_stats
+        from scipy.ndimage import maximum_filter as _mf
+        sk = robust_sky_stats(img2d)
+        g = np.nan_to_num(img2d, nan=-1e9)
+        pk = (g == _mf(g, 9)) & (img2d > sk.median + 5.0 * sk.sigma)
+        vals = np.sort(img2d[pk] - sk.median)[::-1][:n]
+        peak = float(np.median(vals)) if vals.size else float("nan")
+        # components in % of sky — unit-free, so the two masters (different
+        # normalizations) are comparable without any ADU rescaling
+        return {"peak_sky": peak / sk.sigma,
+                "peak_pct": 100.0 * peak / sk.median,
+                "sigma_pct": 100.0 * sk.sigma / sk.median}
+
+    pz, ps_ = peak_sky_row(zimg[1]), peak_sky_row(simg[1])
+    table["peak_sky_G"] = {
+        "zephyr": pz["peak_sky"], "siril": ps_["peak_sky"],
+        "ratio": pz["peak_sky"] / ps_["peak_sky"] if ps_["peak_sky"] else float("nan"),
+        "peak_pct_zephyr": pz["peak_pct"], "peak_pct_siril": ps_["peak_pct"],
+        "sigma_pct_zephyr": pz["sigma_pct"], "sigma_pct_siril": ps_["sigma_pct"]}
+    print(f"{'peak_sky_G':18s} zephyr {pz['peak_sky']:7.2f} (peak {pz['peak_pct']:.2f}% of sky,"
+          f" sigma {pz['sigma_pct']:.3f}%)  siril {ps_['peak_sky']:7.2f}"
+          f" (peak {ps_['peak_pct']:.2f}%, sigma {ps_['sigma_pct']:.3f}%)"
+          f"  ratio {table['peak_sky_G']['ratio']:6.3f}")
+
+    tzl = tilt_row(0.299 * zimg[0] + 0.587 * zimg[1] + 0.114 * zimg[2])
+    tsl = tilt_row(0.299 * simg[0] + 0.587 * simg[1] + 0.114 * simg[2])
+    table["sky_tilt_LUM"] = {
+        "zephyr": tzl["tilt_pct"], "siril": tsl["tilt_pct"],
+        "se_zephyr": tzl["se_pct"], "se_siril": tsl["se_pct"],
+        "adu_zephyr": tzl["tilt_adu"], "adu_siril": tsl["tilt_adu"],
+        "ratio": tzl["tilt_pct"] / tsl["tilt_pct"]
+        if tsl["tilt_pct"] else float("nan")}
+    print(f"{'sky_tilt_LUM':18s} zephyr {tzl['tilt_pct']:7.4f}+-{tzl['se_pct']:.4f}"
+          f"  siril {tsl['tilt_pct']:7.4f}+-{tsl['se_pct']:.4f}"
+          f"  ratio {table['sky_tilt_LUM']['ratio']:6.3f}")
+
     out = {
         "gate": "card 04 §7.4", "frames": len(frames),
         "crop": {"rows": args.rows, "cols": args.cols, "size": args.size},

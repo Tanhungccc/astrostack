@@ -183,15 +183,9 @@ class WarpConfig:
             raise ZephyrError(f"block_rows must be >= 1, got {self.block_rows!r}")
         if self.weights not in {"weno", "linear"}:
             raise ZephyrError(f"weights must be 'weno' or 'linear', got {self.weights!r}")
-        if self.backend == "numba":
-            raise NotImplementedError(
-                "the Numba twin does not exist yet; the gate it must pass is "
-                ">=2x measured speed AND max|d| <= 1e-11 parity (card 04 §6.8). "
-                "Silently running numpy would be a named-fallback violation "
-                "(doctrine #5) — this raises instead."
-            )
-        if self.backend not in {"auto", "numpy"}:
-            raise ZephyrError(f"backend must be auto/numpy, got {self.backend!r}")
+        if self.backend not in {"auto", "numpy", "numba"}:
+            raise ZephyrError(
+                f"backend must be auto/numpy/numba, got {self.backend!r}")
 
 
 @dataclass(frozen=True)
@@ -365,13 +359,9 @@ class ZephyrConfig:
             raise ZephyrError("beta_deriv must be >= 0")
         if self.gamma_shot < 0.0 or not math.isfinite(self.gamma_shot):
             raise ZephyrError(f"gamma_shot must be >= 0, got {self.gamma_shot!r}")
-        if self.backend == "numba":
-            raise NotImplementedError(
-                "the Numba twin does not exist yet (card 04 §6.8); refusing to "
-                "pretend (doctrine #5)."
-            )
-        if self.backend not in {"auto", "reference"}:
-            raise ZephyrError(f"backend must be auto/reference, got {self.backend!r}")
+        if self.backend not in {"auto", "reference", "numba"}:
+            raise ZephyrError(
+                f"backend must be auto/reference/numba, got {self.backend!r}")
 
 
 @dataclass(frozen=True)

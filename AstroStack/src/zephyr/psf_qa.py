@@ -492,3 +492,97 @@ def phot_aperture_correction(
     if not math.isfinite(f_master_r) or f_master_r <= 0.0 or f_master_all <= 0.0:
         raise ZephyrError("master enclosed flux is not positive")
     return (f_truth_r / f_truth_all) / (f_master_r / f_master_all)
+
+
+class SkyTilt:
+    """Result of :func:`sky_tilt` (absolute, not ratio — see its docstring)."""
+
+    __slots__ = ("tilt_adu", "tilt_pct", "se_adu", "se_pct", "sky", "n_tiles")
+
+    def __init__(self, tilt_adu, tilt_pct, se_adu, se_pct, sky, n_tiles):
+        self.tilt_adu = tilt_adu
+        self.tilt_pct = tilt_pct
+        self.se_adu = se_adu
+        self.se_pct = se_pct
+        self.sky = sky
+        self.n_tiles = n_tiles
+
+    def __repr__(self):
+        return (f"SkyTilt(tilt={self.tilt_adu:.3f} ADU ({self.tilt_pct:.4f}%) "
+                f"+- {self.se_adu:.3f} ADU, sky={self.sky:.1f}, "
+                f"n={self.n_tiles})")
+
+
+def sky_tilt(plane, *, tiles: int = 16, n_boot: int = 200, seed: int = 20261118):
+    r"""Absolute sky TILT of a plane: least-squares gradient over sky tiles.
+
+    Why absolute (ADU and % of sky WITH a standard error) and not the old
+    ``bg_gradient_pct`` ratio alone: the ratio row proved unstable across
+    pipeline rounds (0.055..0.081 — a spread larger than the differences it
+    was meant to adjudicate) because its plane fit mixed nebula tiles with sky
+    and had no uncertainty attached.  A measurement without an SE cannot
+    decide close calls, and a ratio without the absolute value hides that
+    both engines carry the SAME real sky tilt of the raw data.
+
+    The fit spans the tile CENTRES (the same span convention as
+    ``beauty_metrics._bg_gradient``, so the numbers stay comparable), the tiles
+    are the darkest half (the sky, not the target, defines the background —
+    the ``delta_e_sky`` rule), and the SE is a bootstrap over the sky tiles
+    (resample with replacement, refit, std of the tilt).  The magnitude of a
+    noisy gradient is biased upward; the bootstrap SE is exactly what tells
+    you whether two such magnitudes differ.
+    """
+    arr = np.asarray(plane, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ZephyrError(f"sky_tilt needs a 2-D plane, got {arr.shape}")
+    H, W = arr.shape
+    ys = np.linspace(0, H, tiles + 1).astype(int)
+    xs = np.linspace(0, W, tiles + 1).astype(int)
+    rows = []
+    for i in range(tiles):
+        for j in range(tiles):
+            blk = arr[ys[i]:ys[i + 1], xs[j]:xs[j + 1]]
+            if blk.size:
+                v = float(np.nanmedian(blk))
+                if np.isfinite(v):
+                    rows.append((i, j, v))
+    if len(rows) < 6:
+        raise ZephyrError(f"sky_tilt: only {len(rows)} finite tiles")
+    vals = np.array([r[2] for r in rows])
+    ii_all = np.array([r[0] for r in rows], dtype=np.float64)
+    jj_all = np.array([r[1] for r in rows], dtype=np.float64)
+    span = float(tiles - 1)          # tile-centre span, beauty convention
+    # DETREND-then-cut on the RESIDUALS, one-sided bright: selecting tiles on
+    # the response itself (darkest-half) truncates the regression and shrinks
+    # the slope toward 0 (measured: 0.418 vs a true 0.720 ADU); and the cut
+    # side matters — sources are BRIGHT, an illumination corner is dark and
+    # must stay.
+    A_all = np.stack([np.ones_like(ii_all), ii_all, jj_all], axis=1)
+    coef0, *_ = np.linalg.lstsq(A_all, vals, rcond=None)
+    resid = vals - A_all @ coef0
+    med_r = float(np.median(resid))
+    mad_r = float(np.median(np.abs(resid - med_r))) + 1e-30
+    keep = resid <= med_r + 2.5 * mad_r
+    if int(keep.sum()) < 6:
+        raise ZephyrError("sky_tilt: fewer than 6 sky tiles after the cut")
+    ii = ii_all[keep]
+    jj = jj_all[keep]
+    b = vals[keep]
+    A = np.stack([np.ones_like(ii), ii, jj], axis=1)
+
+    def fit_tilt(ai, aj, ab):
+        M = np.stack([np.ones_like(ai), ai, aj], axis=1)
+        coef, *_ = np.linalg.lstsq(M, ab, rcond=None)
+        return float(np.hypot(coef[1], coef[2]) * span)
+
+    tilt = fit_tilt(ii, jj, b)
+    sky = float(np.median(b))
+    rng = np.random.default_rng(seed)
+    n = b.size
+    boot = np.empty(n_boot)
+    for k in range(n_boot):
+        idx = rng.integers(0, n, n)
+        boot[k] = fit_tilt(ii[idx], jj[idx], b[idx])
+    se = float(np.std(boot, ddof=1))
+    scale = 100.0 / sky if sky > 0 else float("nan")
+    return SkyTilt(tilt, tilt * scale, se, se * scale, sky, int(n))

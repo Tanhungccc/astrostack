@@ -360,8 +360,11 @@ def test_write_master_preserves_nan_as_a_state_and_refuses_uint16_with_nan(tmp_p
 
 
 def test_config_surfaces_that_used_to_be_silent():
-    with pytest.raises(NotImplementedError):
-        WarpConfig(backend="numba")            # N5: must raise, not fake
+    # N5 was "backend=\"numba\" silently ran numpy"; the twin now EXISTS
+    # (card 04 §9) so the surface moved: unknown backends raise, and numba
+    # with the toolchain missing raises/refuses loudly (parity tests).
+    WarpConfig(backend="numba")                # valid since the twin passed its gate
+    WarpConfig(backend="numpy")                # the parity anchor stays
     with pytest.raises(ZephyrError):
         WarpConfig(border="zero")              # N4: accepted-and-ignored before
     with pytest.raises(ZephyrError):
@@ -618,3 +621,31 @@ def test_self_flat_divides_out_a_known_vignette():
     assert r_on > 0.99, r_on             # vignette gone
     assert r_on > r_off + 0.008, (r_on, r_off)   # and it really was there
     assert on.stats["self_flat_amp"] > 0.02
+
+
+# ------------------------- sky_tilt: absolute tilt + SE (metric replacement)
+def test_sky_tilt_recovers_a_known_ramp_and_reports_se():
+    """bg_gradient_pct replacement (user directive 2026-11-18): an absolute
+    tilt in ADU and % of sky WITH a bootstrap standard error — a metric
+    without an SE cannot decide close calls, and a ratio alone hides that
+    both engines carry the data's own sky tilt."""
+    from zephyr.psf_qa import sky_tilt
+
+    rng = np.random.default_rng(5)
+    yy, xx = np.mgrid[0:256, 0:256]
+    img = 1200.0 + 0.003 * (xx - 128) + rng.normal(scale=2.0, size=(256, 256))
+    t = sky_tilt(img)
+    assert abs(t.tilt_adu - 0.720) < 0.06, t      # 15 tile-steps * 0.048 ADU
+    assert t.tilt_pct == pytest.approx(100.0 * t.tilt_adu / t.sky)
+    assert 0.0 < t.se_adu < 0.1, t.se_adu
+    assert t.n_tiles > 100
+    # a symmetric nebula has NO tilt: the SE must say so
+    img2 = (1200.0 + 300.0 * np.exp(-((xx - 128) ** 2 + (yy - 128) ** 2)
+                                    / (2 * 40.0 ** 2))
+            + rng.normal(scale=2.0, size=(256, 256)))
+    t2 = sky_tilt(img2)
+    assert t2.tilt_adu < 2.0 * t2.se_adu, t2      # not significant
+    with pytest.raises(ZephyrError):
+        sky_tilt(np.zeros(4))            # not a plane
+    with pytest.raises(ZephyrError):
+        sky_tilt(np.full((2, 2), 1.0))   # too few tiles

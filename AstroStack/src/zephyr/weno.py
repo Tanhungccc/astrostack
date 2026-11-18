@@ -73,6 +73,8 @@ from __future__ import annotations
 
 import math
 
+import warnings
+
 import numpy as np
 
 from zephyr.types import WarpConfig, ZephyrError
@@ -335,6 +337,17 @@ def resample_axis(
         raise ZephyrError(f"resample_axis expects a 2-D array, got {a.ndim}-D")
     if axis not in (0, 1):
         raise ZephyrError("axis must be 0 or 1")
+    if cfg.backend != "numpy":
+        from zephyr.weno_numba import numba_available, resample_axis_fused
+        if numba_available():
+            return resample_axis_fused(arr, centres, cfg, axis, sigma)
+        if cfg.backend == "numba":
+            raise ZephyrError(
+                "backend='numba' but the numba toolchain is not available "
+                "(refusing to pretend — doctrine #5)")
+        warnings.warn(
+            "zephyr: numba unavailable — falling back to the NumPy reference "
+            "warp (loud by contract, card 04 §9)", stacklevel=2)
     c = np.broadcast_to(np.asarray(centres, dtype=np.float64), a.shape)
     base, w = split_centre(c)
     out = np.empty(a.shape, dtype=np.float64)
