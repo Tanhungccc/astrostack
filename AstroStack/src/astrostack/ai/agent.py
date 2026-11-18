@@ -846,6 +846,7 @@ class AstroStackAgent:
         input_dir: Path,
         output_dir: Path,
         progress_callback=None,
+        on_self_check: str = "raise",
     ) -> Dict[str, Any]:
         """
         Full autonomous run: analyze → plan → execute.
@@ -934,6 +935,7 @@ class AstroStackAgent:
                 recommendation=recommendation,
                 services=services,
                 overwrite=True,
+                on_self_check=on_self_check,
                 progress_callback=lambda msg, frac: report(
                     "execute", 0.18 + float(frac) * 0.75, str(msg)),
             )

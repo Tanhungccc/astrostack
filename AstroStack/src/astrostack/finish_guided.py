@@ -141,7 +141,8 @@ def white_balance_from_catalog(rgb: np.ndarray, wcs, cache_path,
     xs, ys, mags, bprp = project_catalog(wcs, rgb.shape, cache_path,
                                          mag_limit=mag_limit)
     G = rgb[..., 1]
-    bgG = float(np.median(G))
+    # finite-safe: NaN edges must not poison the sky estimate (card 67)
+    bgG = float(np.nanmedian(G)) if np.isfinite(G).any() else 0.0
     samples = []
     for x, y, c in zip(xs, ys, bprp):
         if not np.isfinite(c) or not (0.5 <= c <= 0.9):
@@ -157,12 +158,12 @@ def white_balance_from_catalog(rgb: np.ndarray, wcs, cache_path,
             continue
         px, py = xi - 8 + jx, yi - 8 + jy
         stamp = rgb[py - 2:py + 3, px - 2:px + 3]
-        if stamp.shape != (5, 5, 3):
+        if stamp.shape != (5, 5, 3) or not np.isfinite(stamp).all():
             continue
         samples.append([float(np.median(stamp[..., i])) for i in range(3)])
     if len(samples) < 3:
         return rgb, (1.0, 1.0, 1.0), len(samples)
-    med = np.median(np.asarray(samples), axis=0)
+    med = np.nanmedian(np.asarray(samples), axis=0)
     gains = med[1] / np.maximum(med, 1e-6)  # G -> 1
     out = rgb.copy()
     for c, g in ((0, gains[0]), (2, gains[2])):
@@ -171,10 +172,28 @@ def white_balance_from_catalog(rgb: np.ndarray, wcs, cache_path,
 
 
 def guided_finish_pass(rgb: np.ndarray, protect: np.ndarray) -> np.ndarray:
-    """Luminance wavelet shrink + chroma smoothing OUTSIDE the protect mask."""
+    """Luminance wavelet shrink + chroma smoothing OUTSIDE the protect mask.
+
+    NaN-is-a-state handling (the star_integrity lesson, 2026-11-16): a real
+    stacked master carries NaN where no input frame covered the pixel, and
+    one non-finite sample poisons ``np.median`` below -> ``sig = NaN`` ->
+    ``delta`` NaN EVERYWHERE -> the caller used to write an all-zero
+    finish artifact from it (caught by the AP-8 self-check on its first
+    day, card 67).  Non-finite pixels are therefore filled with their
+    channel's finite median for the math and restored to NaN at the end —
+    the state is preserved, the statistics are finite-safe.
+    """
     from scipy.ndimage import convolve, gaussian_filter
 
     rgb = np.asarray(rgb, dtype=np.float32)
+    bad = ~np.isfinite(rgb).all(axis=2)
+    if bad.any():
+        rgb = rgb.copy()
+        for c in range(3):
+            ch = rgb[..., c]
+            vals = ch[np.isfinite(ch)]
+            fill = float(np.median(vals)) if vals.size else 0.0
+            ch[bad] = fill
     L = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
     k = np.array([1.0, 4.0, 6.0, 4.0, 1.0]) / 16.0
     kern = np.outer(k, k)
@@ -204,4 +223,6 @@ def guided_finish_pass(rgb: np.ndarray, protect: np.ndarray) -> np.ndarray:
         ch = out[..., c] - out[..., 1]
         sm = gaussian_filter(ch, 3.0, mode="nearest")
         out[..., c] = out[..., 1] + protect * ch + (1 - protect) * sm
+    if bad.any():
+        out[bad] = np.nan  # restore the state; the caller decides the fill
     return out

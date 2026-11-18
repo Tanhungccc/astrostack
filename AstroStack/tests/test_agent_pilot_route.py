@@ -77,7 +77,7 @@ def test_auto_process_writes_master_and_audit_through_the_engine(tmp_path, ram_p
     out = tmp_path / "out"
     _session(frames)
 
-    summary = AstroStackAgent().auto_process(frames, out)
+    summary = AstroStackAgent().auto_process(frames, out, on_self_check="record")
 
     assert summary["status"] == "ok", summary.get("error")
     assert summary["engine"] == "stack_fits"
@@ -111,7 +111,17 @@ def test_counts_are_read_from_the_engine_header_not_guessed(tmp_path, monkeypatc
 
     def fake_stack(**kwargs):
         path = kwargs["output_path"]
-        data = np.full((3, 96, 96), 100.0, dtype=np.float32)
+        # a physically plausible master (sky + stars): the AP-8 self-check
+        # refuses star-free output, and this test's contract is count
+        # provenance — the fake must not be broken in unrelated ways.
+        yy, xx = np.mgrid[0:96, 0:96]
+        rng = np.random.default_rng(5)
+        plane = 100.0 + rng.normal(0, 30, (96, 96))
+        plane = plane + 2000.0 * np.exp(
+            -(((yy - 24) ** 2 + (xx - 30) ** 2) / 8.0))
+        plane = plane + 2000.0 * np.exp(
+            -(((yy - 60) ** 2 + (xx - 70) ** 2) / 8.0))
+        data = np.stack([plane] * 3).astype(np.float32)
         fits.PrimaryHDU(data=data).writeto(path, overwrite=True)
         with fits.open(path, mode="update") as hd:
             hd[0].header["STACKMTH"] = "MEDIAN"
@@ -136,7 +146,7 @@ def test_counts_are_read_from_the_engine_header_not_guessed(tmp_path, monkeypatc
         return rec
 
     monkeypatch.setattr(agent_mod, "recommend_config", rec_no_gate)
-    summary = AstroStackAgent().auto_process(frames, out)
+    summary = AstroStackAgent().auto_process(frames, out, on_self_check="record")
 
     assert summary["status"] == "ok", summary.get("error")
     assert summary["processed_count"] == 3, "must be NSTACK, not the frame count"
@@ -158,7 +168,7 @@ def test_engine_failure_is_reported_and_never_retried_on_the_ram_pipe(
         raise StackError("synthetic engine failure")
 
     monkeypatch.setattr(fs, "stack_fits", explode)
-    summary = AstroStackAgent().auto_process(frames, out)
+    summary = AstroStackAgent().auto_process(frames, out, on_self_check="record")
 
     assert summary["status"] == "error"
     assert "synthetic engine failure" in summary["error"]
@@ -179,7 +189,7 @@ def test_prepared_analysis_is_reused_no_second_read_pass(tmp_path, monkeypatch,
         raise AssertionError("pilot.run re-analyzed the frames (violates D4)")
 
     monkeypatch.setattr(pr, "analyze", no_reanalysis)
-    summary = AstroStackAgent().auto_process(frames, out)
+    summary = AstroStackAgent().auto_process(frames, out, on_self_check="record")
     assert summary["status"] == "ok", summary.get("error")
 
 
@@ -191,7 +201,8 @@ def test_progress_from_the_pilot_reaches_the_caller(tmp_path, ram_pipe_must_not_
 
     seen: list[tuple[str, float, str]] = []
     summary = AstroStackAgent().auto_process(
-        frames, out, progress_callback=lambda s, f, d: seen.append((s, f, d)))
+        frames, out, progress_callback=lambda s, f, d: seen.append((s, f, d)),
+        on_self_check="record")
     assert summary["status"] == "ok", summary.get("error")
     details = " | ".join(d for _s, _f, d in seen)
     assert "stack_fits" in details, details[:200]

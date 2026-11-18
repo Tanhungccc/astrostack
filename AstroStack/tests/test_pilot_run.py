@@ -475,7 +475,15 @@ def test_drizzle_v2_decision_dispatches_the_v2_engine(tmp_path, monkeypatch):
 
     def fake_d2(paths, output, **kw):
         calls.append(kw)
-        fits.PrimaryHDU(data=np.zeros((3, 8, 8), np.float32)).writeto(
+        yy, xx = np.mgrid[0:96, 0:96]
+        rng = np.random.default_rng(6)
+        plane = 100.0 + rng.normal(0, 30, (96, 96))
+        plane = plane + 2000.0 * np.exp(
+            -(((yy - 24) ** 2 + (xx - 30) ** 2) / 8.0))
+        plane = plane + 2000.0 * np.exp(
+            -(((yy - 60) ** 2 + (xx - 70) ** 2) / 8.0))
+        fits.PrimaryHDU(
+            data=np.stack([plane] * 3).astype(np.float32)).writeto(
             output, overwrite=True)
 
     monkeypatch.setattr(d2, "stack_drizzle_v2", fake_d2)
@@ -486,7 +494,8 @@ def test_drizzle_v2_decision_dispatches_the_v2_engine(tmp_path, monkeypatch):
         "drizzle": True, "stacking": "average", "registration": "translation",
     }
     res = run(frames, out, analysis=_analysis(frames), recommendation=rec,
-              overwrite=True)
+              overwrite=True,
+              on_self_check="record")  # AP-8 pin: contract = route dispatch
     assert res.route == "drizzle_v2", (
         f"the plan chose v2 but the executor ran {res.route}")
     assert calls, "drizzle-v2 decision recorded but nothing dispatched"

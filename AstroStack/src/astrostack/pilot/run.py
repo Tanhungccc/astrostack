@@ -245,6 +245,9 @@ class RunResult:
     #: Card 64 / M4a: the quality-gate record (threshold, per-frame scores,
     #: dropped names) — the plan's ``quality_threshold`` now reaches pixels.
     quality_gate: Any = None
+    #: Card 67 / AP-8: the end-of-chain self-check record (ok/reasons/
+    #: warnings/measured) — broken masters are refused, loudly, not passed.
+    self_check: Any = None
 
     def summary(self) -> str:
         excluded = self.frames_excluded
@@ -253,6 +256,9 @@ class RunResult:
             tail += f" q-drop={len(self.quality_gate['dropped'])}"
         if self.route != "stack_fits":
             tail += f" route={self.route}"
+        if self.self_check is not None:
+            tail += (" self-check=OK" if self.self_check.get("ok")
+                     else " self-check=REFUSED")
         return (f"{self.frames_kept}/{self.n_frames} frames -> {self.master.name} in "
                 f"{self.seconds:.1f} s | STACKMTH={self.engine_facts.get('STACKMTH')} "
                 f"normalize={self.engine_facts.get('NORMALIZ')} "
@@ -326,6 +332,7 @@ class RunResult:
             "engine_facts": self.engine_facts,
             "route": self.route,
             "quality_gate": self.quality_gate,
+            "self_check": self.self_check,
             "services": (self.services.as_dict()
                          if self.services is not None else None),
             "plan": _plan_dict(self.plan),
@@ -381,6 +388,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         wcs_header: Mapping[str, Any] | None = None,
         services: Any = None,
         progress_callback=None,
+        on_self_check: str = "raise",
         dry_run: bool = False) -> RunResult:
     """Execute the session through ``stack_fits`` — the only engine here.
 
@@ -552,11 +560,62 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
 
         _report(progress_callback, "Post-stack services", 0.98)
         services_result = apply_services(out, services)
+    if on_self_check not in ("raise", "record"):
+        raise ValueError(
+            "on_self_check must be 'raise' or 'record', got " + repr(on_self_check))
+    self_check_info = None
+    if not dry_run:
+        # Card 67 / AP-8: end-of-chain self-check on the FINAL artifact (the
+        # finish chain's output when it ran).  One measurement pass — a Chronos
+        # D4 fold-in candidate like the quality gate's scoring pass.
+        import sys
+
+        import numpy as np
+        from astropy.io import fits
+
+        from astrostack.qc.self_check import (
+            measure_master_evidence,
+            self_check as _run_self_check,
+            stamp_self_check,
+        )
+        final_path = out
+        if services_result is not None and getattr(services_result, "finish_path", None):
+            final_path = services_result.finish_path
+        session_fwhm = None
+        if analysis:
+            try:
+                session_fwhm = float(analysis.get("median_fwhm") or 0.0) or None
+            except (TypeError, ValueError):
+                session_fwhm = None
+        ev = measure_master_evidence(
+            np.asarray(fits.getdata(final_path), dtype=np.float32),
+            session_fwhm_px=session_fwhm,
+        )
+        verdict = _run_self_check(ev)
+        try:
+            stamp_self_check(final_path, verdict)
+        except Exception as exc:  # the verdict survives the stamp failure
+            print(f"astrostack: notice: SELFCHK stamp failed ({exc})",
+                  file=sys.stderr, flush=True)
+        self_check_info = {
+            "ok": verdict.ok,
+            "reasons": list(verdict.reasons),
+            "warnings": list(verdict.warnings),
+            "measured": verdict.measured,
+        }
     res = RunResult(plan=plan, master=out, audit=audit_path_for(out),
                     kwargs=kwargs, n_frames=len(frames), seconds=seconds,
                     engine_facts=facts, services=services_result,
-                    route=route, quality_gate=quality_gate_info)
+                    route=route, quality_gate=quality_gate_info,
+                    self_check=self_check_info)
     audit_path_for(out).write_text(json.dumps(res.as_dict(), indent=1,
                                               ensure_ascii=False), encoding="utf-8")
+    if self_check_info is not None and not self_check_info["ok"] \
+            and on_self_check == "raise":
+        raise StackError(
+            "pilot.run: self-check REFUSED the output ("
+            + "; ".join(self_check_info["reasons"])
+            + f"); master kept at {final_path} for inspection "
+            "(on_self_check='record' keeps the RunResult instead)")
     _report(progress_callback, res.summary(), 1.0)
     return res

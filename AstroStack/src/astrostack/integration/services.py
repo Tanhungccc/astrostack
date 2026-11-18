@@ -397,16 +397,30 @@ def run_auto_finish(
         if sol is not None:
             wcs, rms, cache_path = sol
             protect, ginfo = build_protect_mask(_lum, wcs, cache_path)
-            work_hwc = guided_finish_pass(work_hwc, protect)
-            work_hwc, _gains, n_white = white_balance_from_catalog(
-                work_hwc, wcs, cache_path
+            guided = guided_finish_pass(work_hwc, protect)
+            guided, _gains, n_white = white_balance_from_catalog(
+                guided, wcs, cache_path
             )
-            chain_tag += "+GUIDED"
-            log.info(
-                "Guided finish: rms %.2f\" | %s | WB stars %d | gains %s",
-                rms, ginfo, n_white,
-                tuple(round(g, 4) for g in _gains),
-            )
+            # Defence in depth (card 67): a guided pass that LOSES finite
+            # pixels is rejected with a named fallback — never silently
+            # written (the NaN-medians bug wrote an all-zero finish once).
+            n_in = int(np.isfinite(work_hwc).sum())
+            n_out = int(np.isfinite(guided).sum())
+            if n_out >= n_in:
+                work_hwc = guided
+                chain_tag += "+GUIDED"
+                log.info(
+                    "Guided finish: rms %.2f\" | %s | WB stars %d | gains %s",
+                    rms, ginfo, n_white,
+                    tuple(round(g, 4) for g in _gains),
+                )
+            else:
+                chain_tag += "+GUIDED-REJECTED"
+                log.warning(
+                    "Guided finish lost finite pixels (%d -> %d) — keeping "
+                    "the pre-guided image (named fallback)",
+                    n_in, n_out,
+                )
         else:
             log.info(
                 "Guided finish skipped: no Gaia cache solves this field"

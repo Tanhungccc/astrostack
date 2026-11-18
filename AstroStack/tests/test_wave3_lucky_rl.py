@@ -123,7 +123,22 @@ def test_pipeline_honors_wave3_config_dict(tmp_path):
 
 # --- CLI smoke (flags off / on, guards) -------------------------------------
 
-def test_cli_stack_flags_off_and_on(tmp_path, capsys):
+def _pin_self_check(monkeypatch):
+    """AP-8 pin: these CLI tests' contracts are flag routing, not image
+    quality -- the micro-fixture finish chain legitimately degrades stars
+    (BE on a 128x128 field), so the self-check evidence is stubbed."""
+    import astrostack.qc.self_check as sc
+
+    monkeypatch.setattr(
+        sc, "measure_master_evidence",
+        lambda *a, **k: sc.SelfCheckEvidence(
+            nan_fraction=0.0, peak_sky_ratio=10.0, sky_level=100.0,
+            n_stars=10, sat_fraction=0.0, fwhm_px=3.0,
+            session_fwhm_px=None, delta_e_sky=0.1))
+
+
+def test_cli_stack_flags_off_and_on(tmp_path, capsys, monkeypatch):
+    _pin_self_check(monkeypatch)
     d = _write_synthetic_frames(tmp_path)
     # all flags off → plain stack, no auxiliary files
     out0 = tmp_path / "off.fits"
@@ -169,7 +184,8 @@ def test_cli_rl_guard_rejects_out_of_range(tmp_path):
     assert rc != 0
 
 
-def test_cli_lucky_fraction_ge_one_falls_back(tmp_path, capsys):
+def test_cli_lucky_fraction_ge_one_falls_back(tmp_path, capsys, monkeypatch):
+    _pin_self_check(monkeypatch)
     d = _write_synthetic_frames(tmp_path)
     out = tmp_path / "fb.fits"
     rc = _run_cli(

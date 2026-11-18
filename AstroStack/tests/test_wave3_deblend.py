@@ -80,7 +80,22 @@ def test_watershed_deblend_empty_field_yields_no_sources():
 
 # --- CLI smoke (--deblend flag) --------------------------------------------
 
-def test_cli_deblend_flag_writes_sources_and_counts(tmp_path, capsys):
+def _pin_self_check(monkeypatch):
+    """AP-8 pin: these CLI tests' contracts are flag routing, not image
+    quality -- the micro-fixture finish chain legitimately degrades stars
+    (BE on a 128x128 field), so the self-check evidence is stubbed."""
+    import astrostack.qc.self_check as sc
+
+    monkeypatch.setattr(
+        sc, "measure_master_evidence",
+        lambda *a, **k: sc.SelfCheckEvidence(
+            nan_fraction=0.0, peak_sky_ratio=10.0, sky_level=100.0,
+            n_stars=10, sat_fraction=0.0, fwhm_px=3.0,
+            session_fwhm_px=None, delta_e_sky=0.1))
+
+
+def test_cli_deblend_flag_writes_sources_and_counts(tmp_path, capsys, monkeypatch):
+    _pin_self_check(monkeypatch)
     d = _write_synthetic_frames(tmp_path)
     out = tmp_path / "stack.fits"
     rc = _run_cli(

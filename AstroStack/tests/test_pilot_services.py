@@ -221,6 +221,7 @@ def test_pilot_run_services_record_and_shrink_not_applied(tmp_path):
         recommendation=_rec(),
         services=ServiceOptions(export_format="jpg"),
         overwrite=True,
+        on_self_check="record",  # AP-8 pin: contract = service bookkeeping
     )
     assert res.services is not None
     assert res.services.export_paths == (out.with_suffix(".jpg"),)
@@ -235,6 +236,7 @@ def test_pilot_run_services_record_and_shrink_not_applied(tmp_path):
         recommendation=_rec(),
         services=ServiceOptions(auto_finish=True),
         overwrite=True,
+        on_self_check="record",  # AP-8 pin: contract = service bookkeeping
     )
     assert res2.services.finish_path is not None
     assert "finish" not in res2.not_applied
@@ -258,8 +260,21 @@ def _rec():
                              "files": []})
 
 
-def test_cmd_stack_pilot_door_end_to_end(tmp_path):
+def test_cmd_stack_pilot_door_end_to_end(tmp_path, monkeypatch):
     from astrostack.cli_advanced import main
+
+    # AP-8 pin: this test's contract is the DOOR (routing + bookkeeping),
+    # not image quality -- the micro-fixture's finish chain legitimately
+    # degrades stars (BE on a 128x128 field), so the self-check evidence
+    # is stubbed healthy here.
+    import astrostack.qc.self_check as sc
+
+    monkeypatch.setattr(
+        sc, "measure_master_evidence",
+        lambda *a, **k: sc.SelfCheckEvidence(
+            nan_fraction=0.0, peak_sky_ratio=10.0, sky_level=100.0,
+            n_stars=10, sat_fraction=0.0, fwhm_px=3.0,
+            session_fwhm_px=None, delta_e_sky=0.1))
 
     session, frames = _session(tmp_path)
     out = tmp_path / "out.fits"
@@ -291,7 +306,9 @@ def test_agent_summary_honest_about_services(tmp_path):
     from astrostack.ai.agent import AstroStackAgent
 
     session, frames = _session(tmp_path)
-    summary = AstroStackAgent().auto_process(session, tmp_path / "out")
+    summary = AstroStackAgent().auto_process(
+        session, tmp_path / "out",
+        on_self_check="record")  # AP-8 pin: contract = honesty invariant
     assert summary["status"] == "ok", summary.get("error")
     s = summary.get("services")
     assert s is not None, "the agent door must run the service chain"
