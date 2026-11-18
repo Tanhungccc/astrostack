@@ -260,17 +260,38 @@ def _saturated(rgb: np.ndarray | None, y: int, x: int, ceiling: float) -> bool:
     return bool(np.nanmax(core) >= SAT_FRACTION * ceiling)
 
 
+def star_positions_of(data: np.ndarray, *, pattern: str = "GRBG") -> np.ndarray:
+    """The star sample ``measure_master`` would use, so a caller can PIN it.
+
+    Lesson S35: FWHM and star flux are medians over an auto-selected sample, so a
+    denoiser that merely changes which peaks are detected moves the median without
+    touching a single PSF (measured: 3.228 -> 3.571 by auto-selection versus
+    3.228 -> 3.147 at pinned positions).  Any A/B comparison must therefore pass the
+    REFERENCE image's positions to ``measure_master(star_positions=...)``.
+    """
+    plane, _rgb, _notes = as_planes(data, pattern=pattern)
+    sky = robust_sky(plane)
+    if not np.isfinite(sky.sigma) or sky.sigma <= 0:
+        return np.empty((0, 2), dtype=int)
+    return _candidate_peaks(plane, sky)
+
+
 def measure_master(data: np.ndarray, *, pattern: str = "GRBG",
                    exposure_s: float | None = None,
                    ceiling: float | None = None,
                    frames_kept: int = -1, frames_dropped: int = -1,
-                   knobs_touched: int = 0) -> BeautyMetrics:
+                   knobs_touched: int = 0,
+                   star_positions: np.ndarray | None = None) -> BeautyMetrics:
     """Compute the card-50 matrix for one linear master.
 
     ``exposure_s`` is the **accepted** integration time in seconds: SNR is
     normalised by ``sqrt(exposure)`` so a pipeline that drops frames cannot win a
     noise comparison for free (card 50 §2.6). ``ceiling`` (ADU) enables the
     saturation rejection; without it the test is skipped and noted.
+
+    ``star_positions`` pins the PSF/flux sample (lesson S35).  Pass the REFERENCE
+    image's ``star_positions_of(...)`` when comparing two images; leaving it None
+    keeps the historical auto-selection and is only valid for one-sided reporting.
     """
     plane, rgb, notes = as_planes(data, pattern=pattern)
     sky = robust_sky(plane)
@@ -281,7 +302,12 @@ def measure_master(data: np.ndarray, *, pattern: str = "GRBG",
         return BeautyMetrics(nan_fraction=sky.nan_fraction, n_stars=0,
                             notes=tuple(notes + ["degenerate_sky"]))
 
-    points = _candidate_peaks(plane, sky)
+    if star_positions is None:
+        points = _candidate_peaks(plane, sky)
+        notes.append("stars=auto")
+    else:
+        points = np.asarray(star_positions, dtype=int).reshape(-1, 2)
+        notes.append(f"stars=pinned({len(points)})")
     isolated = _isolation_mask(points, MIN_SEPARATION_PX)
     rows, unresolved = [], 0
     for index, (y, x) in enumerate(points):

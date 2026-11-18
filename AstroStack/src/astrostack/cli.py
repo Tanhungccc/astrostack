@@ -140,6 +140,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
+    process_parser = commands.add_parser(
+        "process",
+        help="one-command autopilot (AP-9): 0 processing knobs — the brain "
+             "plans, the gated engine stacks, the services finish, the "
+             "self-check verdicts, and every choice is reported with its reason",
+    )
+    process_parser.add_argument("input_dir", type=Path)
+    process_parser.add_argument("-o", "--output", type=Path, required=True)
+    process_parser.add_argument(
+        "--quiet", action="store_true", help="suppress the progress bar")
+
     stack_parser = commands.add_parser(
         "stack", help="register and/or mean-stack FITS frames from a directory"
     )
@@ -589,13 +600,24 @@ def _build_parser() -> argparse.ArgumentParser:
     stack_parser.add_argument(
         "--equalize-cfa",
         action="store_true",
+        default=None,
         help=(
-            "Siril calibrate -equalize_cfa parity: per frame, equalize the "
-            "raw CFA colour-class gains to the green level BEFORE cosmetic "
-            "correction/debayer, so per-frame channel drift (H-alpha excess "
-            "on R sites, LP/moisture gradients) no longer smears nebula "
-            "contrast in the stack; requires --register-grbg or --cfa-split"
+            "Siril calibrate -equalize_cfa parity (ON by default since card 61 "
+            "§21): per frame, equalize the raw CFA colour-class gains to the "
+            "green level BEFORE cosmetic correction/debayer, so per-frame "
+            "channel drift (H-alpha excess on R sites, LP/moisture gradients) "
+            "no longer smears nebula contrast in the stack.  Measured on 20 M45 "
+            "frames: sensor cast R/G = 1.0080 -> 1.0000 and delta_e_sky "
+            "1.875 -> 0.220 (Siril 1.2.6: 0.196).  Suppressed automatically when "
+            "a flat is supplied (it already carries the channel response) or in "
+            "--cfa-split mode (each class IS a different filter there)."
         ),
+    )
+    stack_parser.add_argument(
+        "--no-equalize-cfa",
+        dest="equalize_cfa",
+        action="store_false",
+        help="keep the sensor's own CFA-class response (default is to equalise)",
     )
     stack_parser.add_argument(
         "--no-virtual-dither",
@@ -1444,6 +1466,75 @@ def _run_annotate(args) -> int:
         print(text)
     return 0
 
+def cmd_process(args) -> int:
+    """AP-9 / card 69: THE one command ("một lệnh, 0 knob").
+
+    Every processing choice lives in the brain (auto-config) and is
+    reported with its reason; this door exposes only input, output and a
+    quiet flag.  It delegates to the pilot door (``astrostack-adv stack``)
+    so there is exactly ONE implementation of the chain: plan -> gated
+    engine -> file-level services -> end-of-chain self-check.
+    """
+    from astrostack.cli_advanced import main as adv_main
+
+    argv = ["stack", str(args.input_dir), "-o", str(args.output),
+            # F52: the analytic denoise is ON in the one-command autopilot.  A master
+            # that fails a precondition degrades to a loud named skip (BAYESK), so the
+            # door stays 0-knob but never claims a denoise it did not get.
+            "--local-bayes"]
+    if getattr(args, "quiet", False):
+        argv.append("--quiet")
+    return int(adv_main(argv) or 0)
+
+
+def _resolve_equalize_cfa(args) -> bool:
+    """Decide whether CFA-class equalisation actually runs (card 61 §21).
+
+    Equalisation is ON by default because the sensor carries a real ~1 % cast
+    (measured R/G = 1.0080 on 20 M45 frames) while Siril neutralises it internally
+    (delta_e_sky 0.196 vs 0.220 equalised / 1.875 not).  Two situations must never
+    double-correct:
+
+    * a supplied flat already carries the per-channel response;
+    * ``--cfa-split`` stacks independent R/G/B super-pixel planes, where each Bayer
+      class IS a different filter -- levelling the classes would erase the signal the
+      mode exists to separate (card 54).
+    """
+    requested = getattr(args, "equalize_cfa", None)     # None = auto (default)
+    if requested is False:
+        return False
+    flat = getattr(args, "flat", None) is not None
+    if requested is True:
+        # An explicit request is honoured on every path that validates (the stack
+        # then raises its own helpful error when no debayer/split path was chosen),
+        # including --cfa-split, where R50's whole-frame gains are a pinned feature.
+        if flat:
+            print(
+                "note: --equalize-cfa with a flat also supplied - the flat already "
+                "carries the channel response, so this may double-correct",
+                flush=True,
+            )
+        return True
+    # auto (the default): only where it is both meaningful and safe.
+    if flat:
+        print(
+            "note: CFA equalisation skipped because a flat was supplied "
+            "(the flat already carries the channel response)",
+            flush=True,
+        )
+        return False
+    if getattr(args, "cfa_split", False):
+        # card 54: in --cfa-split each Bayer class IS a different filter, so levelling
+        # the classes by default would erase the signal the mode exists to separate.
+        return False
+    if str(getattr(args, "normalize", "none")).endswith("-rgb"):
+        # addscale-rgb / mulscale-rgb already level the channels per frame, so an
+        # additional class equalisation is a double correction (test_normalize_rgb
+        # pins the resulting per-channel spread).
+        return False
+    return bool(getattr(args, "register_grbg", False))
+
+
 def main(argv: list[str] | None = None) -> int:
     _optimize_threads()
     for stream in (sys.stdout, sys.stderr):
@@ -1453,7 +1544,14 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.command == "process":
+        return cmd_process(args)
     if args.command == "stack":
+        # Card 61 §21: equalisation is the default (Siril parity), but it must never
+        # double-correct.  A supplied flat already carries the per-channel response,
+        # and in --cfa-split mode each Bayer class is a different filter, so levelling
+        # the classes would erase the signal the mode exists to separate (card 54).
+        args.equalize_cfa = _resolve_equalize_cfa(args)
         # Adaptive backend policy knobs: feed the gpu module via environment
         # (it keeps this wiring out of the pipeline call graph).
         if not args.adaptive:

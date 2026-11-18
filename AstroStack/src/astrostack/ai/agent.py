@@ -930,6 +930,13 @@ class AstroStackAgent:
                 color_calibrate=(post["colour"][0] == "star_wb"),
                 rl_iters=post["rl"][0],
                 auto_finish=(post["finish"][0] == "noise2astro"),
+                # Card 61 §21: the analytic denoise runs in the autonomous door.  It is
+                # advisory, so a failed precondition (master not CFA-equalised, e.g. an
+                # addscale-rgb build) must degrade to a LOUD NAMED skip, never sink the
+                # run and never claim it ran.
+                local_bayes=True,
+                local_bayes_device="auto",
+                local_bayes_strict=False,
                 export_format="jpg",
             )
             result = pilot_run(

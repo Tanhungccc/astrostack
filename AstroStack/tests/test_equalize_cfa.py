@@ -435,8 +435,11 @@ def test_cli_parses_equalize_cfa_and_min_quality_flags() -> None:
     assert args.equalize_cfa is True
     assert args.registration_min_quality == pytest.approx(0.4)
 
+    # Card 61 §21 (2026-11-18): the default is the tri-state AUTO (None), resolved by
+    # cli._resolve_equalize_cfa to ON for the --register-grbg path (the sensor carries a
+    # real ~1 % R/G cast; Siril equalises too) and OFF elsewhere.
     defaults = _build_parser().parse_args(["stack", "in", "out"])
-    assert defaults.equalize_cfa is False
+    assert defaults.equalize_cfa is None
     assert defaults.registration_min_quality == pytest.approx(0.25)
 
 

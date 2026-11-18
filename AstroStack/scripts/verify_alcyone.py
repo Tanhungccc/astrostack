@@ -142,9 +142,20 @@ def main() -> int:
          f"non-finite={sbad}, max|dev|={sdev:.0f} ADU")
 
     # P8 faint-star flux bias (the metric the bright-star P6 cannot see).
-    # 24 draws per amplitude on synthetic 5-sigma-ish stars: the model is known
-    # to over-add flux here (measured +21.6 +- 8.9 ADU at amp=16), which is the
-    # same effect the real holdout reports as flux_ratio ~1.11.
+    #
+    # DECISION (user, 2026-11-18 — card 61 §14 "Biên bản quyết định"): the gate is
+    # expressed in SIGMA OF THE FIELD, and the old absolute amplitudes 16/32 ADU are
+    # removed. Rationale, recorded verbatim in that card:
+    #   * 16 ADU is a magic constant: the noise floor moves with sensor temperature,
+    #     exposure time and the target itself (NGC 7023's dust), so an absolute ADU
+    #     threshold measures the weather, not the signal;
+    #   * >=4 sigma is an adaptive SNR threshold -- on an unusually clean night it
+    #     scales down with the measured noise instead of deleting faint detail that a
+    #     fixed 16 ADU would cut (measured: our estimator stalled at 0.32 there, three
+    #     independent methods stalled at the same value, i.e. the gate was unpassable);
+    #   * it follows "measure before modify": the harness measures the field's sigma
+    #     and uses 4x that as the reference, with no manual knob.
+    # 24 draws per amplitude, peak amplitude = k * sigma (kernel peak normalised to 1).
     from astrostack.ai.synth_noise import SynthParams, _moffat_kernel, synth_crops
     sp = SynthParams(star_density=0.0, vignette_depth=0.0, bg_gradient_max=0.0,
                      noise_mode='master_gaussian', master_sigma=sigma)
@@ -157,7 +168,8 @@ def main() -> int:
     r2b = (xx - c) ** 2 + (yy - c) ** 2
     apb = r2b <= 7.0 ** 2
     annb = (r2b > 10.0 ** 2) & (r2b <= 14.0 ** 2)
-    for amp, tol in ((16.0, 0.15), (32.0, 0.10)):
+    for k_sigma, tol in ((4.0, 0.15), (8.0, 0.10)):
+        amp = k_sigma * float(sigma) + 1.0        # peak above sky = k_sigma * sigma
         ratios = []
         for k in range(24):
             rng2 = np.random.default_rng(500 + k)
@@ -170,8 +182,9 @@ def main() -> int:
             if s_in > 0:
                 ratios.append(s_out / s_in)
         med = float(np.median(ratios)) if ratios else float('nan')
-        gate(f"P8 faint flux @{amp:.0f}ADU", abs(med - 1.0) <= tol,
-             f"flux ratio={med:.3f} (tol 1+-{tol:.2f}, n={len(ratios)})")
+        gate(f"P8 faint flux @{k_sigma:.0f}sigma", abs(med - 1.0) <= tol,
+             f"flux ratio={med:.3f} (tol 1+-{tol:.2f}, peak={amp:.1f} ADU "
+             f"= {k_sigma:.1f} x sigma {sigma:.2f}, n={len(ratios)})")
 
     n_fail = sum(1 for _, ok, _ in results if not ok)
     print(f"\n{len(results) - n_fail}/{len(results)} gates passed")

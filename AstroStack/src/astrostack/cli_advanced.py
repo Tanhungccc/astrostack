@@ -491,6 +491,9 @@ def cmd_stack(args):
         rl_psf_size=rl_psf or 15,
         deblend=args.deblend,
         auto_finish=not args.no_auto_finish,
+        local_bayes=bool(getattr(args, "local_bayes", False)),
+        local_bayes_device="auto",
+        local_bayes_strict=bool(getattr(args, "local_bayes", False)) is False,
         export_format=args.export,
         export_saturation_boost=args.saturation_boost,
     )
@@ -956,6 +959,12 @@ def main(argv=None):
                    help="Narrowband false-color convention (Hubble SHO = SII/Ha/OIII "
                         "→ R/G/B). auto = AI agent decides when cfa_split is on; "
                         "none = never map")
+    p.add_argument("--local-bayes", dest="local_bayes", action="store_true",
+                   default=None,
+                   help="card-61 analytic denoise on the linear master "
+                        "(autopilot default; manual runs must ask for it, F52)")
+    p.add_argument("--no-local-bayes", dest="local_bayes", action="store_false",
+                   help="skip the analytic denoise (the pre-integration behaviour)")
     p.add_argument("--export", choices=["none", "jpg", "png", "both"], default="jpg",
                    help="Preview export format(s); FITS output is always float32")
     p.add_argument("--saturation-boost", type=float, default=1.15,

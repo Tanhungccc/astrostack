@@ -33,6 +33,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -55,6 +56,10 @@ class ServiceOptions:
     so a door can translate its flags one-to-one.
     """
 
+    local_bayes: bool = False                # card 61 denoise (analytic, GPU/CPU)
+    local_bayes_device: str = "auto"         # auto / gpu / cpu
+    local_bayes_strict: bool = True          # True: a failed precondition raises;
+    #                                          False (autonomous door): loud named skip
     palette: Optional[str] = None            # SHO / HOO / FORAXX; None = no mapping
     color_calibrate: bool = False            # bg neutralisation + star white balance
     rl_iters: Optional[int] = None           # None = off; Richardson-Lucy 1..200
@@ -75,6 +80,7 @@ class ServiceResult:
     """What actually ran — decided ≠ applied (S31), so say what ran."""
 
     master: Path
+    local_bayes: Optional[dict] = None
     palette: Optional[str] = None
     color_cal: Optional[dict] = None
     rl: Optional[dict] = None
@@ -85,6 +91,7 @@ class ServiceResult:
 
     def as_dict(self) -> dict:
         return {
+            "local_bayes": self.local_bayes,
             "palette": self.palette,
             "color_cal": self.color_cal,
             "rl": self.rl,
@@ -506,6 +513,121 @@ def _atomic_save_fits(path: Path, data: np.ndarray, header) -> None:
     os.replace(tmp, path)
 
 
+def lb_constants() -> dict:
+    from astrostack.ai.local_bayes import CANONICAL
+
+    return CANONICAL
+
+
+def _pinned_fwhm_ratio(before: np.ndarray, after: np.ndarray) -> float:
+    """PSF width ratio at PINNED positions on a <=1024 px central window (S35).
+
+    The audit must not rely on an auto-selected star sample: measured on a real M45
+    master, auto-selection reported fwhm 3.178 -> 3.942 (1.24x, "damage") while the
+    same instrument at the input's 215 positions reported 3.178 -> 3.117 (0.98x).
+    A central window keeps the cost ~1 s even on a 4K master.
+    """
+    from astrostack.qc.beauty_metrics import measure_master, star_positions_of
+
+    def window(img: np.ndarray) -> np.ndarray:
+        c = min(1024, img.shape[0], img.shape[1])
+        y0 = (img.shape[0] - c) // 2
+        x0 = (img.shape[1] - c) // 2
+        crop = img[y0:y0 + c, x0:x0 + c, :]
+        return np.ascontiguousarray(np.moveaxis(crop, 2, 0))
+
+    a, b = window(before), window(after)
+    positions = star_positions_of(a)
+    if len(positions) < 8:
+        return float("nan")
+    m0 = measure_master(a, star_positions=positions)
+    m1 = measure_master(b, star_positions=positions)
+    if not (np.isfinite(m0.fwhm_px) and np.isfinite(m1.fwhm_px)) or m0.fwhm_px <= 0:
+        return float("nan")
+    return float(m1.fwhm_px / m0.fwhm_px)
+
+
+def denoise_local_bayes(
+    work: np.ndarray,
+    header,
+    *,
+    device: str = "auto",
+) -> tuple[np.ndarray, dict]:
+    """Card-61 denoise on a linear RGB master (H, W, 3).  Returns (work, audit).
+
+    Preconditions are enforced, not assumed (card 61 §18): the master must be RGB,
+    CFA-equalised (``EQCFA``), and must carry stellar signal.  Each refusal names
+    itself so the audit can never claim a denoise that did not happen (S31).
+    """
+    from astrostack.ai import local_bayes as lb
+
+    if work.ndim != 3 or work.shape[-1] != 3:
+        raise StackError(
+            "local_bayes denoise refused: the master is not RGB (nothing to denoise)"
+        )
+    if not bool(header.get("EQCFA", False)):
+        raise StackError(
+            "local_bayes denoise refused: the master was not CFA-equalised "
+            "(EQCFA missing) - the channel cast would be denoised in, not out "
+            "(card 61 §18, plan §14.21)"
+        )
+    lum = lb.luma(work)
+    finite = np.isfinite(lum)
+    nan_fraction = 1.0 - float(finite.mean())
+    if nan_fraction > 0.5:
+        raise StackError(
+            "local_bayes denoise refused: more than half the master is NaN "
+            f"(nan_fraction={nan_fraction:.3f}) - there is nothing to denoise"
+        )
+    # NaN is a STATE, not a value (card 50 / S22): statistics use finite samples
+    # only, the holes are filled with the sky level for the transform, and the NaN
+    # pattern is restored afterwards.  Measured need: a real stacked master made
+    # np.median return NaN and the service refused a perfectly good image.
+    sky = float(np.median(lum[finite])) if finite.any() else float("nan")
+    span = lb.robust_sigma(lum[finite])
+    if not np.isfinite(span) or span <= 0:
+        raise StackError("local_bayes denoise refused: degenerate sky (sigma <= 0)")
+    if float(np.mean(np.abs(lum[finite] - sky) > 20.0 * span)) < 1e-4:
+        raise StackError(
+            "local_bayes denoise refused: no stellar signal above 20 sigma "
+            "(star_integrity rule)"
+        )
+    if nan_fraction > 0.0:
+        work_for_transform = np.array(work, dtype=np.float32, copy=True)
+        work_for_transform[~finite] = np.float32(sky)
+    else:
+        work_for_transform = work
+
+    resolved = device
+    if resolved == "auto":
+        try:
+            from astrostack.ai.local_bayes_gpu import gpu_available
+
+            resolved = "gpu" if gpu_available() else "cpu"
+        except Exception:                      # cupy absent: loud, named fallback
+            resolved = "cpu"
+    started = time.perf_counter()
+    if resolved == "gpu":
+        from astrostack.ai.local_bayes_gpu import denoise_rgb_gpu
+
+        out = denoise_rgb_gpu(work_for_transform)
+    else:
+        out = lb.denoise_rgb_fast(work_for_transform)
+    elapsed = time.perf_counter() - started
+    if nan_fraction > 0.0:
+        out = np.array(out, dtype=np.float32, copy=True)
+        out[~finite] = work[~finite]          # NaN state restored, never filled
+    ratio = lb.measure_noise_ratio(work, out)
+    audit = {
+        "fwhm_ratio": _pinned_fwhm_ratio(work, out),
+        "params": dict(lb.CANONICAL),
+        "device": resolved,
+        "noise_ratio": ratio,
+        "seconds": round(elapsed, 3),
+    }
+    return np.ascontiguousarray(out, np.float32), audit
+
+
 def apply_services(
     master: Path,
     options: ServiceOptions,
@@ -536,6 +658,51 @@ def apply_services(
     rl_info = None
     deblend_info = None
     applied: list[str] = []
+
+    bayes_info = None
+    if getattr(options, "local_bayes", False):
+        strict = bool(getattr(options, "local_bayes_strict", True))
+        try:
+            work, bayes_info = denoise_local_bayes(
+                work, header, device=getattr(options, "local_bayes_device", "auto")
+            )
+        except StackError as exc:
+            if strict:
+                raise
+            # The autonomous door must not be sunk by an advisory step, but it must
+            # never pretend the step ran either (S31): name it in the header, the
+            # warnings and the audit dict.
+            reason = str(exc)
+            msg = f"local_bayes skipped: {reason}"
+            warnings.append(msg)
+            header["BAYESK"] = ("skipped", reason[:60])
+            print(f"astrostack: notice: {msg}", file=sys.stderr, flush=True)
+            bayes_info = {"skipped": True, "reason": reason}
+            applied.append("local_bayes_skipped")
+    if bayes_info and not bayes_info.get("skipped"):
+        header["BAYESY"] = (
+            "local_bayes rad{} fw{} k{} gain{}".format(
+                lb_constants()["radius"], lb_constants()["feather"],
+                lb_constants()["k_sigma"], lb_constants()["gain"],
+            ),
+            "Card-61 analytic denoise (starlet BayesShrink + source mask)",
+        )
+        ratio = float(bayes_info.get("noise_ratio", float("nan")))
+        # FITS cannot store NaN: each stamp falls back on its OWN sentinel, never on
+        # the other one's (a mis-attached else once overwrote a good BAYESN with -1
+        # whenever the PSF could not be measured).
+        header["BAYESN"] = (
+            (round(ratio, 4), "High-pass noise ratio after denoise")
+            if np.isfinite(ratio)
+            else (-1.0, "noise ratio not computable on this master")
+        )
+        fwhm_ratio = float(bayes_info.get("fwhm_ratio", float("nan")))
+        if np.isfinite(fwhm_ratio):
+            header["BAYESF"] = (round(fwhm_ratio, 4),
+                                "PSF width ratio at pinned positions (S35)")
+        header["BAYESD"] = (bayes_info["device"], "Denoise device used")
+        applied.append("local_bayes")
+        changed = True
 
     if options.palette:
         if not is_rgb:
@@ -645,6 +812,7 @@ def apply_services(
 
     return ServiceResult(
         master=master,
+        local_bayes=bayes_info,
         palette=palette_applied,
         color_cal=color_info,
         rl=rl_info,
