@@ -503,9 +503,11 @@ _REGISTRATION_CPU_MAX_WORKERS = 4
 # this file's helpers.
 from astrostack.fits_io import OPEN_FITS_LIMIT as _OPEN_FITS_LIMIT, open_fits
 
-# Out-of-core combination methods. "mean" and "sigma-clip" keep their
-# historical TileStacker streaming behaviour (sigma-clip switches to a
-# buffered host-side combiner when a rejection-map sidecar is requested);
+# Out-of-core combination methods. "mean" keeps its historical TileStacker
+# streaming behaviour; "sigma-clip" routes through _SigmaClipAutoRouteCombiner
+# (card 74: one-drain buffered mirror when the tile cube fits
+# SIGMA_CLIP_BUFFER_MAX_BYTES, streaming above it — bit-identical routes,
+# the drain count is the only contract difference);
 # "winsorized-sigma" always uses the buffered star-safe host-side combiner;
 # "median", "weighted", "weighted_sigma_clip", "linear-fit" and the Siril
 # rejection methods ("mad", "median-sigma", "percentile") are wired through
@@ -2036,6 +2038,84 @@ class _MinMaxSumTileCombiner:
         return out
 
 
+class _SigmaClipAutoRouteCombiner:
+    """Sigma-clip route chooser (card 74 / Chronos D4).
+
+    One drain when the tile cube fits :data:`SIGMA_CLIP_BUFFER_MAX_BYTES`
+    (the buffered :class:`_SigmaClipRejectionTileCombiner` mirror), the
+    historical streaming :class:`TileStacker` when it does not (or when
+    ``frame_count`` is unknown).  The two routes are bit-identical — the
+    drain count is the ONLY contract difference, pinned by
+    ``tests/test_sigma_clip_route.py``.  The chosen route is stamped once
+    into the telemetry (S31).
+    """
+
+    def __init__(
+        self,
+        *,
+        backend: CpuBackend | CudaBackend,
+        sigma_low: float,
+        sigma_high: float,
+        sigma_iterations: int,
+        telemetry_path: Path | None = None,
+    ) -> None:
+        self._backend = backend
+        self._sigma_low = float(sigma_low)
+        self._sigma_high = float(sigma_high)
+        self._iterations = int(sigma_iterations)
+        self._telemetry_path = telemetry_path
+        self.last_route: str | None = None
+        self._stamped = False
+
+    def run(
+        self,
+        frame_tiles: Callable[[], Iterable[np.ndarray]],
+        *,
+        shape: tuple[int, ...],
+        frame_count: int | None = None,
+        rejection_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        pixels = 1
+        for dim in shape:
+            pixels *= int(dim)
+        cube_bytes = int(frame_count or 0) * pixels * 4
+        if rejection_mask is not None or (
+            frame_count is not None and cube_bytes <= SIGMA_CLIP_BUFFER_MAX_BYTES
+        ):
+            self.last_route = "buffered"
+            out = _SigmaClipRejectionTileCombiner(
+                sigma_low=self._sigma_low,
+                sigma_high=self._sigma_high,
+                iterations=self._iterations,
+            ).run(
+                frame_tiles,
+                shape=shape,
+                frame_count=frame_count,
+                rejection_mask=rejection_mask,
+            )
+        else:
+            self.last_route = "streaming"
+            out = TileStacker(
+                backend=self._backend,
+                method="sigma-clip",
+                sigma_low=self._sigma_low,
+                sigma_high=self._sigma_high,
+                sigma_iterations=self._iterations,
+            ).run(frame_tiles, shape=shape, frame_count=frame_count)
+        if not self._stamped:
+            self._stamped = True
+            _telemetry(
+                {
+                    "event": "sigma_clip_route",
+                    "route": self.last_route,
+                    "cube_bytes": cube_bytes,
+                    "budget_bytes": SIGMA_CLIP_BUFFER_MAX_BYTES,
+                },
+                self._telemetry_path,
+            )
+        return out
+
+
 def _make_tile_combiner(
     *,
     backend: CpuBackend | CudaBackend,
@@ -2059,16 +2139,20 @@ def _make_tile_combiner(
     | _LinearFitTileCombiner
     | _SirilRejectionTileCombiner
     | _SigmaClipRejectionTileCombiner
+    | _SigmaClipAutoRouteCombiner
     | _WinsorizedSigmaCombiner
 ):
     """Build the tile accumulator for *method*.
 
-    "mean"/"sigma-clip" keep the unchanged TileStacker streaming behaviour;
-    the other methods use the combiners above.  ``winsorized-sigma`` always
-    uses the buffered host-side :class:`_WinsorizedSigmaCombiner` so the
-    star-preservation guard applies to production stacks (without and with
-    a rejection-map sidecar).  With ``record_rejection`` the combiner also
-    records the per-sample rejection mask.
+    "mean" keeps the unchanged TileStacker streaming behaviour;
+    "sigma-clip" routes through :class:`_SigmaClipAutoRouteCombiner`
+    (one-drain buffered mirror when the tile cube fits
+    :data:`SIGMA_CLIP_BUFFER_MAX_BYTES`, streaming above it — card 74);
+    the other methods use the combiners above.  ``winsorized-sigma``
+    always uses the buffered host-side :class:`_WinsorizedSigmaCombiner` so
+    the star-preservation guard applies to production stacks (without and
+    with a rejection-map sidecar).  With ``record_rejection`` the combiner
+    also records the per-sample rejection mask.
     """
     if method == "winsorized-sigma":
         return _WinsorizedSigmaCombiner(
@@ -2081,6 +2165,14 @@ def _make_tile_combiner(
                 sigma_low=sigma_low,
                 sigma_high=sigma_high,
                 iterations=sigma_iterations,
+            )
+        if method == "sigma-clip":
+            return _SigmaClipAutoRouteCombiner(
+                backend=backend,
+                sigma_low=sigma_low,
+                sigma_high=sigma_high,
+                sigma_iterations=sigma_iterations,
+                telemetry_path=telemetry_path,
             )
         return TileStacker(
             backend=backend,
@@ -2874,6 +2966,22 @@ _OOM_MAX_HALVINGS = 4
 # the uint8 output staging.  Tile sizing only needs an upper bound: 64 B
 # keeps the peak well below --tile-mb for every combiner.
 _STREAMING_TILE_BYTES_PER_PIXEL = 64
+
+#: Buffered sigma-clip route gate (card 74 / Chronos D4).  The streaming
+#: ``TileStacker`` drains the whole per-tile stream once per sigma-clip
+#: pass (``sigma_iterations + 1`` drains = 4x read+debayer+warp of every
+#: frame tile at the defaults — measured as the top engine wall cost:
+#: 1564 s cumulative ``prepare_aligned_tile`` over a 124 s run, 4 drains
+#: per tile).  The buffered mirror gathers the tile cube
+#: (frame_count x tile_pixels x 4 B) once and is bit-identical (its
+#: arithmetic mirror + ``tests/test_sigma_clip_route.py``).  2 GiB covers
+#: the measured product class (20 frames x 24-tile grid = 0.38 GB per
+#: tile) with 5x headroom; PROVISIONAL constant — flagged, its acceptance
+#: is the card 74 run (20-frame Helix LP engine wall before/after).
+#: Above the gate the historical streaming path stays (the 800-frame
+#: sessions it was built for) and the chosen route is telemetry-stamped
+#: (S31: decided ≠ silent).
+SIGMA_CLIP_BUFFER_MAX_BYTES = 2 * 1024 ** 3
 
 
 def _frame_rejection_reason(
@@ -5137,7 +5245,7 @@ def stack_fits(
     contaminates the other two planes — the narrowband-safe path.
 
     ``combine`` selects the out-of-core combination method: "mean" and
-    "sigma-clip" keep the historical streaming TileStacker behaviour;
+    "sigma-clip" routes through the card-74 auto-route combiner;
     "winsorized-sigma" uses a buffered, star-safe host-side combiner (its
     default ``sigma_high`` is 6.0 when the caller leaves it unset);
     "median" and "linear-fit" buffer every frame of
