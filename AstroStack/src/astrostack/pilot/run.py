@@ -576,6 +576,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         from astropy.io import fits
 
         from astrostack.qc.self_check import (
+            SelfCheckVerdict,
             measure_master_evidence,
             self_check as _run_self_check,
             stamp_self_check,
@@ -583,19 +584,41 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         final_path = out
         if services_result is not None and getattr(services_result, "finish_path", None):
             final_path = services_result.finish_path
+        # Card 70: the LINEAR master gets the full check (its metrics have the
+        # linear contract); a post-processed artifact (auto-finish runs BE +
+        # neutralise + SCNR + chroma flatten) gets the state-robust subset
+        # only — on a real Helix finish artifact the beauty detector finds 0
+        # of the visibly-present stars and delta_E reads 78 on a 0.033-ADU
+        # pedestal.  The degenerate-content check there still catches the
+        # all-zero artifact this self-check caught on day one.
         session_fwhm = None
         if analysis:
             try:
                 session_fwhm = float(analysis.get("median_fwhm") or 0.0) or None
             except (TypeError, ValueError):
                 session_fwhm = None
-        ev = measure_master_evidence(
-            np.asarray(fits.getdata(final_path), dtype=np.float32),
+        master_ev = measure_master_evidence(
+            np.asarray(fits.getdata(out), dtype=np.float32),
             session_fwhm_px=session_fwhm,
         )
-        verdict = _run_self_check(ev)
+        verdict = _run_self_check(master_ev)
+        reasons = list(verdict.reasons)
+        warnings = list(verdict.warnings)
+        measured = dict(verdict.measured)
+        if final_path != out:
+            art_ev = measure_master_evidence(
+                np.asarray(fits.getdata(final_path), dtype=np.float32))
+            art_verdict = _run_self_check(art_ev, state_only=True)
+            reasons += [f"finish_artifact: {r}" for r in art_verdict.reasons]
+            warnings += [f"finish_artifact: {w}" for w in art_verdict.warnings]
+            measured["finish_artifact"] = art_verdict.measured
+        verdict = SelfCheckVerdict(
+            ok=not reasons, reasons=tuple(reasons), warnings=tuple(warnings),
+            measured=measured)
         try:
-            stamp_self_check(final_path, verdict)
+            stamp_self_check(out, verdict)  # the science artifact says too
+            if final_path != out:
+                stamp_self_check(final_path, verdict)
         except Exception as exc:  # the verdict survives the stamp failure
             print(f"astrostack: notice: SELFCHK stamp failed ({exc})",
                   file=sys.stderr, flush=True)

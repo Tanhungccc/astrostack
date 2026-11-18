@@ -38,6 +38,8 @@ def test_every_refusal_reason_is_pinned():
          "fwhm_regression"),
         (SelfCheckEvidence(peak_sky_ratio=10.0, delta_e_sky=DELTA_E_REFUSE + 0.5),
          "sky_colour_drift"),
+        (SelfCheckEvidence(peak_sky_ratio=10.0, content_range=0.0),
+         "degenerate_content"),
     )
     for ev, prefix in cases:
         v = self_check(ev)
@@ -64,6 +66,23 @@ def test_checks_the_evidence_cannot_support_are_skipped_not_guessed():
     assert any(w.startswith("fwhm_regression_check_skipped")
                for w in v.warnings), v.warnings
     assert any(w.startswith("delta_e_unmeasured") for w in v.warnings)
+
+
+def test_state_only_subset_for_post_processed_artifacts():
+    """Card 70: the real Helix finish state (pedestal 0.033 ADU, stars
+    visibly present but linear metrics misfire — beauty reads 0 stars,
+    delta_E 78) must PASS the subset, and the all-zero artifact must still
+    be caught (the day-one win)."""
+    v = self_check(SelfCheckEvidence(
+        nan_fraction=0.0, sat_fraction=0.0, content_range=5000.0),
+        state_only=True)
+    assert v.ok, v
+    v2 = self_check(SelfCheckEvidence(content_range=0.0), state_only=True)
+    assert not v2.ok
+    assert any(r.startswith("degenerate_content") for r in v2.reasons)
+    v3 = self_check(SelfCheckEvidence(nan_fraction=0.9, content_range=5000.0),
+                    state_only=True)
+    assert any(r.startswith("nan_majority") for r in v3.reasons)
 
 
 def test_fwhm_regression_bound_is_exactly_the_pinned_value():

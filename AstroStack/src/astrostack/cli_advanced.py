@@ -368,6 +368,26 @@ def cmd_stack(args):
         print(f"Error: no FITS files found", file=sys.stderr)
         return 1
 
+    # Idempotence (card 70): a run must not ingest its OWN outputs as
+    # lights — running the command twice in one directory used to feed the
+    # second run RGB outputs with no CFA metadata and die on --register.
+    # Explicitly printed, never a silent drop.
+    _out_path = Path(args.output)
+    _own_outputs = {
+        _out_path.resolve(),
+        _out_path.with_name(_out_path.stem + "_finish.fits").resolve(),
+        _out_path.with_name(_out_path.stem + "_sources.fits").resolve(),
+    }
+    _kept = [p for p in input_files if p.resolve() not in _own_outputs]
+    if len(_kept) != len(input_files):
+        print(f"Note: excluded {len(input_files) - len(_kept)} previous "
+              "output file(s) of this command from the input set")
+        input_files = _kept
+    if not input_files:
+        print("Error: the input set is only this command's own outputs",
+              file=sys.stderr)
+        return 1
+
     print(f"Found {len(input_files)} input files")
 
     # Post-stack stages: RL/deblend ride the file-level services (card 57);
@@ -560,6 +580,23 @@ def cmd_stack(args):
                 print(f"  Preview: {preview}")
             for w in s.warnings:
                 print(f"  NOTE: {w}")
+        # AP-9 / card 69: the "chose X because Y" report — every plan
+        # decision with the evidence sentence it carries.  It runs AFTER the
+        # output is written and must never fail the run: guarded and null-
+        # safe (a stubbed or minimal result may carry no plan).
+        try:
+            plan_obj = getattr(result, "plan", None)
+            if plan_obj is not None:
+                print("\n  Decisions (chosen because):")
+                for label, attr in DECISION_FIELDS.items():
+                    choice = getattr(plan_obj, attr)
+                    print(f"    {label} = {choice.value} — {choice.reason}")
+            if result.self_check is not None:
+                ok = bool(result.self_check.get("ok"))
+                print("  Self-check: " + ("OK" if ok else "REFUSED ("
+                      + "; ".join(result.self_check["reasons"]) + ")"))
+        except Exception as exc:
+            print(f"  NOTE: decision report unavailable ({exc})")
         return 0
     except Exception as exc:
         print(f"\nError: {exc}", file=sys.stderr)

@@ -38,6 +38,17 @@ no session anchor → no FWHM regression check, unmeasurable ΔE → no ΔE
 check.  Thresholds with a provisional source are flagged ``provisional`` in
 their comments; tightening them is the acceptance run's job, loosening them
 needs a measurement.
+
+**Two artifact states (card 70):** the linear master gets the FULL check
+above; a post-processed artifact (the auto-finish chain runs BE +
+neutralise + SCNR + chroma flatten) gets the **state-robust subset** —
+NaN majority, saturation majority, degenerate content.  Measured reason:
+on a real Helix LP finish artifact the pedestal sits at 0.033 ADU and the
+beauty star detector finds 0 of the stars that are visibly there (p99
+17.2, max 18086) while ``delta_E`` reads 78.7 — linear-contract metrics
+are INVALID on that state, they do not fail safe.  The degenerate-content
+check (finite p99.9 − p0.1 ≤ 0) still catches the all-zero artifact this
+self-check caught on day one.
 """
 
 from __future__ import annotations
@@ -80,6 +91,9 @@ class SelfCheckEvidence:
     fwhm_px: float | None = None
     session_fwhm_px: float | None = None
     delta_e_sky: float | None = None
+    #: finite p99.9 − p0.1 of the artifact — the state-robust "does this
+    #: image contain an image" statistic (0 for a flat/zero artifact).
+    content_range: float | None = None
 
 
 @dataclass(frozen=True)
@@ -92,8 +106,12 @@ class SelfCheckVerdict:
     measured: dict = field(default_factory=dict)
 
 
-def self_check(ev: SelfCheckEvidence) -> SelfCheckVerdict:
-    """The AP-8 policy as a pure function (no I/O, fully pinned)."""
+def self_check(ev: SelfCheckEvidence, *, state_only: bool = False) -> SelfCheckVerdict:
+    """The AP-8 policy as a pure function (no I/O, fully pinned).
+
+    ``state_only=True`` runs the state-robust subset for post-processed
+    artifacts (see the module docstring, card 70).
+    """
     reasons: list[str] = []
     warnings: list[str] = []
 
@@ -102,6 +120,28 @@ def self_check(ev: SelfCheckEvidence) -> SelfCheckVerdict:
             f"nan_majority ({ev.nan_fraction:.3f} > {NAN_MAJORITY}: "
             "majority-unmeasured master — NaN is a state, not a value)"
         )
+    if ev.sat_fraction > SAT_MAJORITY:
+        reasons.append(
+            f"saturation_majority ({ev.sat_fraction:.3f} > {SAT_MAJORITY}: "
+            "majority-blown master carries no data)"
+        )
+    if ev.content_range is not None and float(ev.content_range) <= 0.0:
+        reasons.append(
+            f"degenerate_content (finite range {ev.content_range:.3g} <= 0: "
+            "the artifact contains no image)")
+    if state_only:
+        measured = {
+            "nan_fraction": float(ev.nan_fraction),
+            "sat_fraction": float(ev.sat_fraction),
+            "content_range": (
+                float(ev.content_range) if ev.content_range is not None
+                else None),
+        }
+        return SelfCheckVerdict(
+            ok=not reasons, reasons=tuple(reasons), warnings=tuple(warnings),
+            measured=measured,
+        )
+
     pedestal = ev.sky_level is None or float(ev.sky_level) > 0
     if not pedestal:
         warnings.append(
@@ -163,6 +203,8 @@ def self_check(ev: SelfCheckEvidence) -> SelfCheckVerdict:
         ),
         "n_stars": ev.n_stars,
         "sat_fraction": float(ev.sat_fraction),
+        "content_range": (
+            float(ev.content_range) if ev.content_range is not None else None),
         "fwhm_px": float(ev.fwhm_px) if ev.fwhm_px is not None else None,
         "session_fwhm_px": (
             float(ev.session_fwhm_px) if ev.session_fwhm_px is not None else None
@@ -208,6 +250,10 @@ def measure_master_evidence(
     sat_fraction = (
         float(np.mean(finite >= float(ceiling))) if finite.size else 0.0
     )
+    content_range = (
+        float(np.percentile(finite, 99.9) - np.percentile(finite, 0.1))
+        if finite.size else 0.0
+    )
     integrity = measure_star_integrity(rgb)
     beauty = measure_master(rgb, pattern=pattern, ceiling=ceiling)
     return SelfCheckEvidence(
@@ -216,6 +262,7 @@ def measure_master_evidence(
         sky_level=float(integrity.sky),
         n_stars=int(beauty.n_stars),
         sat_fraction=sat_fraction,
+        content_range=content_range,
         fwhm_px=(
             float(beauty.fwhm_px) if np.isfinite(beauty.fwhm_px) else None
         ),
