@@ -220,3 +220,78 @@ def test_stack_end_to_end_parity_both_backends():
     assert np.array_equal(np.isnan(rn.image), np.isnan(rt.image))
     assert np.max(np.abs(rn.image[ok] - rt.image[ok])) <= 1e-11
     assert np.array_equal(rn.ncont, rt.ncont)
+
+
+# --------------------------- blot_gate twin (card 04 §9.2, lever 1)
+from zephyr.blot import blot_gate as _blot_ref_mod
+from zephyr.blot_numba import blot_gate_fused
+
+
+def _blot_pair(seed, cfa_pepper=False, gamma=0.005, per_px=False, nan_spots=True):
+    rng = np.random.default_rng(seed)
+    f = rng.normal(scale=30.0, size=(48, 48)) + 1200.0
+    b = f + rng.normal(scale=6.0, size=(48, 48))
+    b[10, 12] = np.nan if nan_spots else b[10, 12]
+    if cfa_pepper:
+        f = np.where((np.indices(f.shape)[0] + np.indices(f.shape)[1]) % 2 == 0,
+                     f, np.nan)      # _blot_one's NaN-peppered CFA call
+    params_n = ZephyrConfig(backend="numpy", gamma_shot=gamma)
+    params_t = ZephyrConfig(backend="numba", gamma_shot=gamma)
+    smap = rng.uniform(4.0, 20.0, size=f.shape) if per_px else None
+    o1, w1, t1 = _blot_ref_mod(f, b, params_n, sky_sigma=17.0, sigma_map=smap)
+    o2, w2, t2 = blot_gate_fused(f, b, params_t, sky_sigma=17.0, sigma_map=smap)
+    return (o1, w1, t1), (o2, w2, t2)
+
+
+@pytest.mark.parametrize("cfa_pepper,gamma,per_px,nan_spots",
+                         [(False, 0.005, False, True), (True, 0.0, False, True),
+                          (False, 0.005, True, False), (True, 0.005, True, True)])
+def test_blot_gate_parity(cfa_pepper, gamma, per_px, nan_spots):
+    (o1, w1, t1), (o2, w2, t2) = _blot_pair(101, cfa_pepper, gamma, per_px,
+                                            nan_spots)
+    both_nan = np.isnan(o1) & np.isnan(o2)
+    ok = ~both_nan
+    assert np.array_equal(np.isnan(o1), np.isnan(o2))
+    assert np.max(np.abs(o1[ok] - o2[ok])) <= 1e-11
+    assert np.array_equal(w1, w2)
+    for k in ("n_clamped", "n_rejected", "n_nan"):
+        assert t1[k] == t2[k], k
+    # NaN is a state, not a value: a NaN blot spot makes tol_median NaN on
+    # BOTH sides and 'abs(nan-nan) <= 1e-11' is False (S22)
+    for k in ("tol_median", "tol_max"):
+        a_, b_ = t1[k], t2[k]
+        if a_ != a_ or b_ != b_:
+            assert a_ != a_ and b_ != b_, (k, a_, b_)
+        else:
+            assert abs(a_ - b_) <= 1e-11, (k, a_, b_)
+
+
+def test_blot_gate_twin_determinism_and_fallback(monkeypatch):
+    (o1, w1, _), (o2, w2, _) = _blot_pair(102)
+    assert np.array_equal(o1, o2) and np.array_equal(w1, w2)  # bit-identical
+    import zephyr.blot_numba as bn
+    monkeypatch.setattr(bn, "numba_available", lambda: False)
+    params = ZephyrConfig(backend="auto", gamma_shot=0.005)
+    f = np.full((8, 8), 5.0); b = np.full((8, 8), 5.0)
+    with pytest.raises(ZephyrError):
+        _blot_ref_mod(f, b, ZephyrConfig(backend="numba"), sky_sigma=1.0)
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        _blot_ref_mod(f, b, params, sky_sigma=1.0)
+    assert any("falls back" in str(w.message) for w in rec)
+
+
+def test_blot_gate_relative_floor_case_is_pinned():
+    """R4 finding 6 regression: noiseless input must not reject the world —
+    and the twin must decide it the same way."""
+    f = np.full((24, 24), 5000.0)
+    b = f.copy()
+    b[8, 8] = 5000.0 * (1.0 + 5e-5)     # numerical identity
+    b[4, 4] = 5000.0 + 3000.0           # a real event
+    o1, w1, t1 = _blot_ref_mod(f, b, ZephyrConfig(backend="numpy"),
+                               sky_sigma=1e-12)
+    o2, w2, t2 = blot_gate_fused(f, b, ZephyrConfig(backend="numba"),
+                                 sky_sigma=1e-12)
+    assert w1[8, 8] == 1.0 and w1[4, 4] == 0.0
+    assert w2[8, 8] == 1.0 and w2[4, 4] == 0.0
+    assert t1["n_rejected"] == t2["n_rejected"]

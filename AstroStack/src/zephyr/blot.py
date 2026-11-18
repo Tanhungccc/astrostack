@@ -28,6 +28,8 @@ frame — the frame's own noise would raise the tolerance and let CRs through).
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 
 from zephyr.types import MAD_TO_SIGMA, WarpConfig, ZephyrConfig, ZephyrError, robust_sky_stats
@@ -150,6 +152,18 @@ def blot_gate(
     possible pixel instead of a hole; NaN input samples always get weight 0 and
     never contaminate the master silently.
     """
+    if params.backend != "numpy":
+        from zephyr.blot_numba import blot_gate_fused, numba_available
+        if numba_available():
+            return blot_gate_fused(frame, blot, params, sky_sigma=sky_sigma,
+                                   background=background, sigma_map=sigma_map)
+        if params.backend == "numba":
+            raise ZephyrError(
+                "backend='numba' but the numba toolchain is not available "
+                "(refusing to pretend — doctrine #5)")
+        warnings.warn(
+            "zephyr: numba unavailable — blot_gate falls back to the NumPy "
+            "reference (loud by contract, card 04 §9.2)", stacklevel=2)
     f = np.asarray(frame, dtype=np.float64)
     b = np.asarray(blot, dtype=np.float64)
     if f.shape != b.shape:
