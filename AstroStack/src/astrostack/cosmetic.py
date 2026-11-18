@@ -24,6 +24,8 @@ import logging
 
 import numpy as np
 
+from astrostack.errors import StackError
+
 # --- card 53 / AP-23 guards -------------------------------------------------
 # Both constants are measured, not tuned.  Probes:
 #   scripts/probe_cosmetic_isolation_ratio_20261116.py
@@ -455,6 +457,7 @@ def cosmetic_correction(
     hot_threshold: float | None = None,
     cold_threshold: float | None = None,
     warm_fraction: float = 0.0,
+    site_map: np.ndarray | None = None,
     use_gpu: bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Despeckle a 2D Bayer mosaic (returns new array).
@@ -487,11 +490,20 @@ def cosmetic_correction(
     values = np.asarray(mosaic, dtype=np.float32)
     if values.ndim != 2 or values.shape[0] % 2 or values.shape[1] % 2:
         raise ValueError("cosmetic_correction requires an even-sized 2D mosaic.")
+    if site_map is not None:
+        site_map = np.asarray(site_map, dtype=bool)
+        if site_map.shape != values.shape:
+            raise ValueError(
+                f"site_map shape {site_map.shape} != mosaic {values.shape}")
     if not np.isfinite(sigma) or sigma <= 0:
         raise ValueError(f"sigma must be finite and > 0, got {sigma!r}.")
     if not 0.0 <= warm_fraction <= 1.0:
         raise ValueError(f"warm_fraction must be in [0, 1], got {warm_fraction!r}.")
-    if values.nbytes >= 16_000_000 or use_gpu:
+    # The site map is INPUT DATA, not a detection rule: it rides the CPU
+    # reference path only, so the four kernel copies of the DETECTION rule
+    # (numpy / CuPy single / CuPy batch / NVRTC) stay untouched — doctrine
+    # #10: CPU first, GPU fast paths must not grow new semantics.
+    if site_map is None and (values.nbytes >= 16_000_000 or use_gpu):
         try:
             return _cosmetic_gpu(values, sigma, warm_fraction)
         except Exception:
@@ -586,6 +598,11 @@ def cosmetic_correction(
     if cold_threshold is not None:
         suspect |= finite & (values <= cold_threshold)
 
+    if site_map is not None:
+        # AP-24: session-measured warm/hot sites (repeat >= 75 % of frames at
+        # the same detector coordinate, card 53 §5) are repaired with the same
+        # same-colour median as the gate's own repairs — no threshold guess.
+        suspect |= site_map
     if warm_fraction > 0:
         # WARM pixels: thermally elevated sites that are not the local maximum.
         # Two guards, both measured (see WARM_MIN_EXCESS_SIGMA above):
@@ -619,4 +636,104 @@ def cosmetic_correction(
     return out.astype(np.float32, copy=False), mask
 
 
-__all__ = ["cosmetic_correction"]
+# ---------------------------------------------------------------- AP-24
+# ---------------------------------------------------------------- card 70
+
+
+def warm_excess_flags(mosaic: np.ndarray, *, sigma: float = 8.0) -> np.ndarray:
+    """Per-frame defect flags for the AP-24 repeat-site map.
+
+    Exactly what the per-frame gate WOULD flag at its absolute floor — one
+    implementation, zero drift: the flags are ``cosmetic_correction``'s
+    repair mask at a positive ``warm_fraction`` (where the level is the
+    measured ``WARM_MIN_EXCESS_SIGMA`` floor, card 53) INCLUDING the hot
+    suspects.  A genuine warm site measures ~4 MADs, inside the single-frame
+    noise tail — the per-frame flag is not trustworthy alone; its
+    RECURRENCE is (see :func:`repeat_site_map`).
+    """
+    _, mask = cosmetic_correction(mosaic, sigma=sigma, warm_fraction=1e-9)
+    return mask
+
+
+def repeat_site_map(
+    flag_maps,
+    *,
+    min_fraction: float = 0.75,
+) -> tuple[np.ndarray, dict]:
+    """AP-24 rule (card 53 §5, measured): a site flagged in >= 75 % of the
+    frames at the SAME detector coordinate is thermal — noise does not
+    repeat (845 sites / 8 frames = 1.0e-4 of the frame area) and stars drift
+    with the dither.
+
+    Pure: ``flag_maps`` is a sequence of per-frame boolean maps of equal
+    shape.  Returns ``(site_map, stats)``.
+    """
+    if not 0.0 < float(min_fraction) <= 1.0:
+        raise ValueError(f"min_fraction must be in (0, 1], got {min_fraction!r}")
+    maps = [np.asarray(f, dtype=bool) for f in flag_maps]
+    if not maps:
+        raise ValueError("repeat_site_map needs at least one flag map")
+    shape = maps[0].shape
+    if any(m.shape != shape for m in maps):
+        raise ValueError("repeat_site_map: flag maps have unequal shapes")
+    stack = np.stack(maps)
+    frac = stack.mean(axis=0)
+    sites = frac >= float(min_fraction)
+    return sites, {
+        "n_frames": len(maps),
+        "n_sites": int(sites.sum()),
+        "density": float(sites.mean()),
+        "min_fraction": float(min_fraction),
+    }
+
+
+#: The repeat rule needs repetition: below this the 75 % criterion cannot
+#: separate a site from a coin flip.  The card 53 measurement used 8 frames.
+REPEAT_MAP_MIN_FRAMES = 4
+
+
+def warm_site_map_from_frames(
+    paths,
+    reader,
+    *,
+    shifts=None,
+    min_fraction: float = 0.75,
+    sigma: float = 8.0,
+) -> tuple[np.ndarray, dict]:
+    """Session-level warm-site map (AP-24): one dedicated flag pass over the
+    frames, then the repeat rule.  ``reader(path) -> 2-D mosaic``; this is a
+    SECOND read of every frame by construction (the stacking pass needs the
+    complete map before it can repair) — Chronos Đ4 note: fold the flags
+    into AP-21's stream pass when that lands.
+
+    ``shifts`` — per-frame (dy, dx) registration shifts — guards the rule's
+    own premise: stars drift with the dither, so a session whose frames sit
+    still would alias STARS as warm sites.  Measurable drift required
+    (>= 1 px peak-to-peak); a still session raises, loudly (S30: a guard
+    runs BEFORE the operation it protects).
+    """
+    paths = list(paths)
+    if len(paths) < REPEAT_MAP_MIN_FRAMES:
+        raise StackError(
+            f"warm repeat-site map needs >= {REPEAT_MAP_MIN_FRAMES} frames "
+            f"({len(paths)} given): the 75% criterion cannot separate a site "
+            "from a coin flip below that")
+    if shifts is not None:
+        arr = np.asarray(shifts, dtype=np.float64)
+        spread = float(np.max(arr.max(axis=0) - arr.min(axis=0))) if arr.size else 0.0
+        if spread < 1.0:
+            raise StackError(
+                "warm repeat-site map refused: the session has no measurable "
+                f"dither (shift spread {spread:.2f} px) and would alias STARS "
+                "as warm sites — card 53 §5's rule needs stars to drift")
+    flags = [warm_excess_flags(reader(p), sigma=sigma) for p in paths]
+    return repeat_site_map(flags, min_fraction=min_fraction)
+
+
+__all__ = [
+    "REPEAT_MAP_MIN_FRAMES",
+    "cosmetic_correction",
+    "repeat_site_map",
+    "warm_excess_flags",
+    "warm_site_map_from_frames",
+]

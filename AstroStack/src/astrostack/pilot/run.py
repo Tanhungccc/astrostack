@@ -248,6 +248,9 @@ class RunResult:
     #: Card 67 / AP-8: the end-of-chain self-check record (ok/reasons/
     #: warnings/measured) — broken masters are refused, loudly, not passed.
     self_check: Any = None
+    #: Card 70 / AP-24: the repeat-site warm map record (n_sites/density or
+    #: an error label) — decided AND applied via the engine's site repair.
+    warm_sites: Any = None
 
     def summary(self) -> str:
         excluded = self.frames_excluded
@@ -259,6 +262,8 @@ class RunResult:
         if self.self_check is not None:
             tail += (" self-check=OK" if self.self_check.get("ok")
                      else " self-check=REFUSED")
+        if self.warm_sites and self.warm_sites.get("n_sites"):
+            tail += f" warm-map={self.warm_sites['n_sites']}"
         return (f"{self.frames_kept}/{self.n_frames} frames -> {self.master.name} in "
                 f"{self.seconds:.1f} s | STACKMTH={self.engine_facts.get('STACKMTH')} "
                 f"normalize={self.engine_facts.get('NORMALIZ')} "
@@ -335,6 +340,7 @@ class RunResult:
             "route": self.route,
             "quality_gate": self.quality_gate,
             "self_check": self.self_check,
+            "warm_sites": self.warm_sites,
             "services": (self.services.as_dict()
                          if self.services is not None else None),
             "plan": _plan_dict(self.plan),
@@ -391,6 +397,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         services: Any = None,
         progress_callback=None,
         on_self_check: str = "raise",
+        warm_site_map: Any = None,
         dry_run: bool = False) -> RunResult:
     """Execute the session through ``stack_fits`` — the only engine here.
 
@@ -510,11 +517,56 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 "lower the threshold — nothing to stack"
             )
 
+    # Card 70 / AP-24: the session's repeat-site warm/hot map — sites flagged
+    # in >= 75 % of the frames at the same detector coordinate are thermal
+    # (noise does not repeat; stars drift with the dither).  Auto-computed for
+    # dithered CFA sessions with enough frames; a still session is refused by
+    # the rule's own premise (stars would alias as warm sites).  This is a
+    # dedicated second read of every frame (Chronos D4: fold into AP-21's
+    # stream pass when that lands) — recorded either way, applied or not.
+    import sys as _sys
+
+    import numpy as _np
+
+    warm_map = warm_site_map
+    warm_map_info: dict | None = None
+    if warm_map is not None and not _np.asarray(warm_map).any():
+        warm_map = None  # an empty map has nothing to repair; keep the CPU/GPU
+        # cosmetic fast paths alive (the site map forces the CPU reference)
+    if warm_map is None and len(frames) >= 4 and bool((analysis or {}).get("dithered")):
+        try:
+            from astrostack.cosmetic import warm_site_map_from_frames
+
+            def _mosaic_of(p):
+                from astropy.io import fits as _f
+                with _f.open(p, memmap=False) as hd:
+                    return _np.asarray(hd[0].data, dtype=np.float32)
+
+            if _mosaic_of(frames[0]).ndim == 2:
+                warm_map, warm_map_info = warm_site_map_from_frames(
+                    frames, _mosaic_of)
+                print(
+                    f"astrostack: AP-24 repeat-site map: "
+                    f"{warm_map_info['n_sites']} site(s) flagged in >= "
+                    f"{warm_map_info['min_fraction']:.0%} of "
+                    f"{warm_map_info['n_frames']} frames",
+                    file=_sys.stderr, flush=True)
+        except Exception as exc:
+            # The map is an improvement, not a correctness gate: a probe
+            # failure is LABELLED and the run proceeds without repairs.
+            print(f"astrostack: notice: AP-24 warm map unavailable ({exc})",
+                  file=_sys.stderr, flush=True)
+            warm_map, warm_map_info = None, {"error": str(exc)}
     route = stack_route(plan)
     _report(progress_callback, f"Stacking {len(frames)} frames "
                               f"({plan.combine.value if hasattr(plan.combine, 'value') else plan.combine})",
             0.10)
     t0 = time.perf_counter()
+    if warm_map is not None and warm_map_info is not None:
+        warm_map_info["applied"] = (route != "drizzle_v2")
+        if route == "drizzle_v2":
+            warm_map_info["why_not"] = (
+                "stack_drizzle_v2 has no site-repair input yet (card 70)")
     if route == "drizzle_v2":
         # Card 64 / M4b: the plan's drizzle_engine decision DISPATCHES — the
         # same v2 engine the CLI honours.  scale/pixfrac have no plan fields
@@ -545,6 +597,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         from astrostack.fits_stack import stack_fits
 
         stack_fits(input_paths=[str(f) for f in frames], output_path=str(out),
+                  warm_site_map=warm_map,
                    overwrite=overwrite, resume=resume, **kwargs)
     seconds = time.perf_counter() - t0
 
@@ -632,7 +685,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                     kwargs=kwargs, n_frames=len(frames), seconds=seconds,
                     engine_facts=facts, services=services_result,
                     route=route, quality_gate=quality_gate_info,
-                    self_check=self_check_info)
+                    self_check=self_check_info,
+                    warm_sites=warm_map_info)
     audit_path_for(out).write_text(json.dumps(res.as_dict(), indent=1,
                                               ensure_ascii=False), encoding="utf-8")
     if self_check_info is not None and not self_check_info["ok"] \

@@ -2139,6 +2139,7 @@ def _drizzle_tile(
     reject_saturated: bool,
     saturation_limits: dict[Path, float],
     warm_fraction: float,
+    warm_site_map: np.ndarray | None = None,
     dark_scale: float | Callable[[Path], float],
     frame_weights: np.ndarray | None,
     rejection_map: np.ndarray | None,
@@ -2208,6 +2209,7 @@ def _drizzle_tile(
             cfa_pattern=pattern,
             rgb_input=rgb_input,
             warm_fraction=warm_fraction,
+            warm_site_map=warm_site_map,
             dark_scale=dark_scale,
         )
         if rejection_map is not None:
@@ -3071,6 +3073,7 @@ def _cosmetic_tile(
     tile: np.ndarray,
     saturation_mask: np.ndarray | None,
     warm_fraction: float = 0.0,
+    site_map: np.ndarray | None = None,
 ) -> np.ndarray:
     """Hot/warm-pixel cleanup on the calibrated CFA tile (pre-debayer).
 
@@ -3088,7 +3091,11 @@ def _cosmetic_tile(
     if saturation_mask is not None:
         protect = np.asarray(saturation_mask, dtype=bool)
         work = np.where(protect, np.nan, work)
-    corrected, _ = cosmetic_correction(work, sigma=8.0, warm_fraction=warm_fraction)
+    corrected, _ = cosmetic_correction(
+        work, sigma=8.0, warm_fraction=warm_fraction,
+        site_map=(None if site_map is None
+                  else np.where(protect, False, site_map) if protect is not None
+                  else site_map))
     if protect is not None:
         corrected = np.where(protect, tile, corrected)
     return corrected.astype(np.float32, copy=False)
@@ -4021,6 +4028,7 @@ def _prepare_aligned_tile(
     cfa_pattern: str | None,
     rgb_input: bool = False,
     warm_fraction: float = 0.0,
+    warm_site_map: np.ndarray | None = None,
     dark_scale: float | Callable[[Path], float] = 1.0,
     equalize_cfa: bool = False,
     cfa_gains_for: Callable[[Path, str | None], dict[str, float] | None]
@@ -4207,7 +4215,12 @@ def _prepare_aligned_tile(
                 TileOperation(
                     "cosmetic correction",
                     lambda tile, _region: _cosmetic_tile(
-                        tile, saturation_mask, warm_fraction
+                        tile, saturation_mask, warm_fraction,
+                        site_map=(
+                            None if warm_site_map is None else
+                            warm_site_map[_region.y_start:_region.y_end,
+                                         _region.x_start:_region.x_end]
+                        ),
                     ),
                 )
             )
@@ -4341,6 +4354,7 @@ def _prepare_aligned_planes(
     saturation_counts: dict[Path, int] | None,
     cfa_pattern: str,
     warm_fraction: float,
+    warm_site_map: np.ndarray | None = None,
     dark_scale: float | Callable[[Path], float] = 1.0,
     equalize_cfa: bool = False,
     cfa_gains_for: Callable[[Path, str | None], dict[str, float] | None]
@@ -4480,6 +4494,9 @@ def _prepare_aligned_planes(
         work,
         sigma=8.0,
         warm_fraction=warm_fraction,
+        site_map=(None if warm_site_map is None else
+                  warm_site_map[source_y_start:source_y_end,
+                               source_x_start:source_x_end]),
         use_gpu=isinstance(backend, CudaBackend),
     )
     if saturation_mask is not None:
@@ -5075,6 +5092,7 @@ def stack_fits(
     sigma_iterations: int = 3,
     reject_saturated: bool = False,
     warm_fraction: float = 0.0,
+    warm_site_map: np.ndarray | None = None,
     cfa_split: bool = False,
     normalize: str = "none",
     filter_fwhm_min: float | None = None,
@@ -6775,6 +6793,11 @@ def stack_fits(
     # so a master could not be audited without re-running it.  Header-only change:
     # no pixel depends on this key.
     header["NORMALIZ"] = (str(normalize), "Frame normalization before combine")
+    if warm_site_map is not None:
+        header["WARMAP"] = (
+            int(np.count_nonzero(warm_site_map)),
+            "AP-24 repeat-site warm/hot repairs applied (sites)",
+        )
     header["STACKDEV"] = (backend.name.upper(), "Processing backend")
     header["WARPCON"] = (WARP_CONTRACT, "Registration warp contract")
     if wcs_header:
@@ -8106,6 +8129,7 @@ def stack_fits(
                             ),
                             cfa_pattern=pattern,
                             warm_fraction=warm_fraction,
+                            warm_site_map=warm_site_map,
                             dark_scale=_frame_dark_scale,
                             equalize_cfa=equalize_cfa,
                             cfa_gains_for=_frame_cfa_gains,
@@ -8568,6 +8592,7 @@ def stack_fits(
                             reject_saturated=reject_saturated,
                             saturation_limits=saturation_limits,
                             warm_fraction=warm_fraction,
+                            warm_site_map=warm_site_map,
                             dark_scale=_frame_dark_scale,
                             frame_weights=(
                                 frame_weights
