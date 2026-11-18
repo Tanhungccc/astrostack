@@ -1220,8 +1220,6 @@ def _fused_unsupported(args, *, include_device: bool = True) -> list[str]:
         unsupported.append("--drizzle")
     if args.cfa_split:
         unsupported.append("--cfa-split")
-    if args.equalize_cfa:
-        unsupported.append("--equalize-cfa")
     if args.dark_optim:
         unsupported.append("--dark-optim")
     if args.rejection_map is not None:
@@ -1692,6 +1690,7 @@ def main(argv: list[str] | None = None) -> int:
                     quality_scores_path=args.quality_from,
                     weight_auto_clip=args.weight_auto_clip,
                     registration_model=args.registration_model,
+                    equalize_cfa=args.equalize_cfa,
                 )
                 print(f"Stack written to: {args.output}")
                 return 0
@@ -1714,7 +1713,6 @@ def main(argv: list[str] | None = None) -> int:
                 v2_eligible = (
                     args.register_grbg
                     and not args.cfa_split
-                    and not args.equalize_cfa
                     and not args.dark_optim
                     and not args.reject_saturated
                     and args.rejection_map is None
@@ -1756,8 +1754,6 @@ def main(argv: list[str] | None = None) -> int:
                     unsupported.append("--registration-model star")
                 if args.cfa_split:
                     unsupported.append("--cfa-split")
-                if args.equalize_cfa:
-                    unsupported.append("--equalize-cfa")
                 if args.dark_optim:
                     unsupported.append("--dark-optim")
                 if args.rejection_map is not None:
@@ -1790,6 +1786,7 @@ def main(argv: list[str] | None = None) -> int:
                     dark_bias_subtracted=args.dark_bias_subtracted,
                     output_mode=args.drizzle_output,
                     bitpix=args.drizzle_bitpix,
+                    equalize_cfa=args.equalize_cfa,
                     registration_model=args.registration_model,
                     registration_min_quality=args.registration_min_quality,
                     device=args.device,

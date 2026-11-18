@@ -279,7 +279,7 @@ def test_drizzle_engine_takes_v2_when_every_clause_holds():
 
 
 @pytest.mark.parametrize("field,value", [
-    ("register_grbg", False), ("cfa_split", True), ("equalize_cfa", True),
+    ("register_grbg", False), ("cfa_split", True),
     ("dark_optim", True), ("reject_saturated", True), ("rejection_map", "m.fits"),
     ("sentinel_map", "s.fits"), ("sentinel_repair", True),
     ("quality_from", "q.json"), ("weight", "auto"), ("combine", "sigma-clip"),
@@ -290,6 +290,13 @@ def test_each_blocker_names_itself(field, value):
     choice = choose_drizzle_engine(_request(**{field: value}))
     assert choice.value == "legacy"
     assert field in choice.reason, (field, choice.reason)
+
+
+def test_equalize_cfa_no_longer_blocks_v2():
+    """AP-27 (card 62): equalise rides the v2 per-frame read now — the
+    clause that made the brain's own default self-lock the engine is gone."""
+    choice = choose_drizzle_engine(_request(equalize_cfa=True))
+    assert choice.value == "v2", choice.reason
 
 
 def test_no_drizzle_request_short_circuits_to_legacy():

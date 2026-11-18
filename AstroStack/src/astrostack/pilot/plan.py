@@ -480,7 +480,6 @@ def choose_drizzle_engine(request: Mapping[str, Any]) -> EngineChoice:
         ("register_grbg", bool(request.get("register_grbg")),
          "drizzle v2 needs the GRBG registration path"),
         ("cfa_split", not request.get("cfa_split"), "cfa_split is unsupported"),
-        ("equalize_cfa", not request.get("equalize_cfa"), "equalize_cfa unsupported"),
         ("dark_optim", not request.get("dark_optim"), "dark optimization unsupported"),
         ("reject_saturated", not request.get("reject_saturated"),
          "saturated rejection unsupported"),

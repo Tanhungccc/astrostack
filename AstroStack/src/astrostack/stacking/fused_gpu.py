@@ -1041,6 +1041,71 @@ paths, shape, *, keep_ramp_frames: bool, output_path: Path):
     return kept_paths, kept_indices, excluded, policy_id
 
 
+def prep_frames_with_gains(
+    raw_frames: list[np.ndarray],
+    chunk_paths: list | None,
+    *,
+    backend,
+    bias,
+    dark,
+    dark_bias_subtracted,
+    flat,
+    flat_mean,
+    cfa: str | None,
+    warm_fraction: float,
+    gains_for=None,
+):
+    """calibrate → CFA gains → device prep — the tiled path's order (card 62).
+
+    With ``gains_for`` the host calibrates each raw frame (one algorithm:
+    ``backend.calibrate_frame``), applies that frame's site-class gains, and
+    hands the ALREADY-CALIBRATED frames to ``backend.prep_rgb_lum`` with the
+    calibration arguments neutralised — so the device pass still owns
+    cosmetic + CFA convert and the stage order is unchanged.  With
+    ``gains_for=None`` this is exactly the historical call (byte-untouched
+    route).  Module-level so the composition is unit-testable without a GPU.
+    """
+    if gains_for is not None and cfa is not None:
+        from astrostack.fits_stack import _apply_cfa_gains_inplace
+
+        calibrated = []
+        for i, raw in enumerate(raw_frames):
+            frame = backend.calibrate_frame(
+                np.asarray(raw, dtype=np.float32),
+                bias=bias,
+                dark=dark,
+                dark_bias_subtracted=dark_bias_subtracted,
+                flat=flat,
+                flat_mean=flat_mean,
+            )
+            gains = gains_for(chunk_paths[i]) if chunk_paths else None
+            if gains:
+                _apply_cfa_gains_inplace(frame, cfa, gains)
+            calibrated.append(frame)
+        return backend.prep_rgb_lum(
+            np.stack(calibrated, axis=0),
+            bias=None,
+            dark=None,
+            dark_bias_subtracted=False,
+            flat=None,
+            flat_mean=None,
+            pattern=cfa,
+            warm_fraction=warm_fraction,
+            saturation_limit=None,
+        )
+    return backend.prep_rgb_lum(
+        np.stack(raw_frames, axis=0),
+        bias=bias,
+        dark=dark,
+        dark_bias_subtracted=dark_bias_subtracted,
+        flat=flat,
+        flat_mean=flat_mean,
+        pattern=cfa,
+        warm_fraction=warm_fraction,
+        saturation_limit=None,
+    )
+
+
 def stack_fused_gpu(
     input_paths,
     output_path: Path,
@@ -1068,6 +1133,7 @@ def stack_fused_gpu(
     quality_scores_path: Path | None = None,
     weight_auto_clip: float = 5.0,
     registration_model: str = "translation",
+    equalize_cfa: bool = False,
 ) -> Path:
     """Stack raw CFA frames frame-major and write a channels-first float32 FITS.
 
@@ -1363,17 +1429,32 @@ def stack_fused_gpu(
             rejected_samples = cp.array([state["rejected"]], dtype=cp.int64)
     prepared_reference = None
 
-    def prep(raw_frames: list[np.ndarray]):
-        return backend.prep_rgb_lum(
-            np.stack(raw_frames, axis=0),
-            bias=bias,
-            dark=dark,
+    _gain_cache: dict = {}
+
+    def _gains_for(path):
+        """Per-frame CFA colour-class gains (card 62 / AP-27), cached per
+        path — same estimator and formula the tiled path uses."""
+        if not equalize_cfa or cfa is None:
+            return None
+        if path not in _gain_cache:
+            from astrostack.fits_stack import _estimate_frame_cfa_gains
+
+            _gain_cache[path] = _estimate_frame_cfa_gains(path, cfa, shape)
+        return _gain_cache[path]
+
+    def prep(raw_frames: list[np.ndarray], chunk_paths: list | None = None):
+        # Card 62 / AP-27: equalise composes calibrate -> gains -> device
+        # prep (see prep_frames_with_gains).  Recorded deviation: the
+        # registration luminance is gained here, while the tiled path
+        # registers on ungained green — estimates can differ slightly (the
+        # fused route has its own acceptance envelope).
+        return prep_frames_with_gains(
+            raw_frames, chunk_paths,
+            backend=backend, bias=bias, dark=dark,
             dark_bias_subtracted=dark_bias_subtracted,
-            flat=flat,
-            flat_mean=flat_mean,
-            pattern=cfa,
-            warm_fraction=warm_fraction,
-            saturation_limit=None,
+            flat=flat, flat_mean=flat_mean,
+            cfa=cfa, warm_fraction=warm_fraction,
+            gains_for=(_gains_for if equalize_cfa else None),
         )
 
     span = max(1, int(batch))
@@ -1391,7 +1472,8 @@ def stack_fused_gpu(
     gate: dict = {"ready": False, "scale": 0, "ref_probe": None, "ref_plane": None,
                   "mode": gate_mode_used,
                   # lazily fetched only when some frame escalates (card 49 §5)
-                  "prime_full": lambda: _as_host(cp, prep([_read(paths[0])])[1][0])}
+                  "prime_full": lambda: _as_host(
+                cp, prep([_read(paths[0])], [paths[0]])[1][0])}
     gate_tally: dict = {}
 
     def _snapshot(stage_name: str, completed: int, *, force: bool, last_save: float) -> float:
@@ -1453,14 +1535,14 @@ def stack_fused_gpu(
         ):
             # Resume: rebuild the phase reference from frame 0 — prep is
             # deterministic, so it matches the original run bit-for-bit.
-            rgb0, lum0 = prep([_read(paths[0])])
+            rgb0, lum0 = prep([_read(paths[0])], [paths[0]])
             prepared_reference = prepare_phase_reference(cp, lum0[0])
             if gate_mode_used in ("enforce", "warn") and affine_maps is None:
                 prime_fused_gate(gate, lum0[0], cp)
             del rgb0, lum0
         seq = start_batch
         for start, chunk_paths, raw in _prefetched_batches(paths, span, start_index):
-            rgb, lum = prep(raw)
+            rgb, lum = prep(raw, chunk_paths)
             del raw
             if replay:
                 coeffs = affine_batches[seq]

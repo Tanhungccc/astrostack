@@ -201,6 +201,7 @@ def stack_drizzle_v2(
     bitpix: int = 32,
     registration_model: str = "translation",
     registration_min_quality: float = 0.25,
+    equalize_cfa: bool = False,
     device: str = "auto",
     overwrite: bool = False,
 ) -> object:
@@ -226,6 +227,20 @@ def stack_drizzle_v2(
         cfa=pattern,
         model=("homography" if registration_model == "homography" else "affine"),
     )
+
+    # Card 62 / AP-27: per-frame CFA colour-class gains ride the per-frame
+    # read (drizzle_io applies them after calibration, before normalize —
+    # the tiled path's order).  Same estimator as the tiled route.
+    frame_gains_for = None
+    if equalize_cfa:
+        from astrostack.fits_stack import _estimate_frame_cfa_gains
+
+        _gain_cache: dict = {}
+
+        def frame_gains_for(path):
+            if path not in _gain_cache:
+                _gain_cache[path] = _estimate_frame_cfa_gains(path, pattern, shape)
+            return _gain_cache[path]
 
     estimates, used_model = _estimate_registrations(
         paths,
@@ -307,6 +322,7 @@ def stack_drizzle_v2(
             dark_bias_subtracted=dark_bias_subtracted,
             norm_locations=norm_locs, norm_scales=norm_scales,
             normalize_mode=normalize, saturation_limits=sat_limits,
+            frame_gains_for=frame_gains_for,
             backend=band_backend, registration_model=used_model,
             registration_quality=registration_quality,
             registration_fallback=registration_fallback,

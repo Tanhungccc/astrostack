@@ -65,6 +65,7 @@ def drizzle_fits_reference(
     norm_locations=None,
     norm_scales=None,
     normalize_mode: str = "none",
+    frame_gains_for=None,
     rejection_maps=None,
     saturation_limits=None,
     registration_model: str | None = None,
@@ -79,6 +80,10 @@ def drizzle_fits_reference(
     arrays (cropped per band); ``norm_locations``/``norm_scales`` are
     global per-frame IKSS arrays (reference = index 0);
     ``rejection_maps`` is ``(N,H,W)`` bool or a list of 2-D masks.
+    ``frame_gains_for(path)`` returns the per-frame CFA colour-class gains
+    (card 62 / AP-27): applied after calibration and before the normalize
+    coefficients — the tiled path's ``calibrate → gains → cosmetic`` order,
+    safe here because the CFA crop is even-snapped (Bayer phase preserved).
     """
     paths = [Path(p) for p in paths]
     estimates = list(estimates)
@@ -192,6 +197,12 @@ def drizzle_fits_reference(
                     flat=None if flat is None else flat[sy0:sy1, sx0:sx1],
                     flat_mean=flat_mean,
                 )
+            if frame_gains_for is not None and params.cfa is not None:
+                from astrostack.fits_stack import _apply_cfa_gains_inplace
+
+                gains = frame_gains_for(path)
+                if gains:
+                    _apply_cfa_gains_inplace(data, params.cfa, gains)
             if normalize_mode != "none":
                 loc_i = float(np.asarray(norm_locations)[index])
                 scl_i = float(np.asarray(norm_scales)[index])
@@ -250,6 +261,8 @@ def drizzle_fits_reference(
     header["DRZSC"] = (scale, "output pixels per input pixel")
     header["DRZPFR"] = (params.pixfrac, "drop size in input pixels")
     header["DRZKRN"] = (params.kernel, "drizzle kernel")
+    if frame_gains_for is not None:
+        header["EQCFA"] = (True, "CFA class gains equalized per frame (card 62)")
     header["DRIZZLE"] = (True, "drizzled stack")
     header["STACKMTH"] = ("DRIZZLE", "combination method")
     header["NSTACK"] = (len(paths), "number of input frames")
