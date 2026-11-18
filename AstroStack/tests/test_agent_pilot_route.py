@@ -122,6 +122,20 @@ def test_counts_are_read_from_the_engine_header_not_guessed(tmp_path, monkeypatc
     import astrostack.fits_stack as fs
 
     monkeypatch.setattr(fs, "stack_fits", fake_stack)
+    # Card 64 / M4a: pin the quality gate off — this test's contract is count
+    # PROVENANCE (NSTACK vs guessed), and the brain's unsourced threshold rule
+    # (quality*0.8) legitimately drops frames of a synthetic fixture whose
+    # fabricated analysis and real scores disagree.
+    import astrostack.ai.agent as agent_mod
+
+    real_rec = agent_mod.recommend_config
+
+    def rec_no_gate(analysis):
+        rec = dict(real_rec(analysis))
+        rec["quality_threshold"] = 0.0
+        return rec
+
+    monkeypatch.setattr(agent_mod, "recommend_config", rec_no_gate)
     summary = AstroStackAgent().auto_process(frames, out)
 
     assert summary["status"] == "ok", summary.get("error")

@@ -461,7 +461,9 @@ class ProcessWorker(QThread):
             logger.info(f"Pilot run complete: {result.frames_kept} kept")
             self.finished_ok.emit(SimpleNamespace(
                 processed_count=result.frames_kept,
-                rejected_count=max(0, result.n_frames - result.frames_kept),
+                rejected_count=max(0, result.n_frames - result.frames_kept)
+                + (len(result.quality_gate["dropped"])
+                   if result.quality_gate else 0),
                 processing_time=result.seconds,
                 warnings=[],
             ))

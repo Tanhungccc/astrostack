@@ -400,3 +400,75 @@ def test_route_user_choices_refuses_an_unknown_control():
         route_user_choices({}, {}, {"lucky_fraction"})
     with pytest.raises(KeyError, match="no value"):
         route_user_choices({}, {}, {"stacking"})
+
+
+def test_pilot_labels_are_derived_from_the_pilot_surface():
+    """Card 64 / M4: ``quality_threshold`` and ``drizzle_engine`` are
+    consumed by ``pilot.run`` ITSELF (frame gate / route dispatch), not by
+    ``to_stack_kwargs`` — derived here the same honest way, by perturbing
+    one field at a time and watching the pilot surface move."""
+    from dataclasses import replace
+
+    from astrostack.pilot.plan import (
+        DECISION_FIELDS,
+        PILOT_EXECUTED_LABELS,
+        select_frames_by_quality,
+        stack_route,
+    )
+
+    plans = (
+        build_plan(_recommendation()),
+        build_plan({**_recommendation(), "drizzle": True, "stacking": "average",
+                    "registration": "translation"}),
+    )
+    base_t = float(plans[0].quality_threshold.value)
+    # scores straddling THIS plan's threshold: a +0.25 probe must flip one
+    scores = [None, base_t + 0.1, base_t - 0.1]
+
+    def surface(p):
+        return (
+            tuple(select_frames_by_quality(scores, float(p.quality_threshold.value))),
+            stack_route(p),
+        )
+
+    def probe(label, current):
+        if isinstance(current, bool):
+            return not current
+        if isinstance(current, int) or current is None:
+            return 32
+        if isinstance(current, float):
+            return float(current) + 0.25
+        return f"{label}-probe-value"
+
+    derived = []
+    for label, attr in DECISION_FIELDS.items():
+        moved = False
+        for plan in plans:
+            choice = getattr(plan, attr)
+            mutated = replace(plan, **{attr: replace(choice, value=probe(label, choice.value))})
+            if surface(mutated) != surface(plan):
+                moved = True
+        if moved:
+            derived.append(label)
+    # The pilot surface consumes EXACTLY the kwargs labels it shares (drizzle
+    # is both a kwarg and the route gate) plus PILOT_EXECUTED_LABELS — no
+    # hidden consumer, none missing.
+    from astrostack.pilot.plan import EXECUTED_LABELS, to_stack_kwargs
+    kwargs_moved = set()
+    for label, attr in DECISION_FIELDS.items():
+        for plan in plans:
+            choice = getattr(plan, attr)
+            mutated = replace(plan, **{attr: replace(choice, value=probe(label, choice.value))})
+            if to_stack_kwargs(mutated) != to_stack_kwargs(plan):
+                kwargs_moved.add(label)
+    assert set(derived) - kwargs_moved == set(PILOT_EXECUTED_LABELS), (derived,)
+    assert set(derived) <= set(EXECUTED_LABELS) | set(PILOT_EXECUTED_LABELS)
+
+
+def test_select_frames_by_quality_keeps_unmeasurable_and_zero_threshold():
+    from astrostack.pilot.plan import select_frames_by_quality
+
+    scores = [None, float("nan"), 10.0, 60.0]
+    assert select_frames_by_quality(scores, 0.0) == [0, 1, 2, 3]
+    assert select_frames_by_quality(scores, 50.0) == [0, 1, 3], (
+        "an unmeasurable score must be KEPT, never silently dropped")

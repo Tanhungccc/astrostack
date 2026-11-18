@@ -85,6 +85,19 @@ def _analysis(paths: list[Path]) -> dict:
 
 # --------------------------------------------------------------------- parity
 
+def _rec_no_quality_gate(frames):
+    """Card 64 / M4a: pin quality_threshold=0 ("keep all") for tests whose
+    contract is EXECUTOR TRANSPARENCY — the quality gate legitimately drops
+    frames when the plan says so, and these fixtures' fabricated analysis
+    (mean_quality 55-60) does not match their synthetic frames' real scores.
+    """
+    from astrostack.ai.agent import recommend_config
+
+    rec = dict(recommend_config(_analysis(frames)))
+    rec["quality_threshold"] = 0.0
+    return rec
+
+
 def test_run_and_engine_agree_bit_for_bit_on_the_same_plan(tmp_path):
     """median AND max |Δ| = 0.000 ADU for one plan through both doors (§5.2).
 
@@ -97,7 +110,9 @@ def test_run_and_engine_agree_bit_for_bit_on_the_same_plan(tmp_path):
     reported the SKY LEVEL, 119.8 ADU, as if it were a difference).
     """
     frames = _grbg_session(tmp_path)
-    plan = plan_for(_analysis(frames))
+    plan = plan_for(_analysis(frames),
+                    recommendation=_rec_no_quality_gate(frames),
+                    pinned={"quality_threshold"})
     kw = to_stack_kwargs(plan)
 
     via_run = tmp_path / "via_run.fits"
@@ -250,6 +265,8 @@ def test_registration_gate_is_visible_in_the_run_result(tmp_path):
     """Cards 48b/49 stamped the gate into the header; the pilot must show it."""
     frames = _grbg_session(tmp_path, n=5)
     res = run(frames, tmp_path / "m.fits", analysis=_analysis(frames),
+              recommendation=_rec_no_quality_gate(frames),
+              pinned={"quality_threshold"},
               overwrite=True, tile_mb=1)
     regmeth = str(res.engine_facts["REGMETH"])
     assert regmeth.startswith("PHASE")      # translation route recorded
@@ -384,3 +401,96 @@ def test_format_audit_lists_every_decision_and_deferred_key(tmp_path):
         assert f"{label:20s} =" in text
     for entry in plan.deferred:
         assert "(deferred)" in text and entry.split(" -> ")[0] in text
+
+
+# --------------------------------------------------------------------------
+# card 64 / M4: the decided states reach the image
+# --------------------------------------------------------------------------
+
+def _star_and_junk_session(tmp_path):
+    """3 star-field frames + 1 pure-noise junk frame, GRBG-tagged."""
+    rng = np.random.default_rng(21)
+    session = tmp_path / "qg"
+    session.mkdir()
+    yy, xx = np.mgrid[0:128, 0:128]
+    frames = []
+    for i in range(3):
+        arr = 1200 + rng.normal(0, 30, (128, 128))
+        for cy, cx in ((30, 30), (90, 95), (60, 25)):
+            arr = arr + 3000 * np.exp(-(((yy - cy) ** 2 + (xx - cx) ** 2) / 8.0))
+        arr = arr.clip(0, 65535).astype(np.uint16)
+        p = session / f"good_{i}.fit"
+        hdu = fits.PrimaryHDU(data=arr)
+        hdu.header["BAYERPAT"] = "GRBG"
+        hdu.writeto(p, overwrite=True)
+        frames.append(p)
+    junk = session / "junk_0.fit"
+    hdu = fits.PrimaryHDU(
+        data=(1200 + rng.normal(0, 30, (128, 128))).clip(0, 65535).astype(np.uint16))
+    hdu.header["BAYERPAT"] = "GRBG"
+    hdu.writeto(junk, overwrite=True)
+    frames.append(junk)
+    return frames, junk
+
+
+def test_quality_gate_drops_scored_junk_and_records(tmp_path):
+    """Card 64 / M4a: plan.quality_threshold reaches pixels — the scored
+    junk frame is dropped BEFORE the engine, and the audit says so."""
+    from astrostack.ai.agent import recommend_config
+    from astrostack.integration.pipeline import assess_image_quality
+
+    frames, junk = _star_and_junk_session(tmp_path)
+    scores = {
+        p.name: float(assess_image_quality(
+            np.asarray(fits.getdata(p), dtype=np.float32))["score"])
+        for p in frames
+    }
+    good_min = min(scores[p.name] for p in frames if p is not junk)
+    if not scores[junk.name] < good_min:
+        pytest.skip("scores not separable on this platform")
+    threshold = 0.5 * (good_min + scores[junk.name])
+
+    from astrostack.pilot.run import run
+
+    out = tmp_path / "qg.fits"
+    rec = {**recommend_config(_analysis(frames)), "quality_threshold": threshold}
+    res = run(frames, out, analysis=_analysis(frames), recommendation=rec,
+              pinned={"quality_threshold"}, overwrite=True)
+    assert res.quality_gate["kept"] == 3
+    assert [d["name"] for d in res.quality_gate["dropped"]] == [junk.name]
+    with fits.open(out) as hdus:
+        assert int(hdus[0].header["NFRAMES"]) == 3
+    doc = json.loads(res.audit.read_text(encoding="utf-8"))
+    assert doc["plan"]["quality_threshold"]["applied"] is True
+    assert doc["quality_gate"]["dropped"][0]["name"] == junk.name
+
+
+def test_drizzle_v2_decision_dispatches_the_v2_engine(tmp_path, monkeypatch):
+    """Card 64 / M4b: the plan's drizzle_engine=v2 DISPATCHES stack_drizzle_v2
+    instead of silently running legacy (decided != applied, the pixel class)."""
+    from astrostack.ai.agent import recommend_config
+    from astrostack.stacking import drizzle_v2_stack as d2
+
+    calls = []
+
+    def fake_d2(paths, output, **kw):
+        calls.append(kw)
+        fits.PrimaryHDU(data=np.zeros((3, 8, 8), np.float32)).writeto(
+            output, overwrite=True)
+
+    monkeypatch.setattr(d2, "stack_drizzle_v2", fake_d2)
+    frames = _grbg_session(tmp_path, n=2)
+    out = tmp_path / "m.fits"
+    rec = {
+        **recommend_config(_analysis(frames)),
+        "drizzle": True, "stacking": "average", "registration": "translation",
+    }
+    res = run(frames, out, analysis=_analysis(frames), recommendation=rec,
+              overwrite=True)
+    assert res.route == "drizzle_v2", (
+        f"the plan chose v2 but the executor ran {res.route}")
+    assert calls, "drizzle-v2 decision recorded but nothing dispatched"
+    doc = json.loads(res.audit.read_text(encoding="utf-8"))
+    assert doc["route"] == "drizzle_v2"
+    assert doc["plan"]["drizzle_engine"]["applied"] is True
+    assert doc["plan"]["drizzle"]["applied"] is True

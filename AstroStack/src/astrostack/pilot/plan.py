@@ -29,7 +29,8 @@ adding a recommendation forces a conscious decision here instead of vanishing.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
+import math
 
 __all__ = ["EngineChoice", "Plan", "RECOMMENDATION_KEYS", "DEFERRED_KEYS",
            "DECISION_FIELDS", "PANEL_PINS", "route_user_choices",
@@ -152,6 +153,52 @@ EXECUTED_LABELS: tuple[str, ...] = (
     "auto_exclude",
     "drizzle",
 )
+
+#: Labels ``pilot.run`` consumes ITSELF, before/instead of the engine call
+#: (card 64 / M4): ``quality_threshold`` gates the frame list and
+#: ``drizzle_engine`` picks the stacking route.  ``engine`` is deliberately
+#: absent — fused dispatch is still cli-only (N-49a family) and the audit
+#: must keep saying so.
+PILOT_EXECUTED_LABELS: tuple[str, ...] = (
+    "quality_threshold",
+    "drizzle_engine",
+)
+
+
+def select_frames_by_quality(
+    scores: Sequence[float | None], threshold: float
+) -> list[int]:
+    """Indices kept by the plan's quality gate (card 64 / M4a).
+
+    ``threshold`` is on the SAME scale as ``assess_image_quality``'s score —
+    the brain computes it from that scale's sampled distribution
+    (``agent.recommend_config``).  A frame whose score cannot be measured is
+    KEPT, never silently dropped (S31's honesty rule applied to the gate).
+    ``threshold <= 0`` keeps everything — the decision "quality_threshold=0"
+    is applied faithfully as a no-op.
+    """
+    if threshold <= 0:
+        return list(range(len(scores)))
+    kept = []
+    for i, score in enumerate(scores):
+        if score is None or not math.isfinite(float(score)):
+            kept.append(i)
+        elif float(score) >= float(threshold):
+            kept.append(i)
+    return kept
+
+
+def stack_route(plan: "Plan") -> str:
+    """Which stacking call the executor makes (card 64 / M4b).
+
+    The drizzle-v2 ENGINE decision was recorded but never dispatched from
+    ``pilot.run`` (the CLI honoured it, the pilot ran legacy) — the same
+    decided≠applied class as ``finish=noise2astro``.  Returns the route
+    name the executor must take; ``stack_fits`` remains the default.
+    """
+    if plan.drizzle.value and str(plan.drizzle_engine.value) == "v2":
+        return "drizzle_v2"
+    return "stack_fits"
 
 
 @dataclass(frozen=True)

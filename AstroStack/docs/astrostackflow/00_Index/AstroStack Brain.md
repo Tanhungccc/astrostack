@@ -71,6 +71,7 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 > (`engine` fused, `drizzle_engine`, `quality_threshold`). Suite **1858 / 0 fail**.
 >
 > **Việc kế tiếp = AP-7b** (hàng đợi theo số): đo đường cong **AP-7b ✅ (card 63)**: ngưỡng phân giải = smear ≤ 0,4 px (FWHM < +2 %), blur hình học-điều-khiển, drizzle v2 phần thưởng ở dithered x2/CFA; rồi **AP-18b** vignetting pha sắc ở biên (cần
+> **M4 (card 64, 18-11)**: `quality_threshold` + `drizzle_engine` đã CHẠM ẢNH (gate loại frame trước engine + dispatch thật stack_drizzle_v2); audit chỉ còn `engine` (fused) NOT APPLIED đúng sự thật. Suite 1886 / 0 fail.
 > flat hoặc sky 2-D theo kênh); **AP-19** đo xong 3 vòng (card 61 §5, 17-11): còn **−8…−11 % trên plane xanh khớp site G** (m45 0,92 / helix 0,89; plane debayer khuếch đại +8 pp) — nghi can sống = warp-kernel (H1, tăng theo dither); S27: T2 bác, **T1 xác nhận** (14/18 px lệch ở seam tile); `snr_se` đã có. ⚠️ lời "thiếu hụt biến mất" đã rút lại (probe so nhầm site); **AP-27 ✅ xong (card 62, 18-11)** — equalise hết khoá fused/drizzle-v2 (gains đi per-frame read + fused prep, đúng thứ tự tiled; 3 clause gỡ, mirror plan đồng bộ; fused e2e GPU còn treo). **S27 ĐÓNG (card 61 §6, 18-11)**: root cause = cosmetic trên biên cửa sổ nguồn; fix halo `_COSMETIC_HALO=2`; tile-invariance đạt (0 px cả 4 config), C3/C4 của AP-21 mở khoá; A/B 8 frame thật chỉ đổi 2/24,9tr px.
 
 > [!info] Ba luật mới của năm hôm nay (2026-11-17) — đọc trước khi tối ưu tiếp

@@ -64,10 +64,17 @@ from astrostack.fits_io import find_fits_files
 from astrostack.pilot.plan import (
     DECISION_FIELDS,
     EXECUTED_LABELS,
+    PILOT_EXECUTED_LABELS,
     Plan,
     build_plan,
+    select_frames_by_quality,
+    stack_route,
     to_stack_kwargs,
 )
+
+# Labels the executor acts on at all (card 51 + card 64): the engine kwargs
+# surface AND the pilot's own frame gate / route dispatch.
+_APPLIED_LABELS = frozenset(EXECUTED_LABELS) | frozenset(PILOT_EXECUTED_LABELS)
 
 _LOG = logging.getLogger(__name__)
 
@@ -232,10 +239,20 @@ class RunResult:
     #: ``integration.services.ServiceResult`` when the caller requested the
     #: file-level post-stack chain (card 57); None otherwise.
     services: Any = None
+    #: Card 64 / M4: which stacking call the executor made ("stack_fits" or
+    #: "drizzle_v2" — the plan's drizzle_engine decision now DISPATCHES).
+    route: str = "stack_fits"
+    #: Card 64 / M4a: the quality-gate record (threshold, per-frame scores,
+    #: dropped names) — the plan's ``quality_threshold`` now reaches pixels.
+    quality_gate: Any = None
 
     def summary(self) -> str:
         excluded = self.frames_excluded
         tail = f" excluded={excluded}" if excluded else ""
+        if self.quality_gate and self.quality_gate.get("dropped"):
+            tail += f" q-drop={len(self.quality_gate['dropped'])}"
+        if self.route != "stack_fits":
+            tail += f" route={self.route}"
         return (f"{self.frames_kept}/{self.n_frames} frames -> {self.master.name} in "
                 f"{self.seconds:.1f} s | STACKMTH={self.engine_facts.get('STACKMTH')} "
                 f"normalize={self.engine_facts.get('NORMALIZ')} "
@@ -291,7 +308,7 @@ class RunResult:
         actually ran on the master: ``colour`` by a palette mapping or the
         colour calibration, ``finish`` by ``<stem>_finish.fits``.
         """
-        base = [label for label in DECISION_FIELDS if label not in EXECUTED_LABELS]
+        base = [label for label in DECISION_FIELDS if label not in _APPLIED_LABELS]
         if self.services is None:
             return base
         covered: set = set()
@@ -307,6 +324,8 @@ class RunResult:
             "seconds": round(self.seconds, 2),
             "frames": self.n_frames,
             "engine_facts": self.engine_facts,
+            "route": self.route,
+            "quality_gate": self.quality_gate,
             "services": (self.services.as_dict()
                          if self.services is not None else None),
             "plan": _plan_dict(self.plan),
@@ -333,7 +352,7 @@ def _plan_dict(plan: Plan) -> dict:
         out[label] = {"value": (str(choice.value) if isinstance(choice.value, Path)
                                 else choice.value),
                       "reason": choice.reason, "evidence": choice.evidence,
-                      "applied": label in EXECUTED_LABELS}
+                      "applied": label in _APPLIED_LABELS}
     out["deferred"] = list(plan.deferred)
     out["pinned"] = sorted(plan.pinned)
     return out
@@ -346,7 +365,7 @@ def format_audit(plan: Plan) -> str:
     printed as if they had run.
     """
     lines = [f"  {label:20s} = {getattr(plan, attr).as_line()}"
-             + ("" if label in EXECUTED_LABELS
+             + ("" if label in _APPLIED_LABELS
                 else "  [NOT APPLIED by this executor — see pilot.EXECUTED_LABELS]")
              for label, attr in DECISION_FIELDS.items()]
     lines += [f"  (deferred) {entry}" for entry in plan.deferred]
@@ -435,14 +454,88 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                          kwargs=kwargs, n_frames=len(frames), seconds=0.0,
                          engine_facts={"_dry_run": True})
 
-    from astrostack.fits_stack import stack_fits
+    # Card 64 / M4a: the plan's quality_threshold reaches pixels — every
+    # frame is scored with the SAME scorer the brain's scale comes from
+    # (integration.pipeline.assess_image_quality) and frames below the
+    # threshold are dropped BEFORE the engine sees the list.  An unmeasurable
+    # score is KEPT and recorded (never silently dropped).  One extra read
+    # per frame: the RAM path paid the same; AP-21's stream pass can fold it
+    # into an existing traversal later (Đ4 note, card 64 §3).
+    quality_gate_info = None
+    if plan.quality_threshold.value > 0:
+        _report(progress_callback, "Quality gate", 0.07)
+        import numpy as np
+        from astropy.io import fits as _fits
 
+        from astrostack.integration.pipeline import assess_image_quality
+
+        scored: list = []
+        for f in frames:
+            try:
+                data = np.asarray(_fits.getdata(f, memmap=False), dtype=np.float32)
+                scored.append(
+                    float(assess_image_quality(data)["score"])
+                    if data.size else None
+                )
+            except Exception:
+                scored.append(None)
+        keep = select_frames_by_quality(
+            scored, float(plan.quality_threshold.value)
+        )
+        dropped = [
+            {"name": frames[i].name, "score": scored[i]}
+            for i in range(len(frames)) if i not in set(keep)
+        ]
+        quality_gate_info = {
+            "threshold": float(plan.quality_threshold.value),
+            "scored": int(sum(1 for s in scored if s is not None)),
+            "kept": len(keep),
+            "dropped": dropped,
+        }
+        frames = [frames[i] for i in keep]
+        if not frames:
+            raise StackError(
+                "pilot.run: the quality gate dropped every frame "
+                f"({len(dropped)} scored below {plan.quality_threshold.value}); "
+                "lower the threshold — nothing to stack"
+            )
+
+    route = stack_route(plan)
     _report(progress_callback, f"Stacking {len(frames)} frames "
                               f"({plan.combine.value if hasattr(plan.combine, 'value') else plan.combine})",
             0.10)
     t0 = time.perf_counter()
-    stack_fits(input_paths=[str(f) for f in frames], output_path=str(out),
-               overwrite=overwrite, resume=resume, **kwargs)
+    if route == "drizzle_v2":
+        # Card 64 / M4b: the plan's drizzle_engine decision DISPATCHES — the
+        # same v2 engine the CLI honours.  scale/pixfrac have no plan fields
+        # yet (the --sigma class of gap, card 57 §3): the CLI's defaults are
+        # the contract.  output_mode="rgb" matches the pilot's master layout
+        # (3,H,W), debayered exactly once from the raw-CFA drizzle.
+        from astrostack.stacking.drizzle_v2_stack import stack_drizzle_v2
+
+        if resume:
+            raise StackError(
+                "pilot.run: resume is not implemented for the drizzle-v2 "
+                "route; run without resume")
+        stack_drizzle_v2(
+            [str(f) for f in frames], out,
+            scale=2.0, pixfrac=0.9,
+            normalize=str(plan.normalize.value),
+            bias_path=(calib or {}).get("bias_path"),
+            dark_path=(calib or {}).get("dark_path"),
+            flat_path=(calib or {}).get("flat_path"),
+            dark_bias_subtracted=bool((calib or {}).get("dark_bias_subtracted")),
+            output_mode="rgb",
+            registration_model=str(plan.registration_model.value),
+            equalize_cfa=bool(plan.equalize_cfa.value),
+            device=str(plan.device.value),
+            overwrite=overwrite,
+        )
+    else:
+        from astrostack.fits_stack import stack_fits
+
+        stack_fits(input_paths=[str(f) for f in frames], output_path=str(out),
+                   overwrite=overwrite, resume=resume, **kwargs)
     seconds = time.perf_counter() - t0
 
     if not out.exists():
@@ -461,7 +554,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         services_result = apply_services(out, services)
     res = RunResult(plan=plan, master=out, audit=audit_path_for(out),
                     kwargs=kwargs, n_frames=len(frames), seconds=seconds,
-                    engine_facts=facts, services=services_result)
+                    engine_facts=facts, services=services_result,
+                    route=route, quality_gate=quality_gate_info)
     audit_path_for(out).write_text(json.dumps(res.as_dict(), indent=1,
                                               ensure_ascii=False), encoding="utf-8")
     _report(progress_callback, res.summary(), 1.0)

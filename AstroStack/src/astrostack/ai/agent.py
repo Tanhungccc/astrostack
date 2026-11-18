@@ -949,7 +949,11 @@ class AstroStackAgent:
                 # caller-side tally: F50 wants every dropped frame accounted for
                 # by the thing that dropped it.
                 "processed_count": result.frames_kept,
-                "rejected_count": max(0, result.n_frames - result.frames_kept),
+                # rejected = everything not in the master: engine-side
+                # drops PLUS the quality gate's (card 64 / M4a) — a frame the
+                # gate dropped is rejected as far as the user is concerned.
+                "rejected_count": max(0, result.n_frames - result.frames_kept)
+                + (len(result.quality_gate["dropped"]) if result.quality_gate else 0),
                 "frames_excluded": result.frames_excluded,
                 "mean_quality": analysis.get("mean_quality"),
                 "median_fwhm": analysis.get("median_fwhm"),
