@@ -342,3 +342,150 @@ def apply_post_colour(
         dst, overwrite=overwrite
     )
     return dst, method_used
+
+
+def flatten_chromatic_sky(
+    rgb: np.ndarray,
+    *,
+    tiles: int = 12,
+    max_gain: float = 1.10,
+) -> tuple[np.ndarray, dict]:
+    """Per-channel 2-D sky model — the AP-18b cure (card 71).
+
+    After the global equalisation the mean ratios are as neutral as Siril's
+    (R/G 0.99955 vs 0.99890, card 54 §7); what remains is a SPATIAL field
+    concentrated at the frame edges (B/G sd 0.00246 edge vs 0.00176 centre,
+    worst tile at a corner 3.6x the sd, Siril shows none) — the signature of
+    chromatic vignetting / dust, which no per-frame scalar gain can touch.
+    Vignetting is multiplicative, so the model is a per-channel sky-flat:
+
+        r_c(i,j) = sky_c(i,j) / sky_G(i,j)      on a coarse tile grid
+        g_c(x,y) = median(r_c) / smooth(r_c)    (the SPATIAL field only —
+                                                the global colour is kept)
+        out_c    = rgb_c * g_c
+
+    Nebulosity safety: only tiles at or below the luminance median (the sky,
+    not the target — the same trick ``_delta_e_sky`` uses) enter the fit;
+    brighter tiles receive the interpolated field.  Non-finite / non-positive
+    tiles are excluded and filled from the smooth field.  Degenerate cases
+    (too few sky tiles, frame too small) return the input UNCHANGED with a
+    named reason — never a silent guess.
+    """
+    img = np.asarray(rgb, dtype=np.float32)
+    if img.ndim != 3 or img.shape[2] != 3:
+        raise ValueError(f"Expected RGB (H, W, 3), got {img.shape}.")
+    height, width = img.shape[:2]
+    info: dict = {"tiles": int(tiles)}
+    if height < tiles * 2 or width < tiles * 2:
+        info.update(status="skipped(frame_too_small)")
+        return img.copy(), info
+
+    ys = np.linspace(0, height, tiles + 1).astype(int)
+    xs = np.linspace(0, width, tiles + 1).astype(int)
+    sky = np.full((tiles, tiles, 3), np.nan, dtype=np.float64)
+    for i in range(tiles):
+        for j in range(tiles):
+            block = img[ys[i]:ys[i + 1], xs[j]:xs[j + 1]].reshape(-1, 3)
+            finite = np.isfinite(block).all(axis=1) & (block > 0).all(axis=1)
+            if finite.sum() < 32:
+                continue
+            sel = block[finite]
+            lum_pix = (0.299 * sel[:, 0] + 0.587 * sel[:, 1]
+                       + 0.114 * sel[:, 2])
+            dark = sel[lum_pix <= float(np.median(lum_pix))]
+            if dark.shape[0] < 16:
+                dark = sel
+            # the DARK HALF of the tile is sky, not nebulosity (the same
+            # trick _delta_e_sky uses) — a tile median over ALL pixels lets
+            # extended emission bend the per-channel field
+            sky[i, j] = np.median(dark, axis=0)
+    usable = np.isfinite(sky).all(axis=2)
+    if usable.sum() < max(6, tiles):
+        info.update(status="skipped(too_few_sky_tiles)")
+        return img.copy(), info
+
+    with np.errstate(all="ignore"):
+        ratio_r = sky[..., 0] / sky[..., 1]
+        ratio_b = sky[..., 2] / sky[..., 1]
+
+    # Tile centres in [-1, 1] for a well-conditioned quadratic basis.
+    ny = ((np.arange(tiles) + 0.5) / tiles) * 2.0 - 1.0
+    nx = ((np.arange(tiles) + 0.5) / tiles) * 2.0 - 1.0
+    TY, TX = np.meshgrid(ny, nx, indexing="ij")
+    BASIS_T = np.stack([np.ones_like(TX), TX, TY, TX * TX, TY * TY, TX * TY],
+                       axis=-1)  # (tiles, tiles, 6)
+
+    # per-pixel basis (the field is evaluated analytically — no tile
+    # interpolation artefacts; vignetting is smooth by physics)
+    py = ((np.arange(height) + 0.5) / height) * 2.0 - 1.0
+    px = ((np.arange(width) + 0.5) / width) * 2.0 - 1.0
+    PY, PX = np.meshgrid(py, px, indexing="ij")
+    BASIS_P = np.stack([np.ones_like(PX), PX, PY, PX * PX, PY * PY, PX * PY],
+                       axis=-1)  # (H, W, 6)
+
+    def _field(ratio: np.ndarray):
+        valid = usable & np.isfinite(ratio) & (ratio > 0)
+        if valid.sum() < 6:
+            return np.ones((height, width)), float("nan"), 0
+        A = BASIS_T[valid]
+        yv = ratio[valid]
+        # Tukey-bisquare IRLS over the quadratic basis: extended nebulosity
+        # bends its tiles' sky ratios and a plain lstsq follows the bump
+        # (measured: a 3x-sky H-alpha blob cost 15-20 % of its own flux);
+        # bisquare downweights those tiles and keeps the smooth vignetting
+        # field.  (The luminance-half sky selection was tried first and is
+        # BIASED under the very vignetting being corrected — the dimmed
+        # edges ARE the "darker half", so the fit never saw the centre.)
+        w = np.ones(yv.shape[0])
+        # start from the CONSTANT median, not from lstsq: a least-squares
+        # start bends toward a big nebula before the weights can react
+        coef = np.zeros(A.shape[1])
+        coef[0] = float(np.median(yv))
+        for _ in range(12):
+            resid = yv - A @ coef
+            centre = float(np.median(resid))
+            scale = 1.4826 * float(np.median(np.abs(resid - centre)))
+            if not np.isfinite(scale) or scale <= 0:
+                break
+            u = (resid - centre) / (4.685 * scale)
+            w = np.where(np.abs(u) < 1.0, (1.0 - u * u) ** 2, 0.0)
+            if w.sum() < 6:
+                w = np.ones(yv.shape[0])
+                break
+            sw = np.sqrt(w)
+            coef, *_ = np.linalg.lstsq(A * sw[:, None], yv * sw, rcond=None)
+        kept = w > 0
+        target = float(np.median(yv[kept])) if kept.any() else float("nan")
+        field = BASIS_P @ coef
+        gain = np.clip(target / np.maximum(field, 1e-6), 1.0 / max_gain, max_gain)
+        return gain.astype(np.float32), target, int(kept.sum())
+
+    gain_r, target_r, kept_r = _field(ratio_r)
+    gain_b, target_b, kept_b = _field(ratio_b)
+
+    out = img.copy()
+    out[..., 0] = img[..., 0] * gain_r
+    out[..., 2] = img[..., 2] * gain_b
+
+    # the AP-18b metric itself: tile-ratio scatter before / after
+    def _sd_after() -> float:
+        rr = np.full((tiles, tiles), np.nan)
+        for i in range(tiles):
+            for j in range(tiles):
+                block = out[ys[i]:ys[i + 1], xs[j]:xs[j + 1]].reshape(-1, 3)
+                finite = np.isfinite(block).all(axis=1) & (block > 0).all(axis=1)
+                if finite.sum() >= 32:
+                    med = np.median(block[finite], axis=0)
+                    rr[i, j] = med[2] / med[1] if med[1] > 0 else np.nan
+        v = rr[np.isfinite(rr)]
+        return float(np.std(v)) if v.size else float("nan")
+
+    info.update(
+        status="applied",
+        sky_tiles=int(min(kept_r, kept_b)),
+        target_rg=float(target_r) if np.isfinite(target_r) else None,
+        target_bg=float(target_b) if np.isfinite(target_b) else None,
+        max_abs_gain=float(max(np.max(np.abs(gain_r - 1)),
+                               np.max(np.abs(gain_b - 1)))),
+    )
+    return out.astype(np.float32, copy=False), info

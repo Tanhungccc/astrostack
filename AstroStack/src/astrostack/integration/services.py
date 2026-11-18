@@ -134,7 +134,11 @@ def guarded_color_calibrate(arr: np.ndarray) -> tuple[np.ndarray, dict]:
     Non-finite pixels are a coverage state: they are filled for the
     estimation and restored afterwards, never invented (card 57 §2).
     """
-    from astrostack.color_calib import color_calibrate, neutralize_background
+    from astrostack.color_calib import (
+        color_calibrate,
+        flatten_chromatic_sky,
+        neutralize_background,
+    )
 
     work, bad = _finite_fill(np.asarray(arr, dtype=np.float32))
 
@@ -142,7 +146,10 @@ def guarded_color_calibrate(arr: np.ndarray) -> tuple[np.ndarray, dict]:
         out = np.asarray(out, dtype=np.float32)
         return np.where(bad, np.nan, out).astype(np.float32) if bad.any() else out
 
-    cal = color_calibrate(work)
+    # AP-18b (card 71): per-channel 2-D sky-flat FIRST (multiplicative —
+    # vignetting multiplies the whole signal), then the global calibration.
+    flat, sky_info = flatten_chromatic_sky(work)
+    cal = color_calibrate(flat)
     gains = np.asarray(cal.white_balance_gains, dtype=np.float64)
     ok = (
         np.all(np.isfinite(gains))
@@ -155,12 +162,14 @@ def guarded_color_calibrate(arr: np.ndarray) -> tuple[np.ndarray, dict]:
             "background": [float(v) for v in cal.background_per_channel],
             "gains": [float(v) for v in cal.white_balance_gains],
             "n_stars_used": int(cal.n_stars_used),
+            "chroma_sky": sky_info,
             "applied": True,
         }
         return _restore(cal.rgb), info
-    neutral, _ped = neutralize_background(work)
+    neutral, _ped = neutralize_background(flat)
     info = {
         "gains": [float(v) for v in gains],
+        "chroma_sky": sky_info,
         "applied": False,
         "fallback": "gains out of range; kept neutralised stack",
     }
