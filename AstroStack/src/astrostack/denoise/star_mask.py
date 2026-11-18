@@ -62,10 +62,25 @@ def make_star_mask(
     if not stars:
         return mask
     h, w = lum.shape
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    # Per-star bounding-box rasterisation (Chang 2 / card 73): the original
+    # built TWO full-res float64 mgrid planes (~512 MB at 2106x3778) and
+    # evaluated r2 over the WHOLE frame per star (<= 500 x 32 Mpx = 16 Gpx
+    # of arithmetic, measured 84 s of the finish chain).  Restricting the
+    # same predicate to each star's [floor(y)-r, floor(y)+r] box gives a
+    # BIT-IDENTICAL mask (same float64 coordinate values, same <= test)
+    # for ~13x13 px per star instead of the whole image.
+    r_ceil = int(np.ceil(star_radius))
+    r2_lim = star_radius ** 2
     for s in stars:
+        y0 = max(int(np.floor(s.y)) - r_ceil, 0)
+        y1 = min(int(np.floor(s.y)) + r_ceil + 1, h)
+        x0 = max(int(np.floor(s.x)) - r_ceil, 0)
+        x1 = min(int(np.floor(s.x)) + r_ceil + 1, w)
+        if y0 >= y1 or x0 >= x1:
+            continue
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float64)
         r2 = (yy - s.y) ** 2 + (xx - s.x) ** 2
-        mask += (r2 <= star_radius ** 2).astype(np.float32)
+        mask[y0:y1, x0:x1] += (r2 <= r2_lim).astype(np.float32)
     mask = np.clip(mask, 0.0, 1.0)
     if dilate > 0:
         try:
