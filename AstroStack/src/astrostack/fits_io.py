@@ -80,6 +80,76 @@ def discover_fits_files(input_dir: Path) -> list[Path]:
     return files
 
 
+_RAW_META_CACHE: dict = {}
+_RAW_META_LOCK = threading.Lock()
+
+_BITPIX_DTYPES = {
+    8: np.dtype(">u1"),   # FITS BITPIX=8 is unsigned (the standard)
+    16: np.dtype(">i2"),
+    32: np.dtype(">i4"),
+    64: np.dtype(">i8"),
+    -32: np.dtype(">f4"),
+    -64: np.dtype(">f8"),
+}
+
+
+def _raw_window_meta(path: Path):
+    """Raw-read metadata for :func:`read_tile`'s fast path (card 82), or
+    None when the file's header is outside the supported subset.
+
+    Supported: NAXIS == 2, BSCALE == 1, no BLANK masking, plain integer
+    or float BITPIX with the standard pseudo-unsigned BZERO.  Anything
+    else returns None and read_tile keeps the astropy path — a
+    correctness branch, not a failure.  Metadata is computed with ONE
+    astropy open per (path, size, mtime) and cached; every window read
+    afterwards is a raw seek+read + numpy conversion (GIL-free during
+    the I/O — measured: the astropy ``.section`` machinery held the GIL
+    enough that 31 producer workers barely overlapped).
+
+    The conversion semantics are pinned elementwise against astropy in
+    ``tests/test_fast_read_tile.py`` — the astropy path is the live
+    oracle.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    with _RAW_META_LOCK:
+        if key in _RAW_META_CACHE:
+            return _RAW_META_CACHE[key]
+    meta = None
+    try:
+        with open_fits(path, memmap=False) as hdus:
+            header = hdus[0].header
+            bitpix = int(header["BITPIX"])
+            bscale = float(header.get("BSCALE", 1.0))
+            bzero = float(header.get("BZERO", 0.0))
+            naxis = int(header.get("NAXIS", 0))
+            pseudo = bitpix > 0 and bzero == float(2 ** (bitpix - 1))
+            if (
+                naxis == 2
+                and "BLANK" not in header
+                and bscale == 1.0
+                and bitpix in _BITPIX_DTYPES
+                and (bzero == 0.0 or pseudo)
+            ):
+                dtype = _BITPIX_DTYPES[bitpix]
+                meta = {
+                    "offset": int(hdus[0]._data_offset),
+                    "width": int(header["NAXIS1"]),
+                    "height": int(header["NAXIS2"]),
+                    "itemsize": dtype.itemsize,
+                    "dtype": dtype,
+                    "bzero": bzero,
+                }
+    except Exception:
+        meta = None
+    with _RAW_META_LOCK:
+        _RAW_META_CACHE[key] = meta
+    return meta
+
+
 def read_tile(
     path: Path,
     y_start: int,
@@ -88,12 +158,35 @@ def read_tile(
     x_end: int | None = None,
 ) -> np.ndarray:
     try:
-        with open_fits(path, memmap=False) as hdus:
-            x_slice = slice(x_start, x_end)
-            return np.asarray(
-                hdus[0].section[y_start:y_end, x_slice],
-                dtype=np.float32,
-            )
+        meta = _raw_window_meta(path)
+        if meta is None:
+            with open_fits(path, memmap=False) as hdus:
+                x_slice = slice(x_start, x_end)
+                return np.asarray(
+                    hdus[0].section[y_start:y_end, x_slice],
+                    dtype=np.float32,
+                )
+        x_stop = meta["width"] if x_end is None else x_end
+        if not (0 <= y_start < y_end <= meta["height"]):
+            raise IndexError(
+                f"rows {y_start}:{y_end} outside 0:{meta['height']}")
+        if not (0 <= x_start <= x_stop <= meta["width"]):
+            raise IndexError(
+                f"columns {x_start}:{x_stop} outside 0:{meta['width']}")
+        rows = y_end - y_start
+        width = meta["width"]
+        item = meta["itemsize"]
+        need = rows * width * item
+        with open(path, "rb") as stream:
+            stream.seek(meta["offset"] + y_start * width * item)
+            buf = stream.read(need)
+        if len(buf) != need:
+            raise OSError(f"short read: {len(buf)} of {need} bytes")
+        raw = np.frombuffer(buf, dtype=meta["dtype"]).reshape(rows, width)
+        raw = raw[:, x_start:x_stop]
+        if meta["dtype"].kind == "f":
+            return raw.astype(np.float32)
+        return (raw.astype(np.float64) + meta["bzero"]).astype(np.float32)
     except (OSError, ValueError, IndexError) as exc:
         raise StackError(
             f"Could not read tile rows {y_start}:{y_end}, columns "
