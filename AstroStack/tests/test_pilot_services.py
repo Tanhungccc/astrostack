@@ -390,3 +390,68 @@ def test_explicit_onnx_forces_the_model_despite_the_identity_gate(
     except RuntimeError:
         pass  # explicit "onnx" fails loud - that is the documented contract
     assert calls, "'onnx' must force the model regardless of the sidecar"
+
+
+# ---------------------------------------------------------------- card 81
+# The double-denoise gate: a master already denoised by the local_bayes
+# service (SERVICES stamp) must NOT be denoised again by the finish chain
+# in "auto" mode (measured: the second NLM pass buys -1% fwhm / -1% stars
+# for ~30 s of wall).
+
+def _stamped_master(tmp_path, stamp=True):
+    master = _write_master(tmp_path, _sky_master(), name="stack_lb.fits")
+    if stamp:
+        from astropy.io import fits as _f
+        with _f.open(master, mode="update") as hd:
+            hd[0].header["SERVICES"] = "local_bayes"
+    return master
+
+
+def test_local_bayes_stamp_skips_the_finish_denoise(tmp_path, monkeypatch):
+    import astrostack.postprocess as _pp
+
+    master = _stamped_master(tmp_path, stamp=True)
+    calls = []
+    monkeypatch.setattr(
+        _pp, "nlmeans_denoise",
+        lambda image, **k: calls.append(1) or np.asarray(image, np.float32))
+    out = svc.run_auto_finish(master, (3, 256, 256))
+    assert out.is_file()
+    hdr = fits.getheader(out)
+    assert calls == [], "the chain must not denoise an already-denoised master"
+    assert "DENOISE-SKIPPED(local_bayes)" in str(hdr.get("FINCHAIN", "")), (
+        hdr.get("FINCHAIN"))
+
+
+def test_unstamped_master_still_denoises(tmp_path, monkeypatch):
+    import astrostack.postprocess as _pp
+
+    master = _stamped_master(tmp_path, stamp=False)
+    calls = []
+    monkeypatch.setattr(
+        _pp, "nlmeans_denoise",
+        lambda image, **k: calls.append(1) or np.asarray(image, np.float32))
+    out = svc.run_auto_finish(master, (3, 256, 256))
+    assert out.is_file()
+    assert calls, "without the local_bayes stamp the denoise step must run"
+    assert "+NLmeans" in str(fits.getheader(out).get("FINCHAIN", ""))
+
+
+def test_explicit_denoiser_bypasses_the_skip_gate(tmp_path, monkeypatch):
+    import astrostack.ai.onnx_denoise as od
+
+    master = _stamped_master(tmp_path, stamp=True)
+    model = _fake_model_with_sidecar(tmp_path, "some_other_stack.fits")
+    monkeypatch.setenv("ASTROSTACK_DENOISE_MODEL", str(model))
+    calls = []
+
+    def counting_create(*a, **k):
+        calls.append(1)
+        raise RuntimeError("synthetic load failure (card 81 test)")
+
+    monkeypatch.setattr(od, "try_create_denoiser", counting_create)
+    try:
+        svc.run_auto_finish(master, (3, 256, 256), finish_denoiser="onnx")
+    except RuntimeError:
+        pass  # explicit "onnx" fails loud - documented contract
+    assert calls, "explicit 'onnx' must bypass the local_bayes skip gate"

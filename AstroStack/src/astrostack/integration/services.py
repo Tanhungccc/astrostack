@@ -331,7 +331,26 @@ def run_auto_finish(
             if _sidecar.exists() else ""
         )
 
-    if finish_denoiser in ("auto", "onnx"):
+    # Card 81: the double-denoise gate.  The local_bayes service (card 61)
+    # already denoised the master (mean-preserving; its own record reports
+    # noise_ratio 0.65); running the chain's denoise on top measured -1 %
+    # fwhm / -1 % stars (mild over-smoothing) for ~30 s of wall (29.8 s
+    # NLM block measured on the 2106x3840 master).  When the master
+    # carries the service's SERVICES stamp and no explicit denoiser is
+    # demanded, the whole denoise step is skipped with a NAMED chain tag.
+    skip_denoise = False
+    if finish_denoiser == "auto":
+        try:
+            skip_denoise = "local_bayes" in str(
+                _fits.getheader(main_stack).get("SERVICES", ""))
+        except Exception:
+            skip_denoise = False
+    if skip_denoise:
+        chain_tag += "+DENOISE-SKIPPED(local_bayes)"
+        log.info(
+            "Finish denoise skipped: the master was already denoised by "
+            "the local_bayes service (card 81)")
+    if not skip_denoise and finish_denoiser in ("auto", "onnx"):
         from astrostack.ai.onnx_denoise import (
             resolve_model_path,
             try_create_denoiser,
@@ -402,7 +421,7 @@ def run_auto_finish(
                     denoiser = None
             except Exception:
                 denoiser = None
-    if denoiser is not None:
+    if not skip_denoise and denoiser is not None:
         from astrostack.ai.onnx_denoise import normalisation_from_sidecar
 
         _mode = "luma" if finish_denoise_luma else "rgb"
@@ -421,7 +440,7 @@ def run_auto_finish(
             log.warning("Finish denoiser: %s", denoiser_note)
         log.info("Finish denoiser: N2V ONNX (%s, mode=%s)",
                  denoiser.model_path, _mode)
-    else:
+    elif not skip_denoise:
         from astrostack.postprocess import nlmeans_denoise
 
         work = nlmeans_denoise(work)
