@@ -149,3 +149,48 @@ variables fixed: ASTROSTACK_CUDA_BATCH, --workers, warp device, fresh
 pairs in one session) with a per-pass moment dump at the boundary rows
 is the next experiment — it will show whether the pass-1 moments already
 differ (sample-level) or only the pass-2 decisions (window-level).
+
+## 8. Reproduction achieved — and the samples are EXONERATED
+
+**Reproduction**: the drift triggers across a load gap (a 12-minute full
+suite run between stack runs) with probability ~2/3 in this session:
+
+| pair | route | result |
+|---|---|---|
+| A vs B | streaming | 24699 px, one band's lower rows (y 2254-2414), median 6.9, max 45 |
+| A vs B | buffered | **0 px** |
+| E vs F | streaming | **1 035 543 px**, y 2737-2897 (crosses a band boundary), median 3.65, max 102.7 |
+| G vs H | streaming | 0 px (trigger is probabilistic) |
+
+**The producer is bit-deterministic**: 1920 tile hashes (24 bands x 20
+frames x 4 stream passes — the instrument shows its own trigger) are
+IDENTICAL across the drifted E/F pair.  Every warped/prepared tile the
+stream ever saw was the same.  So the drift lives in the streaming
+sigma-clip ACCUMULATION/DECISION chain — despite add_moment_batch being
+partition-invariant on the real GPU (7 partitions tested) and the shim,
+and despite batch_size being a constant 8 here (the VRAM formula
+saturates at min(8, ...)).
+
+Buffered-route immunity is now triple-confirmed (0 px x3): the card-74
+route change protects the product path by construction (one drain, host
+gather, sequential fp64), while the streaming path (only reachable above
+the 2 GiB budget — 800-frame sessions) still drifts.
+
+## 9. The armed instrument (next drifted pair = answer)
+
+`drift_repro3.py` dumps EVERY `finish_moments` result (full height, 96
+calls/run = 24 bands x 4 passes) and all 24 band result arrays per run.
+Comparison is stage-by-stage: pass-1 moments differ => the accumulation
+sees different samples than the hash probe (torn reads?); moments
+identical but band results differ => the final-mean path; band results
+identical but masters differ => the memmap write.  Validated on the
+non-drifting G/H pair (all stages identical).  The trigger is
+probabilistic — keep the probe armed and compare the next pair.
+
+Live suspect ranking for the streaming chain: GPU memory-pool state
+(`pool_guard` drains, recycled buffers) interacting with multi-threaded
+CuPy use across 31 producer threads; CuPy stream/concurrency effects on
+the moment kernels; a torn read of shared state.  None of these survive
+the hash evidence for the SAMPLES, so it must be between
+`add_moment_batch` input and the written band — a narrower box than it
+looks: the moments, the clip mask, or the float32 cast on the way out.
