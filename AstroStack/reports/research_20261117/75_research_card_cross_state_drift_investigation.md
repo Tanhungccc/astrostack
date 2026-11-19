@@ -194,3 +194,36 @@ the moment kernels; a torn read of shared state.  None of these survive
 the hash evidence for the SAMPLES, so it must be between
 `add_moment_batch` input and the written band — a narrower box than it
 looks: the moments, the clip mask, or the float32 cast on the way out.
+
+## 10. Two more suspects killed by tooling; a new signature re-opens the box
+
+**compute-sanitizer --tool racecheck** (CUDA 13.4) over the EXACT
+production calls in the suspect box (CUDA `create_moment_accumulator` /
+`add_moment_batch` / `finish_moments` + `warp_device_batch`, 3 trials x
+4 passes x 3 batches): **0 hazards**.  GPU-kernel data races are dead
+(the full-pipeline racecheck timed out at 1 h — the micro-target covers
+the box in minutes; keep this pattern for future kernel-suspect work).
+
+**Accumulator garbage is dead**: both backends create moment
+accumulators with explicit `cp.zeros` / `np.zeros` (checked after the
+pool-state suspicion).
+
+**New signature — the drift windows are NOT band-aligned**: A/B drifted
+rows 2254-2414 (band boundary 2240/2400, offset +14 at both ends), E/F
+2737-2897 (boundary 2720/2880, offset +17 both ends), the original
+3703-3839 — each a ~160-row window at a VARIABLE offset.  A differing
+BAND result would change exactly one 160-row, boundary-aligned band.
+So the band arrays cannot be the source — the divergence must lie in a
+row-chunked layer that is not band-aligned: the result_map memmap write,
+the final FITS write, or an unmodelled row-block somewhere.
+
+**Write-path verification added** (and passing on 8 clean runs): each
+run's master is now compared row-by-row against its own band dumps —
+`master[y:y+rows] == moveaxis(band)` exactly.  On the next drifted pair
+this check answers write-path-vs-band-results directly, no further
+inference needed.
+
+Live suspect ranking after s10: the result_map/memmap-to-FITS write path
+under memory pressure; an unmodelled row-block layer; host-side
+torn/aliased memmap views.  The instrument (band dumps + per-pass
+moments + write-path check) catches all three on the next trigger.
