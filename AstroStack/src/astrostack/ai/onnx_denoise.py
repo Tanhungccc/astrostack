@@ -341,12 +341,24 @@ class OnnxDenoiser:
         return out
 
 
-def try_create_denoiser(model_path: Optional[str] = None, use_gpu: bool = True) -> Optional[OnnxDenoiser]:
+def resolve_model_path(model_path: Optional[str] = None) -> Optional[str]:
+    """Which ONNX model WOULD be served — without creating a session.
+
+    Extracted from :func:`try_create_denoiser` (card 80) so callers can
+    run cheap policy gates (like the model-identity check) BEFORE paying
+    for onnxruntime session initialisation — measured 75.7 s per finish
+    run, wasted whenever the gate then rejected the model.
+    """
     if model_path is None:
         model_path = os.environ.get("ASTROSTACK_DENOISE_MODEL")
     if not model_path or not os.path.exists(model_path):
         default = OnnxDenoiser.default_model_path()
         model_path = str(default) if default else None
+    return model_path
+
+
+def try_create_denoiser(model_path: Optional[str] = None, use_gpu: bool = True) -> Optional[OnnxDenoiser]:
+    model_path = resolve_model_path(model_path)
     if not model_path:
         return None  # no model installed — callers surface their own prompts
     # A model exists: any failure to serve it is LOUD, never a silent

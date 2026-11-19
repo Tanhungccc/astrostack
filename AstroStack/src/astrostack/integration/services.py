@@ -321,42 +321,77 @@ def run_auto_finish(
     work = np.moveaxis(data, 0, -1) if channels_first else data
     denoiser = None
     denoiser_note = None
-    if finish_denoiser in ("auto", "onnx"):
-        from astrostack.ai.onnx_denoise import try_create_denoiser
 
-        try:
-            denoiser = try_create_denoiser()
-        except Exception as exc:
-            if finish_denoiser == "onnx":
-                raise  # explicit "onnx": the user demanded the model — loud
-            # S25 / AP-17 (fixed here, card 57): a missing CUDA EP must not
-            # kill a finished stack at the last cosmetic step.  Named
-            # fallbacks only — the reason is printed and stamped into
-            # FINCHAIN, never swallowed (doctrine #5).
+    def _model_sidecar_source(model_path: str) -> str:
+        import json as _json
+
+        _sidecar = Path(model_path).with_suffix(".json")
+        return (
+            _json.loads(_sidecar.read_text()).get("source", "")
+            if _sidecar.exists() else ""
+        )
+
+    if finish_denoiser in ("auto", "onnx"):
+        from astrostack.ai.onnx_denoise import (
+            resolve_model_path,
+            try_create_denoiser,
+        )
+
+        # Card 80: the model-identity gate runs BEFORE the session is
+        # created.  onnxruntime session init measured 75.7 s per finish run
+        # and the "auto" policy then rejected the model (trained on a
+        # different stack) and fell back to NL-means anyway — the whole cost
+        # bought nothing.  The sidecar probe needs only the model PATH
+        # (``resolve_model_path``); the post-creation check below is kept
+        # unchanged as the authoritative gate.
+        skip_creation = False
+        if finish_denoiser == "auto":
             try:
-                denoiser = try_create_denoiser(use_gpu=False)
-                denoiser_note = f"N2V fell back to CPU: {exc}"
-            except Exception as exc2:
-                denoiser = None
-                denoiser_note = (
-                    f"N2V unavailable: {exc}; CPU attempt also failed: {exc2}"
-                )
+                _mp = resolve_model_path()
+                if _mp is not None:
+                    _src = _model_sidecar_source(_mp)
+                    if Path(_src).resolve() != main_stack.resolve():
+                        skip_creation = True
+                        denoiser_note = (
+                            f"N2V model trained on {_src or '<unknown>'} "
+                            "(not this stack) — skipped before session init"
+                        )
+                        log.info(
+                            "Finish denoiser: N2V model was trained on %s, "
+                            "not this stack — falling back to NL-means "
+                            "(use finish_denoiser='onnx' to force it)",
+                            _src or "<unknown>",
+                        )
+            except Exception:
+                skip_creation = False  # the post-check below stays in charge
+        if not skip_creation:
+            try:
+                denoiser = try_create_denoiser()
+            except Exception as exc:
+                if finish_denoiser == "onnx":
+                    raise  # explicit "onnx": the user demanded the model — loud
+                # S25 / AP-17 (fixed here, card 57): a missing CUDA EP must not
+                # kill a finished stack at the last cosmetic step.  Named
+                # fallbacks only — the reason is printed and stamped into
+                # FINCHAIN, never swallowed (doctrine #5).
+                try:
+                    denoiser = try_create_denoiser(use_gpu=False)
+                    denoiser_note = f"N2V fell back to CPU: {exc}"
+                except Exception as exc2:
+                    denoiser = None
+                    denoiser_note = (
+                        f"N2V unavailable: {exc}; CPU attempt also failed: {exc2}"
+                    )
         if denoiser is not None and finish_denoiser == "auto":
             # N2V is self-trained: a model trained on a DIFFERENT stack
             # sees this stack's noise statistics as out-of-distribution
-            # and either flattens structure or ADDS high-frequency noise
+            # and either flattens structure or ADDs high-frequency noise
             # (measured on a 48-frame stack with the 825-frame model).
             # "auto" therefore only trusts a model trained on THIS stack
             # (sidecar "source" == the stack file); anything else falls
             # back to NL-means.  Explicit "onnx" still forces the model.
             try:
-                import json as _json
-
-                _sidecar = Path(denoiser.model_path).with_suffix(".json")
-                _src = (
-                    _json.loads(_sidecar.read_text()).get("source", "")
-                    if _sidecar.exists() else ""
-                )
+                _src = _model_sidecar_source(str(denoiser.model_path))
                 if Path(_src).resolve() != main_stack.resolve():
                     log.info(
                         "Finish denoiser: N2V model was trained on %s, "

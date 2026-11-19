@@ -245,6 +245,10 @@ class TestAutoFinish:
             f'{{"scale": 2.0, "source": "{other_stack.as_posix()}"}}'
         )
         monkeypatch.setattr(_od, "try_create_denoiser", lambda: _StubDenoiser(model))
+        # card 80: the identity gate resolves the model path BEFORE
+        # session creation - point the resolver at the stub model too
+        monkeypatch.setattr(_od, "resolve_model_path",
+                            lambda model_path=None: str(model))
 
         rng = np.random.default_rng(1)
         files = []

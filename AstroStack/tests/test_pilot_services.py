@@ -317,3 +317,76 @@ def test_agent_summary_honest_about_services(tmp_path):
     assert ("colour" in summary["not_applied"]) != bool(
         s.get("palette") or s.get("color_cal") is not None
     )
+
+
+# ---------------------------------------------------------------- card 80
+# The model-identity gate must run BEFORE onnxruntime session init
+# (measured 75.7 s per finish run, spent on a session the "auto" policy
+# then rejected).
+
+def _fake_model_with_sidecar(tmp_path, source):
+    model = tmp_path / "n2v.onnx"
+    model.write_bytes(b"fake-onnx")
+    side = tmp_path / "n2v.json"
+    side.write_text(json.dumps({"source": source}), encoding="utf-8")
+    return model
+
+
+def test_mismatched_model_is_skipped_before_session_init(tmp_path, monkeypatch):
+    import astrostack.ai.onnx_denoise as od
+
+    master = _write_master(tmp_path, _sky_master(), name="stack.fits")
+    model = _fake_model_with_sidecar(tmp_path, "some_other_stack.fits")
+    monkeypatch.setenv("ASTROSTACK_DENOISE_MODEL", str(model))
+    calls = []
+
+    def counting_create(*a, **k):
+        calls.append(1)
+        raise AssertionError("session init must not run for a mismatched model")
+
+    monkeypatch.setattr(od, "try_create_denoiser", counting_create)
+    out = svc.run_auto_finish(master, (3, 256, 256))
+    assert out.is_file()
+    hdr = fits.getheader(out)
+    assert calls == [], "the identity gate must skip session init"
+    assert "NLmeans" in str(hdr.get("FINCHAIN", "")), hdr.get("FINCHAIN")
+
+
+def test_matching_model_still_attempts_session_init(tmp_path, monkeypatch):
+    import astrostack.ai.onnx_denoise as od
+
+    master = _write_master(tmp_path, _sky_master(), name="stack.fits")
+    model = _fake_model_with_sidecar(
+        tmp_path, str((tmp_path / "stack.fits").resolve()))
+    monkeypatch.setenv("ASTROSTACK_DENOISE_MODEL", str(model))
+    calls = []
+
+    def failing_create(*a, **k):
+        calls.append(1)
+        raise RuntimeError("synthetic load failure (card 80 test)")
+
+    monkeypatch.setattr(od, "try_create_denoiser", failing_create)
+    out = svc.run_auto_finish(master, (3, 256, 256))
+    assert out.is_file()
+    assert calls, "a model trained on THIS stack must be attempted"
+
+
+def test_explicit_onnx_forces_the_model_despite_the_identity_gate(
+        tmp_path, monkeypatch):
+    import astrostack.ai.onnx_denoise as od
+
+    master = _write_master(tmp_path, _sky_master(), name="stack.fits")
+    model = _fake_model_with_sidecar(tmp_path, "some_other_stack.fits")
+    monkeypatch.setenv("ASTROSTACK_DENOISE_MODEL", str(model))
+    calls = []
+
+    def failing_create(*a, **k):
+        calls.append(1)
+        raise RuntimeError("synthetic load failure (card 80 test)")
+
+    monkeypatch.setattr(od, "try_create_denoiser", failing_create)
+    try:
+        svc.run_auto_finish(master, (3, 256, 256), finish_denoiser="onnx")
+    except RuntimeError:
+        pass  # explicit "onnx" fails loud - that is the documented contract
+    assert calls, "'onnx' must force the model regardless of the sidecar"
