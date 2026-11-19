@@ -110,3 +110,42 @@ suspects: GPU/debayer scheduling in the producer threads under external
 load, or a state-dependent path in the last-band tail.  Next: a spaced
 reproduction with everything pinned (ASTROSTACK_CUDA_BATCH, --workers,
 warp device) and a diff against this card's signatures.
+
+## 7. Signature sharpened (same session, telemetry + pixel forensics)
+
+**Telemetry forensics** (`.astrostack-telemetry.jsonl` — the audit log
+worked exactly as designed; it is a DOT-file, easy to miss in listings):
+the runs record `dispatch vram_free_mb` (7041 MB here — it varies with
+peer GPU load), the cosmetic prep splits 20 frames into VRAM-bounded
+sub-chunks (8/8/4), and `gpu_warp_kernel mode=cpu_cv2_fallback
+reason=combiner_unsupported` fires exactly for host-only combiners
+(winsorized-sigma blocks the semi-fused device warp — a per-run
+deterministic decision, not the drift).
+
+**Pixel forensics of the drifted pair** (50676 px, last band's lower
+137 rows):
+
+- 83 % of the region's pixels are BIT-identical; 17 % differ.
+- Changed pixels are SKY pixels (median 1206 = the sky level; only 16
+  of them bright) — so this is NOT an outlier-flip at star cores.
+- Signed delta: mean -2.4 ADU, std 9.9, per-row mean -2..-3.8 constant
+  across the region, all three channels alike; sharp zero above y=3703.
+- Magnitude math: |delta| median 8-14 = a ~2-3 sigma sample entering /
+  leaving the sigma-clip window ((2-3 sigma)/(N-1) with N=20) and max
+  99.8 = one ~2 kADU sample flipping — i.e. **clip-window flips at
+  moderately-outlying samples**, with a slight positive-sample-removed
+  bias in one run.
+
+**Sixth suspect cleared**: the cosmetic sortnet twin's VRAM-bounded
+sub-chunk split — tested on the REAL GPU: [8] vs [3,3,2] vs [1x8]
+partitions give 0 px (the `_cosmetic_class_mads` floors are per-frame,
+the card-42 claim holds where it can actually run — its pin skips on a
+busy GPU per S23).
+
+**Still open**: WHY the clip windows differ in exactly rows 3703-3839
+(= 3840-137; the boundary is sharp and does not match any chunk/tile/
+coverage boundary found so far).  The pinned spaced-reproduction (all
+variables fixed: ASTROSTACK_CUDA_BATCH, --workers, warp device, fresh
+pairs in one session) with a per-pass moment dump at the boundary rows
+is the next experiment — it will show whether the pass-1 moments already
+differ (sample-level) or only the pass-2 decisions (window-level).
