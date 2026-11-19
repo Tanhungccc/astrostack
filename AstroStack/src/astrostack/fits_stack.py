@@ -4051,14 +4051,30 @@ def _warp_tile_rgb_keys(
             off_y=off_y,
         )
         return cp.asnumpy(out_dev)[0]
-    return cv2.remap(
-        rgb_source,
-        map_x,
-        map_y,
-        interpolation=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0,
-    )
+    # Loud CPU fallback = the CANONICAL warp contract (card 75 s3): the
+    # plain ``cv2.remap`` that used to live here is a THIRD implementation
+    # outside the pinned 1e-5 warp contract (measured, same machine state:
+    # every pixel differs, median 1.9 ADU = rel ~5e-4, max 1259.9 ADU at
+    # star cores) and it ZERO-fills out-of-bounds where the device kernel
+    # produces NaN.  Routing through ``_cpu_keys_warp_batch`` — the exact
+    # two-remap chain ``_host_cv2_reference`` that
+    # tests/test_fused_warp_parity.py pins — keeps the fallback within
+    # contract by construction (device ~= chain <= 1e-5, chain == chain
+    # bit-exact) and inherits the kernel's NaN out-of-bounds semantics.
+    # Dither-free: the per-frame route passes fdx=fdy=0 (the clamp branch
+    # cannot fire), matching the device call above.
+    acoeffs = np.zeros((1, 8), dtype=np.float32)
+    acoeffs[0, :6] = np.asarray(source_map, dtype=np.float32).reshape(6)
+    return _cpu_keys_warp_batch(
+        np.ascontiguousarray(rgb_source[None]),
+        acoeffs,
+        out_shape=tuple(map_x.shape),
+        x_start=x_start,
+        y_start=y_start,
+        off_x=off_x,
+        off_y=off_y,
+        clamp_bounds=None,
+    )[0]
 
 
 def _cpu_keys_warp_batch(

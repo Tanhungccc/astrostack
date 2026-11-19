@@ -60,3 +60,53 @@ everywhere — two different signatures.)
 
 The measurement-integrity rule (same-state A/B or both-fresh) is already
 in AGENTS; this card is the evidence behind it.
+
+## 5. Results of the s4 experiments (2026-11-19, same-session A/Bs)
+
+**Exp 1 — forced band-halving: CLEARED (0 px).**  A proxy combiner
+raised a synthetic OOM on each tile's first attempt, driving the REAL
+`_OOM_MAX_HALVINGS` path (160-row bands -> 80-row chunks; 23 loud
+"retrying with 80-row chunks" prints, ZERO CPU fallbacks).  Chunked vs
+unchunked masters: **0 px differ** — the halving is pixel-invariant
+(the S27 halo covers chunk windows too).  The tiles are 24 full-width
+160-row bands (the first probe attempt used a >=200-row threshold and
+never fired — a vacuous 0 px that I caught because no halving print
+appeared; the instrumentation must SHOW its trigger).
+
+**Exp 2 — valid-coverage correlation: partial, not the boundary.**
+Coverage (per-frame affine in-bounds mask summed over 20 frames):
+changed pixels exist at FULL coverage (21871 of 50676 at N_valid=20,
+0.3 % of those pixels) and the changed FRACTION rises as coverage drops
+(8 % at N_valid=13) — coverage amplifies but does not localize.  The
+sharp y=3703 boundary is NOT a coverage boundary (mean N_valid 19.73
+on both sides).  New structural fact: 3703 sits inside the LAST band
+(rows 3680-3840); the drift occupies only that band's lower 137 rows.
+
+**Item 3 — fallback contract synced (landed).**  `_warp_tile_rgb_keys`'s
+loud host fallback now routes through `_cpu_keys_warp_batch` (the exact
+`_host_cv2_reference` two-remap chain the parity tests pin): device
+~= chain <= 1e-5 by the existing pin, chain == chain bit-exact, and the
+fallback inherits the kernel's NaN out-of-bounds semantics (the old
+cv2.remap zero-filled).  Pins: `tests/test_per_frame_warp_fallback_contract.py`
+(3 tests, CPU-runnable).
+
+**Consequence found while re-greening the suite**: `test_sentinel_repair`
+had a quality bar calibrated on the OLD off-contract fallback (0.57
+sigma).  Under the canonical warp the sentinel's remnant on the 1-px
+trail construction is **+4.54 ADU = 0.81 sigma** — and that is what GPU
+machines ALWAYS produced (the chain IS the device kernel's math).  The
+sentinel contract holds (repaired by sentinel, offender named, residual
+POSITIVE, 99.5 % removed); the bar moved 0.6 -> 0.9 with the measured
+row in the docstring.  This is the card-75 finding biting a quality
+threshold: the off-contract fallback was feeding different pixels to
+quality decisions.
+
+## 6. What remains open for the drift
+
+Batch partitions, workers, registration, band-halving, warp-route mix:
+all cleared.  The changed region (last band's lower 137 rows, coverage-
+amplified) + smooth 8-14 ADU still lacks a mechanism.  Remaining
+suspects: GPU/debayer scheduling in the producer threads under external
+load, or a state-dependent path in the last-band tail.  Next: a spaced
+reproduction with everything pinned (ASTROSTACK_CUDA_BATCH, --workers,
+warp device) and a diff against this card's signatures.
