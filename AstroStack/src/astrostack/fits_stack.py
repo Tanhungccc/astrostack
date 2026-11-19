@@ -2630,6 +2630,7 @@ def _compute_auto_weights(
 
 _TELEMETRY_WRITE_FAILURES = 0
 _TELEMETRY_WARNING_EMITTED = False
+_COSMETIC_DEVICE_FALLBACKS = 0
 
 
 def _telemetry(event: dict, output_path: Path | None) -> None:
@@ -3177,11 +3178,24 @@ def _calibration_metadata(path: Path) -> tuple[str | None, bool | None, float | 
     )
 
 
+def _device_cosmetic_enabled() -> bool:
+    """Kill switch for the device cosmetic route (mirrors
+    ``ASTROSTACK_WARP_DEVICE``): ``ASTROSTACK_COSMETIC_DEVICE=0`` forces
+    the host recipe everywhere."""
+    import os
+
+    return os.environ.get("ASTROSTACK_COSMETIC_DEVICE", "").strip() not in {
+        "0", "off", "false",
+    }
+
+
 def _cosmetic_tile(
     tile: np.ndarray,
     saturation_mask: np.ndarray | None,
     warm_fraction: float = 0.0,
     site_map: np.ndarray | None = None,
+    *,
+    backend: "CpuBackend | CudaBackend | None" = None,
 ) -> np.ndarray:
     """Hot/warm-pixel cleanup on the calibrated CFA tile (pre-debayer).
 
@@ -3191,6 +3205,18 @@ def _cosmetic_tile(
     frame-relative threshold (see ``cosmetic_correction``).  Saturated pixels
     are excluded (they are signal, not defects, and the saturation mask
     handles them separately).
+
+    Device route (card 75 / D3, 2026-11-19): the sorting-network twin
+    (``_cosmetic_mosaic_batch_device`` — 190x measured per frame, card 42)
+    replaces the host recipe on the CUDA backend when the call is in the
+    twin's pinned domain (no ``site_map``, no saturation masking): the
+    parity chain kernel == reference twin == ``cosmetic_correction`` is
+    bitwise (``tests/test_cosmetic_kernel_parity.py``), so the route swap
+    is pixel-identical by pinned contract.  Device failures fall back to
+    the host recipe LOUDLY (one named stderr/telemetry event per run,
+    doctrine 5 — never silently).  Measured here: the host cosmetic was
+    236 s cumulative over a 72 s engine wall (500 window calls at
+    0.47 s) — the top CPU cost of the tiled producer.
     """
     from astrostack.cosmetic import cosmetic_correction
 
@@ -3199,11 +3225,42 @@ def _cosmetic_tile(
     if saturation_mask is not None:
         protect = np.asarray(saturation_mask, dtype=bool)
         work = np.where(protect, np.nan, work)
+    site = (None if site_map is None
+            else np.where(protect, False, site_map) if protect is not None
+            else site_map)
+    if site is None and protect is None:
+        cp = getattr(backend, "_cp", None)
+        if cp is not None and _device_cosmetic_enabled():
+            try:
+                from astrostack.gpu.registration_gpu import (
+                    _cosmetic_mosaic_batch_device,
+                )
+
+                dev = cp.asarray(work[None], dtype=cp.float32)
+                fixed = cp.asnumpy(
+                    _cosmetic_mosaic_batch_device(cp, dev, warm_fraction)
+                )[0]
+                return fixed.astype(np.float32, copy=False)
+            except (BackendError, RuntimeError, MemoryError, ValueError) as exc:
+                global _COSMETIC_DEVICE_FALLBACKS
+                _COSMETIC_DEVICE_FALLBACKS += 1
+                if _COSMETIC_DEVICE_FALLBACKS == 1:
+                    print(
+                        f"astrostack: device cosmetic failed "
+                        f"({type(exc).__name__}: {str(exc)[:80]}); using the "
+                        "host recipe for the remaining tiles.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    _telemetry(
+                        {
+                            "event": "cosmetic_device_fallback",
+                            "reason": f"{type(exc).__name__}: {str(exc)[:120]}",
+                        },
+                        None,
+                    )
     corrected, _ = cosmetic_correction(
-        work, sigma=8.0, warm_fraction=warm_fraction,
-        site_map=(None if site_map is None
-                  else np.where(protect, False, site_map) if protect is not None
-                  else site_map))
+        work, sigma=8.0, warm_fraction=warm_fraction, site_map=site)
     if protect is not None:
         corrected = np.where(protect, tile, corrected)
     return corrected.astype(np.float32, copy=False)
@@ -4340,6 +4397,7 @@ def _prepare_aligned_tile(
                     "cosmetic correction",
                     lambda tile, _region: _cosmetic_tile(
                         tile, saturation_mask, warm_fraction,
+                        backend=backend,
                         site_map=(
                             None if warm_site_map is None else
                             warm_site_map[_region.y_start:_region.y_end,
