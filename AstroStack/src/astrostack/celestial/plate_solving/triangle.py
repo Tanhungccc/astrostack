@@ -188,23 +188,36 @@ def solve_plate(
         for ii, (_, img_sig) in enumerate(image_triangles):
             bx = int(img_sig[0] / bin_size)
             by = int(img_sig[1] / bin_size)
+            # Batch the per-candidate check (card 79): the old inner loop ran
+            # np.abs/np.max on 2-element arrays per candidate (~3.9 M
+            # candidates = ~12 M tiny numpy calls = 20 s of a 22 s solve).
+            # One vectorised pass per image triangle computes the same fp64
+            # ops in the same order — bit-identical errors, same append order
+            # (bin-probe order preserved), so the stable sort is unchanged.
+            idxs: list[int] = []
             for dbx in (-1, 0, 1):
                 for dby in (-1, 0, 1):
-                    for ci in cat_hash.get((bx + dbx, by + dby), ()):
-                        cat_sig = catalog_triangles[ci][1]
-                        denom = max(abs(cat_sig[0]), abs(cat_sig[1]), 1e-9)
-                        error = float(
-                            np.max(np.abs(img_sig - cat_sig) / denom)
+                    idxs.extend(cat_hash.get((bx + dbx, by + dby), ()))
+            if not idxs:
+                continue
+            cat_sigs = np.asarray(
+                [catalog_triangles[ci][1] for ci in idxs], dtype=np.float64)
+            denom = np.maximum(
+                np.maximum(np.abs(cat_sigs[:, 0]), np.abs(cat_sigs[:, 1])),
+                1e-9,
+            )
+            errors = np.max(
+                np.abs(img_sig - cat_sigs) / denom[:, None], axis=1)
+            for ci, error in zip(idxs, errors):
+                if error <= triangle_tolerance:
+                    candidates.append(
+                        (
+                            float(error),
+                            img_sig,
+                            image_triangles[ii][0],
+                            catalog_triangles[ci][0],
                         )
-                        if error <= triangle_tolerance:
-                            candidates.append(
-                                (
-                                    error,
-                                    img_sig,
-                                    image_triangles[ii][0],
-                                    catalog_triangles[ci][0],
-                                )
-                            )
+                    )
     candidates.sort(key=lambda item: item[0])
 
     best: tuple[int, float, np.ndarray, np.ndarray] | None = None

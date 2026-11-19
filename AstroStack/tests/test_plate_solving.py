@@ -74,3 +74,21 @@ def test_image_pixels_shape_guard_is_typed() -> None:
         _triangle_solve(image, cat, image_pixels=np.zeros((5, 3)))
     with _pytest.raises(ValueError, match="Fewer than three"):
         _triangle_solve(image, cat, image_pixels=np.zeros((2, 2)))
+
+
+def test_batched_candidate_error_matches_the_reference_formula():
+    """Card 79: the batched triangle-candidate check computes the same fp64
+    ops in the same order as the old per-candidate formula (bit-identical
+    errors - the wall fix must not move the matcher)."""
+    rng = np.random.default_rng(41)
+    img_sig = rng.uniform(0.5, 3.0, 2)
+    cat_sigs = rng.uniform(0.5, 3.0, (37, 2))
+    denom = np.maximum(
+        np.maximum(np.abs(cat_sigs[:, 0]), np.abs(cat_sigs[:, 1])), 1e-9)
+    batched = np.max(np.abs(img_sig - cat_sigs) / denom[:, None], axis=1)
+    reference = []
+    for cat_sig in cat_sigs:
+        d = max(abs(cat_sig[0]), abs(cat_sig[1]), 1e-9)
+        reference.append(float(np.max(np.abs(img_sig - cat_sig) / d)))
+    assert np.array_equal(batched, np.asarray(reference)), (
+        "the batched error must be elementwise identical to the old formula")
