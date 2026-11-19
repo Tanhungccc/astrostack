@@ -227,3 +227,55 @@ Live suspect ranking after s10: the result_map/memmap-to-FITS write path
 under memory pressure; an unmodelled row-block layer; host-side
 torn/aliased memmap views.  The instrument (band dumps + per-pass
 moments + write-path check) catches all three on the next trigger.
+
+## 11. ROOT CAUSE FOUND AND FIXED — the pinned-staging pool tore async DMAs
+
+**The break-through was topology, not timing**: the pairwise master
+matrix showed **13 of 14 runs IDENTICAL across all states, gaps and
+routes** — the "cross-state drift" was really **2 corrupted runs out of
+22** (B_stream, F_stream), both on the streaming route.  A rare per-run
+fault, not a state difference.  And 18/18 runs carrying the combiner
+wrapper were clean vs 2/6 without it — a statistically significant
+Heisenbug (p~0.04): the wrapper's per-frame hashing changed the
+consumer/producer timing and masked the race.
+
+**The race** (`astrostack/gpu/staging.py::staged_upload`): the pool
+hands the SAME pinned buffer to the next same-size upload, but
+``device.set(staged)`` is an **async DMA** — the next upload overwrites
+the buffer while the previous copy is still queued behind other stream
+work (the 31-thread producer's warp kernels).  The first upload's device
+copy silently receives the second batch's bytes.  Empirical repro on the
+real GPU, 5/5 corrupted (0.5-67 M wrong px in upload A; upload B fine).
+
+Why every earlier probe missed it: the producer-side hashes saw CLEAN
+tiles (the overwrite happens after production, before the combiner's
+consume); the moment kernels were racecheck-clean (the race is host-side
+buffer reuse, not a kernel hazard); accumulators were zero-init; batch
+partitioning was exact.  The buffered combine path was immune because it
+uploads ONCE per band (no second upload to race).
+
+**The fix**: each pool entry carries a last-use CUDA event; a reuse
+synchronises on it BEFORE overwriting (`entry.event.synchronize()`),
+and `entry.event.record()` follows each `device.set()`.  Verified:
+the 5/5 corruption repro is now 5/5 clean; H2D throughput 6.4-6.6 GB/s
+(256 MB uploads, near PCIe peak — the 5.8x pinned-staging win is kept).
+Pinned by `tests/test_staged_upload_reuse_safety.py` (3 tests): a
+CPU-runnable stub that SIMULATES DMA semantics (a copy reads the pinned
+buffer at flush time — the corruption reproduces deterministically on
+CPU, S23-compliant), a demonstrator that must show the race when no wait
+happens, and the flush-then-reuse correctness case.
+
+Full suite **1974 passed / 24 skipped / 0 failed**.
+
+## 12. What the investigation cost and what it bought
+
+The chase (cards 74-75) cleared NINE suspects with hard evidence (batch
+partitions, workers, registration, band-halving, warp-route mix, GPU
+kernel races via racecheck, accumulator garbage, cosmetic-twin
+partitioning, producer samples) and produced four shipped improvements
+along the way: the sigma-clip single-drain route (2.2x engine), the
+canonical warp fallback (contract parity), batch-partition invariance
+pins, and now a real data-corruption fix.  The method that found it:
+instrument until the instrument is proven non-vacuous, exonerate by
+hash, and let the PAIRWISE MATRIX re-frame the question when the model
+stops fitting the evidence.

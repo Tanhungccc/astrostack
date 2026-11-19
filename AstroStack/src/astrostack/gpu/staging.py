@@ -16,6 +16,16 @@ process-lifetime — VRAM is untouched, this is host pinned RAM.
 
 Bit-exactness: the copy is a plain float32 memcpy — the device array is
 byte-identical to ``cp.asarray(host)``.
+
+Reuse safety (card 75 root cause, 2026-11-19): ``device.set(staged)`` is
+an ASYNC DMA, and the pool hands the SAME pinned buffer to the next
+same-size upload.  Overwriting the buffer while the previous copy is
+still queued behind other stream work tore the upload — measured 5/5
+repros on the real GPU (0.5-67 M wrong px in the first upload's device
+copy) and it was the cross-state master corruption (2 of 22 streaming
+runs; the buffered combine path uploads once per band and was immune).
+Each pool entry therefore carries a last-use CUDA event; a reuse
+synchronises on it BEFORE overwriting the buffer.
 """
 
 from __future__ import annotations
@@ -30,18 +40,37 @@ _pool: Dict[int, Any] = {}
 _pool_lock = threading.Lock()
 
 
-def _pinned_buffer_for(nbytes: int, cp: Any) -> Any:
-    """Return a pinned host buffer of exactly ``nbytes`` bytes (pool)."""
+class _StagedEntry:
+    """One pinned buffer plus the event marking its last DMA completion."""
+
+    __slots__ = ("buffer", "event")
+
+    def __init__(self, buffer: Any, event: Any) -> None:
+        self.buffer = buffer
+        self.event = event
+
+
+def _pinned_buffer_for(nbytes: int, cp: Any) -> _StagedEntry:
+    """Return the pooled pinned entry for ``nbytes``, safe to overwrite."""
     with _pool_lock:
-        buffer = _pool.get(nbytes)
-        if buffer is None:
+        entry = _pool.get(nbytes)
+        if entry is None:
             if sum(_pool) + nbytes > _MAX_STAGED_BYTES:
                 # Drop the whole pool rather than leak pinned memory: the
                 # upload still works pageable (this is only a fast path).
                 _pool.clear()
-            buffer = cp.cuda.alloc_pinned_memory(nbytes)
-            _pool[nbytes] = buffer
-        return buffer
+            entry = _StagedEntry(
+                cp.cuda.alloc_pinned_memory(nbytes),
+                cp.cuda.Event(disable_timing=True),
+            )
+            _pool[nbytes] = entry
+        else:
+            # The previous upload's DMA from this buffer must have COMPLETED
+            # before we overwrite it (card 75): the copy is enqueued, not
+            # executed — a busy stream (the threaded producer's warp kernels)
+            # can still be holding it when this call wants the buffer back.
+            entry.event.synchronize()
+        return entry
 
 
 def staged_upload(
@@ -79,12 +108,13 @@ def staged_upload(
         # the asarray call sites instead of staging 2× the bytes.
         array = array.astype(np.float32)
     nbytes = array.nbytes
-    buffer = _pinned_buffer_for(nbytes, cp)
-    staged = np.frombuffer(buffer, dtype=array.dtype, count=array.size)
+    entry = _pinned_buffer_for(nbytes, cp)
+    staged = np.frombuffer(entry.buffer, dtype=array.dtype, count=array.size)
     staged = staged.reshape(array.shape)
     staged[...] = array
     device = cp.empty(array.shape, dtype=array.dtype)
     device.set(staged)
+    entry.event.record()
     if copy:
         device = device.copy()
     return device
