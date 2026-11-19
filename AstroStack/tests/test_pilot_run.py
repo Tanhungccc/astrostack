@@ -503,3 +503,67 @@ def test_drizzle_v2_decision_dispatches_the_v2_engine(tmp_path, monkeypatch):
     assert doc["route"] == "drizzle_v2"
     assert doc["plan"]["drizzle_engine"]["applied"] is True
     assert doc["plan"]["drizzle"]["applied"] is True
+
+
+def test_fwhm_anchor_is_the_engine_output_not_the_serviced_master(tmp_path):
+    """Card 77: the 'stacking must not widen stars' anchor is the engine
+    master, captured BEFORE services run.  PSF-modifying master services
+    (the local_bayes estimator service landed with gain 2.0 and read
+    4.23 px where the engine master reads 3.46 px on the same stack)
+    must not trip the check - but a genuine ENGINE regression must still
+    fire.  The two measurement calls are steered to prove which one
+    anchors: call 1 = before services, call 2 = after.
+    """
+    import astrostack.qc.self_check as sc_mod
+    from astrostack.integration import services as services_mod
+    from astrostack.integration.services import ServiceOptions
+
+    frames = _grbg_session(tmp_path)
+    plan = plan_for(_analysis(frames),
+                    recommendation=_rec_no_quality_gate(frames),
+                    pinned={"quality_threshold"})
+    real = sc_mod.measure_master_evidence
+    calls = {"n": 0, "services_ran": False}
+
+    def steered(data, session_fwhm_px=None):
+        ev = real(data, session_fwhm_px=session_fwhm_px)
+        import dataclasses
+        calls["n"] += 1
+        # call 1 = pre-services anchor, call 2 = post-services measurement
+        value = (3.0 if calls["n"] == 1 else 9.0) if calls.get("flip") else                 (9.0 if calls["n"] == 1 else 3.0)
+        return dataclasses.replace(ev, fwhm_px=value)
+
+    def marking_apply_services(out, services):
+        calls["services_ran"] = True
+        return None
+
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(sc_mod, "measure_master_evidence", steered)
+        monkeypatch.setattr(services_mod, "apply_services",
+                            marking_apply_services)
+        # case A: engine fwhm 3.0 (call 1), post-service 9.0 (call 2)
+        calls["flip"] = True
+        analysis = dict(_analysis(frames))
+        analysis["median_fwhm"] = 3.0        # limit = 3.9
+        res = run(frames, tmp_path / "a.fits", plan=plan, analysis=analysis,
+                  services=ServiceOptions(), overwrite=True, tile_mb=1)
+        sc = res.self_check
+        assert calls["services_ran"] is True
+        assert sc is not None and sc.get("ok") is True, (
+            f"the post-service fwhm anchored the check: {sc}")
+        assert float(sc["measured"]["fwhm_px"]) == 3.0, (
+            "the anchor must be the pre-services measurement")
+
+        # case B: GENUINE engine regression (9.0 at call 1) must still fire
+        calls["flip"] = False
+        calls["n"] = 0
+        calls["services_ran"] = False
+        res2 = run(frames, tmp_path / "b.fits", plan=plan, analysis=analysis,
+                   services=ServiceOptions(), overwrite=True, tile_mb=1,
+                   on_self_check="record")
+        sc2 = res2.self_check
+        assert sc2 is not None and sc2.get("ok") is False, sc2
+        assert any("fwhm_regression" in r for r in sc2["reasons"])
+    finally:
+        monkeypatch.undo()

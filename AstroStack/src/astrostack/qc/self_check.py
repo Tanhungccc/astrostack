@@ -26,6 +26,10 @@ Refusal conditions (source in the constant comment — doctrine #9):
 * ``sat_fraction > 0.5`` — majority-blown master carries no data (same
   majority rule as NaN).
 * ``fwhm_px > session_fwhm_px × 1.3`` — session-anchored RELATIVE check:
+  the anchor is the STACK's own output ("stacking must not widen stars") —
+  PSF-modifying master services (star white balance, the local_bayes
+  estimator service) legitimately change the measured PSF afterwards, so
+  pilot.run captures ``fwhm_px`` BEFORE services run (card 77).
   stacking must not make stars visibly WIDER than the frames it stacked.
   Provisional constant; its named source is the AP-8 acceptance run
   (3 fields × 20 frames: 0 broken passes, 0 good refused).

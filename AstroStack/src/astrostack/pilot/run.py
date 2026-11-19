@@ -610,10 +610,31 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     facts = _engine_facts(out)
     _report(progress_callback, "Reading engine provenance from the master header", 0.97)
     services_result = None
+    engine_fwhm = None
     if services is not None:
         from astrostack.integration.services import apply_services
 
         _report(progress_callback, "Post-stack services", 0.98)
+        # Card 77: the fwhm_regression anchor is the STACK's own output
+        # ("stacking must not widen stars").  PSF-modifying master services
+        # legitimately change the measured PSF afterwards — measured: the
+        # local_bayes estimator service (gain 2.0) reads 4.23 px where the
+        # engine master reads 3.46 px on the same stack, which made the
+        # check refuse every run once that service landed.  The anchor is
+        # captured here, before any service rewrites the master.
+        try:
+            import numpy as _np
+            from astropy.io import fits as _fits
+
+            from astrostack.qc.self_check import (
+                measure_master_evidence as _mfe,
+            )
+
+            engine_fwhm = _mfe(
+                _np.asarray(_fits.getdata(out), dtype=_np.float32)
+            ).fwhm_px
+        except Exception:
+            engine_fwhm = None
         services_result = apply_services(out, services)
     if on_self_check not in ("raise", "record"):
         raise ValueError(
@@ -654,6 +675,11 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             np.asarray(fits.getdata(out), dtype=np.float32),
             session_fwhm_px=session_fwhm,
         )
+        if engine_fwhm is not None:
+            # anchor the regression check on the stack's own output (card 77)
+            import dataclasses
+
+            master_ev = dataclasses.replace(master_ev, fwhm_px=engine_fwhm)
         verdict = _run_self_check(master_ev)
         reasons = list(verdict.reasons)
         warnings = list(verdict.warnings)
