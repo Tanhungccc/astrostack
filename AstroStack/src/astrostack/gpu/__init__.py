@@ -57,19 +57,27 @@ def _register_cuda_dlls() -> None:
         roots.append(Path(user_site))
     # torch ships a complete CUDA 12.x runtime; register its lib dir so CuPy
     # can find cufft/cudart even when the system CUDA toolkit is newer.
-    try:
-        import torch
-
-        torch_lib = Path(torch.__file__).resolve().parent / "lib"
-        if torch_lib.is_dir():
-            roots.append(torch_lib)
-    except Exception:
-        pass
-    # Common pip torch install location fallback.
+    # Card 85: DISCOVER BY PATH FIRST — `import torch` costs ~2.4 s of every
+    # run's startup (torch.__init__ loads its CUDA DLLs) while the pip,
+    # conda, user-site and frozen layouts are all covered by the
+    # site-packages glob below.  The import runs only as a last resort when
+    # no torch/lib directory was found by path (exotic non-site-packages
+    # installs) — loud cost, rare path.
+    found_torch_lib = False
     for site_root in list(roots):
         candidate = site_root / "torch" / "lib"
         if candidate.is_dir() and candidate not in roots:
             roots.append(candidate)
+            found_torch_lib = True
+    if not found_torch_lib:
+        try:
+            import torch
+
+            torch_lib = Path(torch.__file__).resolve().parent / "lib"
+            if torch_lib.is_dir():
+                roots.append(torch_lib)
+        except Exception:
+            pass
 
     patterns = (
         "nvidia/*/bin",

@@ -45,7 +45,17 @@ from .star_alignment import (
     compute_affine_transform,
 )
 from .distortion import DistortionModel, apply_distortion_correction
-from .wcs_bootstrap import WCSBootstrapper, relative_wcs
+# Card 85: WCSBootstrapper/relative_wcs come from .wcs_bootstrap — imported
+# LAZILY at the call site (line ~416) and as string annotations only, so
+# importing this module does not pull the plate-solving chain (~0.9 s of
+# every run's startup).  Do not re-add a module-level edge here.
+
+
+def _relative_wcs(ref_wcs, affine):
+    """Lazy forwarder to ``wcs_bootstrap.relative_wcs`` (card 85)."""
+    from .wcs_bootstrap import relative_wcs
+
+    return relative_wcs(ref_wcs, affine)
 
 # CAP-EXCEED(file>400): one contract module for ladder + star matcher + warp
 # plumbing (pre-existing size; +90 LOC for the PC last-resort rung, card 41
@@ -413,7 +423,7 @@ def _register_via_wcs(
         metadata={
             "wcs": True,
             "wcs_reason": reason,
-            "relative_wcs": relative_wcs(ref_result.wcs, affine),
+            "relative_wcs": _relative_wcs(ref_result.wcs, affine),
             **stats,
         },
     )
