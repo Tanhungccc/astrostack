@@ -472,7 +472,9 @@ def _cosmetic_class_mads(cp, mosaics):
     return cp.nan_to_num(class_mad.reshape(4, batch).T, nan=cp.float32(0.0))
 
 
-def _cosmetic_mosaic_batch_device(cp, mosaics, warm_fraction: float):
+def _cosmetic_mosaic_batch_device(
+    cp, mosaics, warm_fraction: float, class_mads=None
+):
     """Device hot/warm cosmetic repair of a ``(B, H, W)`` GRBG mosaic batch.
 
     S3 P4 fast path: one NVRTC launch
@@ -484,12 +486,21 @@ def _cosmetic_mosaic_batch_device(cp, mosaics, warm_fraction: float):
     ``_cosmetic_mosaic_batch_device_reference`` stays as the oracle pinned
     by ``tests/test_cosmetic_kernel_parity.py``.  A kernel build failure
     raises ``StackError`` (doctrine: no silent fallback).
+
+    Card 89: ``class_mads`` — per-frame colour-class floors ``(B, 2, 2)`` —
+    are supplied by the caller when it holds whole-frame statistics (the
+    window-local computation made the thresholds tile-geometry dependent);
+    ``None`` keeps the window-local fallback.
     """
     from astrostack.gpu.cosmetic_kernels import (
         cosmetic_mosaic_batch_device_fast,
     )
 
-    floors = _cosmetic_class_mads(cp, mosaics)
+    if class_mads is not None:
+        floors = cp.nan_to_num(
+            cp.asarray(class_mads, dtype=cp.float32), nan=0.0)
+    else:
+        floors = _cosmetic_class_mads(cp, mosaics)
     return cosmetic_mosaic_batch_device_fast(cp, mosaics, warm_fraction, floors)
 
 

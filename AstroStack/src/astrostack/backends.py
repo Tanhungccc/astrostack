@@ -921,6 +921,7 @@ class CudaBackend:
         flat_mean: float | None,
         pattern: str,
         warm_fraction: float,
+        class_mads: np.ndarray | None = None,
     ) -> Any:
         """Calibrate, cosmetically repair and debayer a GRBG batch on CUDA.
 
@@ -930,6 +931,12 @@ class CudaBackend:
         being warped and downloaded here.  The former second half (the
         B-spline ``fused_grbg_batch`` wrapper) was retired in PR4+5 — every
         warp route now runs the master ``keys-cubic-a=-0.75`` contract.
+
+        Card 89: ``class_mads`` — per-frame colour-class floors ``(B, 2, 2)``
+        — come from the caller's whole-frame statistics; the batch's source
+        windows are sub-frame strips whose local floors would make the
+        hot/warm thresholds depend on the band geometry (the S27-remainder
+        root cause).  ``None`` keeps the window-local fallback.
         """
         cp = self._cp
         try:
@@ -979,7 +986,10 @@ class CudaBackend:
             for start in range(0, n_frames, chunk):
                 stop = min(start + chunk, n_frames)
                 values[start:stop] = _cosmetic_mosaic_batch_device(
-                    cp, values[start:stop], warm_fraction
+                    cp, values[start:stop], warm_fraction,
+                    class_mads=(
+                        None if class_mads is None else class_mads[start:stop]
+                    ),
                 )
                 cosmetic_chunks += 1
             self.last_prep_cosmetic = {

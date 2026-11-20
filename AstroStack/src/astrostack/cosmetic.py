@@ -239,7 +239,9 @@ def _gpu_nanmedian_lastaxis(stack):
     return median_lastaxis_device(cp, stack)
 
 
-def _cosmetic_gpu_batch_core(v, sigma: float, warm_fraction: float):
+def _cosmetic_gpu_batch_core(
+    v, sigma: float, warm_fraction: float, class_mads=None
+):
     """Device-resident fused cosmetic for a CuPy batch ``(B, H, W)``.
 
     All neighbour medians / gates / warm repair stay on the device; the
@@ -275,14 +277,20 @@ def _cosmetic_gpu_batch_core(v, sigma: float, warm_fraction: float):
         cp.abs(neigh - same_median[None]).reshape(8, -1)
     ).reshape(batch, height, width)
 
-    class_mads = cp.empty((batch, 2, 2), dtype=cp.float32)
-    for row in (0, 1):
-        for col in (0, 1):
-            sub = v[:, row::2, col::2].reshape(batch, -1)
-            class_median = _gpu_nanmedian_lastaxis(sub)
-            mad = _gpu_nanmedian_lastaxis(cp.abs(sub - class_median[:, None]))
-            class_mads[:, row, col] = mad * 1.4826
-    class_mads = cp.nan_to_num(class_mads, nan=0.0)
+    if class_mads is not None:
+        # Card 89: per-frame colour-class floors (whole-frame statistics —
+        # the window-local computation made the thresholds tile-dependent).
+        class_mads = cp.nan_to_num(
+            cp.asarray(class_mads, dtype=cp.float32), nan=0.0)
+    else:
+        class_mads = cp.empty((batch, 2, 2), dtype=cp.float32)
+        for row in (0, 1):
+            for col in (0, 1):
+                sub = v[:, row::2, col::2].reshape(batch, -1)
+                class_median = _gpu_nanmedian_lastaxis(sub)
+                mad = _gpu_nanmedian_lastaxis(cp.abs(sub - class_median[:, None]))
+                class_mads[:, row, col] = mad * 1.4826
+        class_mads = cp.nan_to_num(class_mads, nan=0.0)
     rr, cc = cp.mgrid[0:height, 0:width]
     class_floor = class_mads[:, rr % 2, cc % 2]
     same_mad = cp.where(cp.isfinite(same_mad), same_mad * 1.4826, cp.inf)
@@ -340,7 +348,9 @@ def _cosmetic_gpu_batch_core(v, sigma: float, warm_fraction: float):
     return out, suspect
 
 
-def _cosmetic_gpu_batch(values: np.ndarray, sigma: float, warm_fraction: float):
+def _cosmetic_gpu_batch(
+    values: np.ndarray, sigma: float, warm_fraction: float, class_mads=None
+):
     """Fused full-GPU cosmetic for a batch of mosaics: ``(B, H, W)``.
 
     One upload, all neighbour medians / gates / warm repair on device for
@@ -352,11 +362,13 @@ def _cosmetic_gpu_batch(values: np.ndarray, sigma: float, warm_fraction: float):
     import cupy as cp
 
     v = cp.asarray(values, dtype=cp.float32)
-    out, suspect = _cosmetic_gpu_batch_core(v, sigma, warm_fraction)
+    out, suspect = _cosmetic_gpu_batch_core(v, sigma, warm_fraction, class_mads)
     return cp.asnumpy(out.astype(cp.float32)), cp.asnumpy(suspect)
 
 
-def _cosmetic_gpu(values: np.ndarray, sigma: float, warm_fraction: float):
+def _cosmetic_gpu(
+    values: np.ndarray, sigma: float, warm_fraction: float, class_mads=None
+):
     """Full-GPU cosmetic correction (CuPy): one upload of the mosaic, all
     neighbour medians / gates / warm repair on device, one download.
 
@@ -385,15 +397,21 @@ def _cosmetic_gpu(values: np.ndarray, sigma: float, warm_fraction: float):
     same_median = _gpu_nanmedian_cp(neigh)
     same_mad = _gpu_nanmedian_cp(cp.abs(neigh - same_median))
 
-    # colour-class MAD floor (stride-2 subgrids, on device)
-    class_mads = cp.empty((2, 2), dtype=cp.float32)
-    for row in (0, 1):
-        for col in (0, 1):
-            sub = v[row::2, col::2].ravel()
-            class_median = _gpu_nanmedian_cp(sub)
-            mad = _gpu_nanmedian_cp(cp.abs(sub - class_median))
-            class_mads[row, col] = mad * 1.4826
-    class_mads = cp.nan_to_num(class_mads, nan=0.0)
+    # colour-class MAD floor (stride-2 subgrids, on device) — card 89:
+    # per-frame floors when supplied (whole-frame statistics), the
+    # window-local computation is the fallback.
+    if class_mads is not None:
+        class_mads = cp.nan_to_num(
+            cp.asarray(class_mads, dtype=cp.float32), nan=0.0)
+    else:
+        class_mads = cp.empty((2, 2), dtype=cp.float32)
+        for row in (0, 1):
+            for col in (0, 1):
+                sub = v[row::2, col::2].ravel()
+                class_median = _gpu_nanmedian_cp(sub)
+                mad = _gpu_nanmedian_cp(cp.abs(sub - class_median))
+                class_mads[row, col] = mad * 1.4826
+        class_mads = cp.nan_to_num(class_mads, nan=0.0)
     rr, cc = cp.mgrid[0:height, 0:width]
     class_floor = class_mads[rr % 2, cc % 2]
     same_mad = cp.where(cp.isfinite(same_mad), same_mad * 1.4826, cp.inf)
@@ -450,6 +468,33 @@ def _cosmetic_gpu(values: np.ndarray, sigma: float, warm_fraction: float):
     return cp.asnumpy(out.astype(cp.float32)), cp.asnumpy(suspect)
 
 
+def _class_mads_from(values: np.ndarray) -> np.ndarray:
+    """Per-colour-class noise floors ``(2, 2)`` of a mosaic (card 89).
+
+    ``class_mads[row % 2, col % 2] = nanmedian(|sub - nanmedian(sub)|) *
+    1.4826`` over each parity-class subgrid; NaN -> 0.  Single
+    implementation shared by the host recipe, the CuPy twins and the
+    per-frame provider that computes the floors WHOLE-FRAME — the old
+    per-window statistic made the hot/warm thresholds depend on the tile
+    geometry (the S27-remainder root cause, card 88 s2c: 39.7k px of
+    24.9 M flipping between tile_mb 64 and 16).
+    """
+    values = np.asarray(values, dtype=np.float32)
+    grid = np.where(np.isfinite(values), values, np.nan)
+    out = np.zeros((2, 2), dtype=np.float32)
+    with np.errstate(all="ignore"):
+        for row in (0, 1):
+            for col in (0, 1):
+                sub = grid[row::2, col::2]
+                if sub.size == 0:
+                    continue
+                class_median = float(
+                    _nanmedian_axis0(sub.reshape(-1, 1)).flat[0])
+                out[row, col] = float(_nanmedian_axis0(
+                    np.abs(sub - class_median).reshape(-1, 1)).flat[0]) * 1.4826
+    return np.nan_to_num(out, nan=0.0).astype(np.float32)
+
+
 def cosmetic_correction(
     mosaic: np.ndarray,
     *,
@@ -459,6 +504,7 @@ def cosmetic_correction(
     warm_fraction: float = 0.0,
     site_map: np.ndarray | None = None,
     use_gpu: bool | None = None,
+    class_mads: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Despeckle a 2D Bayer mosaic (returns new array).
 
@@ -505,7 +551,7 @@ def cosmetic_correction(
     # #10: CPU first, GPU fast paths must not grow new semantics.
     if site_map is None and (values.nbytes >= 16_000_000 or use_gpu):
         try:
-            return _cosmetic_gpu(values, sigma, warm_fraction)
+            return _cosmetic_gpu(values, sigma, warm_fraction, class_mads)
         except Exception:
             logging.getLogger(__name__).debug(
                 "GPU cosmetic failed; falling back to CPU", exc_info=True
@@ -539,17 +585,16 @@ def cosmetic_correction(
     # flagged.  A whole-frame MAD is inflated by the colour-level spread of a
     # CFA mosaic (R/G/B sky levels differ, e.g. H-alpha data) and would push
     # the warm threshold far above real warm pixels.
-    grid = np.where(finite, values, np.nan)
-    class_mads = np.empty((2, 2), dtype=np.float32)
-    with np.errstate(all="ignore"):
-        for row in (0, 1):
-            for col in (0, 1):
-                sub = grid[row::2, col::2]
-                class_median = float(_nanmedian_axis0(sub.reshape(-1, 1)).flat[0])
-                class_mads[row, col] = (
-                    float(_nanmedian_axis0(np.abs(sub - class_median).reshape(-1, 1)).flat[0]) * 1.4826
-                )
-    class_mads = np.nan_to_num(class_mads, nan=0.0).astype(np.float32)
+    # Card 89: the colour-class floors are per-FRAME statistics when the
+    # caller supplies them (whole-frame, tile-geometry invariant); the
+    # window-local computation remains the fallback for callers that have
+    # no whole-frame view.
+    if class_mads is not None:
+        class_mads = np.nan_to_num(
+            np.asarray(class_mads, dtype=np.float32), nan=0.0
+        ).astype(np.float32)
+    else:
+        class_mads = _class_mads_from(values)
     row_index, col_index = np.mgrid[0:height, 0:width]
     class_floor = class_mads[row_index % 2, col_index % 2]
     same_mad = np.where(np.isfinite(same_mad), same_mad * 1.4826, np.inf).astype(np.float32)

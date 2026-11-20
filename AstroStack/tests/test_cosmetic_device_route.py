@@ -66,7 +66,7 @@ def test_device_route_is_taken_and_returns_the_twin_output(monkeypatch):
     tile = _tile()
     calls = []
 
-    def fake_twin(cp, mosaics, warm_fraction):
+    def fake_twin(cp, mosaics, warm_fraction, class_mads=None):
         calls.append((float(warm_fraction), mosaics.shape))
         return np.asarray(mosaics) + 1.0   # a recognisable transformation
 
@@ -87,7 +87,7 @@ def test_site_map_forces_the_host_recipe(monkeypatch):
     calls = []
     import astrostack.gpu.registration_gpu as rg
 
-    def fake_twin(cp, mosaics, warm_fraction):
+    def fake_twin(cp, mosaics, warm_fraction, class_mads=None):
         calls.append(1)
 
     monkeypatch.setattr(rg, "_cosmetic_mosaic_batch_device", fake_twin)
@@ -105,7 +105,7 @@ def test_saturation_mask_forces_the_host_recipe(monkeypatch):
     calls = []
     import astrostack.gpu.registration_gpu as rg
 
-    def fake_twin(cp, mosaics, warm_fraction):
+    def fake_twin(cp, mosaics, warm_fraction, class_mads=None):
         calls.append(1)
 
     monkeypatch.setattr(rg, "_cosmetic_mosaic_batch_device", fake_twin)
@@ -154,7 +154,7 @@ def test_explicit_cp_keyword_routes_to_the_twin(monkeypatch):
     tile = _tile()
     calls = []
 
-    def fake_twin(cp, mosaics, warm_fraction):
+    def fake_twin(cp, mosaics, warm_fraction, class_mads=None):
         calls.append(cp is _FakeCp)
         return np.asarray(mosaics) * 2.0
 

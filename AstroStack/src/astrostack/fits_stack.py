@@ -3116,6 +3116,7 @@ def _screen_frames(
     workers: int | None = 1,
     cfa_patterns: dict[Path, str] | None = None,
     cfa_medians_out: dict[Path, dict[str, float]] | None = None,
+    cosmetic_mads_out: dict[Path, np.ndarray] | None = None,
 ) -> tuple[list[tuple[Path, str]], dict[Path, "FrameStat"]]:
     """Black/corrupt screening riding ONE contiguous read per frame (C1b).
 
@@ -3165,7 +3166,8 @@ def _screen_frames(
 
     def _one(
         path: Path,
-    ) -> tuple[Path, str | None, "FrameStat | None", dict[str, float] | None]:
+    ) -> tuple[Path, str | None, "FrameStat | None", dict[str, float] | None,
+               np.ndarray | None]:
         data = _read_tile(path, 0, height)
         reason = _frame_rejection_reason(path, shape, data=data)
         stat = (
@@ -3182,7 +3184,15 @@ def _screen_frames(
             pattern = (cfa_patterns or {}).get(path)
             if pattern is not None:
                 medians = _cfa_class_medians(data, pattern)
-        return path, reason, stat, medians
+        # Card 89: the cosmetic colour-class floors ride the same read
+        # (whole-frame statistics — the window-local statistic made the
+        # hot/warm thresholds tile-geometry dependent).
+        class_mads: np.ndarray | None = None
+        if cosmetic_mads_out is not None and stat is not None:
+            from astrostack.cosmetic import _class_mads_from
+
+            class_mads = _class_mads_from(data)
+        return path, reason, stat, medians, class_mads
 
     workers = workers if workers and workers > 0 else _cpu_worker_count()
     if len(paths) <= 1 or workers <= 1:
@@ -3192,13 +3202,15 @@ def _screen_frames(
             max_workers=min(workers, _OPEN_FITS_LIMIT.capacity)
         ) as pool:
             results = list(pool.map(_one, paths))
-    for path, reason, stat, medians in results:
+    for path, reason, stat, medians, class_mads in results:
         if reason is not None:
             rejected.append((path, reason))
         else:
             stats[path] = stat
             if cfa_medians_out is not None and medians is not None:
                 cfa_medians_out[path] = medians
+            if cosmetic_mads_out is not None and class_mads is not None:
+                cosmetic_mads_out[path] = class_mads
     return rejected, stats
 
 
@@ -3292,6 +3304,7 @@ def _cosmetic_tile(
     *,
     backend: "CpuBackend | CudaBackend | None" = None,
     cp: object | None = None,
+    class_mads: np.ndarray | None = None,
 ) -> np.ndarray:
     """Hot/warm-pixel cleanup on the calibrated CFA tile (pre-debayer).
 
@@ -3337,7 +3350,13 @@ def _cosmetic_tile(
 
                 dev = cp.asarray(work[None], dtype=cp.float32)
                 fixed = cp.asnumpy(
-                    _cosmetic_mosaic_batch_device(cp, dev, warm_fraction)
+                    _cosmetic_mosaic_batch_device(
+                        cp, dev, warm_fraction,
+                        class_mads=(
+                            None if class_mads is None
+                            else np.asarray(class_mads, dtype=np.float32)[None]
+                        ),
+                    )
                 )[0]
                 return fixed.astype(np.float32, copy=False)
             except (BackendError, RuntimeError, MemoryError, ValueError) as exc:
@@ -3359,7 +3378,8 @@ def _cosmetic_tile(
                         None,
                     )
     corrected, _ = cosmetic_correction(
-        work, sigma=8.0, warm_fraction=warm_fraction, site_map=site)
+        work, sigma=8.0, warm_fraction=warm_fraction, site_map=site,
+        class_mads=class_mads)
     if protect is not None:
         corrected = np.where(protect, tile, corrected)
     return corrected.astype(np.float32, copy=False)
@@ -3732,9 +3752,14 @@ def _estimate_registrations(
         # covers it too — the call site is bit-exact against
         # ``cosmetic_correction(mosaic, sigma=8.0, warm_fraction=…)`` and the
         # swap is pinned by test.
+        from astrostack.cosmetic import _class_mads_from
+
         mosaic = _cosmetic_tile(
             mosaic, None, warm_fraction,
             cp=_registration_cosmetic_cp(use_gpu),
+            # Card 89: whole-frame colour-class floors (this mosaic IS the
+            # full frame) — geometry-free by construction.
+            class_mads=_class_mads_from(mosaic),
         )
         if path in saturation_limits:
             valid = np.isfinite(mosaic) & (mosaic < saturation_limits[path])
@@ -4336,6 +4361,7 @@ def _prepare_aligned_tile(
     equalize_cfa: bool = False,
     cfa_gains_for: Callable[[Path, str | None], dict[str, float] | None]
     | None = None,
+    cosmetic_mads_for: Callable[[Path], np.ndarray] | None = None,
     frame_dither: tuple[float, float] | None = None,
 ) -> np.ndarray:
     height, width = image_shape
@@ -4520,6 +4546,10 @@ def _prepare_aligned_tile(
                     lambda tile, _region: _cosmetic_tile(
                         tile, saturation_mask, warm_fraction,
                         backend=backend,
+                        class_mads=(
+                            None if cosmetic_mads_for is None
+                            else cosmetic_mads_for(path)
+                        ),
                         site_map=(
                             None if warm_site_map is None else
                             warm_site_map[_region.y_start:_region.y_end,
@@ -6047,6 +6077,7 @@ def stack_fits(
     # its definition below.  ASTROSTACK_CFA_GAINS_RIDE=0 forces the old
     # standalone re-read (kill switch / A/B arm).
     _cfa_medians: dict[Path, dict[str, float]] = {}
+    _cosmetic_mads: dict[Path, np.ndarray] = {}
     _collect_cfa_medians = (
         equalize_cfa
         and not rgb_input
@@ -6064,6 +6095,9 @@ def stack_fits(
             if _collect_cfa_medians else None
         ),
         cfa_medians_out=_cfa_medians if _collect_cfa_medians else None,
+        cosmetic_mads_out=(
+            _cosmetic_mads if (register_grbg and not rgb_input) else None
+        ),
     )
     if rejected_frames:
         rejected_paths = {path for path, _reason in rejected_frames}
@@ -6516,6 +6550,31 @@ def stack_fits(
         for path, medians in _cfa_medians.items()
     }
     cfa_gain_lock = threading.Lock()
+
+    # Card 89: per-frame colour-class floors for the cosmetic gates —
+    # whole-frame statistics (the window-local statistic made the hot/warm
+    # thresholds depend on the tile geometry: the S27-remainder root cause,
+    # card 88 s2c).  The screening pass computes them ON its read (Đ4);
+    # frames it did not cover fall back to one lazy whole-frame read per
+    # run.  Semantics: the floors describe the RAW frame — with a flat the
+    # calibrated noise is scaled per pixel (documented edge; flats are a
+    # distinct regime in this product — card 54 disables equalize_cfa when
+    # a flat exists).
+    cosmetic_mad_cache: dict[Path, np.ndarray] = {
+        path: mads for path, mads in _cosmetic_mads.items()
+    }
+    cosmetic_mad_lock = threading.Lock()
+
+    def _frame_cosmetic_class_mads(path: Path) -> np.ndarray:
+        with cosmetic_mad_lock:
+            if path in cosmetic_mad_cache:
+                return cosmetic_mad_cache[path]
+        from astrostack.cosmetic import _class_mads_from
+
+        mads = _class_mads_from(
+            np.asarray(_read_tile(path, 0, shape[0]), dtype=np.float32))
+        with cosmetic_mad_lock:
+            return cosmetic_mad_cache.setdefault(path, mads)
 
     def _frame_cfa_gains(
         path: Path, pattern: str | None
@@ -8113,6 +8172,12 @@ def stack_fits(
                             flat_mean=flat_mean,
                             pattern=batch_jobs[0][2] or "GRBG",
                             warm_fraction=warm_fraction,
+                            # Card 89: whole-frame colour-class floors per
+                            # frame (the batch holds sub-frame windows).
+                            class_mads=np.stack([
+                                _frame_cosmetic_class_mads(_jp)
+                                for _jp, _je, _jt in batch_jobs
+                            ]),
                         )
                         # PR1b cosmetic-stage telemetry for the device prep,
                         # same caller-owns-transport split as the semi-fused
@@ -8493,6 +8558,7 @@ def stack_fits(
                         dark_scale=_frame_dark_scale,
                         equalize_cfa=equalize_cfa,
                         cfa_gains_for=_frame_cfa_gains,
+                        cosmetic_mads_for=_frame_cosmetic_class_mads,
                         frame_dither=frame_dither,
                     )
 
@@ -8649,6 +8715,12 @@ def stack_fits(
                         flat_mean=flat_mean,
                         pattern=batch_jobs[0][2] or "GRBG",
                         warm_fraction=warm_fraction,
+                        # Card 89: whole-frame colour-class floors per frame
+                        # (the band holds sub-frame windows).
+                        class_mads=np.stack([
+                            _frame_cosmetic_class_mads(_jp)
+                            for _jp, _je, _jt in batch_jobs
+                        ]),
                     )
                     # PR1b (card 42): cosmetic-stage telemetry for the device
                     # prep (payload computed by the backend; this caller owns
