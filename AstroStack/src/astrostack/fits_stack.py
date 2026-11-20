@@ -1655,27 +1655,45 @@ class _SigmaClipRejectionTileCombiner:
         total = np.zeros(shape, dtype=np.float64)
         square_total = np.zeros(shape, dtype=np.float64)
         count = np.zeros(shape, dtype=np.uint32)
+        # Card 87: one reusable f32->f64 buffer — the old loop allocated two
+        # full-frame float64 temporaries per frame per iteration (``values``
+        # and ``values * values``; the astype+square was the largest self
+        # cost of the engine's wall profile).
+        values64 = np.empty(shape, dtype=np.float64)
         center: np.ndarray | None = None
         spread: np.ndarray | None = None
         for _iteration in range(self.iterations + 1):
             total[...] = 0.0
             square_total[...] = 0.0
             count[...] = 0
+            # Card 87: the clip bounds are per-ITERATION invariants (they
+            # depend only on center/spread); the old loop rebuilt all three
+            # full planes for EVERY frame.  Values are bit-identical.
+            can_clip: np.ndarray | None = None
+            lower: np.ndarray | None = None
+            upper: np.ndarray | None = None
+            if center is not None and spread is not None:
+                can_clip = np.isfinite(center) & np.isfinite(spread)
+                lower = center - self.sigma_low * spread
+                upper = center + self.sigma_high * spread
             for index in range(frame_count):
                 frame = frames[index]
                 valid = np.isfinite(frame)
-                if center is not None and spread is not None:
-                    can_clip = np.isfinite(center) & np.isfinite(spread)
-                    lower = center - self.sigma_low * spread
-                    upper = center + self.sigma_high * spread
+                if can_clip is not None and lower is not None and upper is not None:
                     if mask is not None:
                         mask[index] |= (
                             valid & can_clip & ((frame < lower) | (frame > upper))
                         )
                     valid &= ~can_clip | ((frame >= lower) & (frame <= upper))
-                values = frame.astype(np.float64, copy=False)
-                np.add(total, values, out=total, where=valid)
-                np.add(square_total, values * values, out=square_total, where=valid)
+                # exact f32 -> f64 conversion into the reusable buffer; the
+                # accumulations then run in the SAME per-frame float64 order
+                # as before on the SAME values, so the result is bit-exact
+                # (the square is computed after the total add consumed the
+                # converted values, in place).
+                np.copyto(values64, frame)
+                np.add(total, values64, out=total, where=valid)
+                np.multiply(values64, values64, out=values64)
+                np.add(square_total, values64, out=square_total, where=valid)
                 np.add(count, valid, out=count, casting="unsafe")
             ok = count > 0
             safe_count = np.where(ok, count, 1)
