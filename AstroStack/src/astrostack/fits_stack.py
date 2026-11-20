@@ -3062,6 +3062,8 @@ def _screen_frames(
     rgb_input: bool = False,
     stat_policy: "ExclusionPolicy | None" = None,
     workers: int | None = 1,
+    cfa_patterns: dict[Path, str] | None = None,
+    cfa_medians_out: dict[Path, dict[str, float]] | None = None,
 ) -> tuple[list[tuple[Path, str]], dict[Path, "FrameStat"]]:
     """Black/corrupt screening riding ONE contiguous read per frame (C1b).
 
@@ -3109,7 +3111,9 @@ def _screen_frames(
 
     from astrostack.quality.auto_exclusion import frame_stats_from_data
 
-    def _one(path: Path) -> tuple[Path, str | None, "FrameStat | None"]:
+    def _one(
+        path: Path,
+    ) -> tuple[Path, str | None, "FrameStat | None", dict[str, float] | None]:
         data = _read_tile(path, 0, height)
         reason = _frame_rejection_reason(path, shape, data=data)
         stat = (
@@ -3117,7 +3121,16 @@ def _screen_frames(
             if reason is not None
             else frame_stats_from_data(path, data, stat_policy)
         )
-        return path, reason, stat
+        # C2' (card 84): the equalize_cfa whole-frame class medians ride
+        # THIS read too (Chronos Đ4 — one frame is read once).  Values are
+        # bit-identical to the standalone reader route: both apply
+        # _cfa_class_medians to the same raw-mosaic pixels.
+        medians: dict[str, float] | None = None
+        if cfa_medians_out is not None and stat is not None:
+            pattern = (cfa_patterns or {}).get(path)
+            if pattern is not None:
+                medians = _cfa_class_medians(data, pattern)
+        return path, reason, stat, medians
 
     workers = workers if workers and workers > 0 else _cpu_worker_count()
     if len(paths) <= 1 or workers <= 1:
@@ -3127,11 +3140,13 @@ def _screen_frames(
             max_workers=min(workers, _OPEN_FITS_LIMIT.capacity)
         ) as pool:
             results = list(pool.map(_one, paths))
-    for path, reason, stat in results:
+    for path, reason, stat, medians in results:
         if reason is not None:
             rejected.append((path, reason))
         else:
             stats[path] = stat
+            if cfa_medians_out is not None and medians is not None:
+                cfa_medians_out[path] = medians
     return rejected, stats
 
 
@@ -3204,6 +3219,17 @@ def _registration_cosmetic_cp(use_gpu: bool):
     except Exception:
         return None
     return cupy
+
+
+def _cfa_gains_ride_enabled() -> bool:
+    """Kill switch for the C2' gains fold (card 84): ``ASTROSTACK_CFA_GAINS_RIDE=0``
+    forces the old standalone whole-frame re-read for the equalize_cfa
+    gains (also the A/B arm for measuring the fold)."""
+    import os
+
+    return os.environ.get("ASTROSTACK_CFA_GAINS_RIDE", "").strip() not in {
+        "0", "off", "false",
+    }
 
 
 def _cosmetic_tile(
@@ -3336,6 +3362,33 @@ def _cfa_gains_from_medians(
     }
 
 
+def _cfa_class_medians(mosaic: np.ndarray, pattern: str) -> dict[str, float]:
+    """Per-Bayer-class medians of a raw mosaic (research 47 A3/R50).
+
+    Each class is sampled at ``mosaic[dr::4, dc::4]`` — every 4th site of
+    its parity plane (stride 4 keeps the site parity, ``dr + 4i ≡ dr mod
+    2``), a 1/4-per-dimension downsample covering the WHOLE frame, the
+    CFA analogue of the IKSS ``data[::4, ::4]`` sampling — so the medians
+    describe the entire frame and the gains are frame-global, never
+    tile-local (tile-local gains gave tile-grid colour steps and destroyed
+    spatial channel structure).  Single shared implementation for the
+    screening fold (C2', card 84 — computed on the C1b read's array, no
+    re-read) and the standalone reader
+    :func:`_estimate_frame_cfa_gains`; both see the same raw-mosaic
+    pixels, so the values are bit-identical by construction.
+    """
+    canonical = str(pattern).strip().upper()
+    if canonical not in _CFA_CLASS_LAYOUTS:
+        raise StackError(f"Unknown Bayer pattern: {pattern!r}.")
+    medians: dict[str, float] = {}
+    with warnings.catch_warnings():
+        # An all-NaN class must degrade to gain 1, not raise.
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for name, (dr, dc) in _CFA_CLASS_LAYOUTS[canonical].items():
+            medians[name] = float(np.nanmedian(mosaic[dr::4, dc::4]))
+    return medians
+
+
 def _apply_cfa_gains_inplace(
     mosaic: np.ndarray,
     pattern: str | None,
@@ -3414,15 +3467,7 @@ def _estimate_frame_cfa_gains(
     height, width = mosaic.shape
     if height < 2 or width < 2:
         return None
-    medians: dict[str, float] = {}
-    with warnings.catch_warnings():
-        # An all-NaN class must degrade to gain 1, not raise.
-        warnings.simplefilter("ignore", RuntimeWarning)
-        for name, (dr, dc) in _CFA_CLASS_LAYOUTS[canonical].items():
-            # Every 4th site of this class's parity plane: stride 4 keeps
-            # the site parity (dr + 4i ≡ dr mod 2) while sampling the WHOLE
-            # frame — never a tile-local window.
-            medians[name] = float(np.nanmedian(mosaic[dr::4, dc::4]))
+    medians = _cfa_class_medians(mosaic, pattern)
     return _cfa_gains_from_medians(medians, reference)
 
 
@@ -5944,11 +5989,29 @@ def stack_fits(
         _ramp_policy = ExclusionPolicy()
         ramp_gate_policy_id = _ramp_policy.policy_id
     _t_ramp = time.perf_counter()
+    # C2' (card 84): when the equalize_cfa gains will be needed, collect
+    # the four Bayer-class medians ON the screening read (Đ4) instead of
+    # re-reading every frame later; the gains cache is seeded from these at
+    # its definition below.  ASTROSTACK_CFA_GAINS_RIDE=0 forces the old
+    # standalone re-read (kill switch / A/B arm).
+    _cfa_medians: dict[Path, dict[str, float]] = {}
+    _collect_cfa_medians = (
+        equalize_cfa
+        and not rgb_input
+        and _cfa_gains_ride_enabled()
+        and any(pattern is not None for pattern in patterns)
+    )
     rejected_frames, ramp_stats_by_path = _screen_frames(
         paths, shape,
         rgb_input=rgb_input,
         stat_policy=_ramp_policy,
         workers=workers,
+        cfa_patterns=(
+            {path: pattern for path, pattern in zip(paths, patterns)
+             if pattern is not None}
+            if _collect_cfa_medians else None
+        ),
+        cfa_medians_out=_cfa_medians if _collect_cfa_medians else None,
     )
     if rejected_frames:
         rejected_paths = {path for path, _reason in rejected_frames}
@@ -6391,7 +6454,15 @@ def stack_fits(
     # Concurrent first-touch may compute the same frame twice — the result
     # is deterministic, setdefault keeps one entry, and the loser is
     # garbage-collected.
-    cfa_gain_cache: dict[Path, dict[str, float] | None] = {}
+    # C2' (card 84): seed from the class medians collected on the C1b
+    # screening read — no frame is re-read for its gains (Chronos Đ4).
+    # Frames the pass did not cover (gate off, rgb_input, tiny) fall back
+    # to the lazy whole-frame reader in _frame_cfa_gains below — the values
+    # are bit-identical (same _cfa_class_medians on the same pixels).
+    cfa_gain_cache: dict[Path, dict[str, float] | None] = {
+        path: _cfa_gains_from_medians(medians, "green")
+        for path, medians in _cfa_medians.items()
+    }
     cfa_gain_lock = threading.Lock()
 
     def _frame_cfa_gains(
