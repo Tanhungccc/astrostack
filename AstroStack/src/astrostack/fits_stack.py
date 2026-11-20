@@ -2856,6 +2856,28 @@ def _is_identity_map(source_map, shift_tol: float = 0.25) -> bool:
     )
 
 
+def _all_source_maps_usable(jobs) -> bool:
+    """True when every registered job carries a finite 2x3 output->source map.
+
+    Card 86: the device warp kernel takes backward-affine rows
+    ``[a0..a5, fdx, fdy]`` and is matrix-generic — the old
+    ``registration_model == "translation"`` gate was conservatism, not a
+    kernel limit.  What the kernel genuinely needs is a usable map per
+    frame: a star fit whose correction matrix is not invertible leaves
+    ``source_map = None`` (see ``correction_matrix_to_source_map``), and a
+    NaN map would poison the batch.  Such sessions stay on the host route
+    (the documented normal route — ineligible is not a failure).
+    """
+    for _path, estimate, _pattern in jobs:
+        source_map = getattr(estimate, "source_map", None)
+        if source_map is None:
+            return False
+        arr = np.asarray(source_map, dtype=np.float64)
+        if arr.shape != (2, 3) or not bool(np.all(np.isfinite(arr))):
+            return False
+    return True
+
+
 def _fused_source_bounds(
     source_maps: Sequence[np.ndarray],
     x_start: int,
@@ -7756,12 +7778,15 @@ def stack_fits(
         warp_eligible = (
             isinstance(backend, CudaBackend)
             and register_grbg
-            and registration_model == "translation"
+            # Card 86: any affine-producing registration model is fine —
+            # the kernel consumes output->source maps, not translations.
+            and registration_model in ("translation", "star", "similarity")
             and not reject_saturated
             and not cfa_split
             and not drizzle
             and shape[0] * shape[1] >= 2_000_000
             and len({pattern for _path, _estimate, pattern in jobs}) == 1
+            and _all_source_maps_usable(jobs)
         )
         warp_block_reason: str | None = None
         if warp_eligible:
@@ -7932,10 +7957,12 @@ def stack_fits(
                 if (
                     isinstance(backend, CudaBackend)
                     and register_grbg
-                    and registration_model == "translation"
+                    # Card 86: mirror of warp_eligible above (see its note).
+                    and registration_model in ("translation", "star", "similarity")
                     and not reject_saturated
                     and shape[0] * shape[1] >= 2_000_000
                     and len({pattern for _path, _estimate, pattern in jobs}) == 1
+                    and _all_source_maps_usable(jobs)
                 ):
                     source_maps = [
                         np.asarray(estimate.source_map, dtype=np.float32)
