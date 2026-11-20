@@ -73,6 +73,111 @@ def _keys_cubic_taps(t: float) -> tuple[float, float, float, float]:
     return (w(1.0 + t), w(t), w(1.0 - t), w(2.0 - t))
 
 
+def fused_warp_rgb_reference(
+    src: np.ndarray,
+    acoeffs: np.ndarray,
+    *,
+    out_shape: tuple[int, int],
+    x_start: int,
+    y_start: int,
+    off_x: float,
+    off_y: float,
+    clamp_bounds: tuple[float, float, float, float] | None = None,
+) -> np.ndarray:
+    """CPU twin of the ``fused_warp_rgb`` kernel (card 88 oracle, pure).
+
+    Same pipeline as the kernel: the global affine evaluation in fp32
+    (elementwise round-to-nearest order), the virtual-dither clip
+    translated to global coordinates, the CANONICAL floor/frac
+    decomposition on the GLOBAL sample position, exact integer origin
+    subtraction, Keys a=-0.75 4x4 taps with per-tap border-constant and
+    the finite-mask numerator/denominator ``den > 0`` rule.
+
+    The accumulation order differs from the kernel's fma chain (numpy is
+    pairwise), so value parity with the kernel is the contract class
+    ``rel <= 1e-5`` like the rest of the warp pins; the POSITION and TAP
+    semantics are exact.  Tile-geometry invariance is exact BY
+    CONSTRUCTION and is pinned CPU-runnably: the same global output pixel
+    samples the same taps with the same weights for any ``(x_start,
+    off_x)`` window pair — the oracle for the S27-remainder fix.
+    """
+    import numpy as np
+
+    src = np.asarray(src, dtype=np.float32)
+    acoeffs = np.asarray(acoeffs, dtype=np.float32)
+    b, hs, ws, _ = src.shape
+    ho, wo = int(out_shape[0]), int(out_shape[1])
+    out = np.full((b, ho, wo, 3), np.nan, dtype=np.float32)
+    cl = clamp_bounds if clamp_bounds is not None else (0.0, 0.0, 0.0, 0.0)
+
+    def _w(vec):
+        ax = np.abs(vec)
+        r = np.zeros(ax.shape, dtype=np.float32)
+        m1 = ax <= np.float32(1.0)
+        r[m1] = (np.float32(1.25) * ax[m1] ** 3
+                 - np.float32(2.25) * ax[m1] ** 2 + np.float32(1.0))
+        m2 = (ax > np.float32(1.0)) & (ax < np.float32(2.0))
+        r[m2] = (np.float32(-0.75) * ax[m2] ** 3
+                 + np.float32(3.75) * ax[m2] ** 2
+                 - np.float32(6.0) * ax[m2] + np.float32(3.0))
+        return r
+
+    xg = (np.arange(wo, dtype=np.float32) + np.float32(x_start))[None, :]
+    yg = (np.arange(ho, dtype=np.float32) + np.float32(y_start))[:, None]
+    for f in range(b):
+        A = acoeffs[f]
+        # fp32 elementwise order — the kernel's __fadd_rn/__fmul_rn chain.
+        ug = (A[0] * xg + A[1] * yg) + A[2]
+        vg = (A[3] * xg + A[4] * yg) + A[5]
+        if A[6] != 0.0 or A[7] != 0.0:
+            ug = ug + A[6]
+            vg = vg + A[7]
+            ug = np.clip(
+                ug, np.float32(cl[0] + off_x), np.float32(cl[1] + off_x))
+            vg = np.clip(
+                vg, np.float32(cl[2] + off_y), np.float32(cl[3] + off_y))
+        valid = (
+            (ug >= np.float32(off_x))
+            & (ug <= np.float32(off_x + (ws - 1)))
+            & (vg >= np.float32(off_y))
+            & (vg <= np.float32(off_y + (hs - 1)))
+        )
+        fgu = np.floor(ug)
+        fgv = np.floor(vg)
+        tu = (ug - fgu).astype(np.float32)
+        tv = (vg - fgv).astype(np.float32)
+        iu = fgu.astype(np.int64) - int(off_x)
+        iv = fgv.astype(np.int64) - int(off_y)
+        wu = [(_w(tu + np.float32(1.0)), -1), (_w(tu), 0),
+              (_w(np.float32(1.0) - tu), 1), (_w(np.float32(2.0) - tu), 2)]
+        wv = [(_w(tv + np.float32(1.0)), -1), (_w(tv), 0),
+              (_w(np.float32(1.0) - tv), 1), (_w(np.float32(2.0) - tv), 2)]
+        num = np.zeros((ho, wo, 3), dtype=np.float32)
+        den = np.zeros((ho, wo, 3), dtype=np.float32)
+        for wvv, dr in wv:
+            yy = iv + dr
+            ok_y = (yy >= 0) & (yy < hs) & valid
+            for wuu, dc in wu:
+                xx = iu + dc
+                ok = ok_y & (xx >= 0) & (xx < ws)
+                if not ok.any():
+                    continue
+                wgt = (wvv * wuu).astype(np.float32)
+                yy_c = np.where(ok, yy, 0)
+                xx_c = np.where(ok, xx, 0)
+                samp = src[f, yy_c, xx_c]                       # (ho, wo, 3)
+                finite = np.isfinite(samp) & ok[:, :, None]
+                w3 = np.where(finite, wgt[:, :, None], np.float32(0.0))
+                v3 = np.where(finite, samp, np.float32(0.0))
+                num += w3 * v3
+                den += w3
+        out[f] = np.where(
+            den > 0.0, num / np.where(den > 0.0, den, np.float32(1.0)),
+            np.nan,
+        ).astype(np.float32)
+    return out
+
+
 _FUSED_WARP_CUDA = r"""
 // fused_warp_rgb — one thread per output pixel; serial frame loop 0..B-1.
 // src  : (B, Hs, Ws, 3) fp32 interleaved (fused-prep output, device-resident)
@@ -121,27 +226,37 @@ extern "C" __global__ void fused_warp_rgb(
     for (int f = 0; f < B; ++f, obase += frame_px) {
         const float* A = acoef + 8 * f;
         // round-to-nearest chain, NO FMA — bit-matches the host fp32 map
-        // math ((a*xg + b*yg) + a2) - off_x (numpy elementwise order).
-        float u = __fadd_rn(__fadd_rn(__fmul_rn(A[0], xg), __fmul_rn(A[1], yg)), A[2]);
-        float v = __fadd_rn(__fadd_rn(__fmul_rn(A[3], xg), __fmul_rn(A[4], yg)), A[5]);
-        u = __fsub_rn(u, off_x);
-        v = __fsub_rn(v, off_y);
+        // math ((a*xg + b*yg) + a2) (numpy elementwise order).
+        //
+        // Card 88 (S27-remainder): the source tile origin (off_*) is
+        // subtracted from the INTEGER part AFTER the floor/frac
+        // decomposition (exact integer math) instead of being folded into
+        // the fp32 sample position.  The old `fl32(g - off)` rounding
+        // depended on the window origin, so the taps and weights moved
+        // with the tile geometry (measured: 46.7k px of 24.9 M between
+        // tile_mb 64 and 16 on the star path).  The decomposition now runs
+        // on the GLOBAL position, which is identical for every geometry;
+        // `fused_warp_rgb_reference` (numpy twin) is the oracle.
+        float ug = __fadd_rn(__fadd_rn(__fmul_rn(A[0], xg), __fmul_rn(A[1], yg)), A[2]);
+        float vg = __fadd_rn(__fadd_rn(__fmul_rn(A[3], xg), __fmul_rn(A[4], yg)), A[5]);
         if (A[6] != 0.0f || A[7] != 0.0f) {
-            // Virtual-dither frames: replicate the host clip exactly
-            // (np.clip(map + fdx, -off, mosaic-1-off), fp32 bounds).
-            u = __fadd_rn(u, A[6]);
-            v = __fadd_rn(v, A[7]);
-            u = fminf(fmaxf(u, cl_x_lo), cl_x_hi);
-            v = fminf(fmaxf(v, cl_y_lo), cl_y_hi);
+            // Virtual-dither frames: replicate the host clip semantics
+            // (np.clip(map + fdx, -off, mosaic-1-off)) — the same window
+            // expressed in global coordinates (integer-valued bounds, the
+            // translation by off_* is exact).
+            ug = __fadd_rn(ug, A[6]);
+            vg = __fadd_rn(vg, A[7]);
+            ug = fminf(fmaxf(ug, cl_x_lo + off_x), cl_x_hi + off_x);
+            vg = fminf(fmaxf(vg, cl_y_lo + off_y), cl_y_hi + off_y);
         }
         float* o = out + obase;
-        if (!(u >= 0.0f && u <= wsm1 && v >= 0.0f && v <= hsm1)) {
+        if (!(ug >= off_x && ug <= off_x + wsm1 && vg >= off_y && vg <= off_y + hsm1)) {
             o[0] = nanf(""); o[1] = nanf(""); o[2] = nanf("");
             continue;
         }
-        const float fu = floorf(u), fv = floorf(v);
-        const float tu = u - fu, tv = v - fv;
-        const int iu = (int)fu, iv = (int)fv;
+        const float fgu = floorf(ug), fgv = floorf(vg);
+        const float tu = ug - fgu, tv = vg - fgv;
+        const int iu = (int)fgu - (int)off_x, iv = (int)fgv - (int)off_y;
         const float wu0 = keys_w(tu + 1.0f), wu1 = keys_w(tu);
         const float wu2 = keys_w(1.0f - tu), wu3 = keys_w(2.0f - tu);
         const float wv0 = keys_w(tv + 1.0f), wv1 = keys_w(tv);

@@ -2906,12 +2906,24 @@ def _fused_source_bounds(
 ) -> tuple[int, int, int, int]:
     """Expanded source-tile bounds for the fused CUDA branch.
 
-    Union of every frame's affine-mapped output-tile corners, padded by
-    2 px on the low side / 3 px on the high side and aligned to even
-    extents (CFA class rows), clamped to the mosaic.  Shared by the host
-    fused branch and the PR1 device-warp path so both read identical
-    source regions.
+    Union of every frame's affine-mapped output-tile corners, padded and
+    aligned to even extents (CFA class rows), clamped to the mosaic.
+    Shared by the host fused branch and the PR1 device-warp path so both
+    read identical source regions.
+
+    Card 88 (S27-remainder): the pad policy is the SAME as
+    ``_prepare_aligned_tile``'s — taps (2 low / 3 high) + the cosmetic
+    halo (``_COSMETIC_HALO``, so every USED pixel's median support lies
+    strictly inside the window and the repair never sees a clamped
+    window edge) + the virtual-dither margin (``_virtual_dither_offset``
+    moves samples by up to 1.125 px -> pad 2).  The old 2/3-only pad left
+    the band/fused windows 2-4 px short of the per-tile route's: the
+    cosmetic repair then depended on the band geometry, which is exactly
+    the S27 mechanism — measured as 46.7k px of 24.9 M differing between
+    `tile_mb` 64 and 16 on the star path (max 48.6 ADU).
     """
+    pad_lo = 2 + _COSMETIC_HALO + 2
+    pad_hi = 3 + _COSMETIC_HALO + 2
     output_corners = np.array(
         [
             [x_start, y_start, 1],
@@ -2925,20 +2937,20 @@ def _fused_source_bounds(
         [output_corners @ source_map.T for source_map in source_maps]
     )
     source_x_start = max(
-        0, math.floor(float(all_source_corners[:, 0].min())) - 2
+        0, math.floor(float(all_source_corners[:, 0].min())) - pad_lo
     )
     source_x_start -= source_x_start % 2
     source_x_end = min(
-        image_shape[1], math.ceil(float(all_source_corners[:, 0].max())) + 3
+        image_shape[1], math.ceil(float(all_source_corners[:, 0].max())) + pad_hi
     )
     if source_x_end < image_shape[1] and source_x_end % 2:
         source_x_end += 1
     source_y_start = max(
-        0, math.floor(float(all_source_corners[:, 1].min())) - 2
+        0, math.floor(float(all_source_corners[:, 1].min())) - pad_lo
     )
     source_y_start -= source_y_start % 2
     source_y_end = min(
-        image_shape[0], math.ceil(float(all_source_corners[:, 1].max())) + 3
+        image_shape[0], math.ceil(float(all_source_corners[:, 1].max())) + pad_hi
     )
     if source_y_end < image_shape[0] and source_y_end % 2:
         source_y_end += 1

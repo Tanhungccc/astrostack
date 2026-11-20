@@ -89,3 +89,36 @@ def test_acoeffs_row_convention_is_the_cpu_map():
     dev_y = a3 * xs + a4 * ys + a5
     assert np.allclose(dev_x, map_x, rtol=0, atol=1e-5)
     assert np.allclose(dev_y, map_y, rtol=0, atol=1e-5)
+
+
+def test_fused_source_bounds_covers_taps_halo_and_dither():
+    """Card 88 (S27-remainder): the band/fused source window must cover
+    every sample's taps (2) + the virtual-dither margin (<=1.125 px) + the
+    cosmetic median support (_COSMETIC_HALO) — the same policy as
+    `_prepare_aligned_tile`.  The old 2/3-only pad made the cosmetic repair
+    depend on band geometry (46.7k px of 24.9M between tile_mb 64 and 16).
+    """
+    import math
+
+    maps = [
+        np.array([[1.0, 0.0, -3.5], [0.0, 1.0, 12.25]]),
+        np.array([[0.9998, -0.0175, 4.0], [0.0175, 0.9998, -7.5]]),
+    ]
+    shape = (1000, 1000)
+    x0, x1, y0, y1 = fs._fused_source_bounds(maps, 100, 200, 300, 400, shape)
+
+    corners = np.array(
+        [[100, 300, 1], [199, 300, 1], [100, 399, 1], [199, 399, 1]],
+        dtype=np.float64,
+    )
+    src = np.concatenate([corners @ m.T for m in maps])
+    need_lo_x = math.floor(src[:, 0].min() - 1.125) - 2 - fs._COSMETIC_HALO
+    need_hi_x = math.ceil(src[:, 0].max() + 1.125) + 2 + fs._COSMETIC_HALO
+    need_lo_y = math.floor(src[:, 1].min() - 1.125) - 2 - fs._COSMETIC_HALO
+    need_hi_y = math.ceil(src[:, 1].max() + 1.125) + 2 + fs._COSMETIC_HALO
+    assert x0 <= need_lo_x, (x0, need_lo_x)
+    assert x1 >= need_hi_x, (x1, need_hi_x)
+    assert y0 <= need_lo_y, (y0, need_lo_y)
+    assert y1 >= need_hi_y, (y1, need_hi_y)
+    # even snapping (CFA class rows) is preserved
+    assert x0 % 2 == 0 and y0 % 2 == 0
