@@ -132,3 +132,36 @@ def test_device_failure_falls_back_to_host_loudly(monkeypatch, capsys):
         tile, None, 0.0, None, backend=_ExplodingBackend())
     err2 = capsys.readouterr().err
     assert "device cosmetic failed" not in err2
+
+
+def test_registration_call_site_is_the_pinned_recipe():
+    """Card 83: `read_green` (registration) now calls `_cosmetic_tile` at the
+    SAME sigma/warm_fraction as its old direct `cosmetic_correction` call.
+
+    The swap must be bit-exact — registration inputs are unchanged when the
+    device route is off — including NaN state (a state, not a value)."""
+    mosaic = _tile(seed=7, h=96, w=128)
+    mosaic[3, 3] = np.nan
+    expected, _ = cosmetic_correction(
+        np.asarray(mosaic, np.float32), sigma=8.0, warm_fraction=0.35)
+    got = fs._cosmetic_tile(mosaic, None, 0.35, cp=None)
+    assert np.array_equal(got, expected, equal_nan=True)
+
+
+def test_explicit_cp_keyword_routes_to_the_twin(monkeypatch):
+    """The registration path passes `cp=` directly (it has no engine backend
+    object) — the device route must engage and its output pass through."""
+    tile = _tile()
+    calls = []
+
+    def fake_twin(cp, mosaics, warm_fraction):
+        calls.append(cp is _FakeCp)
+        return np.asarray(mosaics) * 2.0
+
+    import astrostack.gpu.registration_gpu as rg
+    monkeypatch.setattr(rg, "_cosmetic_mosaic_batch_device", fake_twin)
+
+    got = fs._cosmetic_tile(tile, None, 0.35, cp=_FakeCp)
+    assert calls == [True], "the explicit cp must reach the twin"
+    assert np.array_equal(got, tile * 2.0), "the twin output must pass through"
+    assert fs._registration_cosmetic_cp(False) is None

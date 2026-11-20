@@ -102,3 +102,48 @@ S1–S13, S15–S17, S19/S20 đã fix + test (13 test mới, full suite 1344 pas
 > 1. R1 là gì và vì sao nó quan trọng với VRAM?
 > 2. Hạng mục nào đang WIP và không được coi là xong?
 > 3. Vì sao 3 engine là nợ kiến trúc chứ không phải "linh hoạt"?
+
+
+### S35 — Metric đo trên **mẫu tự chọn** không dùng để so hai ảnh (18-11, card 61 §11)
+
+`beauty_metrics.measure_master` tự chọn lại tập sao cho từng ảnh rồi lấy **median** FWHM. Vì vậy một phép denoise
+*chỉ cần làm đổi tập sao được chọn* là đổi luôn con số FWHM. Đo được: cùng một master, cùng một hàm, cùng một crop —
+`measure_master` báo **3,228 → 3,571 (+11 %, kết luận "phá PSF")** trong khi **ghim 129 vị trí sao của ảnh vào** thì
+báo **3,228 → 3,147 (0,975)**. Moment 17×17 ghim vị trí trên 597 sao: 1,000/1,001/0,992 ⇒ PSF **không** bị chạm.
+
+Đây là instance thứ ba của cùng một họ trong chiến dịch AP-25, sau (1) `phot` ghép hai danh sách sao **theo index**
+(star 0,552 giả vs 0,999 thật) và (2) A/B hai master **khác canvas** (card 52: "gradient +315 %" là hiệu ứng vùng).
+Quy tắc: **mọi metric phụ thuộc mẫu (sao, pixel, tile) phải được ghim bằng catalog/vị trí/mask của ảnh VÀO trước khi so.**
+Nếu không ghim được thì metric đó không phải metric so sánh, chỉ là mô tả.
+Hệ quả code: `eval_frontier.metrics` nay trả `star` (ghép vị trí), `fwhm_in/out/ratio` (ghim vị trí), `n_star_out`;
+các số cũ của bất kỳ phương pháp nào *làm đổi tập phát hiện* phải coi là chưa hiệu lực.
+
+### S36 — `test_perf_60x60_under_budget` vượt budget 2 s (3,9–4,3 s) — WATCH, chủ lane = registration
+
+Đo 18-11 trên máy này: 4,27 s và 3,88 s cho cùng một test (budget 2 s, card 43 §4.6). **Không do thay đổi của card 61**:
+`git diff --name-only HEAD -- src/astrostack/registration/` rỗng trong toàn bộ phiên tích hợp (chỉ `cli.py`,
+`integration/services.py`, `qc/beauty_metrics.py`, `ai/agent.py`, `ai/local_bayes*.py`, tests).
+
+Hai khả năng cần owner quyết: (a) budget đã lỗi thời so với số tam giác hiện tại / cấu hình máy; (b) có regression thật
+trong hypothesis scan. Cách phân biệt rẻ: chạy test trên máy rảnh + so `len(sol.matches)` và số hypothesis với giá trị
+lịch sử; nếu matches không đổi thì gần như chắc chắn là (a).
+
+Trạng thái: **WATCH — không chặn**. Suite hiện **1942 passed / 1 failed** đúng bằng test này.
+
+### S37 — Self-check trên artifact SAU denoise dùng mẫu sao AUTO ⇒ FWHM/n_stars báo sai (18-11, WATCH)
+
+Khi card 61 denoise chạy trong chuỗi (stamp `BAYESY`), self-check cuối đo artifact bằng `measure_master` **auto**
+(`stars=auto`). Đo thật trên master M45 16 frame: **auto** cho fwhm 3,178 → 3,942 (1,24×, trông như "phá PSF"), trong khi
+**ghim 215 vị trí** cho 3,178 → **3,117** (0,98×) và `n_stars` 123 → 123. Đây đúng bẫy **S35** nhưng ở tầng *báo cáo sản phẩm*.
+
+Đã giảm nhẹ: service stamp thêm **`BAYESF`** = tỉ lệ FWHM **ghim vị trí** trên cửa sổ tâm ≤1024² (0,979 trên master thật),
+`BAYESN` = noise ratio, để audit tự đủ và không phụ thuộc mẫu tự chọn.
+
+Việc còn lại (owner `qc/self_check.py`, peer đang giữ file): khi `BAYESY` có mặt, self-check nên (a) đo **ghim vị trí của
+master trước denoise**, hoặc (b) chỉ báo các trục không phụ thuộc mẫu (noise, dE, gradient) và in `BAYESF` cho PSF.
+Trạng thái: **WATCH — không chặn** (người dùng nhận số PSF đúng từ `BAYESF`).
+
+
+### S38 — Đo một đường thiết bị trên harness chọn sai backend là đo noise (19-11, card 83)
+
+Card 76 công bố "device cosmetic **−20%** engine wall" — nhưng harness gọi `stack_fits` **không truyền `device=`**, mà API default là **`device="cpu"`** ⇒ cả hai nhánh A/B đều chạy host recipe, route thiết bị không hề bật, con số là **noise tải máy** (±10 %: cùng code path đo 152→174 s). Tái hiện ngay tại card 83: A/B `ASTROSTACK_COSMETIC_DEVICE` trên backend CPU cũng cho "delta −9,9 s" — vô nghĩa. Đo lại đúng đường (`device="cuda"`, 2×2 xen kẽ, 50 frame Helix LP): hiệu ứng THẬT là **−38 %** (144,5→89,4 s, **0 px**) — to hơn cả claim cũ và cover cả route registration mới. Ba quy tắc: **(1)** claim về route thiết bị phải kèm bằng chứng route **đã chạy** — banner `no CUDA context will be created` đã xuất hiện trong log và bị bỏ qua; **(2)** wall delta giữa hai nhánh cùng code path là calibration noise — luôn xen kẽ và đòi hiệu ứng lớn hơn spread; **(3)** `stack_fits` default `device="cpu"` trong khi product = `--device auto` (ADR 32) — **mọi con số wall trong ledger phải ghi rõ device**. Cùng họ S29 (artefact tự chứng minh input) và S34 (instrument phải trúng binding thật).

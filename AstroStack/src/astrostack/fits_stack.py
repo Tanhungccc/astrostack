@@ -3189,6 +3189,23 @@ def _device_cosmetic_enabled() -> bool:
     }
 
 
+def _registration_cosmetic_cp(use_gpu: bool):
+    """CUDA module for the registration path's cosmetic (card 83), else None.
+
+    The registration path (``read_green``) runs outside the engine's backend
+    object, so it resolves the device module itself.  A missing/unusable CuPy
+    is a correctness branch — the host recipe runs unchanged — never a
+    failure (the same contract as every optional-GPU path).
+    """
+    if not use_gpu:
+        return None
+    try:
+        import cupy
+    except Exception:
+        return None
+    return cupy
+
+
 def _cosmetic_tile(
     tile: np.ndarray,
     saturation_mask: np.ndarray | None,
@@ -3196,6 +3213,7 @@ def _cosmetic_tile(
     site_map: np.ndarray | None = None,
     *,
     backend: "CpuBackend | CudaBackend | None" = None,
+    cp: object | None = None,
 ) -> np.ndarray:
     """Hot/warm-pixel cleanup on the calibrated CFA tile (pre-debayer).
 
@@ -3204,7 +3222,9 @@ def _cosmetic_tile(
     ``warm_fraction`` additionally repairs thermally elevated sites using a
     frame-relative threshold (see ``cosmetic_correction``).  Saturated pixels
     are excluded (they are signal, not defects, and the saturation mask
-    handles them separately).
+    handles them separately).  ``cp`` lets a caller outside the engine
+    backend (the registration path, card 83) supply the CUDA module directly;
+    when ``None`` it is taken from ``backend``.
 
     Device route (card 75 / D3, 2026-11-19): the sorting-network twin
     (``_cosmetic_mosaic_batch_device`` — 190x measured per frame, card 42)
@@ -3229,7 +3249,8 @@ def _cosmetic_tile(
             else np.where(protect, False, site_map) if protect is not None
             else site_map)
     if site is None and protect is None:
-        cp = getattr(backend, "_cp", None)
+        if cp is None:
+            cp = getattr(backend, "_cp", None)
         if cp is not None and _device_cosmetic_enabled():
             try:
                 from astrostack.gpu.registration_gpu import (
@@ -3604,15 +3625,19 @@ def _estimate_registrations(
             return read_rgb_channel(path, 1, 0, shape[0], 0, shape[1])
         mosaic = _read_image(path, shape)
         mosaic = convert_pattern_to_grbg(mosaic, cfa_patterns[path])
-        from astrostack.cosmetic import cosmetic_correction
 
         # Hot/warm pixels are single-site spikes: mask them BEFORE the
         # superpixel average so one red-site hot pixel cannot poison a whole
         # green pair and drag phase correlation.  The stack itself runs the
         # same filter again per tile (safety net if registration used a
-        # different path).
-        mosaic, _ = cosmetic_correction(
-            mosaic, sigma=8.0, warm_fraction=warm_fraction
+        # different path).  Card 83: the same pinned recipe as the tiled
+        # route (``_cosmetic_tile``, sigma fixed at 8.0) so the device twin
+        # covers it too — the call site is bit-exact against
+        # ``cosmetic_correction(mosaic, sigma=8.0, warm_fraction=…)`` and the
+        # swap is pinned by test.
+        mosaic = _cosmetic_tile(
+            mosaic, None, warm_fraction,
+            cp=_registration_cosmetic_cp(use_gpu),
         )
         if path in saturation_limits:
             valid = np.isfinite(mosaic) & (mosaic < saturation_limits[path])
