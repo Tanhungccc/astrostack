@@ -640,8 +640,25 @@ def flatten_background_chroma(
     # clamps negatives to exactly 0, so the dimmest half carries no chroma
     # information at all (tile medians there are identically 0).  The
     # chroma field lives in the P10-P60 band — sky, above the clip.
-    p10, p60 = np.percentile(lum, [10, 60])
+    # Card 96: percentiles over the FINITE samples — one NaN pixel used to
+    # poison p10/p60 to NaN and the sky mask went all-False, silently
+    # disabling the flatten (S22: NaN is a state, not a value).  For
+    # NaN-free data `lum[np.isfinite(lum)]` is the same multiset, so the
+    # values are bit-identical — pinned by tests/test_chroma_flatten_hoist.py.
+    lum_finite = lum[np.isfinite(lum)]
+    if lum_finite.size == 0:
+        return rgb, {"tiles": 0, "status": "no finite luminance"}
+    p10, p60 = np.percentile(lum_finite, [10, 60])
     sky = (lum < p60) & (lum > p10)
+
+    # Card 96: the two chroma-difference planes ONCE — the old loop
+    # evaluated `(rgb[..., 0] - rgb[..., 1])[sl][m]` per tile, i.e. a full
+    # 8.3 Mpx subtraction for every one of ~131 tiles (~2.2 G ops, 3.1 s
+    # of the finish chain).  Elementwise subtractions are order-free, so
+    # hoisting is bit-exact — pinned against the verbatim old expression
+    # in tests/test_chroma_flatten_hoist.py.
+    rg_plane = rgb[..., 0] - rgb[..., 1]
+    bg_plane = rgb[..., 2] - rgb[..., 1]
 
     xs, ys, samples_rg, samples_bg = [], [], [], []
     for iy in range(h // tile):
@@ -651,8 +668,8 @@ def flatten_background_chroma(
             m = sky[sl]
             if m.mean() < 0.5:
                 continue  # nebula/star-dominated tile — skip, protect colour
-            rg = float(np.median((rgb[..., 0] - rgb[..., 1])[sl][m]))
-            bg = float(np.median((rgb[..., 2] - rgb[..., 1])[sl][m]))
+            rg = float(np.median(rg_plane[sl][m]))
+            bg = float(np.median(bg_plane[sl][m]))
             xs.append((ix + 0.5) * tile)
             ys.append((iy + 0.5) * tile)
             samples_rg.append(rg)
