@@ -455,6 +455,7 @@ def run_auto_finish(
     # offline; silently skipped when no cache solves the field.
     channels_first_pass = work.ndim == 3 and work.shape[0] == 3 and work.shape[-1] != 3
     work_hwc = np.moveaxis(work, 0, -1) if channels_first_pass else work
+    solve_provenance = None
     try:
         from astrostack.finish_guided import (
             build_protect_mask, guided_finish_pass, solve_stack_wcs,
@@ -466,6 +467,10 @@ def run_auto_finish(
         sol = solve_stack_wcs(_lum)
         if sol is not None:
             wcs, rms, cache_path = sol
+            # Card 101: the solved FIELD is stamped into the finish header
+            # (S31 — the WB/guided provenance used to be unauditable: the
+            # header carried no WCS/WB card at all).
+            solve_provenance = (Path(cache_path).name, float(rms))
             protect, ginfo = build_protect_mask(_lum, wcs, cache_path)
             guided = guided_finish_pass(work_hwc, protect)
             guided, _gains, n_white = white_balance_from_catalog(
@@ -542,6 +547,12 @@ def run_auto_finish(
         "Auto-finish chain",
     )
     hdu.header["SCNRAMT"] = (finish_scnr, "SCNR green amount")
+    if solve_provenance:
+        hdu.header["WCSFIELD"] = (
+            solve_provenance[0][:68],
+            "Gaia cache field the WCS solved against (card 101 gate)",
+        )
+        hdu.header["WCSRMS"] = (solve_provenance[1], "Solve rms (arcsec)")
     hdu.writeto(finish_path, overwrite=True)
     log.info("Auto-finish written to %s", finish_path)
 

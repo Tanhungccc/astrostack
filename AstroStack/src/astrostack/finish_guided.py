@@ -41,10 +41,148 @@ def _gaia_cache_files(cache_dir: Path | None = None):
     return sorted(cache_dir.glob("gaia_*.csv"))
 
 
+# Card 101: the file-level quality gate.  Measured on the real 20-frame
+# Helix LP master against all 106 cached fields (the anatomy probe in
+# card 101 §1): EVERY cache file "solves" the image, but the false
+# positives carry 4-8 inlier matches (median 5 — they pile up on
+# solve_plate's min_matches=4 floor) while the true field and its
+# overlapping neighbours carry 13-34.  The old code returned the FIRST
+# file that produced any solution, so the alphabetically-first cache
+# file (a wrong sky area entirely: RA 185 for a RA 337 image) fed the
+# guided finish's protect mask and the WB's white stars.  The gate sits
+# at 10 inliers: 25 % above the measured false-positive ceiling (8) and
+# 3 below the weakest true-field solution (13).  Asymmetric by design —
+# a rejected field falls through to the named "Guided finish skipped"
+# path, a false accept corrupts pixels silently.
+SOLVE_MIN_INLIERS = 10
+
+# The pre-screen tolerances (card 101 §3, measured on the 106-file
+# anatomy): the signature tolerance for the seed triangle and the
+# star-position residual (image px) for the consistency count.  Biased
+# to accept — SOLVE_MIN_INLIERS is the correctness boundary.  The
+# confusion matrix is stamped in card 101 §3's table.
+FIELD_SCREEN_TOL = 0.04
+FIELD_SCREEN_EPS = 6.0
+
+# The accept floor for the screen's hit count (card 101 §3, measured on
+# the 106-file anatomy): strong true fields score 5, every real wrong
+# field scores <= 1.  Files below the floor are still attempted in the
+# second pass.
+FIELD_SCREEN_MIN_HITS = 4
+
+
+def _triangle_signatures(xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Shape invariants of every triangle among ``xy`` (M, 2): the two
+    shorter sides normalized by the longest (rotation/translation/scale
+    free — the same normalization class as the matcher's signatures).
+    Returns ``(sigs, idx)`` — ``(C(M,3), 2)`` rows of sorted sides
+    ``(s1/s2, s0/s2)`` and the matching ``(i, j, k)`` rows (built
+    together so the row correspondence cannot drift).
+    """
+    xy = np.asarray(xy, dtype=np.float64)
+    n = int(xy.shape[0])
+    rows: list[tuple[float, float]] = []
+    idx: list[tuple[int, int, int]] = []
+    for i in range(n - 2):
+        for j in range(i + 1, n - 1):
+            d_ij = float(np.hypot(xy[j, 0] - xy[i, 0], xy[j, 1] - xy[i, 1]))
+            for k in range(j + 1, n):
+                sides = sorted((
+                    d_ij,
+                    float(np.hypot(xy[k, 0] - xy[i, 0], xy[k, 1] - xy[i, 1])),
+                    float(np.hypot(xy[k, 0] - xy[j, 0], xy[k, 1] - xy[j, 1])),
+                ))
+                if sides[2] <= 0.0:
+                    continue
+                rows.append((sides[1] / sides[2], sides[0] / sides[2]))
+                idx.append((i, j, k))
+    return (np.asarray(rows, dtype=np.float64).reshape(-1, 2),
+            np.asarray(idx, dtype=np.int64).reshape(-1, 3))
+
+
+def _field_screen_score(img_xy: np.ndarray, cat_xy: np.ndarray,
+                        *, tol: float, eps: float) -> int:
+    """Identity-consistent asterism pre-screen for one cache field:
+    the BEST non-seed star-hit count over all seed triangles (card 101 §3).
+
+    The first version compared ALL triangle pairs and accepted on
+    ``any()`` — with 220 x 4060 pairs the minimum distance is tiny for
+    EVERY field (the extreme-value effect): 0 discrimination measured at
+    tolerances 0.03-0.12.  The screen that discriminates is
+    identity-consistent: a seed triangle from the image's top stars must
+    map onto a catalogue triangle through a similarity transform that
+    ALSO places the image's other bright stars on catalogue stars.  The
+    seed stars themselves are never counted as evidence (the similarity
+    is fit to them — they always "hit"), and the residuals are converted
+    back to IMAGE pixels (the catalogue plane is degrees).
+
+    The score is used both as the accept gate (>= FIELD_SCREEN_MIN_HITS)
+    and as the attempt ORDER — the strongest asterism file is tried
+    first, so the true field is usually the first real match.
+    """
+    img_xy = np.asarray(img_xy, dtype=np.float64)
+    cat_xy = np.asarray(cat_xy, dtype=np.float64)
+    if img_xy.shape[0] < 4 or cat_xy.shape[0] < 3:
+        return 10**6        # cannot screen: never pre-filter the field
+    img_sig, img_idx = _triangle_signatures(img_xy[:7])
+    cat_sig, cat_idx = _triangle_signatures(cat_xy)
+    if img_sig.size == 0 or cat_sig.size == 0:
+        return 10**6
+    best = 0
+    for srow in range(int(img_sig.shape[0])):
+        dist = np.abs(cat_sig - img_sig[srow]).max(axis=1)
+        # The 5 CLOSEST catalogue triangles per seed: the true candidate
+        # is the nearest in signature space, and unbounded candidate
+        # loops measured 3000 fits/file (the 35-seed screen cost 21 s
+        # over 106 files — worse than the match it screens).  A missed
+        # candidate only lowers the score; the unfiltered pass covers it.
+        near = np.argsort(dist, kind="stable")[:5]
+        close = [int(r) for r in near if dist[r] <= tol]
+        seed = tuple(int(v) for v in img_idx[srow])
+        for row in close:
+            tri = tuple(int(v) for v in cat_idx[row])
+            p = img_xy[list(seed)]
+            q = cat_xy[list(tri)]
+            pc = p - p.mean(axis=0)
+            qc = q - q.mean(axis=0)
+            denom = float((pc * pc).sum())
+            if denom <= 0.0:
+                continue
+            z = (qc[:, 0] + 1j * qc[:, 1]) @ (pc[:, 0] - 1j * pc[:, 1])
+            rot_scale = z / denom
+            if not np.isfinite(rot_scale) or rot_scale == 0:
+                continue
+            p_mean = p.mean(axis=0)
+            q_mean = q.mean(axis=0)
+            mapped = (rot_scale * (img_xy[:, 0] + 1j * img_xy[:, 1])
+                      + (q_mean[0] + 1j * q_mean[1])
+                      - rot_scale * (p_mean[0] + 1j * p_mean[1]))
+            mapped_xy = np.column_stack([mapped.real, mapped.imag])
+            d = np.hypot(
+                mapped_xy[:, None, 0] - cat_xy[None, :, 0],
+                mapped_xy[:, None, 1] - cat_xy[None, :, 1],
+            )
+            w_abs = abs(rot_scale)
+            if w_abs <= 0.0:
+                continue
+            others = np.ones(img_xy.shape[0], dtype=bool)
+            others[list(seed)] = False
+            hits = int((d.min(axis=1)[others] / w_abs <= eps).sum())
+            if hits > best:
+                best = hits
+            if best >= 7:
+                return best      # strong enough — stop scoring early
+    return best
+
+
 def solve_stack_wcs(lum: np.ndarray, cache_dir: Path | None = None):
     """Offline plate solve against the Gaia cache (bright subset).
 
     Returns (wcs, rms_arcsec, cache_path) or None when no cache solves.
+    A candidate solution must clear :data:`SOLVE_MIN_INLIERS` (card 101):
+    the match count, not the rms — spurious fits on the wrong field
+    measure BETTER rms (0.04-0.11") than the true field (2-6") because
+    their few inliers are fit exactly.
     """
     import pandas as pd
 
@@ -62,19 +200,57 @@ def solve_stack_wcs(lum: np.ndarray, cache_dir: Path | None = None):
     if len(detected) < 3:
         return None
     pixels = np.array([(s.x, s.y) for s in detected[:60]], dtype=float)
+    intensities = np.array([s.intensity for s in detected[:60]], dtype=float)
+    order = np.argsort(-intensities, kind="stable")
+    img_top = pixels[order[:12]]
+    # Card 101 §3: score EVERY cache field once with the cheap asterism
+    # screen, then attempt the real match STRONGEST-FIRST (the highest
+    # non-seed hit count is the field whose stars actually coincide with
+    # the image's).  Fields below FIELD_SCREEN_MIN_HITS are attempted in
+    # a second, unfiltered pass — a false reject can therefore only cost
+    # wall time, never a solution.  SOLVE_MIN_INLIERS is the correctness
+    # boundary.
+    scored = []
     for cf in _gaia_cache_files(cache_dir):
         try:
             df = pd.read_csv(cf)
             df = df[df["phot_g_mean_mag"] < 12.0]
             if len(df) < 10:
                 continue
-            sol = solve_plate(
-                img, df[["ra", "dec"]].to_numpy(), max_stars=60,
-                image_pixels=pixels,
-            )
-            return sol.wcs, float(sol.rms_arcsec), cf
+            df = df.sort_values("phot_g_mean_mag", kind="stable")
+            cat = df[["ra", "dec"]].to_numpy(dtype=float)[:30]
+            if cat.shape[0] >= 3:
+                dec0 = np.deg2rad(float(np.median(cat[:, 1])))
+                cat_xy = np.column_stack(
+                    [np.deg2rad(cat[:, 0]) * np.cos(dec0),
+                     np.deg2rad(cat[:, 1])]
+                ) * (180.0 / np.pi)
+                score = _field_screen_score(
+                    img_top, cat_xy,
+                    tol=FIELD_SCREEN_TOL, eps=FIELD_SCREEN_EPS,
+                )
+            else:
+                score = 10**6
+            scored.append((score, cf, df))
         except Exception:
             continue
+    ordered = sorted(scored, key=lambda c: -c[0])
+    for _pass in (0, 1):
+        for score, cf, df in ordered:
+            if _pass == 0 and score < FIELD_SCREEN_MIN_HITS:
+                continue
+            if _pass == 1 and score >= FIELD_SCREEN_MIN_HITS:
+                continue
+            try:
+                sol = solve_plate(
+                    img, df[["ra", "dec"]].to_numpy(), max_stars=60,
+                    image_pixels=pixels,
+                )
+                if sol is None or len(sol.matches) < SOLVE_MIN_INLIERS:
+                    continue
+                return sol.wcs, float(sol.rms_arcsec), cf
+            except Exception:
+                continue
     return None
 
 
