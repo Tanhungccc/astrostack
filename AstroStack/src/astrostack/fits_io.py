@@ -177,6 +177,10 @@ def read_tile(
         width = meta["width"]
         item = meta["itemsize"]
         need = rows * width * item
+        # Per-call open is REQUIRED: a cached handle would hold the file
+        # against os.replace/astropy-overwrite on Windows (delete-share),
+        # breaking the atomic-write contract (S32) — measured attempt and
+        # refuted, card 94.
         with open(path, "rb") as stream:
             stream.seek(meta["offset"] + y_start * width * item)
             buf = stream.read(need)

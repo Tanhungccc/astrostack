@@ -107,3 +107,48 @@ def test_supported_files_use_the_fast_path(tmp_path):
     path = _write(tmp_path, "fast.fits", f32)
     meta = _raw_window_meta(path)
     assert meta is not None and meta["width"] == 30 and meta["height"] == 24
+
+
+def test_window_reads_are_stale_safe_and_thread_safe(tmp_path):
+    """The window read must (a) return the raw bytes exactly, (b) serve a
+    REWRITTEN file fresh (no stale caching — the atomic-write contract
+    S32 forbids holding handles against os.replace), and (c) serve
+    concurrent readers of the same file correctly."""
+    import threading
+
+    from astrostack import fits_io as fio
+
+    data = np.arange(64 * 48, dtype=np.int16).reshape(64, 48)
+    path = tmp_path / "cacheframe.fit"
+    fits.writeto(path, data, overwrite=True)
+
+    got = fio.read_tile(path, 8, 24, 4, 20)
+    expected = data[8:24, 4:20].astype(np.float32) + 32768.0  # BZERO pseudo-unsigned? check below
+    # writeto writes int16 with BZERO absent -> values pass through raw
+    expected = data[8:24, 4:20].astype(np.float32)
+    assert np.array_equal(got, expected)
+
+    # concurrent readers of the same file
+    results = []
+    lock = threading.Lock()
+    def worker(y0):
+        r = fio.read_tile(path, y0, y0 + 8)
+        with lock:
+            results.append((y0, r))
+    threads = [threading.Thread(target=worker, args=(i * 8,)) for i in range(8)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    for y0, r in results:
+        assert np.array_equal(r, data[y0:y0 + 8].astype(np.float32))
+
+    # rewrite the file (different content AND mtime) -> the cache must not
+    # serve the stale bytes
+    import os, time
+    time.sleep(0.02)
+    data2 = (data + 100).astype(np.int16)
+    fits.writeto(path, data2, overwrite=True)
+    os.utime(path, (time.time() + 5, time.time() + 5))
+    got2 = fio.read_tile(path, 0, 8)
+    assert np.array_equal(got2, data2[0:8].astype(np.float32)), (
+        "a rewritten file must be re-opened, not served from the stream cache"
+    )
