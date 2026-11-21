@@ -113,6 +113,91 @@ def _make_wcs(
     return header
 
 
+def _grid_hash_candidates(
+    image_triangles,
+    catalog_triangles,
+    triangle_tolerance: float,
+) -> list[tuple[float, np.ndarray, tuple[int, int, int], tuple[int, int, int]]]:
+    """Grid-hash signature matching, returning the top-200 candidates.
+
+    Bins catalog signatures at the tolerance scale and probes the 3x3
+    neighbouring bins per image triangle.  Accepted matches are collected
+    as FLAT ARRAYS and the top-200 is selected with one lexsort instead
+    of materialising millions of Python candidate tuples (card 91,
+    measured at the real default ``triangle_tolerance=0.04``: ~3.9 M
+    candidate tuples ≈ 3 s of the 5.2 s solve).  The selection is exactly
+    the old ``candidates.sort(key=error)`` stable sort's first 200: same
+    errors (same fp64 ops on the same values), same insertion order (the
+    flatten preserves ii-major, bin-probe order), ties broken by
+    insertion order in both constructions — pinned by
+    ``tests/test_plate_matcher_selection.py``.
+    """
+    from collections import defaultdict
+
+    candidates: list[
+        tuple[float, np.ndarray, tuple[int, int, int], tuple[int, int, int]]
+    ] = []
+    if not image_triangles or not catalog_triangles:
+        return candidates
+    bin_size = max(triangle_tolerance, 1e-3)
+    cat_hash: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for ci, (_, cat_sig) in enumerate(catalog_triangles):
+        cat_hash[
+            (int(cat_sig[0] / bin_size), int(cat_sig[1] / bin_size))
+        ].append(ci)
+    cat_sig_arr = np.asarray(
+        [sig for _, sig in catalog_triangles], dtype=np.float64)
+    acc_err: list[np.ndarray] = []
+    acc_ii: list[np.ndarray] = []
+    acc_ci: list[np.ndarray] = []
+    for ii, (_, img_sig) in enumerate(image_triangles):
+        bx = int(img_sig[0] / bin_size)
+        by = int(img_sig[1] / bin_size)
+        # Batch the per-candidate check (card 79): one vectorised pass per
+        # image triangle computes the same fp64 ops in the same order as
+        # the old per-candidate loop — bit-identical errors.
+        idxs: list[int] = []
+        for dbx in (-1, 0, 1):
+            for dby in (-1, 0, 1):
+                idxs.extend(cat_hash.get((bx + dbx, by + dby), ()))
+        if not idxs:
+            continue
+        idx_arr = np.asarray(idxs, dtype=np.int64)
+        cat_sigs = cat_sig_arr[idx_arr]
+        denom = np.maximum(
+            np.maximum(np.abs(cat_sigs[:, 0]), np.abs(cat_sigs[:, 1])),
+            1e-9,
+        )
+        errors = np.max(
+            np.abs(np.asarray(img_sig, dtype=np.float64) - cat_sigs)
+            / denom[:, None],
+            axis=1,
+        )
+        keep = errors <= triangle_tolerance
+        if not keep.any():
+            continue
+        acc_err.append(errors[keep])
+        acc_ii.append(np.full(int(keep.sum()), ii, dtype=np.int64))
+        acc_ci.append(idx_arr[keep])
+    if acc_err:
+        all_err = np.concatenate(acc_err)
+        all_ii = np.concatenate(acc_ii)
+        all_ci = np.concatenate(acc_ci)
+        order = np.lexsort((np.arange(all_err.size), all_err))[:200]
+        for pos in order:
+            ii = int(all_ii[pos])
+            ci = int(all_ci[pos])
+            candidates.append(
+                (
+                    float(all_err[pos]),
+                    image_triangles[ii][1],
+                    image_triangles[ii][0],
+                    catalog_triangles[ci][0],
+                )
+            )
+    return candidates
+
+
 def solve_plate(
     image: np.ndarray,
     catalog: np.ndarray,
@@ -167,57 +252,16 @@ def solve_plate(
     # Catalog triangle count C(n,3) grows fast; 600 stars ≈ 35M signatures
     # ≈ a few seconds to hash, which the vectorised _triangles handles.
     catalog_limit = min(len(catalog), 600)
-    candidates: list[tuple[float, np.ndarray, tuple[int, int, int], tuple[int, int, int]]] = []
     image_triangles = list(_triangles(pixels, max_stars))
     catalog_triangles = list(_triangles(sky[:catalog_limit], max_stars))
 
-    # Grid-hash signature matching: bin catalog signatures at the tolerance
-    # scale, probe the 3×3 neighbouring bins per image triangle.  O(1) per
-    # lookup — replaces the O(N·M) broadcast (97M pairs ≈ 10 min at the
-    # 40-star cap, a hard hang for dense Gaia catalogs) with ~1 s at any
-    # catalog size.
-    if image_triangles and catalog_triangles:
-        from collections import defaultdict
+    # Grid-hash signature matching (card 91: extracted pure — see
+    # `_grid_hash_candidates`; the top-200 selection preserves the old
+    # stable sort exactly).
+    candidates = _grid_hash_candidates(
+        image_triangles, catalog_triangles, triangle_tolerance
+    )
 
-        bin_size = max(triangle_tolerance, 1e-3)
-        cat_hash: dict[tuple[int, int], list[int]] = defaultdict(list)
-        for ci, (_, cat_sig) in enumerate(catalog_triangles):
-            cat_hash[
-                (int(cat_sig[0] / bin_size), int(cat_sig[1] / bin_size))
-            ].append(ci)
-        for ii, (_, img_sig) in enumerate(image_triangles):
-            bx = int(img_sig[0] / bin_size)
-            by = int(img_sig[1] / bin_size)
-            # Batch the per-candidate check (card 79): the old inner loop ran
-            # np.abs/np.max on 2-element arrays per candidate (~3.9 M
-            # candidates = ~12 M tiny numpy calls = 20 s of a 22 s solve).
-            # One vectorised pass per image triangle computes the same fp64
-            # ops in the same order — bit-identical errors, same append order
-            # (bin-probe order preserved), so the stable sort is unchanged.
-            idxs: list[int] = []
-            for dbx in (-1, 0, 1):
-                for dby in (-1, 0, 1):
-                    idxs.extend(cat_hash.get((bx + dbx, by + dby), ()))
-            if not idxs:
-                continue
-            cat_sigs = np.asarray(
-                [catalog_triangles[ci][1] for ci in idxs], dtype=np.float64)
-            denom = np.maximum(
-                np.maximum(np.abs(cat_sigs[:, 0]), np.abs(cat_sigs[:, 1])),
-                1e-9,
-            )
-            errors = np.max(
-                np.abs(img_sig - cat_sigs) / denom[:, None], axis=1)
-            for ci, error in zip(idxs, errors):
-                if error <= triangle_tolerance:
-                    candidates.append(
-                        (
-                            float(error),
-                            img_sig,
-                            image_triangles[ii][0],
-                            catalog_triangles[ci][0],
-                        )
-                    )
     candidates.sort(key=lambda item: item[0])
 
     best: tuple[int, float, np.ndarray, np.ndarray] | None = None
