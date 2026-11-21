@@ -229,12 +229,22 @@ def measure_master_evidence(
     session_fwhm_px: float | None = None,
     pattern: str = "GRBG",
     ceiling: float = 65535.0,
+    state_only: bool = False,
 ) -> SelfCheckEvidence:
     """Measure the final artifact for :func:`self_check` (one pass, CPU).
 
     ``data`` accepts the master's channels-first ``(3, H, W)`` layout or a
     channels-last ``(H, W, 3)``/mono plane; the star-integrity and beauty
     measurements get the conventions they document.
+
+    ``state_only=True`` (card 95) measures ONLY the state-robust subset's
+    three facts — NaN share, saturation share, content range — and skips
+    the star-integrity + beauty passes.  A post-processed finish artifact
+    is checked against that subset alone (card 70), and the full pass cost
+    **8.4 s** on a stretched artifact (the detector explodes on the
+    stretched noise) to feed a verdict that reads none of it.  The three
+    fields are bit-identical to the full pass's same fields — pinned by
+    ``tests/test_self_check_state_subset.py``.
     """
     from astrostack.celestial.calib.star_integrity import measure_star_integrity
     from astrostack.qc.beauty_metrics import measure_master
@@ -258,6 +268,23 @@ def measure_master_evidence(
         float(np.percentile(finite, 99.9) - np.percentile(finite, 0.1))
         if finite.size else 0.0
     )
+    if state_only:
+        # the same nan_share expression as the full path's components
+        # (beauty_metrics.robust_sky: `1.0 - finite.size / max(1,
+        # values.size)`; star_integrity: the same over the green samples)
+        # so the state fields are BIT-identical to the full pass's — the
+        # pin asserts exact equality.
+        def _nan_share(a: np.ndarray) -> float:
+            finite_count = int(np.count_nonzero(np.isfinite(a)))
+            return 1.0 - finite_count / max(1, int(a.size))
+
+        nan_fraction = float(max(
+            _nan_share(rgb[:, :, 1]), _nan_share(plane)))
+        return SelfCheckEvidence(
+            nan_fraction=nan_fraction,
+            sat_fraction=sat_fraction,
+            content_range=content_range,
+        )
     integrity = measure_star_integrity(rgb)
     beauty = measure_master(rgb, pattern=pattern, ceiling=ceiling)
     return SelfCheckEvidence(

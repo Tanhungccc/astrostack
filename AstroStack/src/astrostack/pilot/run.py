@@ -686,7 +686,13 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         measured = dict(verdict.measured)
         if final_path != out:
             art_ev = measure_master_evidence(
-                np.asarray(fits.getdata(final_path), dtype=np.float32))
+                np.asarray(fits.getdata(final_path), dtype=np.float32),
+                # Card 95: the finish artifact's verdict reads only the
+                # state-robust subset (card 70) — measure exactly that
+                # (the full beauty pass cost 8.4 s on a stretched
+                # artifact and fed nothing the verdict reads).
+                state_only=True,
+            )
             art_verdict = _run_self_check(art_ev, state_only=True)
             reasons += [f"finish_artifact: {r}" for r in art_verdict.reasons]
             warnings += [f"finish_artifact: {w}" for w in art_verdict.warnings]
