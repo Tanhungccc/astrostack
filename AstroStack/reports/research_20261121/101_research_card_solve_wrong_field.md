@@ -82,3 +82,31 @@ Debug lessons kept: an all-pairs `any()` over hundreds of thousands of
 comparisons has NO discriminative power (extreme values); a fitted
 model's own points are never evidence for it; and the residual units
 must match the space the threshold was measured in.
+
+## 5. Blast radius, measured (the honesty addendum)
+
+The fix changes the finish artifact materially — and its quality impact
+on THIS session turns out to be mild.  Old (wrong-field) vs new
+(card-101) finish of the same master:
+
+- **pixels: 54.0 % differ by > 1e-3 ADU, max |Δ| = 1263.8 ADU** (the
+  guided pass's protect mask marks different pixels, and the WB's
+  inputs change);
+- star content is preserved EQUALLY by both: 200 detections in each,
+  median core intensity 101.6 (old) vs 99.0 (new) — the guided denoise
+  is gentle, and the wrong-field protect mask did not eat the stars on
+  this field;
+- the WB gains: star R/G 1.0550 (old) vs 1.0559 (new), B/G 1.0263 vs
+  1.0329 — the garbage-field WB averaged out to ≈ 1 (random samples),
+  so it was a near no-op HERE, not on principle;
+- **the masters are never modified by the finish chain** (the chain
+  writes `<stem>_finish.fits`), so the AP-2 image-quality sign-off —
+  measured on masters — is UNAFFECTED by this bug;
+- the finish artifacts measure as sky-subtracted images (sky ≈ 0.1 ADU
+  after BE/neutralize), so the master-scale beauty params are the wrong
+  domain for them (delta_e 45-47 and 0 stars are the instrument, not
+  the image — a measurement-domain reminder in the card-50 class).
+
+The bug was structural, not cosmetic: the alphabetical scan gets WORSE
+as users accumulate cache fields (more wrong fields to lose to), and
+the un-auditable WCS meant none of this was visible from the artifact.
