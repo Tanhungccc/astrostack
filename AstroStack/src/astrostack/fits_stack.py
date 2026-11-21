@@ -3733,6 +3733,7 @@ def _estimate_registrations(
     workers: int = 1,
     use_gpu: bool = False,
     min_quality: float = 0.25,
+    cosmetic_mads_for: Callable[[Path], np.ndarray] | None = None,
     on_telemetry: Callable[[dict], None] | None = None,
 ) -> list[RegistrationEstimate]:
     gate_tally: dict[str, int] = {}
@@ -3757,9 +3758,16 @@ def _estimate_registrations(
         mosaic = _cosmetic_tile(
             mosaic, None, warm_fraction,
             cp=_registration_cosmetic_cp(use_gpu),
-            # Card 89: whole-frame colour-class floors (this mosaic IS the
-            # full frame) — geometry-free by construction.
-            class_mads=_class_mads_from(mosaic),
+            # Cards 89/90: whole-frame colour-class floors — shared with
+            # the engine's per-frame cache when the caller supplies the
+            # provider (ONE computation per frame per run), else computed
+            # from this full-frame mosaic directly.  Geometry-free either
+            # way.
+            class_mads=(
+                cosmetic_mads_for(path)
+                if cosmetic_mads_for is not None
+                else _class_mads_from(mosaic)
+            ),
         )
         if path in saturation_limits:
             valid = np.isfinite(mosaic) & (mosaic < saturation_limits[path])
@@ -6980,6 +6988,9 @@ def stack_fits(
                 warm_fraction=warm_fraction,
                 workers=min(registration_workers, 8),
                 use_gpu=isinstance(backend, CudaBackend),
+                # Cards 89/90: share the per-frame colour-class floors with
+                # the engine cache — one computation per frame per run.
+                cosmetic_mads_for=_frame_cosmetic_class_mads,
                 min_quality=registration_min_quality,
                 on_telemetry=lambda event: _telemetry(event, output_path),
             )

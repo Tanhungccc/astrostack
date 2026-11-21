@@ -488,10 +488,23 @@ def _class_mads_from(values: np.ndarray) -> np.ndarray:
                 sub = grid[row::2, col::2]
                 if sub.size == 0:
                     continue
-                class_median = float(
-                    _nanmedian_axis0(sub.reshape(-1, 1)).flat[0])
-                out[row, col] = float(_nanmedian_axis0(
-                    np.abs(sub - class_median).reshape(-1, 1)).flat[0]) * 1.4826
+                # Card 90: scalar medians go through np.median (introselect
+                # partition) on the finite subset — the old
+                # `_nanmedian_axis0(x.reshape(-1, 1))` route was the (K<=16,
+                # H, W) STACK reducer used with K=1 and an (N, 1) shape,
+                # missing its own fast path and paying where/astype/sort/
+                # take for a single order statistic (it owned ~19 % of the
+                # product's thread time).  Values are bit-identical: the
+                # reducer's `0.5 * (lo + hi)` over the sorted finite values
+                # is IEEE-identical to numpy's `(a + b) / 2` median, and
+                # NaN -> +inf tailing in the reducer is exactly the finite
+                # subset here.
+                finite_sub = sub[np.isfinite(sub)]
+                if finite_sub.size == 0:
+                    continue
+                class_median = float(np.median(finite_sub))
+                out[row, col] = float(np.median(
+                    np.abs(finite_sub - class_median))) * 1.4826
     return np.nan_to_num(out, nan=0.0).astype(np.float32)
 
 
