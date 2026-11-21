@@ -615,7 +615,7 @@ def scnr_green(rgb: np.ndarray, amount: float = 0.6) -> np.ndarray:
 
 
 def flatten_background_chroma(
-    rgb: np.ndarray, tile: int = 128, order: int = 1,
+    rgb: np.ndarray, tile: int = 128, order: int = 1, *, memo=None,
 ) -> tuple[np.ndarray, dict]:
     """Remove the LARGE-SCALE chroma field from the sky background.
 
@@ -635,7 +635,8 @@ def flatten_background_chroma(
     """
     rgb = np.asarray(rgb, dtype=np.float32)
     h, w, _ = rgb.shape
-    lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    lum = (memo.luma(rgb) if memo is not None
+           else 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2])
     # Background-only, but NOT the clipped-at-0 floor: neutralization
     # clamps negatives to exactly 0, so the dimmest half carries no chroma
     # information at all (tile medians there are identically 0).  The
@@ -645,7 +646,8 @@ def flatten_background_chroma(
     # disabling the flatten (S22: NaN is a state, not a value).  For
     # NaN-free data `lum[np.isfinite(lum)]` is the same multiset, so the
     # values are bit-identical — pinned by tests/test_chroma_flatten_hoist.py.
-    lum_finite = lum[np.isfinite(lum)]
+    finite_mask = memo.finite(lum) if memo is not None else np.isfinite(lum)
+    lum_finite = lum[finite_mask]
     if lum_finite.size == 0:
         return rgb, {"tiles": 0, "status": "no finite luminance"}
     p10, p60 = np.percentile(lum_finite, [10, 60])

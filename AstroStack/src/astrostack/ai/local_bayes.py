@@ -301,18 +301,33 @@ def denoise_rgb_fast(rgb: np.ndarray, *, j_levels: int = 5, win: int = 15,
 # is expressed in the gate's own units (noise ratio <= 0.35, aim 0.15) and there is no
 # field-dependent constant anywhere.
 # ---------------------------------------------------------------------------
-def measure_noise_ratio(original: np.ndarray, denoised: np.ndarray) -> float:
-    """High-pass noise ratio on sky pixels -- the gate's own `noise` axis, standalone."""
+def measure_noise_ratio(original: np.ndarray, denoised: np.ndarray,
+                        *, memo=None) -> float:
+    """High-pass noise ratio on sky pixels -- the gate's own `noise` axis, standalone.
+
+    ``memo`` (card 98, :class:`astrostack.stats_memo.StatsMemo`) reuses the
+    luma/finite/median/sigma the denoise preconditions already computed on
+    the SAME arrays; formulas are unchanged, only recomputation is skipped.
+    """
     from scipy.ndimage import gaussian_filter
 
-    li, lo = luma(original), luma(denoised)
-    # NaN is a state, not a value (card 50 / S22): a real master with a few hundred
-    # uncovered pixels made np.median return NaN and the whole metric collapsed.
-    finite = np.isfinite(li) & np.isfinite(lo)
+    if memo is not None:
+        li = memo.luma(original)
+        lo = memo.luma(denoised)
+        finite = memo.finite(li) & memo.finite(lo)
+    else:
+        li, lo = luma(original), luma(denoised)
+        # NaN is a state, not a value (card 50 / S22): a real master with a few hundred
+        # uncovered pixels made np.median return NaN and the whole metric collapsed.
+        finite = np.isfinite(li) & np.isfinite(lo)
     if finite.sum() < 1000:
         return float("nan")
-    sky = float(np.median(li[finite]))
-    sig = robust_sigma(li[finite])
+    if memo is not None:
+        sky = memo.median(li, finite)
+        sig = memo.robust_sigma(li, finite)
+    else:
+        sky = float(np.median(li[finite]))
+        sig = robust_sigma(li[finite])
     # Card 97: one fill per plane (the old code built li_f twice — the
     # smooth's input and the high-pass's input were separate np.where
     # expressions over the same arrays).  Elementwise, bit-exact.

@@ -519,7 +519,13 @@ def run_auto_finish(
         try:
             from astrostack.stretch import flatten_background_chroma
 
-            data, _chroma = flatten_background_chroma(data)
+            # Card 98: one statistics memo for this finish chain (per-run
+            # lifetime) — created here, dies with the run.
+            from astrostack.stats_memo import StatsMemo
+
+            data, _chroma = flatten_background_chroma(
+                data, memo=StatsMemo()
+            )
             log.info(
                 "Auto-finish chroma flatten: %s", _chroma
             )
@@ -606,12 +612,17 @@ def denoise_local_bayes(
     header,
     *,
     device: str = "auto",
+    memo=None,
 ) -> tuple[np.ndarray, dict]:
     """Card-61 denoise on a linear RGB master (H, W, 3).  Returns (work, audit).
 
     Preconditions are enforced, not assumed (card 61 §18): the master must be RGB,
     CFA-equalised (``EQCFA``), and must carry stellar signal.  Each refusal names
     itself so the audit can never claim a denoise that did not happen (S31).
+
+    ``memo`` (card 98) reuses the run's image statistics where the same
+    array state is measured again (``measure_noise_ratio``'s original
+    side); formulas are unchanged.
     """
     from astrostack.ai import local_bayes as lb
 
@@ -625,8 +636,12 @@ def denoise_local_bayes(
             "(EQCFA missing) - the channel cast would be denoised in, not out "
             "(card 61 §18, plan §14.21)"
         )
-    lum = lb.luma(work)
-    finite = np.isfinite(lum)
+    if memo is not None:
+        lum = memo.luma(work)
+        finite = memo.finite(lum)
+    else:
+        lum = lb.luma(work)
+        finite = np.isfinite(lum)
     nan_fraction = 1.0 - float(finite.mean())
     if nan_fraction > 0.5:
         raise StackError(
@@ -637,8 +652,12 @@ def denoise_local_bayes(
     # only, the holes are filled with the sky level for the transform, and the NaN
     # pattern is restored afterwards.  Measured need: a real stacked master made
     # np.median return NaN and the service refused a perfectly good image.
-    sky = float(np.median(lum[finite])) if finite.any() else float("nan")
-    span = lb.robust_sigma(lum[finite])
+    if memo is not None:
+        sky = memo.median(lum, finite) if finite.any() else float("nan")
+        span = memo.robust_sigma(lum, finite)
+    else:
+        sky = float(np.median(lum[finite])) if finite.any() else float("nan")
+        span = lb.robust_sigma(lum[finite])
     if not np.isfinite(span) or span <= 0:
         raise StackError("local_bayes denoise refused: degenerate sky (sigma <= 0)")
     if float(np.mean(np.abs(lum[finite] - sky) > 20.0 * span)) < 1e-4:
@@ -671,7 +690,7 @@ def denoise_local_bayes(
     if nan_fraction > 0.0:
         out = np.array(out, dtype=np.float32, copy=True)
         out[~finite] = work[~finite]          # NaN state restored, never filled
-    ratio = lb.measure_noise_ratio(work, out)
+    ratio = lb.measure_noise_ratio(work, out, memo=memo)
     audit = {
         "fwhm_ratio": _pinned_fwhm_ratio(work, out),
         "params": dict(lb.CANONICAL),
@@ -705,6 +724,14 @@ def apply_services(
     channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
     work = np.moveaxis(data, 0, -1) if channels_first else data
     is_rgb = work.ndim == 3 and work.shape[-1] == 3
+    # Card 98: one statistics memo per services run.  The chain measures the
+    # SAME array state more than once (the denoise preconditions and
+    # measure_noise_ratio's original side); the memo reuses those values
+    # bit-exactly and dies with the run, so a later run can never inherit
+    # them.
+    from astrostack.stats_memo import StatsMemo
+
+    memo = StatsMemo()
     warnings: list[str] = []
     changed = False
     palette_applied = None
@@ -718,7 +745,9 @@ def apply_services(
         strict = bool(getattr(options, "local_bayes_strict", True))
         try:
             work, bayes_info = denoise_local_bayes(
-                work, header, device=getattr(options, "local_bayes_device", "auto")
+                work, header,
+                device=getattr(options, "local_bayes_device", "auto"),
+                memo=memo,
             )
         except StackError as exc:
             if strict:
