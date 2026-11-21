@@ -147,38 +147,50 @@ def _grid_hash_candidates(
         ].append(ci)
     cat_sig_arr = np.asarray(
         [sig for _, sig in catalog_triangles], dtype=np.float64)
-    acc_err: list[np.ndarray] = []
-    acc_ii: list[np.ndarray] = []
-    acc_ci: list[np.ndarray] = []
+    img_sig_arr = np.asarray(
+        [sig for _, sig in image_triangles], dtype=np.float64)
+    # Card 100: gather the (image, catalog) candidate pairs in the legacy
+    # order (ii-major, then the 3x3 bin-probe extend order) and compute
+    # the errors in ONE vectorised pass instead of ~6 tiny numpy calls per
+    # image triangle (measured ~49 % of the solve: the per-triangle numpy
+    # call overhead over ~3.9 M pairs).  The expression is the same fp64
+    # ops on the same values — elementwise, so batching is bit-identical —
+    # and the pair order matches the old per-triangle
+    # ``acc_err.append(errors[keep])`` concatenation exactly, so the
+    # top-200 tie-breaking is unchanged (the card-91 pin covers it).
+    pair_ii: list[np.ndarray] = []
+    pair_ci: list[np.ndarray] = []
     for ii, (_, img_sig) in enumerate(image_triangles):
         bx = int(img_sig[0] / bin_size)
         by = int(img_sig[1] / bin_size)
-        # Batch the per-candidate check (card 79): one vectorised pass per
-        # image triangle computes the same fp64 ops in the same order as
-        # the old per-candidate loop — bit-identical errors.
         idxs: list[int] = []
         for dbx in (-1, 0, 1):
             for dby in (-1, 0, 1):
                 idxs.extend(cat_hash.get((bx + dbx, by + dby), ()))
         if not idxs:
             continue
-        idx_arr = np.asarray(idxs, dtype=np.int64)
-        cat_sigs = cat_sig_arr[idx_arr]
+        pair_ii.append(np.full(len(idxs), ii, dtype=np.int64))
+        pair_ci.append(np.asarray(idxs, dtype=np.int64))
+    acc_err: list[np.ndarray] = []
+    acc_ii: list[np.ndarray] = []
+    acc_ci: list[np.ndarray] = []
+    if pair_ii:
+        ii_arr = np.concatenate(pair_ii)
+        ci_arr = np.concatenate(pair_ci)
+        cat_sigs = cat_sig_arr[ci_arr]
         denom = np.maximum(
             np.maximum(np.abs(cat_sigs[:, 0]), np.abs(cat_sigs[:, 1])),
             1e-9,
         )
         errors = np.max(
-            np.abs(np.asarray(img_sig, dtype=np.float64) - cat_sigs)
-            / denom[:, None],
+            np.abs(img_sig_arr[ii_arr] - cat_sigs) / denom[:, None],
             axis=1,
         )
         keep = errors <= triangle_tolerance
-        if not keep.any():
-            continue
-        acc_err.append(errors[keep])
-        acc_ii.append(np.full(int(keep.sum()), ii, dtype=np.int64))
-        acc_ci.append(idx_arr[keep])
+        if keep.any():
+            acc_err.append(errors[keep])
+            acc_ii.append(ii_arr[keep])
+            acc_ci.append(ci_arr[keep])
     if acc_err:
         all_err = np.concatenate(acc_err)
         all_ii = np.concatenate(acc_ii)
