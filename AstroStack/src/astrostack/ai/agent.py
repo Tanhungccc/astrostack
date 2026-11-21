@@ -88,6 +88,38 @@ _FRAME_KEYWORDS = {
 }
 
 
+def _dtype_from_header(header) -> str:
+    """Numpy dtype name from BITPIX/BZERO/BSCALE — header only (card 93).
+
+    Matches astropy's ``hdu.data.dtype`` for the standard FITS cases
+    (including the pseudo-unsigned BZERO convention that the Seestar
+    frames use); non-trivial BSCALE makes astropy return the scaled
+    float64 view, which this mirrors.  Derived from the header because
+    touching ``hdu.data`` either loads the full frame (the old loop paid
+    that read per file) or raises for memmap=True on scaled data.
+    """
+    try:
+        bitpix = int(header.get("BITPIX", 0) or 0)
+        bzero = float(header.get("BZERO", 0.0) or 0.0)
+        bscale = float(header.get("BSCALE", 1.0) or 1.0)
+    except (TypeError, ValueError):
+        return ""
+    if bscale != 1.0:
+        return "float64"
+    unsigned = {
+        8: (128.0, "uint8"),
+        16: (32768.0, "uint16"),
+        32: (2147483648.0, "uint32"),
+        64: (9223372036854775808.0, "uint64"),
+    }
+    if bitpix in unsigned and bzero == unsigned[bitpix][0]:
+        return unsigned[bitpix][1]
+    return {
+        8: "int8", 16: "int16", 32: "int32", 64: "int64",
+        -32: "float32", -64: "float64",
+    }.get(bitpix, "")
+
+
 def _classify_header(header) -> str:
     """Guess frame type from FITS header keywords."""
     candidates = [
@@ -173,22 +205,42 @@ class ImageAnalyzer:
         fwhms: List[float] = []
         snrs: List[float] = []
         star_counts: List[int] = []
-        quality_sampled = 0
 
-        for i, path in enumerate(fits_files):
-            if progress_callback:
-                progress_callback(f"Analyzing {i+1}/{len(fits_files)}", i / len(fits_files))
+        # Card 93: two parallel phases replace the per-file sequential loop
+        # (measured 2.6 s for 20 frames — fits.open(memmap=False) loading
+        # every 33 MB frame plus assess_image_quality on the sample).
+        # Phase 1 inspects headers in parallel (memmap=True: shape/dtype
+        # come from the mapped header without loading data); phase 2 runs
+        # the bounded quality sample in parallel.  The sample stays the
+        # first ``max_quality_files`` LIGHTS in file order and the
+        # aggregation order is unchanged, so every derived statistic is
+        # identical — pinned by tests/test_agent_analysis_parallel.py.
+        from concurrent.futures import ThreadPoolExecutor
 
+        def _inspect(path: Path):
             entry: Dict[str, Any] = {"path": str(path), "name": path.name}
+            flags: Dict[str, Any] = {
+                "trusted_wcs": False,
+                "dithered": False,
+                "has_bias": False,
+                "has_dark": False,
+                "has_flat": False,
+                "has_lights": False,
+                "exposure": 0.0,
+                "type": None,
+                "shape": None,
+                "dtype": None,
+                "error": None,
+            }
             try:
-                with fits.open(path, mode="readonly", memmap=False) as hdul:
+                with fits.open(path, mode="readonly", memmap=True) as hdul:
                     hdu = hdul[0]
                     header = hdu.header
                     has_wcs = all(
                         key in header
                         for key in ("CTYPE1", "CTYPE2", "CRVAL1", "CRVAL2")
                     )
-                    analysis["trusted_wcs"] = analysis["trusted_wcs"] or has_wcs
+                    flags["trusted_wcs"] = has_wcs
 
                     entry["type"] = _classify_header(header)
                     entry["exposure"] = float(header.get("EXPTIME", 0.0))
@@ -201,50 +253,112 @@ class ImageAnalyzer:
                         }
                     else:
                         dithered = bool(dither_value)
-                    analysis["dithered"] = analysis["dithered"] or dithered
+                    flags["dithered"] = dithered
+                    flags["type"] = entry["type"]
+                    flags["exposure"] = entry["exposure"]
 
                     shape = hdu.shape
                     if shape is not None:
-                        analysis["shape"] = list(shape)
-                        analysis["dtype"] = str(hdu.data.dtype if hdu.data is not None else "")
+                        flags["shape"] = list(shape)
+                        # Header-only: astropy refuses to memmap scaled
+                        # data (BZERO/BSCALE pseudo-unsigned frames raise)
+                        # and loading hdu.data would cost the full frame
+                        # read per file (the sequential loop paid it).
+                        flags["dtype"] = _dtype_from_header(header)
 
                     if entry["type"] == "bias":
-                        analysis["has_bias"] = True
+                        flags["has_bias"] = True
                     elif entry["type"] == "dark":
-                        analysis["has_dark"] = True
+                        flags["has_dark"] = True
                     elif entry["type"] == "flat":
-                        analysis["has_flat"] = True
+                        flags["has_flat"] = True
                     else:
-                        analysis["has_lights"] = True
-                        if entry["exposure"] > 0:
-                            analysis["exposures"].append(entry["exposure"])
-
-                    # Real quality assessment on a bounded sample
-                    if (
-                        entry["type"] == "light"
-                        and quality_sampled < self.max_quality_files
-                    ):
-                        try:
-                            data = np.asarray(hdu.data, dtype=np.float32)
-                            if data is not None and data.size > 0:
-                                from astrostack.integration.pipeline import assess_image_quality
-                                q = assess_image_quality(data)
-                                entry["quality"] = q["score"]
-                                entry["fwhm"] = q["fwhm"]
-                                entry["snr"] = q["snr"]
-                                entry["star_count"] = q["star_count"]
-                                entry["saturation"] = q["saturation"]
-                                quality_scores.append(q["score"])
-                                fwhms.append(q["fwhm"])
-                                snrs.append(q["snr"])
-                                star_counts.append(q["star_count"])
-                                quality_sampled += 1
-                        except Exception as qexc:
-                            entry["quality_error"] = str(qexc)
-
+                        flags["has_lights"] = True
             except Exception as exc:
                 entry["error"] = str(exc)
+                flags["error"] = str(exc)
                 self.logger.warning(f"Failed to inspect {path.name}: {exc}")
+            return entry, flags
+
+        workers = max(1, min(len(fits_files), 16))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            inspected = list(pool.map(_inspect, fits_files))
+
+        # The quality sample is the first ``max_quality_files`` LIGHTS in
+        # file order — chosen from phase 1 so the parallel dispatch is
+        # deterministic.  Failures do not consume a slot (the sequential
+        # loop advanced to the next light on a failed assessment), so the
+        # dispatch runs in waves until the sample is filled — the same
+        # successful set as the sequential order.
+        light_indices = [
+            idx for idx, (_entry, flags) in enumerate(inspected)
+            if flags["type"] == "light" and not flags["error"]
+        ]
+
+        def _quality(path: Path):
+            try:
+                from astrostack.integration.pipeline import assess_image_quality
+
+                with fits.open(path, mode="readonly", memmap=False) as hdul:
+                    data = np.asarray(hdul[0].data, dtype=np.float32)
+                if data is None or data.size == 0:
+                    return None
+                return assess_image_quality(data)
+            except Exception as exc:  # returned, never raised (pool.map)
+                return exc
+
+        quality_by_index: Dict[int, Dict[str, Any]] = {}
+        quality_errors: Dict[int, str] = {}
+        filled = 0
+        cursor = 0
+        while filled < self.max_quality_files and cursor < len(light_indices):
+            wave = light_indices[
+                cursor:cursor + (self.max_quality_files - filled)]
+            cursor += len(wave)
+            # 2 workers is the measured optimum (card 93: 1 -> 3.66 s,
+            # 2 -> 1.83 s, 8 -> 1.89 s for 10 assessments; beyond that the
+            # GIL/GPU-detect ceiling and the cold init races make it worse).
+            with ThreadPoolExecutor(max_workers=max(1, min(len(wave), 2))) as pool:
+                outcomes = list(
+                    pool.map(_quality, [fits_files[i] for i in wave]))
+            for idx, outcome in zip(wave, outcomes):
+                if isinstance(outcome, BaseException):
+                    quality_errors[idx] = str(outcome)
+                elif outcome is not None:
+                    quality_by_index[idx] = outcome
+                    filled += 1
+
+        for i, ((entry, flags)) in enumerate(inspected):
+            if progress_callback:
+                progress_callback(
+                    f"Analyzing {i+1}/{len(fits_files)}", i / len(fits_files))
+            analysis["trusted_wcs"] = analysis["trusted_wcs"] or flags["trusted_wcs"]
+            analysis["dithered"] = analysis["dithered"] or flags["dithered"]
+            for key in ("has_bias", "has_dark", "has_flat", "has_lights"):
+                if flags[key]:
+                    analysis[key] = True
+            if flags["shape"] is not None:
+                analysis["shape"] = flags["shape"]
+                analysis["dtype"] = flags["dtype"]
+            if flags["type"] == "light" and flags["exposure"] > 0:
+                analysis["exposures"].append(flags["exposure"])
+
+            # Real quality assessment on the bounded sample (card 93:
+            # computed in the parallel waves above).
+            if flags["type"] == "light" and not flags["error"]:
+                if i in quality_by_index:
+                    q = quality_by_index[i]
+                    entry["quality"] = q["score"]
+                    entry["fwhm"] = q["fwhm"]
+                    entry["snr"] = q["snr"]
+                    entry["star_count"] = q["star_count"]
+                    entry["saturation"] = q["saturation"]
+                    quality_scores.append(q["score"])
+                    fwhms.append(q["fwhm"])
+                    snrs.append(q["snr"])
+                    star_counts.append(q["star_count"])
+                elif i in quality_errors:
+                    entry["quality_error"] = quality_errors[i]
 
             analysis["files"].append(entry)
 
