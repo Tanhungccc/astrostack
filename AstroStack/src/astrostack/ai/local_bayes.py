@@ -313,10 +313,13 @@ def measure_noise_ratio(original: np.ndarray, denoised: np.ndarray) -> float:
         return float("nan")
     sky = float(np.median(li[finite]))
     sig = robust_sigma(li[finite])
-    smooth = gaussian_filter(np.where(finite, li, sky), 40.0)
-    sky_mask = finite & ((smooth - sky) < 1.0 * sig)
+    # Card 97: one fill per plane (the old code built li_f twice — the
+    # smooth's input and the high-pass's input were separate np.where
+    # expressions over the same arrays).  Elementwise, bit-exact.
     li_f = np.where(finite, li, sky)
     lo_f = np.where(finite, lo, sky)
+    smooth = gaussian_filter(li_f, 40.0)
+    sky_mask = finite & ((smooth - sky) < 1.0 * sig)
     hp_i = li_f - gaussian_filter(li_f, 8.0)
     hp_o = lo_f - gaussian_filter(lo_f, 8.0)
     if sky_mask.sum() < 1000:
