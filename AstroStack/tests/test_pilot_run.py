@@ -567,3 +567,64 @@ def test_fwhm_anchor_is_the_engine_output_not_the_serviced_master(tmp_path):
         assert any("fwhm_regression" in r for r in sc2["reasons"])
     finally:
         monkeypatch.undo()
+
+
+def test_quality_gate_reuses_the_analysis_scores(monkeypatch, tmp_path):
+    """Card 106: the gate must NOT re-read and re-score frames the brain
+    already measured with the same scorer (Chronos D4).  The recorded
+    score is used verbatim; only unsampled frames are scored now."""
+    import numpy as np
+
+    from astrostack.pilot.run import quality_gate_scores
+
+    frames = []
+    for i in range(3):
+        f = tmp_path / f"light_{i}.fit"
+        f.write_bytes(b"x")
+        frames.append(f)
+
+    calls = []
+
+    def fake_assess(data):
+        calls.append(1)
+        return {"score": 1.0}
+
+    import astrostack.integration.pipeline as pipe
+    monkeypatch.setattr(pipe, "assess_image_quality", fake_assess)
+    monkeypatch.setattr(
+        "astropy.io.fits.getdata",
+        lambda path, memmap=False: np.ones((8, 8), dtype=np.float32))
+
+    analysis = {"files": [
+        {"path": str(frames[0]), "name": frames[0].name, "quality": 7.5},
+        {"path": str(frames[1]), "name": frames[1].name},
+        {"path": str(frames[2]), "name": frames[2].name, "quality": 3.25},
+    ]}
+    scored = quality_gate_scores(frames, analysis)
+    assert scored == [7.5, 1.0, 3.25]      # the two recorded + one fresh
+    assert len(calls) == 1                 # ONLY the unsampled frame scored
+
+
+def test_quality_gate_scores_without_analysis_scores_every_frame(monkeypatch, tmp_path):
+    import numpy as np
+
+    from astrostack.pilot.run import quality_gate_scores
+
+    frames = []
+    for i in range(2):
+        f = tmp_path / f"light_{i}.fit"
+        f.write_bytes(b"x")
+        frames.append(f)
+    calls = []
+
+    def fake_assess(data):
+        calls.append(1)
+        return {"score": 2.0}
+
+    import astrostack.integration.pipeline as pipe
+    monkeypatch.setattr(pipe, "assess_image_quality", fake_assess)
+    monkeypatch.setattr(
+        "astropy.io.fits.getdata",
+        lambda path, memmap=False: np.ones((8, 8), dtype=np.float32))
+    assert quality_gate_scores(frames, None) == [2.0, 2.0]
+    assert len(calls) == 2

@@ -387,6 +387,48 @@ def format_audit(plan: Plan) -> str:
     return "\n".join(lines)
 
 
+def quality_gate_scores(frames, analysis) -> list:
+    """The quality gate's per-frame scores (card 106).
+
+    The brain's analysis already scored its sample with THIS SAME scorer
+    on the SAME bytes (``analysis["files"][i]["quality"]``) — those
+    scores are reused verbatim instead of re-reading and re-scoring the
+    same frames (Chronos Đ4: one frame is measured once; the gate
+    measured 5.00 s re-reading and re-scoring all 20 frames of which the
+    analysis had already scored 10).  The reuse is also MORE
+    reproducible: ``assess_image_quality`` is non-deterministic at the
+    detection margin (card 93's side finding), so a recompute can flip a
+    near-threshold frame while the recorded score cannot.  Only frames
+    the analysis did not sample are read and scored here; a failure
+    scores ``None`` (the gate keeps unmeasurable frames, by contract).
+    """
+    import numpy as np
+    from astropy.io import fits as _fits
+
+    from astrostack.integration.pipeline import assess_image_quality
+
+    pre_scores = {
+        Path(e["path"]).name: e.get("quality")
+        for e in (analysis or {}).get("files") or []
+        if isinstance(e, dict) and e.get("quality") is not None
+    }
+    scored: list = []
+    for f in frames:
+        pre = pre_scores.get(Path(f).name)
+        if pre is not None:
+            scored.append(float(pre))
+            continue
+        try:
+            data = np.asarray(_fits.getdata(f, memmap=False), dtype=np.float32)
+            scored.append(
+                float(assess_image_quality(data)["score"])
+                if data.size else None
+            )
+        except Exception:
+            scored.append(None)
+    return scored
+
+
 def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         analysis: Mapping[str, Any] | None = None,
         recommendation: Mapping[str, Any] | None = None,
@@ -486,16 +528,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
 
         from astrostack.integration.pipeline import assess_image_quality
 
-        scored: list = []
-        for f in frames:
-            try:
-                data = np.asarray(_fits.getdata(f, memmap=False), dtype=np.float32)
-                scored.append(
-                    float(assess_image_quality(data)["score"])
-                    if data.size else None
-                )
-            except Exception:
-                scored.append(None)
+        scored: list = quality_gate_scores(frames, analysis)
         keep = select_frames_by_quality(
             scored, float(plan.quality_threshold.value)
         )
