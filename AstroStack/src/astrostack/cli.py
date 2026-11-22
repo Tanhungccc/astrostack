@@ -23,14 +23,14 @@ os.environ.setdefault(
     "NUMBA_NUM_THREADS", str(min(8, max(1, (os.cpu_count() or 2) - 1)))
 )
 
+# Card 109: the heavy command modules (and through them scipy 343 / cv2
+# 94 / astropy.coordinates 169 modules) are imported AT THEIR USE SITES,
+# not here — ``astrostack --help`` and the arg parser must not pay for a
+# computation branch that never runs.  The light leaves stay top-level:
+# errors, backends and fits_io import none of the fat families (measured).
 from astrostack.backends import BackendError
-from astrostack.calibration import create_master
 from astrostack.errors import StackError
 from astrostack.fits_io import discover_fits_files
-from astrostack.fits_stack import stack_fits
-from astrostack.postprocess import process_background_and_noise
-from astrostack.preview import create_preview
-from astrostack.quality.analyzer import analyze_fits_quality
 
 
 def _apply_palette_to_fits_file(path: Path, palette: str, *, overwrite: bool) -> None:
@@ -1898,6 +1898,8 @@ def main(argv: list[str] | None = None) -> int:
                     "--drizzle --drizzle-engine v2"
                 )
             wcs_header = _wcs_bootstrap_seed(input_paths, Path(args.output))
+            from astrostack.fits_stack import stack_fits
+
             result = stack_fits(
                 input_paths,
                 args.output,
@@ -2005,6 +2007,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             return 0
         if args.command == "postprocess":
+            from astrostack.postprocess import process_background_and_noise
+
             process_background_and_noise(
                 args.input,
                 args.output,
@@ -2036,6 +2040,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"Creating {args.kind} master from {len(input_paths)} FITS frames.",
                 flush=True,
             )
+            from astrostack.calibration import create_master
+
             create_master(
                 input_paths,
                 output,
@@ -2051,6 +2057,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Calibration master written to: {output}")
             return 0
         if args.command == "preview":
+            from astrostack.preview import create_preview
+
             create_preview(
                 args.input,
                 args.output,
@@ -2066,6 +2074,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Preview written to: {args.output.resolve()}")
             return 0
         if args.command == "quality":
+            from astrostack.quality.analyzer import analyze_fits_quality
+
             report = analyze_fits_quality(args.input)
             print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
             return 0

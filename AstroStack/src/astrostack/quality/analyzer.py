@@ -10,7 +10,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 from astropy.io import fits
-from astropy.wcs import WCS
+
+# Card 109: astropy.wcs (-> astropy.coordinates, 169 modules) is imported
+# inside the celestial-WCS check only — flows that never touch WCS stay
+# clean of the coordinates machinery.
 
 from astrostack.errors import StackError
 
@@ -260,6 +263,8 @@ def _center_coordinates(
     image_shape: tuple[int, int],
 ) -> tuple[float | None, float | None]:
     try:
+        from astropy.wcs import WCS
+
         wcs = WCS(header, naxis=2)
         if not wcs.has_celestial:
             return None, None

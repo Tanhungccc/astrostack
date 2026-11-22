@@ -163,7 +163,7 @@ def test_cli_tile_mb_auto_prints_exact_log_line(
         lambda image_shape, pipeline_stages, info=None, **kwargs: 512,
     )
     monkeypatch.setattr(
-        cli_module, "stack_fits", lambda *args, **kwargs: None
+        "astrostack.fits_stack.stack_fits", lambda *args, **kwargs: None
     )
 
     exit_code = main(
@@ -192,7 +192,7 @@ def test_cli_tile_mb_numeric_passthrough(
     def fake_stack_fits(*args, **kwargs) -> None:
         recorded.update(kwargs)
 
-    monkeypatch.setattr(cli_module, "stack_fits", fake_stack_fits)
+    monkeypatch.setattr("astrostack.fits_stack.stack_fits", fake_stack_fits)
 
     exit_code = main(
         ["stack", str(input_dir), str(output), "--tile-mb", "128"]
@@ -217,7 +217,7 @@ def test_cli_tile_mb_default_stays_adaptive(
     def fake_stack_fits(*args, **kwargs) -> None:
         recorded.update(kwargs)
 
-    monkeypatch.setattr(cli_module, "stack_fits", fake_stack_fits)
+    monkeypatch.setattr("astrostack.fits_stack.stack_fits", fake_stack_fits)
 
     assert main(["stack", str(input_dir), str(output)]) == 0
     assert recorded["tile_mb"] is None

@@ -247,11 +247,27 @@ def _probe_cupy_kernel(cp) -> str | None:
         )
 
 
+# Card 109: _try_import is called from the analysis's parallel quality
+# workers — the probe (which answers without importing) let two threads
+# race on the real import: the loser saw ``_import_tried=True`` with
+# ``_cp=None`` and got a spurious "CUDA not available: None".  One lock
+# around the body; the double-check keeps the hot path lock-free.
+_IMPORT_LOCK = __import__("threading").Lock()
+
+
 def _try_import() -> Any:
     """Import CuPy lazily, once. Returns the module or None."""
     global _cp, _device_info, _import_error, _import_tried
     if _import_tried:
         return _cp
+    with _IMPORT_LOCK:
+        if _import_tried:
+            return _cp
+        return _try_import_locked()
+
+
+def _try_import_locked():
+    global _cp, _device_info, _import_error, _import_tried
     _import_tried = True
 
     if _mode() in ("0", "false", "off", "no", "cpu"):
@@ -321,9 +337,71 @@ def _try_import() -> Any:
     return _cp
 
 
+_probe_result: "tuple[bool, str] | None" = None
+
+
+def _driver_probe() -> "tuple[bool, str]":
+    """A cupy-FREE availability probe (card 109).
+
+    ``find_spec("cupy")`` for the package and a ctypes ``nvcuda.dll``
+    ``cuInit``/``cuDeviceGetCount`` call for the driver — roughly 300
+    cupy/cuda/cupyx modules (1.2-1.5 s) stay out of ``sys.modules``.
+    The HONEST full check (import cupy, the NVRTC patch, the tiny-kernel
+    compile probe) still runs on first real use through ``_try_import``;
+    a broken cupy/driver surfaces there under the existing loud-fallback
+    contracts (doctrine #5) — this probe only answers "is it worth
+    trying".
+    """
+    import importlib.util
+    import sys as _sys
+
+    global _probe_result
+    if _probe_result is not None:
+        return _probe_result
+    try:
+        if importlib.util.find_spec("cupy") is None:
+            _probe_result = (False, "cupy is not installed")
+            return _probe_result
+        import ctypes
+
+        if _sys.platform == "win32":
+            lib = ctypes.windll.LoadLibrary("nvcuda.dll")  # noqa: S311
+        else:
+            lib = ctypes.CDLL("libcuda.so.1")  # noqa: S311
+        if int(lib.cuInit(0)) != 0:
+            _probe_result = (False, "the NVIDIA driver did not initialise")
+            return _probe_result
+        count = ctypes.c_int(0)
+        if int(lib.cuDeviceGetCount(ctypes.byref(count))) != 0 or count.value <= 0:
+            _probe_result = (False, "no CUDA device reported by the driver")
+            return _probe_result
+    except Exception as exc:  # a missing driver/library is a clean False
+        _probe_result = (False, f"the CUDA driver probe failed: {exc}")
+        return _probe_result
+    _probe_result = (True, "")
+    return _probe_result
+
+
 def gpu_available() -> bool:
-    """True when CuPy loaded and at least one CUDA device is usable."""
-    return _try_import() is not None
+    """True when a CUDA device and the cupy package are AVAILABLE.
+
+    Card 109: answers from the DRIVER-level probe without importing
+    cupy (~300 modules).  The full verify (import + the kernel-compile
+    probe) happens on first real use; a broken install surfaces there
+    under the loud-fallback contracts, never silently here.
+    """
+    if _mode() in ("0", "false", "off", "no", "cpu"):
+        return False
+    if _cp is not None:
+        return True
+    if _import_tried:
+        return False
+    ok, reason = _driver_probe()
+    if not ok:
+        if _mode() in ("1", "true", "on", "yes", "gpu"):
+            raise RuntimeError(f"ASTROSTACK_GPU=1 but CUDA is unavailable: {reason}")
+        return False
+    return True
 
 
 def get_cupy() -> Any:
