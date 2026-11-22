@@ -24,8 +24,11 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from astrostack.gpu import gpu_available, gpu_unavailable_reason
-from astrostack.gpu.stacking_gpu import StreamingStack
+# Card 108: the GPU stack (cupy/cuda/cupyx) is imported LAZILY at its use
+# sites — importing it at module level dragged ~300 cupy/cuda modules
+# (1.2-1.5 s) into every path that merely imports ``assess_image_quality``
+# from this module, including the brain's analysis.  The helpers below
+# keep the call sites one line each.
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +66,13 @@ def _warn_cache_write_failed(exc: BaseException) -> None:
         type(exc).__name__,
         exc,
     )
+
+
+def _gpu_unavailable_reason() -> str:
+    """Lazy (card 108): the reason string without importing cupy eagerly."""
+    from astrostack.gpu import gpu_unavailable_reason
+
+    return gpu_unavailable_reason()
 
 
 class ProcessingMode(Enum):
@@ -333,6 +343,8 @@ def assess_image_quality(
     Returns dict with keys: score, fwhm, snr, saturation, star_count, background.
     """
     if use_gpu is None:
+        from astrostack.gpu import gpu_available
+
         use_gpu = gpu_available()
     if use_gpu:
         try:
@@ -387,6 +399,8 @@ def iter_assess_files(
     """
     paths = [Path(p) for p in paths]
     if use_gpu is None:
+        from astrostack.gpu import gpu_available
+
         use_gpu = gpu_available()
     if use_gpu:
         try:
@@ -666,6 +680,8 @@ class IntegratedPipeline:
             return np.stack(
                 [planes["R"], planes["G"], planes["B"]], axis=-1
             ).astype(np.float32, copy=False)
+        from astrostack.gpu import gpu_available
+
         if self.config.use_cuda and gpu_available():
             from astrostack.gpu.debayer_gpu import debayer_gpu
 
@@ -1007,13 +1023,15 @@ class IntegratedPipeline:
                 except Exception:
                     pass
 
+        from astrostack.gpu import gpu_available
+
         use_gpu = bool(self.config.use_cuda and gpu_available())
         n = len(input_files)
         self.logger.info(
             "Starting pipeline: %d files, gpu=%s (%s)",
             n,
             use_gpu,
-            gpu_unavailable_reason() if not use_gpu else "cupy",
+            _gpu_unavailable_reason() if not use_gpu else "cupy",
         )
 
         # AI agent pre-stack analysis: understand the dataset and apply the
@@ -1704,6 +1722,8 @@ class IntegratedPipeline:
         worker.join()
 
     def _stack_streaming(self, metas, quality, method, masters, report) -> np.ndarray:
+        from astrostack.gpu import gpu_available
+
         use_gpu = bool(self.config.use_cuda and gpu_available())
         name = {
             StackingMethod.AVERAGE: "mean",
@@ -1719,6 +1739,8 @@ class IntegratedPipeline:
         first = self._load_warped(metas[0], masters)
         first = self._prepare_stack_frame(first)
         shape = first.shape
+
+        from astrostack.gpu.stacking_gpu import StreamingStack
 
         stack = StreamingStack(
             shape,

@@ -66,3 +66,20 @@ def test_register_cuda_dlls_does_not_import_torch_when_path_discovery_works():
         "_register_cuda_dlls must not import torch when a torch/lib "
         "directory is discoverable on the site-packages roots"
     )
+
+
+def test_quality_scorer_import_does_not_pull_the_gpu_stack():
+    """Card 108: importing ``assess_image_quality`` (the brain's
+    quality scorer) must not import cupy/cuda/cupyx —
+    integration.pipeline used to import the GPU stack at module
+    level, dragging ~300 cupy/cuda modules (1.2-1.5 s) into every
+    analysis run.  Subprocess tripwire (S23 family)."""
+    out = _run(
+        "import sys; "
+        "from astrostack.integration.pipeline import assess_image_quality; "
+        "print([m for m in ('cupy', 'cupyx', 'cuda') if m in sys.modules])"
+    )
+    assert out == "[]", (
+        "importing assess_image_quality must not pull the GPU stack; "
+        f"got: {out}"
+    )
