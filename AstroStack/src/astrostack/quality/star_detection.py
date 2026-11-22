@@ -75,50 +75,75 @@ def estimate_background(image: np.ndarray, window_size: int = 50,
     return background.astype(np.float32, copy=False)
 
 
-def detect_stars_log(image: np.ndarray, sigma: float = 2.0, 
+def detect_stars_log(image: np.ndarray, sigma: float = 2.0,
                      threshold: float = 3.0, min_separation: int = 5,
-                     max_stars: Optional[int] = None) -> List[StarDetection]:
+                     max_stars: Optional[int] = None,
+                     *, xp=None) -> List[StarDetection]:
     """
     Detect stars using Laplacian of Gaussian (LoG).
-    
+
     Parameters:
     - image: input image
     - sigma: standard deviation of Gaussian kernel
     - threshold: detection threshold in units of background standard deviation
     - min_separation: minimum pixel separation between detected stars
     - max_stars: maximum number of stars to return (brightest first)
-    
+    - xp: array module — ``None``/numpy (the reference) or cupy.  Card
+      114: THIS is the one detection definition for both quality
+      scorers (doctrine rule 3: a math core is xp-compatible), so the
+      GPU quality path cannot drift from the CPU's.  The background
+      estimate runs on the host for BOTH (its ``zoom(order=1)`` coarse
+      path has no device equivalent, and the frame is small) — parity
+      by construction there, transfers at the boundary.
+
     Returns:
     - list of StarDetection objects
     """
-    # Estimate background
-    background = estimate_background(image, window_size=int(sigma * 5) * 2 + 1)
-    background_std = np.std(image - background)
+    if xp is None:
+        xp = np
+
+    # Estimate background (host code for both modules — see the docstring)
+    host_image = image if xp is np else xp.asnumpy(image)
+    background = estimate_background(host_image,
+                                     window_size=int(sigma * 5) * 2 + 1)
+    background_std = float(np.std(host_image - background))
+    if xp is not np:
+        background = xp.asarray(background)
 
     # Subtract background
     image_sub = image - background
 
     # Compute Laplacian of Gaussian
     # LoG = -d²G/dr² where G is Gaussian
-    gaussian = gaussian_filter(image_sub, sigma=sigma)
-    log = -laplace(gaussian)
+    if xp is np:
+        from scipy.ndimage import gaussian_filter as _gauss
+        from scipy.ndimage import laplace as _laplace
+    else:
+        from cupyx.scipy.ndimage import gaussian_filter as _gauss
+        from cupyx.scipy.ndimage import laplace as _laplace
+    gaussian = _gauss(image_sub, sigma=sigma)
+    log = -_laplace(gaussian)
 
     # Threshold relative to LoG statistics (not image-sub statistics):
     # the LoG response is much smaller than the raw image residuals, so
     # using background_std here would miss every real detection.
-    log_median = np.median(log)
-    log_std = np.median(np.abs(log - log_median)) / 0.6744897501960817
+    log_median = xp.median(log)
+    log_std = xp.median(xp.abs(log - log_median)) / 0.6744897501960817
     if log_std <= 0:
         # Uniform background (MAD == 0): fall back to the image noise floor so a
         # synthetic flat field with a star still registers.
-        log_std = max(np.std(log), 1e-6)
+        log_std = max(float(xp.std(log)), 1e-6)
     detection_threshold = log_median + threshold * log_std
     detected = log > detection_threshold
-    
+
     # Find connected components and their vectorised statistics
-    from scipy.ndimage import label
+    if xp is np:
+        from scipy.ndimage import label
+    else:
+        from cupyx.scipy.ndimage import label
 
     labeled, num_features = label(detected)
+    num_features = int(num_features)
 
     if num_features == 0:
         return []
@@ -128,13 +153,22 @@ def detect_stars_log(image: np.ndarray, sigma: float = 2.0,
     weights = log.ravel()
     size = num_features + 1
 
-    counts = np.bincount(flat_labels, minlength=size)[1:]
-    sum_w = np.bincount(flat_labels, weights=weights, minlength=size)[1:]
-    pixel_idx = np.arange(flat_labels.size, dtype=np.float64)
-    sum_wy = np.bincount(flat_labels, weights=weights * (pixel_idx // w),
+    counts = xp.bincount(flat_labels, minlength=size)[1:]
+    sum_w = xp.bincount(flat_labels, weights=weights, minlength=size)[1:]
+    pixel_idx = xp.arange(flat_labels.size, dtype=xp.float64)
+    sum_wy = xp.bincount(flat_labels, weights=weights * (pixel_idx // w),
                          minlength=size)[1:]
-    sum_wx = np.bincount(flat_labels, weights=weights * (pixel_idx % w),
+    sum_wx = xp.bincount(flat_labels, weights=weights * (pixel_idx % w),
                          minlength=size)[1:]
+
+    # Back to host for the small star list (both paths: identical code)
+    if xp is not np:
+        counts = xp.asnumpy(counts)
+        sum_w = xp.asnumpy(sum_w)
+        sum_wx = xp.asnumpy(sum_wx)
+        sum_wy = xp.asnumpy(sum_wy)
+        host_image = xp.asnumpy(image)
+        background = xp.asnumpy(background)
 
     valid = (counts > 0) & (sum_w != 0)
     safe_w = np.where(sum_w == 0, 1.0, sum_w)
@@ -143,7 +177,7 @@ def detect_stars_log(image: np.ndarray, sigma: float = 2.0,
 
     y_int = np.clip(np.rint(y_com).astype(np.int64), 0, h - 1)
     x_int = np.clip(np.rint(x_com).astype(np.int64), 0, w - 1)
-    brightness_arr = image[y_int, x_int]
+    brightness_arr = host_image[y_int, x_int]
     bg_arr = background[y_int, x_int]
     if background_std > 0:
         snr_arr = (brightness_arr - bg_arr) / background_std
@@ -177,6 +211,7 @@ def detect_stars_log(image: np.ndarray, sigma: float = 2.0,
                 break
 
     return filtered_stars
+
 
 
 def refine_centroid(image: np.ndarray, x: float, y: float, 

@@ -230,14 +230,30 @@ def assess_images_gpu(
     cp = get_cupy()
     prepared = [prepare_frame(img, max_dim=max_dim) for img in images]
     results = []
-    for start in range(0, len(prepared), batch_size):
-        chunk = prepared[start:start + batch_size]
-        arrays = np.stack([c[0] for c in chunk])
-        stars_per_frame = _detect_batch(cp, cnd, arrays, num_stars)
-        for (image_norm, background), stars in zip(chunk, stars_per_frame):
-            q = _score_from_stars(image_norm, stars)
-            q["background"] = background
-            results.append(q)
+    for image_norm, background in prepared:
+        # Card 114: THE shared detection (quality.star_detection
+        # .detect_stars_log, xp=cp — the doctrine's xp-compatible math
+        # core, parity by construction; measured: 655 stars both paths,
+        # top-30 positions bit-identical).  The old device-only
+        # _detect_batch found different stars (12/30 overlap at 1 px) and
+        # made the quality gate device-dependent (card 111).
+        from astrostack.quality.star_detection import detect_stars_log
+
+        stars = detect_stars_log(
+            cp.asarray(image_norm, dtype=cp.float32),
+            2.0, 3.0, 10, max_stars=None, xp=cp,
+        )[:num_stars]
+        tuples = [(s.x, s.y, s.brightness, s.snr or 0.0) for s in stars]
+        # The refine step is card 113's pending A/B decision (the shared
+        # Powell vs the shared cheap polish); the device path keeps its
+        # polish here and the fwhm gap narrows to the refine alone.
+        refined = []
+        for x, y, b, s in tuples:
+            rx, ry = _refine_center(image_norm, x, y)
+            refined.append((rx, ry, b, s))
+        q = _score_from_stars(image_norm, refined)
+        q["background"] = background
+        results.append(q)
     return results
 
 

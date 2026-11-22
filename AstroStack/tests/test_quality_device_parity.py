@@ -84,3 +84,51 @@ def test_both_scorers_share_one_fwhm_definition():
     gpu_like = _score_from_stars(
         prep, [(x, y, b, 5.0) for (x, y, b) in tuples])
     assert gpu_like["fwhm"] == one, (gpu_like["fwhm"], one)
+
+
+def test_detection_is_a_parity_twin_on_device():
+    """Card 114: detect_stars_log is xp-compatible (the doctrine's math
+    core, rule 3) — the device path runs the SAME source.  Measured on
+    the real 20-frame session: 655 stars both paths, top-30 positions
+    bit-identical (0.000000 px)."""
+    cupy = pytest.importorskip("cupy")
+    try:
+        cupy.cuda.runtime.getDeviceCount()
+    except Exception:
+        pytest.skip("no CUDA device")
+    from astrostack.quality.star_detection import detect_stars_log
+
+    rng = np.random.default_rng(31)
+    img = (1000.0 + rng.normal(0, 20.0, (256, 256))).astype(np.float64)
+    yy, xx = np.mgrid[0:256, 0:256]
+    for k in range(12):
+        cy, cx = rng.uniform(20, 236), rng.uniform(20, 236)
+        img += (2500.0 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / 6.0))
+
+    cpu = detect_stars_log(img, 2.0, 3.0, 10, max_stars=None)
+    gpu = detect_stars_log(cupy.asarray(img, dtype=cupy.float32),
+                           2.0, 3.0, 10, max_stars=None, xp=cupy)
+    assert len(cpu) == len(gpu), (len(cpu), len(gpu))
+    for a, b in list(zip(cpu, gpu))[:30]:
+        assert abs(a.x - b.x) < 1e-6, (a.x, b.x)
+        assert abs(a.y - b.y) < 1e-6, (a.y, b.y)
+        # the brightness samples the device array's float32 cast — the
+        # fp32 contract class (measured: 1.2e-8 relative on real frames,
+        # 4e-5 absolute on 3512 ADU; it can flip neither the brightest-
+        # first order nor the 0.98 saturation filter).
+        assert abs(a.brightness - b.brightness) <= 1e-6 * max(1.0, abs(a.brightness)), (
+            a.brightness, b.brightness)
+
+
+def test_detection_twin_is_deterministic_on_the_host():
+    """The host reference stays bit-exact through the xp refactor (card
+    114): the same input twice gives the same list."""
+    from astrostack.quality.star_detection import detect_stars_log
+
+    rng = np.random.default_rng(33)
+    img = (1000.0 + rng.normal(0, 20.0, (128, 128))).astype(np.float64)
+    yy, xx = np.mgrid[0:128, 0:128]
+    img += (2500.0 * np.exp(-((yy - 60) ** 2 + (xx - 60) ** 2) / 6.0))
+    a = detect_stars_log(img, 2.0, 3.0, 10, max_stars=None)
+    b = detect_stars_log(img, 2.0, 3.0, 10, max_stars=None)
+    assert [(s.x, s.y, s.brightness) for s in a] == [(s.x, s.y, s.brightness) for s in b]
