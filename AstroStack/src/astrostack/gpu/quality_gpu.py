@@ -100,18 +100,14 @@ def _score_from_stars(image_norm: np.ndarray, stars: List[Tuple[float, float, fl
     )
     from astrostack.quality.star_detection import extract_star_image
 
-    unsaturated = [s for s in stars if s[2] < 0.98]
-    candidates = unsaturated if len(unsaturated) >= 3 else stars
-    fwhm_values: List[float] = []
-    for x, y, _brightness, _snr in candidates[:20]:
-        try:
-            star_img, (cx, cy) = extract_star_image(image_norm, x, y, size=32)
-            fwhm = measure_fwhm_profile(star_img, (cx, cy))
-            if 0.5 <= fwhm <= 25.0:
-                fwhm_values.append(fwhm)
-        except Exception:
-            continue
-    fwhm = float(np.median(fwhm_values)) if fwhm_values else 0.0
+    # Card 112: THE shared fwhm definition (the CPU path's adaptive
+    # stamps + the saturation filter) — the GPU path used a fixed 32-px
+    # stamp and measured 6 % narrower on the same stars.
+    from astrostack.quality.quality_score import median_fwhm_from_positions
+
+    fwhm = median_fwhm_from_positions(
+        image_norm, [(s[0], s[1], s[2]) for s in stars]
+    )
 
     snr_values = [s[3] for s in stars if s[3] is not None and s[3] > 0]
     snr = float(np.median(snr_values)) if snr_values else 0.0

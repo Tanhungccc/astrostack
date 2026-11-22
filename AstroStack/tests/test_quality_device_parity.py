@@ -51,3 +51,36 @@ def test_both_scorers_find_the_same_star_count():
     gpu = pl.assess_image_quality(img, use_gpu=True)
     cpu = pl.assess_image_quality(img, use_gpu=False)
     assert gpu["star_count"] == cpu["star_count"]
+
+
+def test_both_scorers_share_one_fwhm_definition():
+    """Card 112's lock: given the SAME stars, both paths' fwhm is
+    bit-identical — the shared definition (median_fwhm_from_positions:
+    the adaptive stamps + the saturation filter) is the only estimator.
+
+    (Before card 112 the GPU path used a fixed 32-px stamp and measured
+    6 % narrower on the same list: 3.5407 vs 3.7727.)"""
+    import astrostack.integration.pipeline as pl
+    from astrostack.gpu.quality_gpu import prepare_frame
+    from astrostack.quality.quality_score import median_fwhm_from_positions
+    from astrostack.quality.star_detection import detect_and_refine_stars
+
+    rng = np.random.default_rng(17)
+    img = (1000.0 + rng.normal(0, 20.0, (256, 256))).astype(np.float32)
+    yy, xx = np.mgrid[0:256, 0:256]
+    for k in range(10):
+        cy, cx = rng.uniform(20, 236), rng.uniform(20, 236)
+        img += (2500.0 * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / 6.0)).astype(np.float32)
+    prep, _ = prepare_frame(img, max_dim=1200)
+    stars = detect_and_refine_stars(prep, sigma=2.0, threshold=3.0,
+                                    min_separation=10, max_stars=30, refine=True)
+    tuples = [(s.x, s.y, s.brightness) for s in stars]
+    one = median_fwhm_from_positions(prep, tuples)
+    two = median_fwhm_from_positions(prep, tuples)
+    assert one == two  # deterministic
+    # the shared definition is the ONLY estimator: both callers resolve
+    # to it (the GPU scorer passes the same positions through)
+    from astrostack.gpu.quality_gpu import _score_from_stars
+    gpu_like = _score_from_stars(
+        prep, [(x, y, b, 5.0) for (x, y, b) in tuples])
+    assert gpu_like["fwhm"] == one, (gpu_like["fwhm"], one)

@@ -137,26 +137,34 @@ def measure_image_snr(image: np.ndarray, num_stars: int = 50) -> float:
     return np.median(snr_values)
 
 
-def _median_fwhm_from_stars(stars: list, image: np.ndarray) -> float:
-    """Compute median FWHM from pre-detected star list via radial profile.
+def median_fwhm_from_positions(image: np.ndarray, positions) -> float:
+    """THE shared fwhm definition (card 112) — used by BOTH quality
+    scorers (the CPU ``compute_quality_score`` and the GPU
+    ``quality_gpu._score_from_stars``).
 
-    Saturated stars (brightness at the normalisation ceiling) have clipped
-    profiles and give meaningless widths, so unsaturated stars are preferred;
-    the brightest stars are only used when too few unsaturated ones exist.
+    Radial-profile FWHM per star via :func:`quality.fwhm.measure_fwhm_profile`,
+    with the two selection rules the CPU path established (and the GPU
+    path previously skipped, measuring 6 % narrower on the same stars):
+
+    - saturated stars (brightness >= 0.98 of the normalisation ceiling)
+      have clipped profiles and are dropped unless fewer than 3
+      unsaturated ones remain;
+    - the stamp is sized from the NEAREST-NEIGHBOUR distance and capped
+      at 32 px — a fixed 32-px stamp also contains neighbouring stars on
+      a crowded field and their light swells the radial profile (a
+      10-star 64-px crop measured 11.6 px for stars that are really
+      ~3 px wide).
+
+    ``positions`` is ``[(x, y, brightness), ...]``; the median is taken
+    over per-star FWHMs inside the 0.5-25 px range.
     """
-    if not stars:
-        return 0.0
     from .fwhm import measure_fwhm_profile
     from .star_detection import extract_star_image
-    unsaturated = [s for s in stars if s.brightness < 0.98]
-    candidates = unsaturated if len(unsaturated) >= 3 else stars
-    used = candidates[:20]
-    # A fixed 32-px stamp also contains neighbouring stars on a crowded
-    # field, and their light swells the radial profile: a 10-star 64-px crop
-    # measured a 11.6 px median FWHM for stars that are really ~3 px wide.
-    # Size each stamp from the nearest-neighbour distance so the profile is
-    # measured on the star it belongs to; cap at the 32-px working stamp.
-    coords = np.array([(s.x, s.y) for s in used], dtype=np.float64).reshape(-1, 2)
+
+    unsaturated = [s for s in positions if s[2] < 0.98]
+    candidates = unsaturated if len(unsaturated) >= 3 else positions
+    used = list(candidates[:20])
+    coords = np.array([(s[0], s[1]) for s in used], dtype=np.float64).reshape(-1, 2)
     fwhm_values = []
     for index, star in enumerate(used):
         try:
@@ -171,7 +179,7 @@ def _median_fwhm_from_stars(stars: list, image: np.ndarray) -> float:
                     nearest = float(positive.min())
             size = int(min(32, max(9, 2 * int(nearest // 2) + 1)))
             star_img, (cx, cy) = extract_star_image(
-                image, star.x, star.y, size=size
+                image, star[0], star[1], size=size
             )
             fwhm = measure_fwhm_profile(star_img, (cx, cy))
             if 0.5 <= fwhm <= 25.0:
@@ -179,6 +187,14 @@ def _median_fwhm_from_stars(stars: list, image: np.ndarray) -> float:
         except Exception:
             continue
     return float(np.median(fwhm_values)) if fwhm_values else 0.0
+
+
+def _median_fwhm_from_stars(stars: list, image: np.ndarray) -> float:
+    """Median FWHM from a pre-detected star list — the Star-object wrapper
+    over the shared definition (:func:`median_fwhm_from_positions`)."""
+    return median_fwhm_from_positions(
+        image, [(s.x, s.y, s.brightness) for s in stars]
+    )
 
 
 def _median_snr_from_stars(stars: list) -> float:
