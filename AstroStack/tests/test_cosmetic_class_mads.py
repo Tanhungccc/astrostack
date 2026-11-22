@@ -139,3 +139,66 @@ def test_kill_switch_forces_the_host_path(monkeypatch):
 
     monkeypatch.setenv("ASTROSTACK_CLASSMAD_DEVICE", "0")
     assert class_mads_device_module() is None
+
+
+def test_device_path_calls_are_serialised_under_concurrency():
+    """Card 105b (S23/S24 replayed): the screening calls this per frame
+    from parallel workers; unbounded concurrent device allocations OOM'd
+    the product's GPU pool.  The lock is the fix and this pins it - on
+    the CPU, per S23 (the device twin's contract gates production
+    pixels)."""
+    import threading
+
+    overlap = {"n": 0, "max": 0}
+    guard = threading.Lock()
+
+    class _RecordingStubCp(_NumpyStubCp):
+        @staticmethod
+        def asarray(a, dtype=None):
+            with guard:
+                overlap["n"] += 1
+                overlap["max"] = max(overlap["max"], overlap["n"])
+            try:
+                time.sleep(0.02)   # hold the "device" long enough to overlap
+                return np.asarray(a, dtype=dtype)
+            finally:
+                with guard:
+                    overlap["n"] -= 1
+
+    import time
+
+    mosaic = np.zeros((64, 64), dtype=np.float32) + 5.0
+    ths = [threading.Thread(target=_class_mads_from,
+                            args=(mosaic,), kwargs={"cp": _RecordingStubCp})
+           for _ in range(6)]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    assert overlap["max"] == 1, overlap
+
+
+def test_concurrent_device_calls_do_not_oom_the_pool():
+    cupy = pytest.importorskip("cupy")
+    try:
+        cupy.cuda.runtime.getDeviceCount()
+    except Exception:
+        pytest.skip("no CUDA device")
+    import threading
+
+    rng = np.random.default_rng(29)
+    mosaics = [
+        (1000.0 + rng.normal(0, 25.0, (768, 576))).astype(np.float32)
+        for _ in range(8)
+    ]
+    results = []
+
+    def worker(m):
+        results.append(_class_mads_from(m, cp=cupy))
+
+    ths = [threading.Thread(target=worker, args=(m,)) for m in mosaics]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    assert len(results) == 8

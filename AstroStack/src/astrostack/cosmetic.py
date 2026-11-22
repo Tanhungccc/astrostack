@@ -468,6 +468,12 @@ def _cosmetic_gpu(
     return cp.asnumpy(out.astype(cp.float32)), cp.asnumpy(suspect)
 
 
+# Serialises the class-MAD device work (card 105b): the screening runs
+# one provider call per frame in parallel workers, and unbounded
+# concurrent device allocations exhausted the GPU pool in the product.
+_CLASS_MADS_DEVICE_LOCK = __import__("threading").Lock()
+
+
 def _class_mads_from(values: np.ndarray, *, cp=None) -> np.ndarray:
     """Per-colour-class noise floors ``(2, 2)`` of a mosaic (card 89).
 
@@ -492,21 +498,30 @@ def _class_mads_from(values: np.ndarray, *, cp=None) -> np.ndarray:
     values = np.asarray(values, dtype=np.float32)
     out = np.zeros((2, 2), dtype=np.float32)
     if cp is not None:
-        # the finite filter removes NaN/inf first, so no invalid op can
-        # warn here (and cupy has no errstate — the device path is silent
-        # by construction).
-        grid = cp.asarray(values)
-        for row in (0, 1):
-            for col in (0, 1):
-                sub = grid[row::2, col::2]
-                if sub.size == 0:
-                    continue
-                finite_sub = sub[cp.isfinite(sub)]
-                if finite_sub.size == 0:
-                    continue
-                class_median = float(cp.median(finite_sub))
-                out[row, col] = float(cp.median(
-                    cp.abs(finite_sub - class_median))) * 1.4826
+        # Card 105b (the S23/S24 lesson, replayed): the device path
+        # exhausted the GPU pool when the SCREENING's parallel workers
+        # called it concurrently (the product OOM'd at 534/512 MB on the
+        # 8.3 MB finite copy).  The calls are serialised by this lock —
+        # the peak device footprint is ONE call (the 33 MB mosaic + one
+        # class's intermediates), and the lock holder still releases the
+        # GIL while the device works, so the host workers keep running.
+        with _CLASS_MADS_DEVICE_LOCK:
+            # the finite filter removes NaN/inf first, so no invalid op
+            # can warn (and cupy has no errstate — silent by construction).
+            grid = cp.asarray(values)
+            for row in (0, 1):
+                for col in (0, 1):
+                    sub = grid[row::2, col::2]
+                    if sub.size == 0:
+                        continue
+                    finite_sub = sub[cp.isfinite(sub)]
+                    if finite_sub.size == 0:
+                        continue
+                    class_median = float(cp.median(finite_sub))
+                    out[row, col] = float(cp.median(
+                        cp.abs(finite_sub - class_median))) * 1.4826
+                    del finite_sub
+            del grid
         return np.nan_to_num(out, nan=0.0).astype(np.float32)
     grid = np.where(np.isfinite(values), values, np.nan)
     out = np.zeros((2, 2), dtype=np.float32)
