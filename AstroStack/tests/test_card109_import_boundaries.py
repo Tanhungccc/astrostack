@@ -128,3 +128,15 @@ def test_cold_start_is_lighter_than_the_card_108_baseline():
     out = _run("import sys; import astrostack.cli; print(len(sys.modules))")
     count = int(out.splitlines()[-1])
     assert count < 700, f"the CLI entrypoint pulled {count} modules (budget < 700)"
+
+def test_device_probe_is_cupy_free():
+    """Card 110: detect_device + the free-VRAM probe answer through NVML
+    ctypes — flows must not drag ~290 cupy/cuda modules for a memory
+    number."""
+    code = chr(10).join([
+        "import sys",
+        "from astrostack.device import detect_device, _free_vram_mb",
+        "detect_device()",
+        "_free_vram_mb()",
+    ])
+    assert _loaded(code) == []

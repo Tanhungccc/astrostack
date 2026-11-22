@@ -26,6 +26,60 @@ def best_device() -> str:
     return "cuda" if prefer_gpu() else "cpu"
 
 
+def _nvml_info():
+    """``(name, total_mb, free_mb)`` through NVML ctypes — cupy-FREE
+    (card 110, the card-109 spearhead's tail: the analysis flow still
+    dragged ~290 cupy/cuda modules here for a memory number).
+
+    NVML is the NVIDIA management library the driver ships; the probe
+    is ``nvmlInit_v2`` -> ``nvmlDeviceGetHandleByIndex_v2`` ->
+    ``nvmlDeviceGetMemoryInfo`` over ctypes.  Returns ``None`` when the
+    library or the call chain is absent/broken — the callers then use
+    the existing cupy path, whose loud fallback contracts are unchanged
+    (doctrine #5).
+    """
+    import ctypes
+    import sys as _sys
+
+    try:
+        lib = (
+            ctypes.cdll.LoadLibrary("nvml.dll")  # noqa: S311
+            if _sys.platform == "win32"
+            else ctypes.CDLL("libnvidia-ml.so")  # noqa: S311
+        )
+    except Exception:
+        return None
+
+    class _MemInfo(ctypes.Structure):
+        _fields_ = [
+            ("total", ctypes.c_ulonglong),
+            ("free", ctypes.c_ulonglong),
+            ("used", ctypes.c_ulonglong),
+        ]
+
+    try:
+        if int(lib.nvmlInit_v2()) != 0:
+            return None
+        handle = ctypes.c_void_p()
+        if int(lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle))) != 0:
+            return None
+        mem = _MemInfo()
+        if int(lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem))) != 0:
+            return None
+        name_buf = ctypes.create_string_buffer(96)
+        name = ""
+        if int(lib.nvmlDeviceGetName(handle, name_buf, 96)) == 0:
+            name = name_buf.value.decode(errors="replace")
+        try:
+            lib.nvmlShutdown()
+        except Exception:
+            pass
+        return (name, float(mem.total) / (1024.0 * 1024.0),
+                float(mem.free) / (1024.0 * 1024.0))
+    except Exception:
+        return None
+
+
 def detect_device() -> Dict[str, Any]:
     """Detect best available compute device."""
     info = {
@@ -44,32 +98,40 @@ def detect_device() -> Dict[str, Any]:
         pass
     # GPU (CUDA via CuPy, honoring ASTROSTACK_GPU and DLL discovery)
     if prefer_gpu():
-        try:
-            from astrostack.gpu import get_device_info
-
-            dev = get_device_info()
+        # Card 110: NVML first (cupy-free), the cupy path is the fallback.
+        nvml = _nvml_info()
+        if nvml is not None:
             info["device"] = "cuda"
-            info["gpu_name"] = dev.get("name")
-            info["vram_mb"] = int(dev.get("total_mb", 0))
-            info["vram_free_mb"] = int(dev.get("free_mb", 0))
-        except Exception:
-            # Fallback to a direct CuPy probe.
+            info["gpu_name"] = nvml[0] or None
+            info["vram_mb"] = int(nvml[1])
+            info["vram_free_mb"] = int(nvml[2])
+        else:
             try:
-                import cupy as cp
+                from astrostack.gpu import get_device_info
 
-                if cp.cuda.is_available():
-                    dev = cp.cuda.Device(0)
-                    info["device"] = "cuda"
-                    props = cp.cuda.runtime.getDeviceProperties(0)
-                    name = props["name"]
-                    if isinstance(name, (bytes, bytearray)):
-                        name = name.decode(errors="replace")
-                    info["gpu_name"] = str(name)
-                    mem = cp.cuda.runtime.memGetInfo()
-                    info["vram_mb"] = int(mem[1] / (1024 * 1024))
-                    info["vram_free_mb"] = int(mem[0] / (1024 * 1024))
+                dev = get_device_info()
+                info["device"] = "cuda"
+                info["gpu_name"] = dev.get("name")
+                info["vram_mb"] = int(dev.get("total_mb", 0))
+                info["vram_free_mb"] = int(dev.get("free_mb", 0))
             except Exception:
-                info["device"] = "cpu"
+                # Fallback to a direct CuPy probe.
+                try:
+                    import cupy as cp
+
+                    if cp.cuda.is_available():
+                        dev = cp.cuda.Device(0)
+                        info["device"] = "cuda"
+                        props = cp.cuda.runtime.getDeviceProperties(0)
+                        name = props["name"]
+                        if isinstance(name, (bytes, bytearray)):
+                            name = name.decode(errors="replace")
+                        info["gpu_name"] = str(name)
+                        mem = cp.cuda.runtime.memGetInfo()
+                        info["vram_mb"] = int(mem[1] / (1024 * 1024))
+                        info["vram_free_mb"] = int(mem[0] / (1024 * 1024))
+                except Exception:
+                    info["device"] = "cpu"
     # iGPU detection (best-effort, platform-specific)
     if info["device"] == "cpu":
         try:
@@ -154,6 +216,11 @@ def _free_vram_mb() -> float:
     ASTROSTACK_GPU toggle and DLL discovery) and falls back to a direct
     CuPy ``mem_get_info`` query.
     """
+    # Card 110: NVML first — a memory number must not cost the cupy
+    # import (~290 modules) in flows that only size tiles.
+    nvml = _nvml_info()
+    if nvml is not None and nvml[2] > 0:
+        return float(nvml[2])
     try:
         from astrostack.gpu import free_memory_mb
 
