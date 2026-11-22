@@ -217,6 +217,18 @@ def ghs_payne_curve(
 
     xin = np.maximum(xin, 0.0)  # GHT: fmaxf(0, (x - BP)/(1 - BP)), BP=0
 
+    # Card 102: evaluate each curve segment ONLY on its own region — the
+    # old code computed res1 and res2 (two pow/exp passes) over the whole
+    # plane and then selected with np.where.  Elementwise expressions are
+    # unchanged, so the values are bit-identical (pinned by the card-37
+    # anchors), and NaN keeps its old path: every mask comparison is
+    # False for NaN, so it lands in the tail branch a4 + b4*x = NaN.
+    below_lp = xin < lp
+    mid_lo = (~below_lp) & (xin < sp)
+    mid_hi = (xin >= sp) & (xin < hp)
+    x_lo = xin[mid_lo]
+    x_hi = xin[mid_hi]
+
     if bb == 0.0:
         # B=0 exp kernel (ght.c GHTsetup B==0 branch).
         e_lp = float(np.exp(-d * (sp - lp)))
@@ -226,8 +238,8 @@ def ghs_payne_curve(
         q1 = qwp + d * (1.0 - hp) * e_hp
         q = 1.0 / (q1 - q0)
         b1 = d * e_lp * q
-        res1 = -q0 * q + q * np.exp(d * (xin - sp))
-        res2 = (2.0 - q0) * q - q * np.exp(d * (sp - xin))
+        res1 = -q0 * q + q * np.exp(d * (x_lo - sp))
+        res2 = (2.0 - q0) * q - q * np.exp(d * (sp - x_hi))
         a4 = (qwp - q0 - d * hp * e_hp) * q
         b4 = d * e_hp * q
     else:
@@ -250,18 +262,21 @@ def ghs_payne_curve(
         # construction (1 + D*b*(SP-x) >= 1, 1 + D*b*(x-SP) >= 1), so the
         # global pow warnings here are harmless; silence them.
         with np.errstate(invalid="ignore", divide="ignore"):
-            res1 = -q0 * q + q * (1.0 + d * bb * sp - d * bb * xin) ** (-1.0 / bb)
-            res2 = (2.0 - q0) * q - q * (1.0 - d * bb * sp + d * bb * xin) ** (-1.0 / bb)
+            res1 = -q0 * q + q * (1.0 + d * bb * sp - d * bb * x_lo) ** (-1.0 / bb)
+            res2 = (2.0 - q0) * q - q * (1.0 - d * bb * sp + d * bb * x_hi) ** (-1.0 / bb)
         a4 = (
             (qwp - q0 - d * hp * float(u_hp ** (-(bb + 1.0) / bb))) * q
         )
         b4 = d * float(u_hp ** (-(bb + 1.0) / bb)) * q
 
-    out = np.where(
-        xin < lp,
-        b1 * xin,
-        np.where(xin < sp, res1, np.where(xin < hp, res2, a4 + b4 * xin)),
-    )
+    out = np.empty_like(xin)
+    out[below_lp] = b1 * xin[below_lp]
+    out[mid_lo] = res1
+    out[mid_hi] = res2
+    # xin >= hp AND NaN/anything-else lands here: a4 + b4*x reproduces the
+    # old np.where's tail branch exactly (NaN -> NaN).
+    tail = ~(below_lp | mid_lo | mid_hi)
+    out[tail] = a4 + b4 * xin[tail]
     return out.astype(np.float64)
 
 
