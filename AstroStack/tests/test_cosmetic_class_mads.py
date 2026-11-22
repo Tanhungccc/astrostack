@@ -22,6 +22,7 @@ supplied by the caller — the screening pass computes them on its own read
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from astrostack.cosmetic import _class_mads_from, cosmetic_correction
 
@@ -83,3 +84,58 @@ def test_shared_floors_make_overlapping_windows_agree_exactly():
         "window-local floors are expected to disagree — if this ever "
         "passes, the disease is gone and this negative case can be retired"
     )
+
+# --- card 105: the device path (bit-identical medians, GIL-free) --------
+
+
+class _NumpyStubCp:
+    """numpy standing in for cupy: exercises the DEVICE CODE PATH on the
+    CPU (the S23 rule — a device twin whose contract gates production
+    output needs a CPU-runnable pin; the real-GPU parity test below can
+    skip, this one cannot)."""
+
+    errstate = staticmethod(np.errstate)
+
+    @staticmethod
+    def asarray(a, dtype=None):
+        return np.asarray(a, dtype=dtype)
+
+    isfinite = staticmethod(np.isfinite)
+    abs = staticmethod(np.abs)
+
+    @staticmethod
+    def median(a):
+        return np.median(a)
+
+
+def test_device_path_is_pinned_on_the_cpu_and_matches_the_host():
+    rng = np.random.default_rng(21)
+    mosaic = (1000.0 + rng.normal(0, 25.0, (96, 80))).astype(np.float32)
+    mosaic[3, 5] = np.nan
+    mosaic[7, 9] = np.inf
+    host = _class_mads_from(mosaic)
+    stub = _class_mads_from(mosaic, cp=_NumpyStubCp)
+    assert np.array_equal(host, stub), (host, stub)
+    # the floors must still be positive where the classes are clean
+    assert (host > 0).all()
+
+
+def test_gpu_medians_are_bit_identical_to_the_host():
+    cupy = pytest.importorskip("cupy")
+    try:
+        cupy.cuda.runtime.getDeviceCount()
+    except Exception:
+        pytest.skip("no CUDA device")
+    rng = np.random.default_rng(23)
+    mosaic = (1000.0 + rng.normal(0, 25.0, (384, 288))).astype(np.float32)
+    mosaic[11, 13] = np.nan
+    host = _class_mads_from(mosaic)
+    gpu = _class_mads_from(mosaic, cp=cupy)
+    assert np.array_equal(host, gpu), (host, gpu)
+
+
+def test_kill_switch_forces_the_host_path(monkeypatch):
+    from astrostack.cosmetic import class_mads_device_module
+
+    monkeypatch.setenv("ASTROSTACK_CLASSMAD_DEVICE", "0")
+    assert class_mads_device_module() is None

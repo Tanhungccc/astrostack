@@ -468,7 +468,7 @@ def _cosmetic_gpu(
     return cp.asnumpy(out.astype(cp.float32)), cp.asnumpy(suspect)
 
 
-def _class_mads_from(values: np.ndarray) -> np.ndarray:
+def _class_mads_from(values: np.ndarray, *, cp=None) -> np.ndarray:
     """Per-colour-class noise floors ``(2, 2)`` of a mosaic (card 89).
 
     ``class_mads[row % 2, col % 2] = nanmedian(|sub - nanmedian(sub)|) *
@@ -478,8 +478,36 @@ def _class_mads_from(values: np.ndarray) -> np.ndarray:
     per-window statistic made the hot/warm thresholds depend on the tile
     geometry (the S27-remainder root cause, card 88 s2c: 39.7k px of
     24.9 M flipping between tile_mb 64 and 16).
+
+    Card 105: ``cp`` (a cupy-like module) evaluates the same medians on
+    the device.  The median VALUE is algorithm-independent (it is the
+    true order statistic — the even-count case averages the same two
+    middle values), so the device path is bit-identical: pinned in
+    ``tests/test_cosmetic_class_mads.py`` against the host path on real
+    mosaics and NaN cases.  Why it exists: ``np.median`` is GIL-HELD
+    (measured: two host threads serialise 0.27 + 0.29 s), and the class
+    floors are 8 median partitions per frame — the largest serialised
+    statistic in the engine (25 % of its thread time, card 104).
     """
     values = np.asarray(values, dtype=np.float32)
+    out = np.zeros((2, 2), dtype=np.float32)
+    if cp is not None:
+        # the finite filter removes NaN/inf first, so no invalid op can
+        # warn here (and cupy has no errstate — the device path is silent
+        # by construction).
+        grid = cp.asarray(values)
+        for row in (0, 1):
+            for col in (0, 1):
+                sub = grid[row::2, col::2]
+                if sub.size == 0:
+                    continue
+                finite_sub = sub[cp.isfinite(sub)]
+                if finite_sub.size == 0:
+                    continue
+                class_median = float(cp.median(finite_sub))
+                out[row, col] = float(cp.median(
+                    cp.abs(finite_sub - class_median))) * 1.4826
+        return np.nan_to_num(out, nan=0.0).astype(np.float32)
     grid = np.where(np.isfinite(values), values, np.nan)
     out = np.zeros((2, 2), dtype=np.float32)
     with np.errstate(all="ignore"):
@@ -506,6 +534,29 @@ def _class_mads_from(values: np.ndarray) -> np.ndarray:
                 out[row, col] = float(np.median(
                     np.abs(finite_sub - class_median))) * 1.4826
     return np.nan_to_num(out, nan=0.0).astype(np.float32)
+
+
+def class_mads_device_module():
+    """The cupy module for :func:`_class_mads_from`'s device path, or
+    ``None`` (the host path).  Kill switch: ``ASTROSTACK_CLASSMAD_DEVICE=0``
+    forces the host — the A/B arm for measuring this card and the
+    fallback for a GPU that misbehaves mid-run (doctrine #5: the host
+    reference path is never removed)."""
+    import os
+
+    if os.environ.get("ASTROSTACK_CLASSMAD_DEVICE", "").strip().lower() in {
+        "0", "off", "false", "cpu",
+    }:
+        return None
+    try:
+        import cupy as cp
+
+        # touching the driver once here keeps a broken GPU from raising
+        # inside the parallel screening workers
+        cp.cuda.runtime.getDeviceCount()
+    except Exception:
+        return None
+    return cp
 
 
 def cosmetic_correction(

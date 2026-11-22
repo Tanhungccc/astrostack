@@ -3189,9 +3189,16 @@ def _screen_frames(
         # hot/warm thresholds tile-geometry dependent).
         class_mads: np.ndarray | None = None
         if cosmetic_mads_out is not None and stat is not None:
-            from astrostack.cosmetic import _class_mads_from
+            from astrostack.cosmetic import (
+                _class_mads_from, class_mads_device_module,
+            )
 
-            class_mads = _class_mads_from(data)
+            # Card 105: the device path releases the GIL that np.median
+            # holds (25 % of the engine's thread time was serialised
+            # here); values are bit-identical, pinned.
+            class_mads = _class_mads_from(
+                data, cp=class_mads_device_module()
+            )
         return path, reason, stat, medians, class_mads
 
     workers = workers if workers and workers > 0 else _cpu_worker_count()
