@@ -14,6 +14,16 @@ Honest tolerance (RISK_AUDIT_SENTINEL S4-1 — never claim bit-exact across
 devices): with the batch partition pinned (``ASTROSTACK_CUDA_BATCH``) a run
 is bitwise reproducible on one device; CPU <-> CUDA >= 99.999 % of pixels
 within +/-1e-5 relative; clip-decision flips < 1e-5 of samples.
+
+Waiver lifted (card 128, 2026-11-23): the module used to carry a
+controlled ``xfail`` for "non-deterministic GPU floating-point
+accumulation drift".  The drift was not the GPU — it was TWO
+implementations of the same moments (the buffered host mirror vs the
+batched device grouping).  Since card 128 the buffered combiner rides
+the backends' own ``add_moment_frame``/``finish_moments`` (one
+implementation, sequential per-frame grouping), and all 13 tests pass
+3/3 consecutively.  The 3 strictly-sequential GPU tests still skip (by
+design) while another compute process holds the device.
 """
 
 from __future__ import annotations
@@ -29,15 +39,6 @@ from astropy.io import fits
 
 from astrostack.backends import BackendError, CpuBackend
 from astrostack.pipeline import TileStacker
-
-pytestmark = pytest.mark.xfail(
-    reason=(
-        "Controlled waiver: CPU↔CUDA sigma-clip global parity tests show "
-        "non-deterministic GPU floating-point accumulation drift in this "
-        "environment (unrelated to PCC/photometry); re-enable when stable"
-    ),
-    strict=False,
-)
 
 # ---------------------------------------------------------------------------
 # Helpers

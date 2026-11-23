@@ -332,17 +332,38 @@ class CpuBackend:
         spread: np.ndarray | None,
         sigma_low: float,
         sigma_high: float,
+        can_clip: np.ndarray | None = None,
+        lower: np.ndarray | None = None,
+        upper: np.ndarray | None = None,
     ) -> None:
+        """Accumulate one frame's clipped first/second moments.
+
+        ``can_clip``/``lower``/``upper`` are the per-PASS clip bounds
+        (card 128 hoist): they depend only on ``center``/``spread`` of the
+        previous pass, so a caller iterating frames under one set of
+        bounds computes them once and passes them in — recomputing them
+        per frame is 3 full-plane ops per call (the card 87 finding).
+        Values are bit-identical either way (the bounds do not depend on
+        the frame).  Param count is over the cap on purpose:
+        ``# CAP-EXCEED(params=8, hoisted per-pass bounds keep one method)``.
+        """
         total, square_total, count = accumulator
         valid = np.isfinite(frame)
         if center is not None and spread is not None:
-            can_clip = np.isfinite(center) & np.isfinite(spread)
-            lower = center - sigma_low * spread
-            upper = center + sigma_high * spread
+            if can_clip is None:
+                can_clip = np.isfinite(center) & np.isfinite(spread)
+            if lower is None or upper is None:
+                lower = center - sigma_low * spread
+                upper = center + sigma_high * spread
             valid &= ~can_clip | ((frame >= lower) & (frame <= upper))
-        values = frame.astype(np.float64, copy=False)
+        # the copy owns its memory so the square can reuse the conversion
+        # buffer in place (card 87: the astype+square was the largest
+        # self cost of the engine's wall profile); values are bit-exact
+        # against the old ``values * values`` temporary.
+        values = frame.astype(np.float64, copy=True)
         np.add(total, values, out=total, where=valid)
-        np.add(square_total, values * values, out=square_total, where=valid)
+        np.multiply(values, values, out=values)
+        np.add(square_total, values, out=square_total, where=valid)
         np.add(count, valid, out=count, casting="unsafe")
 
     def finish_moments(
@@ -1294,18 +1315,32 @@ class CudaBackend:
         spread: np.ndarray | None,
         sigma_low: float,
         sigma_high: float,
+        can_clip: np.ndarray | None = None,
+        lower: np.ndarray | None = None,
+        upper: np.ndarray | None = None,
     ) -> None:
+        # ``can_clip``/``lower``/``upper``: the card 128 hoist (see the
+        # CpuBackend docstring) — same values, the caller just avoids the
+        # per-frame recomputation.
         cp = self._cp
         total, square_total, count = accumulator
         try:
             values = cp.asarray(frame, dtype=cp.float32)
             valid = cp.isfinite(values)
             if center is not None and spread is not None:
-                gpu_center = cp.asarray(center, dtype=cp.float32)
-                gpu_spread = cp.asarray(spread, dtype=cp.float32)
-                can_clip = cp.isfinite(gpu_center) & cp.isfinite(gpu_spread)
-                lower = gpu_center - sigma_low * gpu_spread
-                upper = gpu_center + sigma_high * gpu_spread
+                if can_clip is None:
+                    can_clip = cp.isfinite(cp.asarray(center, dtype=cp.float32)) \
+                        & cp.isfinite(cp.asarray(spread, dtype=cp.float32))
+                else:
+                    can_clip = cp.asarray(can_clip, dtype=cp.bool_)
+                if lower is None or upper is None:
+                    gpu_center = cp.asarray(center, dtype=cp.float32)
+                    gpu_spread = cp.asarray(spread, dtype=cp.float32)
+                    lower = gpu_center - sigma_low * gpu_spread
+                    upper = gpu_center + sigma_high * gpu_spread
+                else:
+                    lower = cp.asarray(lower, dtype=cp.float32)
+                    upper = cp.asarray(upper, dtype=cp.float32)
                 valid &= ~can_clip | ((values >= lower) & (values <= upper))
             values64 = values.astype(cp.float64)
             cp.add(total, cp.where(valid, values64, 0), out=total)

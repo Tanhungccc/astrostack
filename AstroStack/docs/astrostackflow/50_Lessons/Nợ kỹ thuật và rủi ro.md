@@ -152,3 +152,23 @@ Card 76 công bố "device cosmetic **−20%** engine wall" — nhưng harness g
 ### S39 — py-spy raw = thread-time theo mẫu/giây — phải hiệu chuẩn TRƯỚC khi quy ra giây (20-11, card 85/86)
 
 Card 85 công bố "fused CLI 5,58 → 3,16 s" từ mẫu py-spy × 20 ms — **sai hệ số 2**: py-spy mặc định 100 mẫu/giây (hiệu chuẩn: vòng lặp bận 5,0 s đơn luồng cho đúng 500 mẫu), tức 1 mẫu = 10 ms, và profile đa luồng quy ra **thread-seconds** chứ không phải wall (23.772 mẫu / 89,7 s wall = 2,65 luồng trung bình). Hệ số đúng: profile khởi động 2,79 → 1,58 thread-s (**tỷ lệ −43 % giữ nguyên**), wall thật của cùng lệnh sau fix = 3,44 s kể cả spawn. Quy tắc: (1) **hiệu chuẩn tỷ lệ mẫu/giây bằng một run đã biết thời lượng** trước khi đổi mẫu ra giây; (2) phân biệt thread-seconds vs wall khi phase có nhiều luồng; (3) con số tuyệt đối trong card phải kèm cách quy đổi. Cùng họ với S38 (đo đúng đường) — đây là "đúng đường nhưng sai thước".
+
+
+## S40 — "GPU drift" chỉ là hai implementation không đồng thuận (2026-11-23)
+
+Module `test_sigma_clip_global_parity.py` đeo một waiver `xfail` dài hạn:
+"non-deterministic GPU floating-point accumulation drift … re-enable when
+stable". Một test trong đó vẫn fail-đúng-kỳ-vọng cho tới card 128. Nguyên
+nhân KHÔNG phải phần cứng: buffered combiner có **mirror host tự viết**
+(accumulator tuần tự per-frame) trong khi đường streaming/device dùng
+`add_moment_batch` (cộng theo nhóm batch) — cùng một thuật toán, hai cách
+cộng f64, lệch tận bit cuối và **đổi theo cách chia batch** ⇒ trông như
+"drift không xác định". Card 128 gộp về MỘT implementation (buffered uỷ
+quyền `add_moment_frame`/`finish_moments` của backend) → 13/13 pass 3 lần
+liên tiếp, gỡ waiver. Quy tắc: (1) khi một parity test đổ lỗi cho
+"hardware/numerical drift", kiểm tra **hai implementation** trước (dấu
+hỏi doctrine #7) — đặc biệt khi mỗi route có bản copy của cùng reduction;
+(2) waiver "re-enable when stable" phải được test lại sau **mọi** thay đổi
+cấu trúc của các route nó cover — nó có thể đã được fix từ lâu mà không ai
+để ý; (3) một phép cộng bị đổi cách nhóm (per-frame tuần tự vs sum theo
+batch) là một hợp đồng cần ghi rõ, không phải chi tiết ẩn.

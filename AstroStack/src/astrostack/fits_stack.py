@@ -1587,22 +1587,58 @@ class _OptWMeanTileCombiner:
         return combined.reshape(shape).astype(np.float32)
 
 
-class _SigmaClipRejectionTileCombiner:
-    """Buffered host-side sigma-clip combiner that records the rejection mask.
+# Card 128: the sigma-clip device->CPU fallback is NAMED and loud
+# (doctrine #5, S25 recipe — the 2026-11-23 user directive on fallbacks).
+_SIGMA_FALLBACK_NOTICES: dict = {}
 
-    Only used when a rejection-map sidecar is requested for ``sigma-clip``
-    (the historical streaming :class:`TileStacker` path cannot expose
-    per-sample rejection decisions). The arithmetic mirrors the CPU
-    backend's moment accumulator exactly (``add_moment_frame`` +
-    ``finish_moments``, which the streaming and CUDA paths both run): per
-    pass every frame's finite samples are kept only when inside
-    ``center ± sigma*spread`` of the previous pass's mean/std, pixels with
-    fewer than 3 accumulated samples get NaN moments (and are therefore
-    never clipped), center/spread are narrowed to float32 between passes,
-    and the final image is the survivor mean after the last pass. The mask
-    accumulates the samples a pass clipped out. Keeping this mirror exact
-    is what makes ``--combine sigma-clip`` with and without
-    ``--rejection-map`` (and across devices) produce the same stack.
+
+def _sigma_fallback_notice(exc: BaseException) -> None:
+    key = f"{type(exc).__name__}: {exc}"
+    _SIGMA_FALLBACK_NOTICES[key] = _SIGMA_FALLBACK_NOTICES.get(key, 0) + 1
+    if _SIGMA_FALLBACK_NOTICES[key] == 1:
+        print(
+            f"astrostack: notice: sigma-clip device accumulation "
+            f"unavailable ({key}); falling back to the CPU reference "
+            f"path (named fallback, latched)",
+            file=sys.stderr, flush=True,
+        )
+    _telemetry(
+        {
+            "event": "sigma_clip_fallback",
+            "reason": key,
+            "count": _SIGMA_FALLBACK_NOTICES[key],
+        },
+        None,
+    )
+
+
+class _SigmaClipRejectionTileCombiner:
+    """Buffered sigma-clip combiner that records the rejection mask.
+
+    Used when the tile cube fits the buffer budget (or a rejection-map
+    sidecar is requested).  Since card 128 the MOMENT arithmetic is the
+    backends' own :meth:`add_moment_frame` / :meth:`finish_moments` — the
+    same calls the streaming route makes — so there is exactly ONE
+    implementation of the sigma-clip moments in the repo (doctrine #7;
+    before this class re-implemented them as a host mirror).  On the
+    CUDA backend the accumulation runs on the device (measured: the
+    host mirror owned 24 s of the 20-frame product run).  This class
+    keeps what the streaming route cannot: the per-sample rejection
+    mask (host-side, only when a sidecar is requested).
+
+    Parity: per-frame sequential accumulation in the SAME frame order as
+    the old mirror, so results are bit-identical to it and to the
+    streaming route (``tests/test_sigma_clip_route.py``).  Known edge:
+    the CUDA accumulator clamps negative running totals (its documented
+    semantics, also what the streaming route produces) where the old
+    mirror did not — identical whenever the accumulated signal is
+    non-negative (all real masters measured, and the acceptance A/B is
+    0 px).
+
+    A device failure (BackendError / OOM) falls back to the CPU backend
+    for the WHOLE pass loop — named and loud, latched for the rest of
+    the run (user directive 2026-11-23: fallbacks fit the machine and
+    never overflow RAM/VRAM).
     """
 
     def __init__(
@@ -1611,10 +1647,12 @@ class _SigmaClipRejectionTileCombiner:
         sigma_low: float,
         sigma_high: float,
         iterations: int,
+        backend=None,
     ) -> None:
         self.sigma_low = float(sigma_low)
         self.sigma_high = float(sigma_high)
         self.iterations = int(iterations)
+        self._backend = backend
 
     def run(
         self,
@@ -1652,68 +1690,64 @@ class _SigmaClipRejectionTileCombiner:
             if rejection_mask is not None
             else None
         )
-        total = np.zeros(shape, dtype=np.float64)
-        square_total = np.zeros(shape, dtype=np.float64)
-        count = np.zeros(shape, dtype=np.uint32)
-        # Card 87: one reusable f32->f64 buffer — the old loop allocated two
-        # full-frame float64 temporaries per frame per iteration (``values``
-        # and ``values * values``; the astype+square was the largest self
-        # cost of the engine's wall profile).
-        values64 = np.empty(shape, dtype=np.float64)
+        backend = self._backend
+        if backend is None:
+            from astrostack.backends import CpuBackend
+
+            backend = CpuBackend()
+        try:
+            out = self._passes(backend, frames, mask, shape)
+        except Exception as exc:
+            # Doctrine #5 / S25 + the 2026-11-23 user directive: a device
+            # failure is NAMED and loud, and the CPU reference re-runs the
+            # whole pass loop (the cube is already on the host).
+            from astrostack.backends import BackendError, CpuBackend
+
+            if not isinstance(exc, BackendError):
+                raise
+            _sigma_fallback_notice(exc)
+            self._backend = CpuBackend()   # latched for the rest of the run
+            if mask is not None:
+                mask[...] = False          # the re-run rebuilds the union
+            out = self._passes(self._backend, frames, mask, shape)
+        if rejection_mask is not None:
+            rejection_mask[...] = mask
+        return out
+
+    def _passes(self, backend, frames, mask, shape) -> np.ndarray:
+        frame_count = frames.shape[0]
         center: np.ndarray | None = None
         spread: np.ndarray | None = None
         for _iteration in range(self.iterations + 1):
-            total[...] = 0.0
-            square_total[...] = 0.0
-            count[...] = 0
-            # Card 87: the clip bounds are per-ITERATION invariants (they
-            # depend only on center/spread); the old loop rebuilt all three
-            # full planes for EVERY frame.  Values are bit-identical.
-            can_clip: np.ndarray | None = None
-            lower: np.ndarray | None = None
-            upper: np.ndarray | None = None
+            accumulator = backend.create_moment_accumulator(shape)
+            # Card 128 hoist: the clip bounds are per-PASS invariants
+            # (they depend only on the previous pass's center/spread), so
+            # they are computed once here and handed to every frame call.
+            can_clip = lower = upper = None
             if center is not None and spread is not None:
                 can_clip = np.isfinite(center) & np.isfinite(spread)
                 lower = center - self.sigma_low * spread
                 upper = center + self.sigma_high * spread
             for index in range(frame_count):
                 frame = frames[index]
-                valid = np.isfinite(frame)
-                if can_clip is not None and lower is not None and upper is not None:
-                    if mask is not None:
-                        mask[index] |= (
-                            valid & can_clip & ((frame < lower) | (frame > upper))
-                        )
-                    valid &= ~can_clip | ((frame >= lower) & (frame <= upper))
-                # exact f32 -> f64 conversion into the reusable buffer; the
-                # accumulations then run in the SAME per-frame float64 order
-                # as before on the SAME values, so the result is bit-exact
-                # (the square is computed after the total add consumed the
-                # converted values, in place).
-                np.copyto(values64, frame)
-                np.add(total, values64, out=total, where=valid)
-                np.multiply(values64, values64, out=values64)
-                np.add(square_total, values64, out=square_total, where=valid)
-                np.add(count, valid, out=count, casting="unsafe")
-            ok = count > 0
-            safe_count = np.where(ok, count, 1)
-            mean = np.full(shape, np.nan, dtype=np.float64)
-            np.divide(total, safe_count, out=mean, where=ok)
-            variance = np.full(shape, np.nan, dtype=np.float64)
-            np.divide(square_total, safe_count, out=variance, where=ok)
-            variance -= mean * mean
-            np.maximum(variance, 0, out=variance, where=ok)
-            spread = np.sqrt(variance)
-            # Mirror finish_moments: fewer than 3 accumulated samples get
-            # NaN moments, so the next pass keeps every finite sample there
-            # and a final count below 3 stacks as NaN.
-            enough_samples = count >= 3
-            mean[~enough_samples] = np.nan
-            spread[~enough_samples] = np.nan
-            center = mean.astype(np.float32)
-            spread = spread.astype(np.float32)
-        if rejection_mask is not None:
-            rejection_mask[...] = mask
+                if mask is not None and lower is not None and upper is not None:
+                    valid = np.isfinite(frame)
+                    mask[index] |= (
+                        valid & can_clip & ((frame < lower) | (frame > upper))
+                    )
+                backend.add_moment_frame(
+                    accumulator,
+                    frame,
+                    center=center,
+                    spread=spread,
+                    sigma_low=self.sigma_low,
+                    sigma_high=self.sigma_high,
+                    can_clip=can_clip,
+                    lower=lower,
+                    upper=upper,
+                )
+            center, spread = backend.finish_moments(accumulator)
+            del accumulator
         return center
 
 
@@ -2105,6 +2139,7 @@ class _SigmaClipAutoRouteCombiner:
                 sigma_low=self._sigma_low,
                 sigma_high=self._sigma_high,
                 iterations=self._iterations,
+                backend=self._backend,
             ).run(
                 frame_tiles,
                 shape=shape,
