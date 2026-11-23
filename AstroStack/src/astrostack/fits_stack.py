@@ -6109,6 +6109,17 @@ def stack_fits(
     # standalone re-read (kill switch / A/B arm).
     _cfa_medians: dict[Path, dict[str, float]] = {}
     _cosmetic_mads: dict[Path, np.ndarray] = {}
+    # Card 121 part 2: the AP-24 warm-site map is built HERE from the flags
+    # that ride the screening read (one frame measured once).  The pilot's
+    # second full read of every frame is gone; its block is now only the
+    # caller's override.  Kill switch: ASTROSTACK_WARM_MAP_FOLD=0 leaves
+    # the map unbuilt (the caller's warm_site_map or none).
+    _warm_flags: dict[Path, np.ndarray] = {}
+    _warm_flags_collect = (
+        warm_site_map is None
+        and os.environ.get("ASTROSTACK_WARM_MAP_FOLD", "1").strip().lower()
+        not in {"0", "off", "false"}
+    )
     _collect_cfa_medians = (
         equalize_cfa
         and not rgb_input
@@ -6129,6 +6140,7 @@ def stack_fits(
         cosmetic_mads_out=(
             _cosmetic_mads if (register_grbg and not rgb_input) else None
         ),
+        warm_flags_out=_warm_flags if _warm_flags_collect else None,
     )
     if rejected_frames:
         rejected_paths = {path for path, _reason in rejected_frames}
@@ -6143,6 +6155,11 @@ def stack_fits(
             frame_weights = frame_weights[
                 [index for index, _path, _pattern in kept]
             ]
+        if _warm_flags_collect:
+            _warm_flags = {
+                path: flags for path, flags in _warm_flags.items()
+                if path not in rejected_paths
+            }
         if not paths:
             raise StackError(
                 "All input frames were rejected as black or corrupt; "
@@ -6191,6 +6208,25 @@ def stack_fits(
         )
     # Optional frame filters (Siril -filter-*): drop frames whose measured
     # FWHM / roundness / background fall outside the requested ranges.
+    # Card 121 part 2: build the AP-24 site map from the ridden flags —
+    # the algorithm forces the order (the map must exist before the tiles
+    # repair) and the screening is the only pass that sees every frame
+    # once.  repeat_site_map is pure and the flags are the same
+    # cosmetic_correction mask (mask_only, shared class-MADs), so the
+    # coordinate list is bit-identical to the old second-read route —
+    # pinned by tests/test_warm_repeat_map.py.
+    if _warm_flags_collect and warm_site_map is None and _warm_flags:
+        from astrostack.cosmetic import (
+            REPEAT_MAP_MIN_FRAMES, repeat_site_map,
+        )
+
+        _ordered_flags = [
+            _warm_flags[path] for path in paths if path in _warm_flags
+        ]
+        if len(_ordered_flags) >= REPEAT_MAP_MIN_FRAMES:
+            _built_map, _built_info = repeat_site_map(_ordered_flags)
+            if _built_map.any():
+                warm_site_map = _built_map
     if any(
         value is not None
         for value in (

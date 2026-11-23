@@ -571,7 +571,19 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     if warm_map is not None and not _np.asarray(warm_map).any():
         warm_map = None  # an empty map has nothing to repair; keep the CPU/GPU
         # cosmetic fast paths alive (the site map forces the CPU reference)
-    if warm_map is None and len(frames) >= 4 and bool((analysis or {}).get("dithered")):
+    # Card 121 part 2: the engine builds the AP-24 map from the flags that
+    # ride its screening read (the D4 fold).  This block is now ONLY the
+    # caller's explicit override — the second full read of every frame is
+    # gone.  ASTROSTACK_WARM_MAP_FOLD=0 makes the engine skip the map, in
+    # which case this block is the legacy fallback (set the env and call
+    # this with warm_site_map=None to reproduce the old route).
+    import os as _os
+
+    _fold_off = (
+        _os.environ.get("ASTROSTACK_WARM_MAP_FOLD", "1").strip().lower()
+        in {"0", "off", "false"}
+    )
+    if _fold_off and warm_map is None and len(frames) >= 4 and bool((analysis or {}).get("dithered")):
         try:
             from astrostack.cosmetic import warm_site_map_from_frames
 
