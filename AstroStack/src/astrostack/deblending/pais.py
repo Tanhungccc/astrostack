@@ -40,8 +40,13 @@ def partial_attribution_masks(image: np.ndarray, sources: list, n_nearest: int =
     img = np.asarray(image, dtype=np.float32)
     h, w = img.shape[:2]
     com = np.zeros((h, w), dtype=np.float32)
+    # Card 124: the coordinate grids are built ONCE (the old loop rebuilt
+    # np.mgrid per source — a 133 MB allocation each) and the per-source
+    # exponentials reuse the row/column separable form.  The expressions
+    # are the same per element, so the values are bit-identical.
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    xx = np.arange(w, dtype=np.float32)[None, :]
     for (y, x) in sources:
-        yy, xx = np.mgrid[:h, :w]
         com += np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * 8 ** 2))
     com = np.clip(com, 0, 1)
     # fractional masks: uniform split among n_nearest (placeholder)
