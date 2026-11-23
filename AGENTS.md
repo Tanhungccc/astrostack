@@ -55,6 +55,10 @@ Full rules: `reports/research_20261106/26_clean_code_doctrine.md` (+ Red correct
 
 ## Gotchas
 
+- **Fallback CPU/GPU phải "vừa đủ từng loại máy", không tràn RAM/VRAM (2026-11-23 user directive)**: mọi đường full-frame/device phải có concurrency gate size theo memory thật của máy (`cosmetic._fullframe_cosmetic_gates`: slot = nửa memory trống / footprint mỗi call đã đo — device 39× mosaic, CPU 37×; máy không đủ VRAM cho 1 call thì KHÔNG thử device route), và fallback đổi đường phải **có tên, in loud** (mẫu `S25`/FINCHAIN) — `except: log.debug` là cấm (nó đã biến OOM GPU thành 8GB RAM âm thầm, card 127).
+
+- **Temp/scratch mặc định = ổ D (2026-11-23 user directive)**: mọi temp của session trỏ `D:/tmp` — truyền `TEMP=D:/tmp TMP=D:/tmp TMPDIR=D:/tmp` vào mọi lệnh chạy tool/probe (`tempfile.gettempdir()` của product đi theo env này, không cần sửa code). Không ghi temp ra `C:` (ổ C sắp tràn). Probe scratch vào `AstroStack/.zzscratch/` như cũ, file tạm lớn (bản copy frame, output A/B) vào `D:/tmp`.
+
 - **Atomic write là chuẩn bắt buộc (2026-11-18):** mọi script ghi đè file phải ghi ra file tạm rồi `os.replace` — truncate-on-open đã gây 2 sự cố (S32: Roadmap 0 byte 17-11; `src/zephyr/drizzle.py` 0 byte 18-11, cứu được nhờ git dangling blob). Tuyệt đối không `open(path, "w").write(...)` trong script một-lần-chạy.
 
 - `detect_cfa_pattern` must only classify as Bayer when `BAYERPAT`/`XBAYROFF`/`YBAYROFF` present; mono frames default to None.
