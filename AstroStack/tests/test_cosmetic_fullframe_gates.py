@@ -182,10 +182,14 @@ def test_class_mads_do_not_change_the_flags():
 
 
 def test_screening_computes_class_mads_once_for_the_flag_pass(monkeypatch):
-    """The fold: warm_flags_out alone must still get whole-frame floors.
+    """Card 129: ONE device pass per frame computes flags AND floors.
 
-    Before card 127 the floors were computed only for cosmetic_mads_out,
-    so the flag pass re-derived them internally (the slow path).
+    Before card 127 the floors were computed only for cosmetic_mads_out
+    (the flag pass re-derived them internally = the wall/RAM bomb); card
+    127 computed them twice (once for the cache, once shared); card 129
+    folds them INTO the flag pass itself — the standalone
+    ``_class_mads_from`` call is gone and the values are the shared
+    core's (bit-identical, card 89/105 pins).
     """
     from astrostack.fits_stack import _screen_frames
     from astrostack.quality.auto_exclusion import ExclusionPolicy
@@ -194,15 +198,24 @@ def test_screening_computes_class_mads_once_for_the_flag_pass(monkeypatch):
     from pathlib import Path
     from astropy.io import fits
 
+    from astrostack.fits_io import read_tile
+
     m = _mosaic(64, 64)
     calls = []
-    real = cs._class_mads_from
+    real_values = cs._class_mads_values
+    real_from = cs._class_mads_from
+    standalone = []
 
-    def counted(values, **k):
-        calls.append(getattr(values, "shape", None))
-        return real(values, **k)
+    def counted_values(grid, cp=None):
+        calls.append(getattr(grid, "shape", None))
+        return real_values(grid, cp=cp)
 
-    monkeypatch.setattr(cs, "_class_mads_from", counted)
+    def counted_from(values, **k):
+        standalone.append(1)
+        return real_from(values, **k)
+
+    monkeypatch.setattr(cs, "_class_mads_values", counted_values)
+    monkeypatch.setattr(cs, "_class_mads_from", counted_from)
     with tempfile.TemporaryDirectory() as td:
         paths = []
         for i in range(3):
@@ -219,15 +232,23 @@ def test_screening_computes_class_mads_once_for_the_flag_pass(monkeypatch):
             cosmetic_mads_out=mads_out,      # also requested: shared once
             warm_flags_out=flags_out,
         )
-        # one whole-frame class-MAD computation per kept frame, not two
         kept = set(paths) - {p for p, _ in rejected}
+        # ONE shared-core computation per kept frame; the standalone
+        # lock-guarded entry is never called on the flag route
         assert len(calls) == len(kept)
+        assert standalone == []
         assert set(flags_out) == kept
         assert set(mads_out) == kept
+        # the cached floors are the standalone values, bit for bit
+        for p in kept:
+            expected = real_from(
+                np.asarray(read_tile(p, 0, m.shape[0]), dtype=np.float32))
+            assert np.array_equal(mads_out[p], expected), p
 
-        # and a second pass asking ONLY for flags still gets whole-frame
-        # floors (the fold) — one call per frame again
+        # a flags-only pass computes the floors once per frame too (they
+        # are the flags' own threshold floors) and yields the same flags
         calls.clear()
+        standalone.clear()
         flags_only: dict = {}
         _screen_frames(
             paths, m.shape,
@@ -236,5 +257,34 @@ def test_screening_computes_class_mads_once_for_the_flag_pass(monkeypatch):
             warm_flags_out=flags_only,
         )
         assert len(calls) == len(kept)
+        assert standalone == []
         for p, flags in flags_only.items():
             assert np.array_equal(flags, flags_out[p])
+
+
+def test_flag_pass_returns_the_standalone_floors_bit_identical():
+    """``class_mads_out`` from the flag pass == ``_class_mads_from``."""
+    m = _mosaic()
+    holder: dict = {}
+    flags = cs.warm_excess_flags(m, sigma=8.0, class_mads=None,
+                                 class_mads_out=holder)
+    expected = cs._class_mads_from(m)
+    assert "class_mads" in holder
+    assert np.array_equal(holder["class_mads"], expected)
+    # and the flags are the "floors given" flags (same values inside)
+    given = cs.warm_excess_flags(m, sigma=8.0, class_mads=expected)
+    assert np.array_equal(flags, given)
+
+
+def test_class_mads_values_host_device_bit_identical():
+    """The shared core (card 129) keeps card 105's parity contract."""
+    m = _mosaic()
+    host = cs._class_mads_values(m)
+    try:
+        import cupy as cp
+        cp.cuda.runtime.getDeviceCount()
+    except Exception:
+        import pytest
+        pytest.skip("no device for the twin")
+    dev = cs._class_mads_values(cp.asarray(m), cp=cp)
+    assert np.array_equal(host, dev)

@@ -3220,17 +3220,26 @@ def _screen_frames(
             pattern = (cfa_patterns or {}).get(path)
             if pattern is not None:
                 medians = _cfa_class_medians(data, pattern)
-        # Card 89: the cosmetic colour-class floors ride the same read
-        # (whole-frame statistics — the window-local statistic made the
-        # hot/warm thresholds tile-geometry dependent).
-        # Card 127: computed whenever EITHER consumer needs them — the
-        # warm-flag pass below must never recompute them internally (its
-        # fallback path re-derived the floors per frame and was the
-        # product's wall/RAM bomb; the values are identical either way,
-        # pinned).
+        # Card 89/127/129: the cosmetic colour-class floors are whole-frame
+        # statistics (the window-local statistic made the hot/warm
+        # thresholds tile-geometry dependent).  Card 129: they ride the
+        # warm-flag device pass itself — ONE device pass per frame
+        # computes both the flags and the floors (Chronos Đ4), so the
+        # separate serialised class-MAD call (9.4 s of the 20-frame
+        # screening, card 127's stage map) is gone.  Values are the same
+        # whole-frame floors (the shared pure core of card 89/105 pins).
         class_mads: np.ndarray | None = None
-        if ((cosmetic_mads_out is not None or warm_flags_out is not None)
-                and stat is not None):
+        warm_flags: np.ndarray | None = None
+        if warm_flags_out is not None and stat is not None:
+            from astrostack.cosmetic import warm_excess_flags
+
+            _mads_holder: dict = {}
+            warm_flags = warm_excess_flags(
+                data, sigma=8.0, class_mads=None,
+                class_mads_out=_mads_holder,
+            )
+            class_mads = _mads_holder.get("class_mads")
+        elif cosmetic_mads_out is not None and stat is not None:
             from astrostack.cosmetic import (
                 _class_mads_from, class_mads_device_module,
             )
@@ -3240,19 +3249,6 @@ def _screen_frames(
             # here); values are bit-identical, pinned.
             class_mads = _class_mads_from(
                 data, cp=class_mads_device_module()
-            )
-        # Card 121 (the AP-21 stream fold): the AP-24 warm-site flags ride
-        # THE SAME read — one frame is measured once (Chronos D4).  The
-        # flag pass shares the class-MAD floors computed right above and
-        # skips the corrected image (mask_only); before this the pilot
-        # re-read every frame a second time for the same flags.
-        warm_flags: np.ndarray | None = None
-        if warm_flags_out is not None and stat is not None:
-            from astrostack.cosmetic import warm_excess_flags
-
-            warm_flags = warm_excess_flags(
-                data, sigma=8.0,
-                class_mads=class_mads if class_mads is not None else None,
             )
         return path, reason, stat, medians, class_mads, warm_flags
 

@@ -368,6 +368,7 @@ def _cosmetic_gpu_batch(
 
 def _cosmetic_gpu(
     values, sigma, warm_fraction, class_mads=None, *, mask_only=False,
+    class_mads_out=None,
 ):
     """Full-GPU cosmetic correction (CuPy): one upload of the mosaic, all
     neighbour medians / gates / warm repair on device, one download.
@@ -404,14 +405,15 @@ def _cosmetic_gpu(
         class_mads = cp.nan_to_num(
             cp.asarray(class_mads, dtype=cp.float32), nan=0.0)
     else:
-        class_mads = cp.empty((2, 2), dtype=cp.float32)
-        for row in (0, 1):
-            for col in (0, 1):
-                sub = v[row::2, col::2].ravel()
-                class_median = _gpu_nanmedian_cp(sub)
-                mad = _gpu_nanmedian_cp(cp.abs(sub - class_median))
-                class_mads[row, col] = mad * 1.4826
-        class_mads = cp.nan_to_num(class_mads, nan=0.0)
+        # Card 129: the floors ride THIS pass — one device pass computes
+        # both the flags and the whole-frame floors (Chronos Đ4), so the
+        # screening's separate serialised class-MAD call is gone.  The
+        # shared pure core is what :func:`_class_mads_from` runs, so the
+        # values are the same whole-frame floors card 89 pins.
+        computed = _class_mads_values(v, cp=cp)
+        class_mads = cp.asarray(computed, dtype=cp.float32)
+        if class_mads_out is not None:
+            class_mads_out["class_mads"] = computed
     rr, cc = cp.mgrid[0:height, 0:width]
     class_floor = class_mads[rr % 2, cc % 2]
     same_mad = cp.where(cp.isfinite(same_mad), same_mad * 1.4826, cp.inf)
@@ -480,61 +482,46 @@ def _cosmetic_gpu(
 _CLASS_MADS_DEVICE_LOCK = __import__("threading").Lock()
 
 
-def _class_mads_from(values: np.ndarray, *, cp=None) -> np.ndarray:
-    """Per-colour-class noise floors ``(2, 2)`` of a mosaic (card 89).
+def _class_mads_values(grid, cp=None) -> np.ndarray:
+    """Per-colour-class noise floors ``(2, 2)`` of a mosaic — the PURE core.
 
-    ``class_mads[row % 2, col % 2] = nanmedian(|sub - nanmedian(sub)|) *
-    1.4826`` over each parity-class subgrid; NaN -> 0.  Single
-    implementation shared by the host recipe, the CuPy twins and the
-    per-frame provider that computes the floors WHOLE-FRAME — the old
-    per-window statistic made the hot/warm thresholds depend on the tile
-    geometry (the S27-remainder root cause, card 88 s2c: 39.7k px of
-    24.9 M flipping between tile_mb 64 and 16).
+    ``class_mads[row % 2, col % 2] = median(|sub - median(sub)|) * 1.4826``
+    over each parity-class subgrid of the finite samples; NaN -> 0.  ONE
+    implementation (doctrine #7) shared by :func:`_class_mads_from` (the
+    lock-guarded standalone entry) and the full-frame cosmetic pass
+    (card 129: the screening's flag pass computes the floors and the
+    flags in ONE device pass).  ``grid`` is a host array when ``cp`` is
+    None, else a device array carrying the same values.
 
-    Card 105: ``cp`` (a cupy-like module) evaluates the same medians on
-    the device.  The median VALUE is algorithm-independent (it is the
-    true order statistic — the even-count case averages the same two
-    middle values), so the device path is bit-identical: pinned in
-    ``tests/test_cosmetic_class_mads.py`` against the host path on real
-    mosaics and NaN cases.  Why it exists: ``np.median`` is GIL-HELD
-    (measured: two host threads serialise 0.27 + 0.29 s), and the class
-    floors are 8 median partitions per frame — the largest serialised
-    statistic in the engine (25 % of its thread time, card 104).
+    Card 105: the median VALUE is algorithm-independent (the true order
+    statistic — the even-count case averages the same two middle values),
+    so host and device paths are bit-identical: pinned in
+    ``tests/test_cosmetic_class_mads.py`` against real mosaics and NaN
+    cases.
     """
-    values = np.asarray(values, dtype=np.float32)
     out = np.zeros((2, 2), dtype=np.float32)
     if cp is not None:
-        # Card 105b (the S23/S24 lesson, replayed): the device path
-        # exhausted the GPU pool when the SCREENING's parallel workers
-        # called it concurrently (the product OOM'd at 534/512 MB on the
-        # 8.3 MB finite copy).  The calls are serialised by this lock —
-        # the peak device footprint is ONE call (the 33 MB mosaic + one
-        # class's intermediates), and the lock holder still releases the
-        # GIL while the device works, so the host workers keep running.
-        with _CLASS_MADS_DEVICE_LOCK:
-            # the finite filter removes NaN/inf first, so no invalid op
-            # can warn (and cupy has no errstate — silent by construction).
-            grid = cp.asarray(values)
-            for row in (0, 1):
-                for col in (0, 1):
-                    sub = grid[row::2, col::2]
-                    if sub.size == 0:
-                        continue
-                    finite_sub = sub[cp.isfinite(sub)]
-                    if finite_sub.size == 0:
-                        continue
-                    class_median = float(cp.median(finite_sub))
-                    out[row, col] = float(cp.median(
-                        cp.abs(finite_sub - class_median))) * 1.4826
-                    del finite_sub
-            del grid
+        # the finite filter removes NaN/inf first, so no invalid op can
+        # warn (and cupy has no errstate — silent by construction).
+        for row in (0, 1):
+            for col in (0, 1):
+                sub = grid[row::2, col::2]
+                if sub.size == 0:
+                    continue
+                finite_sub = sub[cp.isfinite(sub)]
+                if finite_sub.size == 0:
+                    continue
+                class_median = float(cp.median(finite_sub))
+                out[row, col] = float(cp.median(
+                    cp.abs(finite_sub - class_median))) * 1.4826
+                del finite_sub
         return np.nan_to_num(out, nan=0.0).astype(np.float32)
-    grid = np.where(np.isfinite(values), values, np.nan)
+    host = np.where(np.isfinite(grid), grid, np.nan)
     out = np.zeros((2, 2), dtype=np.float32)
     with np.errstate(all="ignore"):
         for row in (0, 1):
             for col in (0, 1):
-                sub = grid[row::2, col::2]
+                sub = host[row::2, col::2]
                 if sub.size == 0:
                     continue
                 # Card 90: scalar medians go through np.median (introselect
@@ -555,6 +542,41 @@ def _class_mads_from(values: np.ndarray, *, cp=None) -> np.ndarray:
                 out[row, col] = float(np.median(
                     np.abs(finite_sub - class_median))) * 1.4826
     return np.nan_to_num(out, nan=0.0).astype(np.float32)
+
+
+def _class_mads_from(values: np.ndarray, *, cp=None) -> np.ndarray:
+    """Per-colour-class noise floors ``(2, 2)`` of a mosaic (card 89).
+
+    The lock-guarded standalone entry over :func:`_class_mads_values` —
+    whole-frame statistics (the old per-window statistic made the
+    hot/warm thresholds depend on the tile geometry: the S27-remainder
+    root cause, card 88 s2c: 39.7k px of 24.9 M flipping between tile_mb
+    64 and 16).
+
+    Card 105: ``cp`` (a cupy-like module) evaluates the same medians on
+    the device.  Why it exists: ``np.median`` is GIL-HELD (measured: two
+    host threads serialise 0.27 + 0.29 s), and the class floors are 8
+    median partitions per frame — the largest serialised statistic in
+    the engine (25 % of its thread time, card 104).
+    """
+    values = np.asarray(values, dtype=np.float32)
+    if cp is None:
+        return _class_mads_values(values)
+    # Card 105b (the S23/S24 lesson, replayed): the device path
+    # exhausted the GPU pool when the SCREENING's parallel workers
+    # called it concurrently (the product OOM'd at 534/512 MB on the
+    # 8.3 MB finite copy).  The calls are serialised by this lock —
+    # the peak device footprint is ONE call (the 33 MB mosaic + one
+    # class's intermediates), and the lock holder still releases the
+    # GIL while the device works, so the host workers keep running.
+    # Card 129: the full-frame cosmetic pass computes the floors WITHOUT
+    # this lock (it holds the card-127 device gate instead, which bounds
+    # the same memory) — that is where the screening's floors come from.
+    with _CLASS_MADS_DEVICE_LOCK:
+        grid = cp.asarray(values)
+        out = _class_mads_values(grid, cp=cp)
+        del grid
+    return out
 
 
 def class_mads_device_module():
@@ -682,9 +704,19 @@ def cosmetic_correction(
     site_map: np.ndarray | None = None,
     use_gpu: bool | None = None,
     class_mads: np.ndarray | None = None,
+    class_mads_out: dict | None = None,
     mask_only: bool = False,
 ) -> tuple[np.ndarray | None, np.ndarray]:
     """Despeckle a 2D Bayer mosaic (returns new array).
+
+    Param count over the cap (pre-existing public API):
+    ``# CAP-EXCEED(params=10)``.
+
+    ``class_mads_out`` (card 129): when the floors are computed by THIS
+    pass (``class_mads`` is None), the dict receives ``{'class_mads':
+    ndarray}`` — the screening's warm-flag pass then produces the flags
+    and the whole-frame floors in ONE device pass (Chronos Đ4) instead
+    of a second serialised call.
 
     Returns ``(corrected, mask)`` where ``mask`` marks replaced pixels.
 
@@ -740,7 +772,7 @@ def cosmetic_correction(
                 try:
                     return _cosmetic_gpu(
                         values, sigma, warm_fraction, class_mads,
-                        mask_only=mask_only,
+                        mask_only=mask_only, class_mads_out=class_mads_out,
                     )
                 except Exception as exc:
                     _cosmetic_fallback_notice("gpu", exc)
@@ -750,6 +782,7 @@ def cosmetic_correction(
             values, sigma=sigma, hot_threshold=hot_threshold,
             cold_threshold=cold_threshold, warm_fraction=warm_fraction,
             site_map=site_map, class_mads=class_mads, mask_only=mask_only,
+            class_mads_out=class_mads_out,
         )
 
 
@@ -762,6 +795,7 @@ def _cosmetic_cpu_reference(
     warm_fraction: float = 0.0,
     site_map: np.ndarray | None = None,
     class_mads: np.ndarray | None = None,
+    class_mads_out: dict | None = None,
     mask_only: bool = False,
 ):
     """CPU reference recipe of :func:`cosmetic_correction` (card 127).
@@ -815,7 +849,11 @@ def _cosmetic_cpu_reference(
         # release under the engine's CONCURRENT screening; a sequential
         # per-frame pass has no contention to release and the upload
         # eats the kernel gain.  The host path is the right one here.
-        class_mads = _class_mads_from(values)
+        # Card 129: the shared pure core directly (no device lock on the
+        # host path — same values, one implementation).
+        class_mads = _class_mads_values(values)
+        if class_mads_out is not None:
+            class_mads_out["class_mads"] = class_mads
     row_index, col_index = np.mgrid[0:height, 0:width]
     class_floor = class_mads[row_index % 2, col_index % 2]
     same_mad = np.where(np.isfinite(same_mad), same_mad * 1.4826, np.inf).astype(np.float32)
@@ -908,7 +946,8 @@ def _cosmetic_cpu_reference(
 
 
 def warm_excess_flags(mosaic: np.ndarray, *, sigma: float = 8.0,
-                      class_mads: np.ndarray | None = None) -> np.ndarray:
+                      class_mads: np.ndarray | None = None,
+                      class_mads_out: dict | None = None) -> np.ndarray:
     """Per-frame defect flags for the AP-24 repeat-site map.
 
     Exactly what the per-frame gate WOULD flag at its absolute floor — one
@@ -926,7 +965,7 @@ def warm_excess_flags(mosaic: np.ndarray, *, sigma: float = 8.0,
     # one computation per frame (Chronos D4 at the image level).
     _, mask = cosmetic_correction(
         mosaic, sigma=sigma, warm_fraction=1e-9, mask_only=True,
-        class_mads=class_mads,
+        class_mads=class_mads, class_mads_out=class_mads_out,
     )
     return mask
 
