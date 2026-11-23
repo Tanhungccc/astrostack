@@ -7,7 +7,6 @@ Reference: Siril quality.c - blob detection algorithms
 
 import numpy as np
 from scipy.ndimage import laplace, gaussian_filter, median_filter, zoom
-from scipy.optimize import minimize
 from typing import List, Tuple, Optional
 import warnings
 
@@ -214,78 +213,51 @@ def detect_stars_log(image: np.ndarray, sigma: float = 2.0,
 
 
 
-def refine_centroid(image: np.ndarray, x: float, y: float, 
+def refine_centroid(image: np.ndarray, x: float, y: float,
                     window_size: int = 15) -> Tuple[float, float]:
     """
-    Refine star centroid to sub-pixel accuracy using 2D Gaussian fit.
-    
+    Refine a star centroid to sub-pixel accuracy — THE shared definition
+    (card 116: Design B, the user's decision).
+
+    Intensity-weighted centroid polish inside a ``window_size`` window
+    (two rounds; the background is the window's P25 and the weights are
+    the clipped excess).  This replaced scipy's ``minimize(Powell)``
+    Gaussian fit, which cost 20 ms per star and was GIL-bound: sharing
+    it with the device twin moved the analysis wall 2.3 -> 13.2 s
+    (card 115 measured it).  Both quality scorers run THIS function, so
+    the fwhm they report is identical by construction — the parity goal
+    of card 111 holds at zero wall cost, and the values shift (on both
+    paths together) from the historical 3.7727 to this polish's reading.
+
     Parameters:
     - image: input image
     - x, y: initial centroid estimate (pixels)
     - window_size: size of window around centroid for refinement
-    
+
     Returns:
     - refined (x, y) centroid
     """
     h, w = image.shape
-    half_size = window_size // 2
-    
-    # Extract window
-    y_min = max(0, int(y) - half_size)
-    y_max = min(h, int(y) + half_size + 1)
-    x_min = max(0, int(x) - half_size)
-    x_max = min(w, int(x) + half_size + 1)
-    
-    window = image[y_min:y_max, x_min:x_max]
-    
-    if window.size < 9:  # Need at least 3x3 window
+    win = max(2, window_size // 2)
+    xi = int(round(x))
+    yi = int(round(y))
+    x0, x1 = max(0, xi - win), min(w, xi + win + 1)
+    y0, y1 = max(0, yi - win), min(h, yi + win + 1)
+    patch = np.asarray(image[y0:y1, x0:x1], dtype=np.float64)
+    if patch.size < 9:
         return x, y
-    
-    # Create coordinate grids for window
-    wy, wx = window.shape
-    wgrid_y, wgrid_x = np.ogrid[:wy, :wx]
-    
-    # Offset to original image coordinates
-    grid_y = wgrid_y + y_min
-    grid_x = wgrid_x + x_min
-    
-    # Fit 2D Gaussian
-    try:
-        # Initial estimates
-        amplitude = np.max(window)
-        background = np.percentile(window, 25)
-        sigma_x = window_size / 4
-        sigma_y = window_size / 4
-        x_center = x - x_min
-        y_center = y - y_min
-        
-        # Use optimization to refine
-        params_init = [amplitude, background, x_center, y_center, sigma_x, sigma_y]
-        
-        def gaussian_2d(params):
-            amp, bg, xc, yc, sx, sy = params
-            model = amp * np.exp(-((wgrid_x - xc)**2 / (2*sx**2) + 
-                                    (wgrid_y - yc)**2 / (2*sy**2))) + bg
-            return np.sum((window - model)**2)
-        
-        result = minimize(gaussian_2d, params_init, method='Powell',
-                         options={'maxiter': 100, 'ftol': 1e-6})
-        
-        if result.success:
-            amp, bg, xc, yc, sx, sy = result.x
-            refined_x = xc + x_min
-            refined_y = yc + y_min
-            
-            # Ensure refined centroid is within original window bounds
-            refined_x = np.clip(refined_x, x_min + 1, x_max - 2)
-            refined_y = np.clip(refined_y, y_min + 1, y_max - 2)
-            
-            return refined_x, refined_y
-    
-    except Exception:
-        pass
-    
-    return x, y
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    cx, cy = x, y
+    for _ in range(2):
+        bg = float(np.percentile(patch, 25))
+        weights = np.clip(patch - bg, 0.0, None)
+        total = weights.sum()
+        if total <= 0:
+            return cx, cy
+        cx = float((weights * xx).sum() / total)
+        cy = float((weights * yy).sum() / total)
+    return cx, cy
+
 
 
 def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,

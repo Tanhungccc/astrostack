@@ -336,16 +336,23 @@ def assess_image_quality(
     """
     Assess image quality using the Phase 2 quality module.
 
-    Uses the GPU implementation when available (several times faster than
-    the CPU path), else the CPU module. Downsamples to ``max_dim`` on the
-    longest edge before scoring.
+    Card 116: both device and host run the SAME definitions (the shared
+    normalisation, ``detect_and_refine_stars``,
+    ``median_fwhm_from_positions``) — the output is bit-identical, so
+    the path choice is purely SPEED.  At this workload (one 1200-px
+    frame) the host path wins: measured 394 ms vs 680 ms, the device
+    path paying ~50 kernel launches of per-call overhead on a small
+    array.  The default is therefore the host; the device batch entries
+    (``quality_gpu.assess_images_gpu`` / ``iter_assess_files_gpu``) keep
+    their large-batch callers, and ``use_gpu=True`` still selects the
+    device path explicitly (same values).
+
+    Downsamples to ``max_dim`` on the longest edge before scoring.
 
     Returns dict with keys: score, fwhm, snr, saturation, star_count, background.
     """
     if use_gpu is None:
-        from astrostack.gpu import gpu_available
-
-        use_gpu = gpu_available()
+        use_gpu = False
     if use_gpu:
         try:
             from astrostack.gpu.quality_gpu import assess_image_gpu

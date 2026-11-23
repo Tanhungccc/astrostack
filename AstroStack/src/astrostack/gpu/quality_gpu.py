@@ -66,29 +66,6 @@ def prepare_frame(data: np.ndarray, max_dim: int = 1200) -> Tuple[np.ndarray, fl
     return image, background
 
 
-def _refine_center(image: np.ndarray, x: float, y: float, win: int = 7, rounds: int = 2):
-    """Intensity-weighted sub-pixel centroid polish inside a small window."""
-    h, w = image.shape
-    xi = int(round(x))
-    yi = int(round(y))
-    x0, x1 = max(0, xi - win), min(w, xi + win + 1)
-    y0, y1 = max(0, yi - win), min(h, yi + win + 1)
-    patch = np.asarray(image[y0:y1, x0:x1], dtype=np.float64)
-    if patch.size < 9:
-        return x, y
-    yy, xx = np.mgrid[y0:y1, x0:x1]
-    cx, cy = x, y
-    for _ in range(max(1, rounds)):
-        bg = float(np.percentile(patch, 25))
-        weights = np.clip(patch - bg, 0.0, None)
-        total = weights.sum()
-        if total <= 0:
-            return cx, cy
-        cx = float((weights * xx).sum() / total)
-        cy = float((weights * yy).sum() / total)
-    return cx, cy
-
-
 def _score_from_stars(image_norm: np.ndarray, stars: List[Tuple[float, float, float, float]]):
     """Turn detected stars [(x, y, brightness, snr)] into a quality dict."""
     from astrostack.quality.fwhm import measure_fwhm_profile
