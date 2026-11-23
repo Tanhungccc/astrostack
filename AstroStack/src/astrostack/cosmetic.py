@@ -683,6 +683,12 @@ def cosmetic_correction(
             np.asarray(class_mads, dtype=np.float32), nan=0.0
         ).astype(np.float32)
     else:
+        # Card 119 measured and REVERTED a device class-MAD path here:
+        # neutral in a sequential loop (7.68 s vs 7.41 s for the whole
+        # warm-site map — inside noise).  Card 105's win was the GIL
+        # release under the engine's CONCURRENT screening; a sequential
+        # per-frame pass has no contention to release and the upload
+        # eats the kernel gain.  The host path is the right one here.
         class_mads = _class_mads_from(values)
     row_index, col_index = np.mgrid[0:height, 0:width]
     class_floor = class_mads[row_index % 2, col_index % 2]
