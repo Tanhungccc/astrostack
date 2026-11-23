@@ -367,7 +367,7 @@ def _cosmetic_gpu_batch(
 
 
 def _cosmetic_gpu(
-    values: np.ndarray, sigma: float, warm_fraction: float, class_mads=None
+    values, sigma, warm_fraction, class_mads=None, *, mask_only=False,
 ):
     """Full-GPU cosmetic correction (CuPy): one upload of the mosaic, all
     neighbour medians / gates / warm repair on device, one download.
@@ -465,7 +465,13 @@ def _cosmetic_gpu(
         cp.where(cp.isfinite(same_median), same_median, v),
         v,
     )
-    return cp.asnumpy(out.astype(cp.float32)), cp.asnumpy(suspect)
+    mask_host = cp.asnumpy(suspect)
+    if mask_only:
+        # Card 118: the flag pass only needs the MASK — downloading the
+        # 33 MB corrected image was 52 % of the frame's wall (measured
+        # by py-spy on the warm-site-map path).
+        return None, mask_host
+    return cp.asnumpy(out.astype(cp.float32)), mask_host
 
 
 # Serialises the class-MAD device work (card 105b): the screening runs
@@ -584,7 +590,8 @@ def cosmetic_correction(
     site_map: np.ndarray | None = None,
     use_gpu: bool | None = None,
     class_mads: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+    mask_only: bool = False,
+) -> tuple[np.ndarray | None, np.ndarray]:
     """Despeckle a 2D Bayer mosaic (returns new array).
 
     Returns ``(corrected, mask)`` where ``mask`` marks replaced pixels.
@@ -630,7 +637,10 @@ def cosmetic_correction(
     # #10: CPU first, GPU fast paths must not grow new semantics.
     if site_map is None and (values.nbytes >= 16_000_000 or use_gpu):
         try:
-            return _cosmetic_gpu(values, sigma, warm_fraction, class_mads)
+            return _cosmetic_gpu(
+                values, sigma, warm_fraction, class_mads,
+                mask_only=mask_only,
+            )
         except Exception:
             logging.getLogger(__name__).debug(
                 "GPU cosmetic failed; falling back to CPU", exc_info=True
@@ -638,7 +648,7 @@ def cosmetic_correction(
 
     height, width = values.shape
     finite = np.isfinite(values)
-    out = values.copy()
+    out = None if mask_only else values.copy()
     mask = np.zeros((height, width), dtype=bool)
 
     # Same-colour neighbourhood: stride-2 offsets reach the 8 same-colour
@@ -753,11 +763,12 @@ def cosmetic_correction(
         )
         suspect |= warm
 
-    out[suspect] = np.where(
-        np.isfinite(same_median[suspect]), same_median[suspect], values[suspect]
-    )
+    if out is not None:
+        out[suspect] = np.where(
+            np.isfinite(same_median[suspect]), same_median[suspect], values[suspect]
+        )
     mask[suspect] = True
-    return out.astype(np.float32, copy=False), mask
+    return (None if out is None else out.astype(np.float32, copy=False)), mask
 
 
 # ---------------------------------------------------------------- AP-24
@@ -775,7 +786,11 @@ def warm_excess_flags(mosaic: np.ndarray, *, sigma: float = 8.0) -> np.ndarray:
     noise tail — the per-frame flag is not trustworthy alone; its
     RECURRENCE is (see :func:`repeat_site_map`).
     """
-    _, mask = cosmetic_correction(mosaic, sigma=sigma, warm_fraction=1e-9)
+    # Card 118: mask_only — the flag pass never needs the corrected image
+    # (downloading it was 52 % of the frame's wall on the device path).
+    _, mask = cosmetic_correction(
+        mosaic, sigma=sigma, warm_fraction=1e-9, mask_only=True,
+    )
     return mask
 
 
