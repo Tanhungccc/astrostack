@@ -580,6 +580,98 @@ def class_mads_device_module():
     return cp
 
 
+# ------------------------------------------------------------- card 127
+# Full-frame cosmetic work is a RAM/VRAM bomb when it runs unbounded in the
+# screening's 31-thread pool.  Measured on a 3840x2160 mosaic (33.2 MB):
+# the device path peaks at 39x the mosaic (1303 MB: v + padded + the
+# (8,H,W) same-colour stack and its median transients + the (4,H,W) cross
+# stack + mgrid indices) and the CPU reference at 37x (1218 MB RSS delta:
+# the same stacks in float32 plus the abs transients).  19 concurrent
+# calls therefore demand ~24 GB of VRAM (device OOM -> CPU fallback) or
+# ~23 GB of RAM (thrash); both were observed in the product 2026-11-23.
+# The gates below size the concurrency from THIS machine's free memory.
+_FULLFRAME_BYTES = 16_000_000
+_FULLFRAME_DEVICE_X = 39   # x mosaic bytes, measured (card 127)
+_FULLFRAME_CPU_X = 37      # x mosaic bytes, measured (card 127)
+#: share of the free memory one run may claim for this work (the rest is
+#: the engine's cube, the staging pools and the OS)
+_FULLFRAME_SAFETY = 0.5
+_FULLFRAME_MAX_SLOTS = 8
+#: no-gate context for the small-frame path (reusable, stateless)
+_NULL_GATE = __import__("contextlib").nullcontext()
+
+_GATE_LOCK = __import__("threading").Lock()
+#: (device_sem | None, cpu_sem) — sized once per process from the first
+#: full-frame call (sessions are frame-uniform); tests reset this.
+_GATES = None
+#: route -> times seen; the notice prints once per distinct reason
+FALLBACK_NOTICES: dict = {}
+
+
+def _fullframe_cosmetic_gates(frame_bytes: int):
+    """``(device_sem | None, cpu_sem)`` for one full-frame cosmetic call.
+
+    Sizing (card 127, user directive: fallbacks must fit the machine and
+    never overflow RAM/VRAM): each route gets slots = safety share of the
+    free memory divided by that route's measured per-call footprint.  A
+    machine with no usable GPU gets ``device_sem = None`` and the GPU
+    route is never attempted; a small-RAM machine gets one CPU slot (the
+    work runs, just serialised).  Everything is clamped to
+    ``[1, _FULLFRAME_MAX_SLOTS]`` per route (0 device slots is allowed).
+    """
+    global _GATES
+    with _GATE_LOCK:
+        if _GATES is None:
+            from astrostack.device import _free_ram_mb, _free_vram_mb
+
+            dev_mb = float(_free_vram_mb() or 0.0)
+            ram_mb = float(_free_ram_mb() or 0.0)
+            dev_call_mb = _FULLFRAME_DEVICE_X * frame_bytes / 1e6
+            cpu_call_mb = _FULLFRAME_CPU_X * frame_bytes / 1e6
+            dev_slots = (
+                int(dev_mb * _FULLFRAME_SAFETY // dev_call_mb)
+                if dev_call_mb > 0 else 0
+            )
+            cpu_slots = (
+                int(ram_mb * _FULLFRAME_SAFETY // cpu_call_mb)
+                if ram_mb > 0 and cpu_call_mb > 0 else 1
+            )
+            dev_slots = max(0, min(_FULLFRAME_MAX_SLOTS, dev_slots))
+            cpu_slots = max(1, min(_FULLFRAME_MAX_SLOTS, cpu_slots))
+            import threading as _threading
+
+            _GATES = (
+                _threading.BoundedSemaphore(dev_slots) if dev_slots > 0 else None,
+                _threading.BoundedSemaphore(cpu_slots),
+            )
+        return _GATES
+
+
+def _cosmetic_fallback_notice(route: str, exc: BaseException) -> None:
+    """GPU -> CPU fallback is NAMED and loud (doctrine #5, S25 recipe).
+
+    The old code logged at DEBUG and moved on, which is how an OOM'ed
+    device route turned into a silent 37x-mosaic CPU allocation per
+    thread.  Prints once per distinct reason, records every occurrence in
+    :data:`FALLBACK_NOTICES` for tests and telemetry.
+    """
+    import sys as _sys
+
+    key = f"{route}:{type(exc).__name__}: {exc}"
+    FALLBACK_NOTICES[key] = FALLBACK_NOTICES.get(key, 0) + 1
+    if FALLBACK_NOTICES[key] == 1:
+        logging.getLogger(__name__).warning(
+            "cosmetic %s route unavailable (%s); falling back to the CPU "
+            "reference path", route, key, exc_info=True,
+        )
+        print(
+            f"astrostack: notice: cosmetic {route} route unavailable "
+            f"({type(exc).__name__}: {exc}); falling back to the CPU "
+            f"reference path (gated: {_FULLFRAME_CPU_X}x mosaic per call)",
+            file=_sys.stderr, flush=True,
+        )
+
+
 def cosmetic_correction(
     mosaic: np.ndarray,
     *,
@@ -635,17 +727,51 @@ def cosmetic_correction(
     # reference path only, so the four kernel copies of the DETECTION rule
     # (numpy / CuPy single / CuPy batch / NVRTC) stay untouched — doctrine
     # #10: CPU first, GPU fast paths must not grow new semantics.
-    if site_map is None and (values.nbytes >= 16_000_000 or use_gpu):
-        try:
-            return _cosmetic_gpu(
-                values, sigma, warm_fraction, class_mads,
-                mask_only=mask_only,
-            )
-        except Exception:
-            logging.getLogger(__name__).debug(
-                "GPU cosmetic failed; falling back to CPU", exc_info=True
-            )
+    fullframe = values.nbytes >= _FULLFRAME_BYTES
+    gates = _fullframe_cosmetic_gates(values.nbytes) if fullframe else None
+    if site_map is None and (fullframe or use_gpu):
+        # ``gates is None`` (small frame with an explicit ``use_gpu``) =
+        # unbounded; ``gates[0] is None`` = this machine's free VRAM
+        # cannot hold one call, so the device route is NEVER attempted
+        # (the sizing decision is documented in _fullframe_cosmetic_gates).
+        device_gate = gates[0] if gates is not None else _NULL_GATE
+        if device_gate is not None:
+            with device_gate:
+                try:
+                    return _cosmetic_gpu(
+                        values, sigma, warm_fraction, class_mads,
+                        mask_only=mask_only,
+                    )
+                except Exception as exc:
+                    _cosmetic_fallback_notice("gpu", exc)
+    cpu_gate = gates[1] if gates is not None else _NULL_GATE
+    with cpu_gate:
+        return _cosmetic_cpu_reference(
+            values, sigma=sigma, hot_threshold=hot_threshold,
+            cold_threshold=cold_threshold, warm_fraction=warm_fraction,
+            site_map=site_map, class_mads=class_mads, mask_only=mask_only,
+        )
 
+
+def _cosmetic_cpu_reference(
+    values: np.ndarray,
+    *,
+    sigma: float,
+    hot_threshold: float | None = None,
+    cold_threshold: float | None = None,
+    warm_fraction: float = 0.0,
+    site_map: np.ndarray | None = None,
+    class_mads: np.ndarray | None = None,
+    mask_only: bool = False,
+):
+    """CPU reference recipe of :func:`cosmetic_correction` (card 127).
+
+    Moved out verbatim so the full-frame call can be RAM-gated; the body
+    is byte-identical to the historical one and stays authoritative for
+    tests and small frames (doctrine #10: CPU first).  Footprint ~37x the
+    mosaic (measured 1218 MB RSS delta at 33.2 MB) — the caller sizes the
+    concurrency gate from that number.
+    """
     height, width = values.shape
     finite = np.isfinite(values)
     out = None if mask_only else values.copy()

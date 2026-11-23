@@ -3188,8 +3188,14 @@ def _screen_frames(
         # Card 89: the cosmetic colour-class floors ride the same read
         # (whole-frame statistics — the window-local statistic made the
         # hot/warm thresholds tile-geometry dependent).
+        # Card 127: computed whenever EITHER consumer needs them — the
+        # warm-flag pass below must never recompute them internally (its
+        # fallback path re-derived the floors per frame and was the
+        # product's wall/RAM bomb; the values are identical either way,
+        # pinned).
         class_mads: np.ndarray | None = None
-        if cosmetic_mads_out is not None and stat is not None:
+        if ((cosmetic_mads_out is not None or warm_flags_out is not None)
+                and stat is not None):
             from astrostack.cosmetic import (
                 _class_mads_from, class_mads_device_module,
             )
@@ -6137,9 +6143,7 @@ def stack_fits(
             if _collect_cfa_medians else None
         ),
         cfa_medians_out=_cfa_medians if _collect_cfa_medians else None,
-        cosmetic_mads_out=(
-            _cosmetic_mads if (register_grbg and not rgb_input) else None
-        ),
+        cosmetic_mads_out=(_cosmetic_mads if not rgb_input else None),
         warm_flags_out=_warm_flags if _warm_flags_collect else None,
     )
     if rejected_frames:
