@@ -217,11 +217,16 @@ def calibration_master(kind: str, frames: Sequence[Path], out_dir: Path) -> Path
 def _engine_facts(master: Path) -> dict[str, Any]:
     from astropy.io import fits
 
-    with fits.open(master, memmap=False) as hd:
+    # Card 120: the header is all this needs — the old form opened the
+    # master with memmap=False and touched hd[0].data for the SHAPE,
+    # loading the whole ~100 MB image (measured 2.1 s of the pilot's
+    # "Reading engine provenance" step).  ``hd[0].shape`` reads it from
+    # the header; memmap=True keeps astropy from materialising data.
+    with fits.open(master, memmap=True) as hd:
         hdr = hd[0].header
         facts = {k: hdr.get(k) for k in _ENGINE_FACTS if k in hdr}
         facts.update({k: hdr.get(k) for k in _ROUTE_FACTS if k in hdr})
-        facts["_shape"] = list(hd[0].data.shape) if hd[0].data is not None else None
+        facts["_shape"] = list(hd[0].shape) if hdr.get("NAXIS", 0) else None
     return facts
 
 
