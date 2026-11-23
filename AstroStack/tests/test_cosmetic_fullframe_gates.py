@@ -69,6 +69,53 @@ def test_gates_shrink_on_a_small_machine(monkeypatch):
     assert cpu._initial_value == 1           # serialised, but it runs
 
 
+def test_pool_cap_is_lifted_to_hold_the_device_slots():
+    """card 130: the import-time ~512 MiB CuPy pool cap must not starve
+    the full-frame device route (the product OOM'd 19/19 calls AT THE
+    CAP and silently became the 37x-mosaic CPU path)."""
+
+    class _FakePool:
+        def __init__(self, limit):
+            self.limit = limit
+
+        def get_limit(self):
+            return self.limit
+
+        def set_limit(self, size=None):
+            self.limit = size
+
+    class _FakeRuntime:
+        free = 8_000_000_000
+
+        @classmethod
+        def memGetInfo(cls):
+            return (cls.free, 8_500_000_000)
+
+    class _FakeCp:
+        def __init__(self):
+            self.pool = _FakePool(512 * 1024**2)
+
+        class cuda:
+            runtime = _FakeRuntime
+
+        def get_default_memory_pool(self):
+            return self.pool
+
+    fake = _FakeCp()
+    cap = cs._lift_pool_cap_mb(1300, cp=fake)
+    assert fake.pool.limit == int(1300 * 1e6 * 1.1)      # one call + 10 %
+    assert cap >= 1300
+    # never shrinks a larger cap (registration_gpu's rule)
+    cs._lift_pool_cap_mb(10, cp=fake)
+    assert fake.pool.limit == int(1300 * 1e6 * 1.1)
+    # bounded by 0.9 x free VRAM (the no-overflow directive)
+    _FakeRuntime.free = 1_000_000_000
+    tiny = _FakeCp()
+    cs._lift_pool_cap_mb(1300, cp=tiny)
+    assert tiny.pool.limit == int(1_000_000_000 * 0.9)
+    _FakeRuntime.free = 8_000_000_000
+
+
 def test_no_gpu_means_the_device_route_is_never_attempted(monkeypatch):
     _reset_gates(monkeypatch, ram_mb=8_000, vram_mb=0)
     dev, cpu = cs._fullframe_cosmetic_gates(1_000_000)

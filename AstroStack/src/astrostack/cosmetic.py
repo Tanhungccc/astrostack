@@ -630,6 +630,35 @@ _GATES = None
 FALLBACK_NOTICES: dict = {}
 
 
+def _lift_pool_cap_mb(needed_mb: float, *, cp=None) -> float:
+    """Ensure the CuPy pool cap can hold ``needed_mb`` of device work.
+
+    The import-time pool cap (``gpu/__init__.py``, ~512 MiB at a 256 MiB
+    tile estimate) starves ONE full-frame cosmetic call (measured 39x the
+    mosaic = 1303 MB at 33.2 MB): the product OOM'd 19/19 calls AT THE
+    CAP and silently became the 37x-mosaic CPU path (card 130, measured
+    by the route counter).  LIFTS only — registration_gpu's documented
+    rule: never shrink a caller-set larger cap — and never above
+    ``0.9 x free VRAM``.  Returns the effective cap in MB (0.0 without a
+    usable device).  ``cp`` is injectable so the rule is CPU-runnable in
+    tests (S23).
+    """
+    try:
+        if cp is None:
+            import cupy as cp  # noqa: PLC0415
+
+        pool = cp.get_default_memory_pool()
+        free_bytes, _total = cp.cuda.runtime.memGetInfo()
+        ceiling = int(free_bytes * 0.9)
+        wanted = int(needed_mb * 1e6 * 1.1)      # 10 % headroom over the peak
+        current = int(pool.get_limit() or 0)
+        if current < wanted:
+            pool.set_limit(size=min(wanted, ceiling))
+        return float((pool.get_limit() or 0) / 1e6)
+    except Exception:
+        return 0.0
+
+
 def _fullframe_cosmetic_gates(frame_bytes: int):
     """``(device_sem | None, cpu_sem)`` for one full-frame cosmetic call.
 
@@ -654,11 +683,20 @@ def _fullframe_cosmetic_gates(frame_bytes: int):
                 int(dev_mb * _FULLFRAME_SAFETY // dev_call_mb)
                 if dev_call_mb > 0 else 0
             )
+            dev_slots = max(0, min(_FULLFRAME_MAX_SLOTS, dev_slots))
+            # The pool cap must hold ALL slots, or the 2nd concurrent call
+            # OOMs at the cap (card 130: one call alone exceeded the
+            # import-time 512 MiB cap).  Bounded by 0.9 x free VRAM and
+            # never shrunk — this is what keeps the run inside the
+            # machine's device budget (user directive 2026-11-23).
+            if dev_slots > 0:
+                cap_mb = _lift_pool_cap_mb(dev_slots * dev_call_mb)
+                if cap_mb > 0 and cap_mb + 1 < dev_slots * dev_call_mb:
+                    dev_slots = max(0, int(cap_mb // dev_call_mb))
             cpu_slots = (
                 int(ram_mb * _FULLFRAME_SAFETY // cpu_call_mb)
                 if ram_mb > 0 and cpu_call_mb > 0 else 1
             )
-            dev_slots = max(0, min(_FULLFRAME_MAX_SLOTS, dev_slots))
             cpu_slots = max(1, min(_FULLFRAME_MAX_SLOTS, cpu_slots))
             import threading as _threading
 
