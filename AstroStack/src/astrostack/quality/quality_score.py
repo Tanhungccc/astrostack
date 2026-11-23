@@ -137,6 +137,26 @@ def measure_image_snr(image: np.ndarray, num_stars: int = 50) -> float:
     return np.median(snr_values)
 
 
+def image_normalized(image: np.ndarray) -> np.ndarray:
+    """THE shared scorer-input normalisation (card 115): min/max to
+    float64 — the exact expression ``compute_quality_score`` used
+    internally.  Both quality scorers prepare their input through this,
+    so the Powell refine and the fwhm stamps see IDENTICAL values (the
+    GPU path previously fed its float32 prepared frame straight through
+    and the refine converged differently: one star's centroid moved
+    0.18 px and the median fwhm 3.77 -> 4.58)."""
+    finite = np.asarray(image, dtype=np.float64)
+    finite = finite[np.isfinite(finite)]
+    if finite.size:
+        lo, hi = float(np.min(finite)), float(np.max(finite))
+    else:
+        lo, hi = 0.0, 1.0
+    span = hi - lo
+    if span > 0 and np.isfinite(span):
+        return ((np.asarray(image, dtype=float) - lo) / span).astype(float)
+    return np.zeros_like(np.asarray(image, dtype=float))
+
+
 def median_fwhm_from_positions(image: np.ndarray, positions) -> float:
     """THE shared fwhm definition (card 112) — used by BOTH quality
     scorers (the CPU ``compute_quality_score`` and the GPU
@@ -282,17 +302,7 @@ def compute_quality_score(image: np.ndarray, ideal_fwhm: float = 2.5,
     # convenience; saturation is measured on the *native* scale (A12).
     import numpy as _np
 
-    finite = _np.asarray(image, dtype=_np.float64)
-    finite = finite[_np.isfinite(finite)]
-    if finite.size:
-        lo, hi = float(_np.min(finite)), float(_np.max(finite))
-    else:
-        lo, hi = 0.0, 1.0
-    span = hi - lo
-    if span > 0 and _np.isfinite(span):
-        image_norm = ((_np.asarray(image, dtype=float) - lo) / span).astype(float)
-    else:
-        image_norm = _np.zeros_like(_np.asarray(image, dtype=float))
+    image_norm = image_normalized(image)
     
     # CPU path (the legacy native-CUDA quality kernel was removed; GPU
     # image processing runs through the CuPy backends instead).

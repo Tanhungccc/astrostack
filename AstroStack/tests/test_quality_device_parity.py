@@ -29,8 +29,14 @@ def _frame(h=256, w=256, seed=3):
     return img
 
 
-@pytest.mark.xfail(reason="card 111: the CPU and GPU scorers' fwhm/snr estimators disagree on the same prepared frame — the quality gate is device-dependent until they share one definition", strict=True)
 def test_cpu_and_gpu_scorers_agree():
+    """Card 111 -> 115 GREEN: one scorer input (image_normalized), one
+    detection+refine definition (detect_and_refine_stars — the device
+    twin of detect_stars_log + the host Powell refine), one estimator
+    (median_fwhm_from_positions).  The fwhm/score are bit-identical and
+    the quality gate no longer depends on the device.  (This was xfail
+    from card 111 to 114: the estimator, then the detection, then the
+    refine each disagreed.)"""
     pytest.importorskip("cupy")
     import astrostack.integration.pipeline as pl
 

@@ -237,21 +237,18 @@ def assess_images_gpu(
         # top-30 positions bit-identical).  The old device-only
         # _detect_batch found different stars (12/30 overlap at 1 px) and
         # made the quality gate device-dependent (card 111).
-        from astrostack.quality.star_detection import detect_stars_log
+        from astrostack.quality.quality_score import image_normalized
+        from astrostack.quality.star_detection import detect_and_refine_stars
 
-        stars = detect_stars_log(
-            cp.asarray(image_norm, dtype=cp.float32),
-            2.0, 3.0, 10, max_stars=None, xp=cp,
-        )[:num_stars]
-        tuples = [(s.x, s.y, s.brightness, s.snr or 0.0) for s in stars]
-        # The refine step is card 113's pending A/B decision (the shared
-        # Powell vs the shared cheap polish); the device path keeps its
-        # polish here and the fwhm gap narrows to the refine alone.
-        refined = []
-        for x, y, b, s in tuples:
-            rx, ry = _refine_center(image_norm, x, y)
-            refined.append((rx, ry, b, s))
-        q = _score_from_stars(image_norm, refined)
+        # Card 115: THE one scorer input + THE one detection+refine
+        # definition (the CPU path runs the same two calls) — identical
+        # values, so the fwhm gap is closed by construction (card 111).
+        normed = image_normalized(image_norm)
+        stars = detect_and_refine_stars(
+            normed, 2.0, 3.0, 10, max_stars=num_stars, refine=True, xp=cp,
+        )
+        refined = [(s.x, s.y, s.brightness, s.snr or 0.0) for s in stars]
+        q = _score_from_stars(normed, refined)
         q["background"] = background
         results.append(q)
     return results

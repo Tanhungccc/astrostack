@@ -291,25 +291,41 @@ def refine_centroid(image: np.ndarray, x: float, y: float,
 def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,
                            threshold: float = 3.0, min_separation: int = 5,
                            max_stars: Optional[int] = None,
-                           refine: bool = True) -> List[StarDetection]:
+                           refine: bool = True,
+                           *, xp=None) -> List[StarDetection]:
     """
     Detect stars and optionally refine centroids.
 
     When ``refine`` is True and ``max_stars`` is set, detection is first run
     without a cap and the brightest ``max_stars`` candidates are refined;
     this bounds the per-star Powell fit cost.
+
+    Card 115: THIS is the one detection+refine definition for BOTH
+    quality scorers (the doctrine's rule 3).  ``xp`` reaches the
+    detection (card 114's device twin); the refine is
+    :func:`refine_centroid` — scipy's Powell Gaussian fit — on the host
+    image for both paths, so the star lists (and therefore the fwhm the
+    shared estimator reads from them) are identical by construction.
     """
     if refine and max_stars is not None:
         candidates = detect_stars_log(image, sigma, threshold, min_separation,
-                                      max_stars=None)
+                                      max_stars=None, xp=xp)
         candidates = candidates[:max_stars]
     else:
         candidates = detect_stars_log(image, sigma, threshold, min_separation,
-                                      max_stars=max_stars)
+                                      max_stars=max_stars, xp=xp)
 
     if refine:
+        # The Powell fit runs on the HOST float64 values for BOTH paths
+        # (card 115): scipy's optimizer converges differently on float32
+        # windows — one star's centroid moved 0.18 px and the median fwhm
+        # 3.77 -> 4.58 when the device path fed its float32 array.
+        if xp is None:
+            host_image = np.asarray(image, dtype=np.float64)
+        else:
+            host_image = xp.asnumpy(image).astype(np.float64)
         for star in candidates:
-            refined_x, refined_y = refine_centroid(image, star.x, star.y,
+            refined_x, refined_y = refine_centroid(host_image, star.x, star.y,
                                                     window_size=15)
             star.x = refined_x
             star.y = refined_y
