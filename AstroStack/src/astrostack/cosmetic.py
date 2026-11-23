@@ -781,7 +781,8 @@ def cosmetic_correction(
 # ---------------------------------------------------------------- card 70
 
 
-def warm_excess_flags(mosaic: np.ndarray, *, sigma: float = 8.0) -> np.ndarray:
+def warm_excess_flags(mosaic: np.ndarray, *, sigma: float = 8.0,
+                      class_mads: np.ndarray | None = None) -> np.ndarray:
     """Per-frame defect flags for the AP-24 repeat-site map.
 
     Exactly what the per-frame gate WOULD flag at its absolute floor — one
@@ -794,8 +795,12 @@ def warm_excess_flags(mosaic: np.ndarray, *, sigma: float = 8.0) -> np.ndarray:
     """
     # Card 118: mask_only — the flag pass never needs the corrected image
     # (downloading it was 52 % of the frame's wall on the device path).
+    # Card 121: the class-MAD floors may ride in from the caller's own
+    # frame statistics (the screening's card-89/105 pass) — same values,
+    # one computation per frame (Chronos D4 at the image level).
     _, mask = cosmetic_correction(
         mosaic, sigma=sigma, warm_fraction=1e-9, mask_only=True,
+        class_mads=class_mads,
     )
     return mask
 

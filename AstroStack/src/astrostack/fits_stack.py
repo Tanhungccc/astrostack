@@ -3117,6 +3117,7 @@ def _screen_frames(
     cfa_patterns: dict[Path, str] | None = None,
     cfa_medians_out: dict[Path, dict[str, float]] | None = None,
     cosmetic_mads_out: dict[Path, np.ndarray] | None = None,
+    warm_flags_out: dict[Path, np.ndarray] | None = None,
 ) -> tuple[list[tuple[Path, str]], dict[Path, "FrameStat"]]:
     """Black/corrupt screening riding ONE contiguous read per frame (C1b).
 
@@ -3199,7 +3200,20 @@ def _screen_frames(
             class_mads = _class_mads_from(
                 data, cp=class_mads_device_module()
             )
-        return path, reason, stat, medians, class_mads
+        # Card 121 (the AP-21 stream fold): the AP-24 warm-site flags ride
+        # THE SAME read — one frame is measured once (Chronos D4).  The
+        # flag pass shares the class-MAD floors computed right above and
+        # skips the corrected image (mask_only); before this the pilot
+        # re-read every frame a second time for the same flags.
+        warm_flags: np.ndarray | None = None
+        if warm_flags_out is not None and stat is not None:
+            from astrostack.cosmetic import warm_excess_flags
+
+            warm_flags = warm_excess_flags(
+                data, sigma=8.0,
+                class_mads=class_mads if class_mads is not None else None,
+            )
+        return path, reason, stat, medians, class_mads, warm_flags
 
     workers = workers if workers and workers > 0 else _cpu_worker_count()
     if len(paths) <= 1 or workers <= 1:
@@ -3209,7 +3223,7 @@ def _screen_frames(
             max_workers=min(workers, _OPEN_FITS_LIMIT.capacity)
         ) as pool:
             results = list(pool.map(_one, paths))
-    for path, reason, stat, medians, class_mads in results:
+    for path, reason, stat, medians, class_mads, warm_flags in results:
         if reason is not None:
             rejected.append((path, reason))
         else:
@@ -3218,6 +3232,8 @@ def _screen_frames(
                 cfa_medians_out[path] = medians
             if cosmetic_mads_out is not None and class_mads is not None:
                 cosmetic_mads_out[path] = class_mads
+            if warm_flags_out is not None and warm_flags is not None:
+                warm_flags_out[path] = warm_flags
     return rejected, stats
 
 
