@@ -260,13 +260,152 @@ def refine_centroid(image: np.ndarray, x: float, y: float,
 
 
 
+def detect_stars_matched(image: np.ndarray, *, sigma_psf: float = 2.0,
+                         threshold_sigma: float = 4.5,
+                         min_separation: Optional[int] = None,
+                         max_stars: Optional[int] = None,
+                         border: int = 3,
+                         xp=None) -> List[StarDetection]:
+    """
+    Matched-filter star detection (AP-19 path 2, card 138).
+
+    The optimal linear detector for a point source of known PSF ``k`` is
+    the normalised cross-correlation with that PSF (the matched filter):
+
+        S(x) = ((I - B) ⋆ k)(x) / (sigma_n * ||k||_2),   sum(k) = 1
+
+    with the flux-conserving normalisation (sum k = 1), the robust noise
+    ``sigma_n = 1.4826·MAD(I - B)`` over the finite samples (the same
+    finite-sample statistic the beauty metrics use) and ``||k||_2 =
+    sqrt(sum(k^2))`` taken from the ACTUAL filter kernel (the delta
+    impulse formula below — no analytic approximation).
+
+    Unlike the LoG (which matches the second derivative of the profile
+    and responds to curvature) the matched filter integrates the whole
+    source flux: at a fixed false-positive rate it recovers fainter
+    stars — the near-threshold population card 61 §6b measured as the
+    n_stars deficit (a ~2 % peak deficit amplified ~4× into missing
+    stars in dense fields).
+
+    Two structural choices (card 138 §2):
+    - for a Gaussian PSF the matched filter IS a Gaussian smoothing with
+      the same sigma (the kernel is its own reflection), so the cost is
+      one ``gaussian_filter`` pass;
+    - the detection is by LOCAL MAXIMA (``maximum_filter``), not
+      connected components — components merge close stars in dense
+      fields and silently lose them.
+
+    ``threshold_sigma`` is the S (SNR) threshold; the default 4.5 is
+    measured against the LoG's noise-only false-positive rate (card 138
+    §4/§5).  The centroid start is the S-weighted 3x3 centre; the width
+    is NOT measured here — callers run the shared ``refine_centroid``
+    (Design B, card 116), so the FWHM definition is untouched.
+    """
+    if xp is None:
+        xp = np
+    if not np.isfinite(sigma_psf) or sigma_psf <= 0:
+        raise ValueError(f"sigma_psf must be finite and > 0, got {sigma_psf!r}.")
+    if min_separation is None:
+        min_separation = max(1, int(round(1.5 * sigma_psf)))
+    if min_separation < 1:
+        raise ValueError(f"min_separation must be >= 1, got {min_separation!r}.")
+
+    host_image = image if xp is np else xp.asnumpy(image)
+    background = estimate_background(host_image,
+                                     window_size=int(sigma_psf * 5) * 2 + 1)
+    residual = np.asarray(host_image - background, dtype=np.float64)
+    finite = residual[np.isfinite(residual)]
+    if finite.size == 0:
+        return []
+    med = float(np.median(finite))
+    sigma_n = 1.4826 * float(np.median(np.abs(finite - med)))
+    if not np.isfinite(sigma_n) or sigma_n <= 0:
+        return []
+
+    # The flux-conserving matched kernel and its L2 norm: the Gaussian
+    # with sum 1 over the same radius the filter uses (truncate 4 sigma,
+    # scipy's default), so `gaussian_filter` below is exactly the
+    # correlation with this kernel and `norm` is its true norm.
+    radius = max(1, int(round(4.0 * sigma_psf)))
+    yy, xx = np.mgrid[-radius:radius + 1, -radius:radius + 1]
+    kernel = np.exp(-(yy.astype(np.float64) ** 2
+                      + xx.astype(np.float64) ** 2) / (2.0 * sigma_psf ** 2))
+    kernel /= kernel.sum()
+    norm = float(np.sqrt((kernel * kernel).sum()))
+    if not np.isfinite(norm) or norm <= 0:
+        return []
+
+    if xp is np:
+        from scipy.ndimage import gaussian_filter, maximum_filter
+    else:
+        from cupyx.scipy.ndimage import gaussian_filter, maximum_filter
+
+    filtered = gaussian_filter(np.where(np.isfinite(residual), residual, 0.0),
+                               sigma_psf, mode="nearest", truncate=4.0)
+    resp = filtered / (sigma_n * norm)
+
+    sep = int(min_separation)
+    peaks = ((resp >= maximum_filter(resp, size=sep, mode="nearest"))
+             & (resp > float(threshold_sigma)))
+    peaks[:border] = False
+    peaks[-border:] = False
+    peaks[:, :border] = False
+    peaks[:, -border:] = False
+    ys, xs = np.nonzero(peaks)
+    if ys.size == 0:
+        return []
+
+    height, width = resp.shape
+    stars: List[StarDetection] = []
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        y0, y1 = max(y - 1, 0), min(y + 2, height)
+        x0, x1 = max(x - 1, 0), min(x + 2, width)
+        w = resp[y0:y1, x0:x1]
+        wsum = float(w.sum())
+        if not np.isfinite(wsum) or wsum <= 0:
+            continue
+        cy = float((w * np.arange(y0, y1)[:, None]).sum() / wsum)
+        cx = float((w * np.arange(x0, x1)[None, :]).sum() / wsum)
+        yi = int(np.clip(np.rint(cy), 0, height - 1))
+        xi = int(np.clip(np.rint(cx), 0, width - 1))
+        brightness = float(host_image[yi, xi])
+        bg = float(background[yi, xi])
+        stars.append(StarDetection(
+            cx, cy, brightness, bg, (brightness - bg) / sigma_n))
+
+    stars.sort(key=lambda s: s.brightness, reverse=True)
+
+    # the same brightest-first separation rule the LoG path applies
+    filtered_stars: List[StarDetection] = []
+    sep2 = float(min_separation * min_separation)
+    for star in stars:
+        too_close = False
+        for kept in filtered_stars:
+            dx = star.x - kept.x
+            dy = star.y - kept.y
+            if dx * dx + dy * dy < sep2:
+                too_close = True
+                break
+        if not too_close:
+            filtered_stars.append(star)
+            if max_stars is not None and len(filtered_stars) >= max_stars:
+                break
+    return filtered_stars
+
+
 def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,
                            threshold: float = 3.0, min_separation: int = 5,
                            max_stars: Optional[int] = None,
                            refine: bool = True,
-                           *, xp=None) -> List[StarDetection]:
+                           *, method: str = "log", xp=None) -> List[StarDetection]:
     """
     Detect stars and optionally refine centroids.
+
+    ``method`` (card 138): ``"log"`` (the default — unchanged until the
+    F48 matrix gate passes) or ``"matched"`` (AP-19 path 2: the
+    SNR-optimal matched filter, whose ``threshold`` is read as the S
+    (SNR) threshold in the same units the LoG's threshold uses its
+    response sigma).
 
     When ``refine`` is True and ``max_stars`` is set, detection is first run
     without a cap and the brightest ``max_stars`` candidates are refined;
@@ -280,12 +419,12 @@ def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,
     shared estimator reads from them) are identical by construction.
     """
     if refine and max_stars is not None:
-        candidates = detect_stars_log(image, sigma, threshold, min_separation,
-                                      max_stars=None, xp=xp)
+        candidates = _detect_stars(image, sigma, threshold, min_separation,
+                                  max_stars=None, method=method, xp=xp)
         candidates = candidates[:max_stars]
     else:
-        candidates = detect_stars_log(image, sigma, threshold, min_separation,
-                                      max_stars=max_stars, xp=xp)
+        candidates = _detect_stars(image, sigma, threshold, min_separation,
+                                  max_stars=max_stars, method=method, xp=xp)
 
     if refine:
         # The Powell fit runs on the HOST float64 values for BOTH paths
@@ -303,6 +442,19 @@ def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,
             star.y = refined_y
 
     return candidates
+
+
+def _detect_stars(image, sigma, threshold, min_separation, *, max_stars,
+                  method, xp):
+    """The detection dispatch (card 138): one place routes the method."""
+    if method == "log":
+        return detect_stars_log(image, sigma, threshold, min_separation,
+                                max_stars=max_stars, xp=xp)
+    if method == "matched":
+        return detect_stars_matched(
+            image, sigma_psf=sigma, threshold_sigma=threshold,
+            min_separation=min_separation, max_stars=max_stars, xp=xp)
+    raise ValueError(f"Unknown detection method: {method!r}.")
 
 
 def extract_star_image(image: np.ndarray, x: float, y: float, 
