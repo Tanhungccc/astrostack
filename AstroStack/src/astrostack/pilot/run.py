@@ -470,6 +470,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         wcs_header: Mapping[str, Any] | None = None,
         services: Any = None,
         progress_callback=None,
+        stage_trace=None,
         on_self_check: str = "raise",
         warm_site_map: Any = None,
         dry_run: bool = False) -> RunResult:
@@ -685,6 +686,22 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             "'two sources of truth')")
 
     facts = _engine_facts(out)
+    if stage_trace is not None:
+        # The stage view (card 136): what the engine master looks like
+        # before any service touches it.  A debug surface only — the
+        # trace is opt-in and never changes a pixel.
+        try:
+            import numpy as _np
+            from astropy.io import fits as _fits
+
+            stage_trace.stage(
+                "master",
+                _np.asarray(_fits.getdata(out, memmap=False), dtype=_np.float32),
+                seconds=seconds,
+                note=str(facts.get("STACKMTH")),
+            )
+        except Exception:
+            pass
     _report(progress_callback, "Reading engine provenance from the master header", 0.97)
     services_result = None
     engine_fwhm = None
@@ -712,7 +729,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             ).fwhm_px
         except Exception:
             engine_fwhm = None
-        services_result = apply_services(out, services)
+        services_result = apply_services(out, services,
+                                         stage_trace=stage_trace)
     if on_self_check not in ("raise", "record"):
         raise ValueError(
             "on_self_check must be 'raise' or 'record', got " + repr(on_self_check))

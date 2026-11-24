@@ -505,6 +505,11 @@ def cmd_stack(args):
         print(f"\r  [{bar}] {frac:.0%}  {msg:<50}", end="", flush=True)
 
     try:
+        stage_trace = None
+        if getattr(args, "stage_trace", False):
+            from astrostack.qc.stage_trace import StageTrace
+
+            stage_trace = StageTrace(Path(args.output))
         result = pilot_run(
             input_files, Path(args.output),
             analysis=analysis,
@@ -513,7 +518,13 @@ def cmd_stack(args):
             services=services,
             overwrite=True,
             progress_callback=progress if not args.quiet else None,
+            stage_trace=stage_trace,
         )
+        if stage_trace is not None:
+            # Card 136: the per-stage view (which step changed the image)
+            summary = stage_trace.finish()
+            print(f"\nastrostack: stage trace: {summary['md']}")
+            print(f"astrostack: stage data:   {summary['jsonl']}")
         # Card 35 (C35/item 22): opt-in post-stack background extraction on
         # the main output.  With every --bg-* flag at its default nothing
         # runs here — the output is byte-identical to the pre-card behaviour.
@@ -966,7 +977,11 @@ def main(argv=None):
     p.add_argument("--no-local-bayes", dest="local_bayes", action="store_false",
                    help="skip the analytic denoise (the pre-integration behaviour)")
     p.add_argument("--export", choices=["none", "jpg", "png", "both"], default="jpg",
-                   help="Preview export format(s); FITS output is always float32")
+                   help="write preview exports")
+    p.add_argument("--stage-trace", action="store_true",
+                   help="write a per-stage image trace (which step changed "
+                        "the image): <output>.stages.md + .stages.jsonl + "
+                        "JPEG snapshots per stage")
     p.add_argument("--saturation-boost", type=float, default=1.15,
                    help="RGB saturation multiplier for JPG/PNG previews")
     # GPU is the default; only the opt-out needs a flag (--gpu was a no-op).

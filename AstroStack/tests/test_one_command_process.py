@@ -68,7 +68,14 @@ def test_process_runs_the_chain_and_reports_every_choice(tmp_path, monkeypatch,
 
 
 def test_process_exposes_no_processing_knobs():
-    """The acceptance says 0 parameters: the parser must not grow any."""
+    """The acceptance says 0 parameters: the parser must not grow any
+    PROCESSING knob.
+
+    Diagnostics are allowed BY NAME and change no pixel and no decision
+    (the 2026-11-23 user request "test từng giai đoạn" needs the stage
+    trace from the one command); the processing set below must stay
+    EMPTY and the allowlist must not silently grow either.
+    """
     from astrostack.cli import _build_parser
 
     parser = _build_parser()
@@ -81,7 +88,10 @@ def test_process_exposes_no_processing_knobs():
     assert process_actions is not None
     opts = {a for a in process_actions._actions if a.dest != "help"}
     dests = {a.dest for a in opts}
-    assert dests == {"input_dir", "output", "quiet"}, dests
+    diagnostics = {"stage_trace"}      # named, pixel-neutral (card 136)
+    assert dests <= {"input_dir", "output", "quiet"} | diagnostics, dests
+    processing = dests - diagnostics
+    assert processing == {"input_dir", "output", "quiet"}, processing
 
 
 def test_process_is_idempotent_in_one_directory(tmp_path, monkeypatch):

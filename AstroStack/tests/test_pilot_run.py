@@ -533,7 +533,7 @@ def test_fwhm_anchor_is_the_engine_output_not_the_serviced_master(tmp_path):
         value = (3.0 if calls["n"] == 1 else 9.0) if calls.get("flip") else                 (9.0 if calls["n"] == 1 else 3.0)
         return dataclasses.replace(ev, fwhm_px=value)
 
-    def marking_apply_services(out, services):
+    def marking_apply_services(out, services, *, stage_trace=None):
         calls["services_ran"] = True
         return None
 

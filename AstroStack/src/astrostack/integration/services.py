@@ -278,6 +278,7 @@ def run_auto_finish(
     finish_chroma_flatten: bool = True,
     export_saturation_boost: float = 1.15,
     log: Optional[logging.Logger] = None,
+    stage_trace=None,
 ) -> Path:
     """One-button post-stack finish: BE → neutralize → SCNR → denoise.
 
@@ -317,6 +318,8 @@ def run_auto_finish(
     # 4. Denoise: Noise2Astro N2V (ONNX, trained on the user's own
     # stack) when a model is installed; NL-means fallback.
     chain_tag = "BE(low-order)"
+    if stage_trace is not None:
+        stage_trace.stage("background_extract", data, note=chain_tag)
     channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
     work = np.moveaxis(data, 0, -1) if channels_first else data
     denoiser = None
@@ -448,6 +451,8 @@ def run_auto_finish(
         if denoiser_note:
             chain_tag += "+S25-FALLBACK"
             log.warning("Finish denoiser: %s — using NL-means", denoiser_note)
+    if stage_trace is not None:
+        stage_trace.stage("denoise", work, note=chain_tag)
 
     # GUIDED PASS (catalog + photon-recurrence): protect real signal
     # (Gaia stars + >2.8-sigma stack detections), denoise everything
@@ -504,6 +509,8 @@ def run_auto_finish(
         log.warning("Guided finish failed (continuing): %s", exc)
     work = work_hwc
     data = np.moveaxis(work, -1, 0) if channels_first else work
+    if stage_trace is not None:
+        stage_trace.stage("guided", work, note=chain_tag)
 
     # 2+3. Equalize residual per-channel sky, then gentle green
     # reduction (LP skyglow is strongest in G).  The saved stack is
@@ -515,7 +522,11 @@ def run_auto_finish(
         np.where(np.isfinite(data), data, np.nan)
     )
     data = np.where(np.isfinite(data), data, 0.0).astype(np.float32)
+    if stage_trace is not None:
+        stage_trace.stage("neutralize", data, note=chain_tag)
     data = scnr_green(data, amount=finish_scnr)
+    if stage_trace is not None:
+        stage_trace.stage("scnr", data, note=chain_tag)
     # Chroma flattening (Siril-ColorCalibration look): remove the
     # large-scale R-G / B-G field from the sky background.  Post-BE
     # backgrounds still mottle ~1 ADU at 100-500 px scales — invisible
@@ -536,9 +547,13 @@ def run_auto_finish(
             )
         except Exception as exc:
             log.warning("chroma flatten skipped: %s", exc)
+    if stage_trace is not None:
+        stage_trace.stage("chroma_flatten", data, note=chain_tag)
     if channels_first:
         data = np.moveaxis(data, -1, 0)
 
+    if stage_trace is not None:
+        stage_trace.stage("finish", data, note=chain_tag)
     finish_path = main_stack.with_name(main_stack.stem + "_finish.fits")
     hdu = _fits.PrimaryHDU(data=data.astype(np.float32), header=header)
     hdu.header["AUTOFIN"] = (True, "Auto-finish chain applied")
@@ -715,6 +730,8 @@ def denoise_local_bayes(
 def apply_services(
     master: Path,
     options: ServiceOptions,
+    *,
+    stage_trace=None,
 ) -> ServiceResult:
     """Run the requested post-stack chain on the master file (card 57 §2).
 
@@ -873,6 +890,7 @@ def apply_services(
                     finish_denoise_luma=options.finish_denoise_luma,
                     finish_chroma_flatten=options.finish_chroma_flatten,
                     export_saturation_boost=options.export_saturation_boost,
+                    stage_trace=stage_trace,
                 )
                 applied.append("auto_finish")
             except Exception as exc:

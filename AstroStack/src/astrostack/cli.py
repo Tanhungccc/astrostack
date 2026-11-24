@@ -150,6 +150,11 @@ def _build_parser() -> argparse.ArgumentParser:
     process_parser.add_argument("-o", "--output", type=Path, required=True)
     process_parser.add_argument(
         "--quiet", action="store_true", help="suppress the progress bar")
+    process_parser.add_argument(
+        "--stage-trace", action="store_true",
+        help="diagnostic: write a per-stage image trace (which step "
+             "changed the image) - <output>.stages.md/.stages.jsonl + JPEG "
+             "snapshots per stage; changes no pixels")
 
     stack_parser = commands.add_parser(
         "stack", help="register and/or mean-stack FITS frames from a directory"
@@ -1484,6 +1489,8 @@ def cmd_process(args) -> int:
             "--local-bayes"]
     if getattr(args, "quiet", False):
         argv.append("--quiet")
+    if getattr(args, "stage_trace", False):
+        argv.append("--stage-trace")
     return int(adv_main(argv) or 0)
 
 
