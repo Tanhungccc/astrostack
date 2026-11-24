@@ -406,8 +406,14 @@ def quality_gate_scores(frames, analysis) -> list:
     near-threshold frame while the recorded score cannot.  Only frames
     the analysis did not sample are read and scored here; a failure
     scores ``None`` (the gate keeps unmeasurable frames, by contract).
+
+    Card 134: those frames are scored in a bounded pool — the sequential
+    form cost 0.40 s x 10 frames = 4 s of the product wall while the
+    analysis's own sample scores in parallel (0.23 s/frame).  Same
+    scorer, same bytes, same order; only the executor changed.
     """
     import numpy as np
+
     from astropy.io import fits as _fits
 
     from astrostack.integration.pipeline import assess_image_quality
@@ -417,20 +423,41 @@ def quality_gate_scores(frames, analysis) -> list:
         for e in (analysis or {}).get("files") or []
         if isinstance(e, dict) and e.get("quality") is not None
     }
+    missing = [
+        (index, f) for index, f in enumerate(frames)
+        if pre_scores.get(Path(f).name) is None
+    ]
+    results: dict[int, float | None] = {}
+
+    def _score_one(item) -> None:
+        index, f = item
+        try:
+            data = np.asarray(_fits.getdata(f, memmap=False), dtype=np.float32)
+            results[index] = (
+                float(assess_image_quality(data)["score"]) if data.size else None
+            )
+        except Exception:
+            results[index] = None
+
+    if len(missing) > 1:
+        import math
+        import os as _os
+        from concurrent.futures import ThreadPoolExecutor
+
+        workers = max(1, min(len(missing),
+                             math.ceil((_os.cpu_count() or 2) * 0.5)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_score_one, missing))
+    else:
+        for item in missing:
+            _score_one(item)
     scored: list = []
-    for f in frames:
+    for index, f in enumerate(frames):
         pre = pre_scores.get(Path(f).name)
         if pre is not None:
             scored.append(float(pre))
-            continue
-        try:
-            data = np.asarray(_fits.getdata(f, memmap=False), dtype=np.float32)
-            scored.append(
-                float(assess_image_quality(data)["score"])
-                if data.size else None
-            )
-        except Exception:
-            scored.append(None)
+        else:
+            scored.append(results.get(index))
     return scored
 
 

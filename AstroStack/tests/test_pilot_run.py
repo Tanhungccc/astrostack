@@ -628,3 +628,51 @@ def test_quality_gate_scores_without_analysis_scores_every_frame(monkeypatch, tm
         lambda path, memmap=False: np.ones((8, 8), dtype=np.float32))
     assert quality_gate_scores(frames, None) == [2.0, 2.0]
     assert len(calls) == 2
+
+
+def test_quality_gate_scores_parallel_matches_sequential(monkeypatch):
+    """card 134: the bounded pool scores the SAME frames with the SAME
+    scorer and lands each value in its own slot (order preserved)."""
+    import tempfile
+    from pathlib import Path
+
+    import numpy as np
+    from astropy.io import fits
+
+    from astrostack.pilot import run as pr
+
+    with tempfile.TemporaryDirectory() as td:
+        frames = []
+        for i in range(6):
+            pth = Path(td) / f"f{i}.fits"
+            fits.PrimaryHDU(np.full((8, 8), float(i))).writeto(pth)
+            frames.append(pth)
+
+        calls = []
+
+        def fake_assess(data):
+            calls.append(float(data.flat[0]))
+            return {"score": float(data.flat[0]) * 10.0}
+
+        monkeypatch.setattr(
+            "astrostack.integration.pipeline.assess_image_quality", fake_assess)
+
+        # the analysis scored f0..f2 only; the gate must score f3..f5
+        analysis = {"files": [
+            {"path": str(frames[i]), "quality": float(i) + 0.5}
+            for i in range(3)
+        ]}
+        got = pr.quality_gate_scores(frames, analysis)
+        assert got[:3] == [0.5, 1.5, 2.5]
+        assert sorted(calls) == [3.0, 4.0, 5.0]      # each missing frame once
+        assert got[3:] == [30.0, 40.0, 50.0]         # slots keep frame order
+
+        # a scoring failure stays None (the gate's contract)
+        def boom(data):
+            raise RuntimeError("no score")
+
+        monkeypatch.setattr(
+            "astrostack.integration.pipeline.assess_image_quality", boom)
+        got = pr.quality_gate_scores(frames, analysis)
+        assert got[:3] == [0.5, 1.5, 2.5]
+        assert got[3:] == [None, None, None]
