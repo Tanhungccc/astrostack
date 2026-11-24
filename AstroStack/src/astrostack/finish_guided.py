@@ -114,6 +114,64 @@ def _triangle_signatures(xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return sigs, idx
 
 
+def _identity_hit_counts(img_xy, cat_xy, seed_tris, cat_tris, *, eps):
+    """Hit counts for MANY (seed, catalogue-triangle) candidates at once.
+
+    The per-candidate similarity fit + star-hit count of the field
+    screen, vectorised over the candidate axis (card 132 companion).
+    Bit-identical to the historical scalar form, by construction:
+    the 3-point means are the same in-order reductions, the fit sum is
+    the same flat 6-element reduction, the complex dot is written as the
+    same left-to-right sum of 3 products, hypot/compare are element-wise
+    and min/integer-sum are order-independent.  Degenerate candidates
+    (denom <= 0, non-finite or zero rot_scale, w_abs <= 0) return 0 —
+    exactly what the old ``continue`` left ``best`` unchanged with.
+    Pinned against the scalar loop in
+    ``tests/test_field_screen_vectorized.py``.
+    """
+    img_xy = np.asarray(img_xy, dtype=np.float64)
+    cat_xy = np.asarray(cat_xy, dtype=np.float64)
+    seed_tris = np.asarray(seed_tris, dtype=np.int64).reshape(-1, 3)
+    cat_tris = np.asarray(cat_tris, dtype=np.int64).reshape(-1, 3)
+    n = int(seed_tris.shape[0])
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    p = img_xy[seed_tris]            # (N, 3, 2)
+    q = cat_xy[cat_tris]             # (N, 3, 2)
+    p_mean = p.mean(axis=1)          # (N, 2)
+    q_mean = q.mean(axis=1)
+    pc = p - p_mean[:, None, :]
+    qc = q - q_mean[:, None, :]
+    denom = (pc * pc).reshape(n, 6).sum(axis=1)
+    with np.errstate(all="ignore"):
+        z = (qc[:, :, 0] + 1j * qc[:, :, 1])
+        zb = (pc[:, :, 0] - 1j * pc[:, :, 1])
+        # the same left-to-right sum of 3 products np.dot performed
+        zsum = z[:, 0] * zb[:, 0] + z[:, 1] * zb[:, 1] + z[:, 2] * zb[:, 2]
+        rot_scale = zsum / denom
+    valid = (denom > 0.0) & np.isfinite(rot_scale) & (rot_scale != 0)
+    mapped = (
+        rot_scale[:, None] * (img_xy[:, 0] + 1j * img_xy[:, 1])[None, :]
+        + (q_mean[:, 0] + 1j * q_mean[:, 1])[:, None]
+        - rot_scale[:, None] * (p_mean[:, 0] + 1j * p_mean[:, 1])[:, None]
+    )
+    mapped_xy = np.stack([mapped.real, mapped.imag], axis=2)
+    with np.errstate(all="ignore"):
+        d = np.hypot(
+            mapped_xy[:, :, None, 0] - cat_xy[None, :, 0],
+            mapped_xy[:, :, None, 1] - cat_xy[None, :, 1],
+        )
+        w_abs = np.abs(rot_scale)
+        valid &= w_abs > 0.0
+        ratio = d.min(axis=2) / w_abs[:, None]
+        hit_plane = ratio <= float(eps)
+    rows = np.arange(n)[:, None]
+    hit_plane[rows, seed_tris] = False      # seeds are never evidence
+    hits = hit_plane.sum(axis=1).astype(np.int64)
+    hits[~valid] = 0
+    return hits
+
+
 def _field_screen_score(img_xy: np.ndarray, cat_xy: np.ndarray,
                         *, tol: float, eps: float) -> int:
     """Identity-consistent asterism pre-screen for one cache field:
@@ -133,6 +191,13 @@ def _field_screen_score(img_xy: np.ndarray, cat_xy: np.ndarray,
     The score is used both as the accept gate (>= FIELD_SCREEN_MIN_HITS)
     and as the attempt ORDER — the strongest asterism file is tried
     first, so the true field is usually the first real match.
+
+    Card 131: the seed distances/top-5 are one array expression and the
+    signatures are vectorised.  Card 132 companion: the fit loop is
+    batched through :func:`_identity_hit_counts`, and the historical
+    scan (``best = max(best, hits)`` with the ``best >= 7`` early exit)
+    runs over the batched counts IN THE SAME VISIT ORDER, so the
+    returned score is the same integer the scalar loop produced.
     """
     img_xy = np.asarray(img_xy, dtype=np.float64)
     cat_xy = np.asarray(cat_xy, dtype=np.float64)
@@ -142,54 +207,32 @@ def _field_screen_score(img_xy: np.ndarray, cat_xy: np.ndarray,
     cat_sig, cat_idx = _triangle_signatures(cat_xy)
     if img_sig.size == 0 or cat_sig.size == 0:
         return 10**6
-    # Card 131: the (seed x catalogue-triangle) signature distances for
-    # ALL seeds in one expression, and the stable top-5 per seed from one
-    # argsort along the rows — the same per-row stable order the old
-    # per-seed calls produced (values bit-identical, pinned).  The 5
-    # closest candidates cap is card 101's measured fix (unbounded loops
-    # ran 3000 fits/file); a missed candidate only lowers the score.
     dist_all = np.abs(
         cat_sig[None, :, :] - img_sig[:, None, :]).max(axis=2)
     near_all = np.argsort(dist_all, axis=1, kind="stable")[:, :5]
-    best = 0
+    seed_rows: list[int] = []
+    tri_rows: list[int] = []
     for srow in range(int(img_sig.shape[0])):
         dist = dist_all[srow]
         near = near_all[srow]
-        close = [int(r) for r in near if dist[r] <= tol]
-        seed = tuple(int(v) for v in img_idx[srow])
-        for row in close:
-            tri = tuple(int(v) for v in cat_idx[row])
-            p = img_xy[list(seed)]
-            q = cat_xy[list(tri)]
-            pc = p - p.mean(axis=0)
-            qc = q - q.mean(axis=0)
-            denom = float((pc * pc).sum())
-            if denom <= 0.0:
-                continue
-            z = (qc[:, 0] + 1j * qc[:, 1]) @ (pc[:, 0] - 1j * pc[:, 1])
-            rot_scale = z / denom
-            if not np.isfinite(rot_scale) or rot_scale == 0:
-                continue
-            p_mean = p.mean(axis=0)
-            q_mean = q.mean(axis=0)
-            mapped = (rot_scale * (img_xy[:, 0] + 1j * img_xy[:, 1])
-                      + (q_mean[0] + 1j * q_mean[1])
-                      - rot_scale * (p_mean[0] + 1j * p_mean[1]))
-            mapped_xy = np.column_stack([mapped.real, mapped.imag])
-            d = np.hypot(
-                mapped_xy[:, None, 0] - cat_xy[None, :, 0],
-                mapped_xy[:, None, 1] - cat_xy[None, :, 1],
-            )
-            w_abs = abs(rot_scale)
-            if w_abs <= 0.0:
-                continue
-            others = np.ones(img_xy.shape[0], dtype=bool)
-            others[list(seed)] = False
-            hits = int((d.min(axis=1)[others] / w_abs <= eps).sum())
-            if hits > best:
-                best = hits
-            if best >= 7:
-                return best      # strong enough — stop scoring early
+        for r in near:
+            if dist[r] <= tol:
+                seed_rows.append(srow)
+                tri_rows.append(int(r))
+    counts = _identity_hit_counts(
+        img_xy, cat_xy,
+        img_idx[np.asarray(seed_rows, dtype=np.int64)] if seed_rows
+        else np.zeros((0, 3), dtype=np.int64),
+        cat_idx[np.asarray(tri_rows, dtype=np.int64)] if tri_rows
+        else np.zeros((0, 3), dtype=np.int64),
+        eps=eps,
+    )
+    best = 0
+    for hits in counts:
+        if hits > best:
+            best = int(hits)
+        if best >= 7:
+            return best      # strong enough — stop scoring early
     return best
 
 

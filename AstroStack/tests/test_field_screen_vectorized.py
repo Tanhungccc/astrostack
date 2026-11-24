@@ -161,3 +161,54 @@ def test_score_early_exit_at_seven_hits_is_kept():
     got = _field_screen_score(img, cat, tol=FIELD_SCREEN_TOL,
                               eps=FIELD_SCREEN_EPS)
     assert got >= 7
+
+def test_identity_hit_counts_match_the_scalar_fit():
+    """The batched fit loop == the historical per-candidate arithmetic."""
+    from astrostack.finish_guided import _identity_hit_counts
+
+    rng = np.random.default_rng(20261123)
+    cat = rng.random((30, 2)) * 3000.0
+    img = cat[:12] * 0.9 + np.array([137.0, -42.0])
+    img[7] = img[7] + rng.random(2) * 500.0     # some outliers
+    seed_tris = rng.integers(0, 12, size=(40, 3))
+    cat_tris = rng.integers(0, 30, size=(40, 3))
+    # force a few degenerate candidates (repeated stars)
+    seed_tris[0] = [4, 4, 5]
+    cat_tris[1] = [3, 3, 3]
+    got = _identity_hit_counts(img, cat, seed_tris, cat_tris, eps=6.0)
+
+    def scalar(img_xy, cat_xy, seed, tri, eps):
+        p = img_xy[list(seed)]
+        q = cat_xy[list(tri)]
+        pc = p - p.mean(axis=0)
+        qc = q - q.mean(axis=0)
+        denom = float((pc * pc).sum())
+        if denom <= 0.0:
+            return 0
+        z = (qc[:, 0] + 1j * qc[:, 1]) @ (pc[:, 0] - 1j * pc[:, 1])
+        rot_scale = z / denom
+        if not np.isfinite(rot_scale) or rot_scale == 0:
+            return 0
+        p_mean = p.mean(axis=0)
+        q_mean = q.mean(axis=0)
+        mapped = (rot_scale * (img_xy[:, 0] + 1j * img_xy[:, 1])
+                  + (q_mean[0] + 1j * q_mean[1])
+                  - rot_scale * (p_mean[0] + 1j * p_mean[1]))
+        mapped_xy = np.column_stack([mapped.real, mapped.imag])
+        d = np.hypot(
+            mapped_xy[:, None, 0] - cat_xy[None, :, 0],
+            mapped_xy[:, None, 1] - cat_xy[None, :, 1],
+        )
+        w_abs = abs(rot_scale)
+        if w_abs <= 0.0:
+            return 0
+        others = np.ones(img_xy.shape[0], dtype=bool)
+        others[list(seed)] = False
+        return int((d.min(axis=1)[others] / w_abs <= eps).sum())
+
+    expect = np.array([
+        scalar(img, cat, seed_tris[i], cat_tris[i], 6.0) for i in range(40)
+    ], dtype=np.int64)
+    assert np.array_equal(got, expect), (
+        [(i, int(got[i]), int(expect[i])) for i in range(40)
+         if got[i] != expect[i]][:5])
