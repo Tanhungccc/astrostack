@@ -372,6 +372,7 @@ def _plan_dict(plan: Plan) -> dict:
         out[label] = {"value": (str(choice.value) if isinstance(choice.value, Path)
                                 else choice.value),
                       "reason": choice.reason, "evidence": choice.evidence,
+                      "source": choice.source,
                       "applied": label in _APPLIED_LABELS}
     out["deferred"] = list(plan.deferred)
     out["pinned"] = sorted(plan.pinned)
@@ -565,8 +566,12 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         keep = select_frames_by_quality(
             scored, float(plan.quality_threshold.value)
         )
+        # AP-31(b) / card 139: every dropped frame says WHO dropped it —
+        # "user pin" when the threshold itself is pinned, else the rule name.
+        dropper = ("user pin" if "quality_threshold" in plan.pinned
+                   else "rule:quality_threshold")
         dropped = [
-            {"name": frames[i].name, "score": scored[i]}
+            {"name": frames[i].name, "score": scored[i], "dropper": dropper}
             for i in range(len(frames)) if i not in set(keep)
         ]
         quality_gate_info = {
@@ -574,6 +579,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             "scored": int(sum(1 for s in scored if s is not None)),
             "kept": len(keep),
             "dropped": dropped,
+            "dropper_source": dropper,
         }
         frames = [frames[i] for i in keep]
         if not frames:

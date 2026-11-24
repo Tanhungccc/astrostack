@@ -95,6 +95,11 @@ class EngineChoice:
     value: Any
     reason: str
     evidence: str = "card 51 §3.2"
+    #: AP-31(b) / card 139: WHO signed this decision — "user pin" (the pin
+    #: contract, never overridden), "rule" (a named rule + its evidence) or
+    #: "engine default" (no rule claimed it; the engine's own default runs).
+    #: Provenance only: value/reason/evidence remain the decision.
+    source: str = "rule"
 
     def as_line(self) -> str:
         return f"{self.reason} [{self.evidence}]"
@@ -311,8 +316,8 @@ def _choice(name: str, value: Any, why: str, *, pinned: frozenset[str],
             evidence: str = "card 51 §3.2") -> EngineChoice:
     if name in pinned:
         return EngineChoice(value, f"{name} pinned by the user; not overridden",
-                            "card 51 §3.3 (pinned contract)")
-    return EngineChoice(value, why, evidence)
+                            "card 51 §3.3 (pinned contract)", "user pin")
+    return EngineChoice(value, why, evidence, "rule")
 
 
 #: Door-level panel/flag vocabulary → ``(recommendation key, plan label)``,
@@ -596,7 +601,8 @@ def choose_drizzle_engine(request: Mapping[str, Any]) -> EngineChoice:
     """
     blockers = []
     if not request.get("drizzle"):
-        return EngineChoice("legacy", "drizzle not requested", "card 51 §3.2")
+        return EngineChoice("legacy", "drizzle not requested", "card 51 §3.2",
+                            "engine default")
     checks = [
         ("register_grbg", bool(request.get("register_grbg")),
          "drizzle v2 needs the GRBG registration path"),
