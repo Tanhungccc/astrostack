@@ -396,7 +396,16 @@ def _cosmetic_gpu(
         axis=0,
     )
     same_median = _gpu_nanmedian_cp(neigh)
-    same_mad = _gpu_nanmedian_cp(cp.abs(neigh - same_median))
+    # Card 132 (footprint): ``same_max`` is taken BEFORE the deviation
+    # pass below reuses ``neigh`` in place — the (8,H,W) stack is the
+    # largest device allocation in this pass (265 MB at 4K) and the abs
+    # used to cost a second one of the same size.  Values are the same
+    # element-wise differences the old ``cp.abs(neigh - same_median)``
+    # computed (bit-exact).
+    same_max = cp.where(finite, neigh, -cp.inf).max(axis=0)
+    neigh -= same_median
+    cp.abs(neigh, out=neigh)
+    same_mad = _gpu_nanmedian_cp(neigh)
 
     # colour-class MAD floor (stride-2 subgrids, on device) — card 89:
     # per-frame floors when supplied (whole-frame statistics), the
@@ -414,8 +423,12 @@ def _cosmetic_gpu(
         class_mads = cp.asarray(computed, dtype=cp.float32)
         if class_mads_out is not None:
             class_mads_out["class_mads"] = computed
-    rr, cc = cp.mgrid[0:height, 0:width]
-    class_floor = class_mads[rr % 2, cc % 2]
+    # Card 132: the parity-class floor plane is 4 strided fills — the old
+    # ``cp.mgrid[0:h, 0:w]`` index pair alone was 132 MB of int64 at 4K.
+    class_floor = cp.empty((height, width), dtype=class_mads.dtype)
+    for _row in (0, 1):
+        for _col in (0, 1):
+            class_floor[_row::2, _col::2] = class_mads[_row, _col]
     same_mad = cp.where(cp.isfinite(same_mad), same_mad * 1.4826, cp.inf)
     same_mad = cp.maximum(same_mad, class_floor)
 
@@ -431,7 +444,6 @@ def _cosmetic_gpu(
     cross_median = _gpu_nanmedian_cp(cross)
 
     scale = cp.maximum(same_mad, cp.float32(1e-6))
-    same_max = cp.where(finite, neigh, -cp.inf).max(axis=0)
     # card 53 / AP-23 guards — twin of the CPU path, kept identical by
     # tests/test_cosmetic_kernel_parity.py and the star-protection contract.
     spike_rho = (v - cross_median) / cp.maximum(v - same_median, cp.float32(1e-6))
@@ -605,16 +617,17 @@ def class_mads_device_module():
 # ------------------------------------------------------------- card 127
 # Full-frame cosmetic work is a RAM/VRAM bomb when it runs unbounded in the
 # screening's 31-thread pool.  Measured on a 3840x2160 mosaic (33.2 MB):
-# the device path peaks at 39x the mosaic (1303 MB: v + padded + the
-# (8,H,W) same-colour stack and its median transients + the (4,H,W) cross
-# stack + mgrid indices) and the CPU reference at 37x (1218 MB RSS delta:
-# the same stacks in float32 plus the abs transients).  19 concurrent
-# calls therefore demand ~24 GB of VRAM (device OOM -> CPU fallback) or
-# ~23 GB of RAM (thrash); both were observed in the product 2026-11-23.
-# The gates below size the concurrency from THIS machine's free memory.
+# the device path peaks at 28.3x the mosaic (938 MB: v + padded + the
+# (8,H,W) same-colour stack reused in place + the (4,H,W) cross stack) and
+# the CPU reference at 27.9x (926 MB traced peak: the same stacks).  Card
+# 132 cut both from 39x/37x (the mgrid index pair is gone and the abs is
+# in place).  19 concurrent calls of the OLD footprint demanded ~24 GB of
+# VRAM (device OOM -> CPU fallback) or ~23 GB of RAM (thrash); both were
+# observed in the product 2026-11-23.  The gates below size the
+# concurrency from THIS machine's free memory.
 _FULLFRAME_BYTES = 16_000_000
-_FULLFRAME_DEVICE_X = 39   # x mosaic bytes, measured (card 127)
-_FULLFRAME_CPU_X = 37      # x mosaic bytes, measured (card 127)
+_FULLFRAME_DEVICE_X = 28.5  # x mosaic, measured 28.3 (card 132; 39 before)
+_FULLFRAME_CPU_X = 28.5     # x mosaic, measured 27.9 (card 132; 37 before)
 #: share of the free memory one run may claim for this work (the rest is
 #: the engine's cube, the staging pools and the OS)
 _FULLFRAME_SAFETY = 0.5
@@ -652,8 +665,11 @@ def _lift_pool_cap_mb(needed_mb: float, *, cp=None) -> float:
         ceiling = int(free_bytes * 0.9)
         wanted = int(needed_mb * 1e6 * 1.1)      # 10 % headroom over the peak
         current = int(pool.get_limit() or 0)
-        if current < wanted:
-            pool.set_limit(size=min(wanted, ceiling))
+        if current == 0:
+            return 0.0          # unlimited: nothing to lift, never cap it
+        if current >= wanted:
+            return float(current / 1e6)         # already holds the work
+        pool.set_limit(size=min(wanted, ceiling))
         return float((pool.get_limit() or 0) / 1e6)
     except Exception:
         return 0.0
@@ -866,7 +882,16 @@ def _cosmetic_cpu_reference(
     )
     with np.errstate(all="ignore"):
         same_median = _nanmedian_axis0(neighbours)
-        same_mad = _nanmedian_axis0(np.abs(neighbours - same_median))
+        # Card 132 (footprint): ``same_max`` is taken BEFORE the deviation
+        # pass below reuses ``neighbours`` in place — the (8,H,W) stack is
+        # the largest host allocation in this pass (265 MB at 4K) and the
+        # abs used to cost a second one of the same size.  Same
+        # element-wise values as ``np.abs(neighbours - same_median)``
+        # (bit-exact).
+        same_max = _nanmax_axis0(neighbours)
+        neighbours -= same_median
+        np.abs(neighbours, out=neighbours)
+        same_mad = _nanmedian_axis0(neighbours)
     # MAD of 8 neighbours is noisy: floor the scale at the centre's own
     # colour-class MAD (stride-2 subgrid) so flat-field noise spikes are not
     # flagged.  A whole-frame MAD is inflated by the colour-level spread of a
@@ -892,8 +917,12 @@ def _cosmetic_cpu_reference(
         class_mads = _class_mads_values(values)
         if class_mads_out is not None:
             class_mads_out["class_mads"] = class_mads
-    row_index, col_index = np.mgrid[0:height, 0:width]
-    class_floor = class_mads[row_index % 2, col_index % 2]
+    # Card 132: the parity-class floor plane is 4 strided fills — the old
+    # ``np.mgrid[0:h, 0:w]`` index pair alone was 132 MB of int64 at 4K.
+    class_floor = np.empty((height, width), dtype=np.float32)
+    for _row in (0, 1):
+        for _col in (0, 1):
+            class_floor[_row::2, _col::2] = class_mads[_row, _col]
     same_mad = np.where(np.isfinite(same_mad), same_mad * 1.4826, np.inf).astype(np.float32)
     same_mad = np.maximum(same_mad, class_floor)
 
@@ -921,7 +950,8 @@ def _cosmetic_cpu_reference(
     # footprints, because a star core IS the local maximum of its colour.  The
     # discriminating quantity is the dimensionless ratio below.
     with np.errstate(all="ignore"):
-        same_max = _nanmax_axis0(neighbours)
+        # ``same_max`` was computed above (card 132: before the in-place
+        # deviation pass reused ``neighbours``).
         spike_rho = (centre - cross_median) / np.maximum(centre - same_median, 1e-6)
     spike_like = np.isfinite(spike_rho) & (spike_rho >= SPIKE_ISOLATION_RATIO)
     suspect = (

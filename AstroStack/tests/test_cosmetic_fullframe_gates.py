@@ -108,6 +108,12 @@ def test_pool_cap_is_lifted_to_hold_the_device_slots():
     # never shrinks a larger cap (registration_gpu's rule)
     cs._lift_pool_cap_mb(10, cp=fake)
     assert fake.pool.limit == int(1300 * 1e6 * 1.1)
+    # an UNLIMITED pool (limit 0) is left alone — "lifting" it to a
+    # finite cap would be a shrink (the bug this pin exists for)
+    unlimited = _FakeCp()
+    unlimited.pool.limit = 0
+    assert cs._lift_pool_cap_mb(1300, cp=unlimited) == 0.0
+    assert unlimited.pool.limit == 0
     # bounded by 0.9 x free VRAM (the no-overflow directive)
     _FakeRuntime.free = 1_000_000_000
     tiny = _FakeCp()
@@ -182,7 +188,7 @@ def test_cpu_gate_bounds_concurrent_fullframe_work(monkeypatch):
     so `slots` concurrent calls is the run's worst case (the 2026-11-23
     incident was 19 calls x 37x with NO gate).
     """
-    _reset_gates(monkeypatch, ram_mb=200, vram_mb=0)     # 100 MB // 37 MB = 2
+    _reset_gates(monkeypatch, ram_mb=200, vram_mb=0)     # 100 MB // 28.5 MB = 3
     monkeypatch.setattr(cs, "_FULLFRAME_BYTES", 1024)
     real = cs._cosmetic_cpu_reference
     live = [0, 0]
@@ -210,10 +216,17 @@ def test_cpu_gate_bounds_concurrent_fullframe_work(monkeypatch):
     for t in threads:
         t.join()
     dev, cpu = cs._fullframe_cosmetic_gates(m.nbytes)
-    assert cpu._initial_value == 2
+    assert cpu._initial_value == 3
     assert live[1] <= cpu._initial_value, (
         f"{live[1]} concurrent full-frame calls with a "
         f"{cpu._initial_value}-slot gate")
+
+
+def test_gate_math_tracks_the_card132_footprint():
+    """The sizing constants are the MEASURED footprints (doctrine #9):
+    28.5x the mosaic for both routes since card 132 (was 39x/37x)."""
+    assert cs._FULLFRAME_DEVICE_X == 28.5
+    assert cs._FULLFRAME_CPU_X == 28.5
 
 
 # ----------------------------------------------- the class-MAD fold
