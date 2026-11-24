@@ -268,6 +268,36 @@ def apply_deblend(
 # ── auto-finish: extracted verbatim from IntegratedPipeline._auto_finish ─────
 
 
+def stamp_noise_provenance(header, data, *, stage: str) -> None:
+    """Refresh ``NOISE1..3`` on THIS data and say where they were measured.
+
+    Card 143 (user audit 2026-11-24): ``NOISE*`` describes the DATA, and every
+    stage after the background extraction changes the data (NLM / guided /
+    SCNR / neutralize) — stale values from an earlier stage LIE about the
+    pixels in the file.  One implementation, called by the product's finish
+    write AND by the step tooling, so the two can never drift apart again
+    (the walk's files once carried the BE numbers under a finish HISTORY).
+    """
+    import numpy as _np
+
+    try:
+        planes = (data if (data.ndim == 3 and data.shape[0] == 3)
+                  else _np.moveaxis(data, -1, 0) if data.ndim == 3
+                  else data[None])
+        for c in range(min(3, planes.shape[0])):
+            vals = planes[c][_np.isfinite(planes[c])]
+            if vals.size:
+                med = float(_np.median(vals))
+                sig = 1.4826 * float(_np.median(_np.abs(vals - med)))
+                header[f"NOISE{c + 1}"] = (
+                    sig, f"robust sigma of THIS data at {stage} (card 143)")
+        header["NOISEAT"] = (
+            stage, "NOISE* measured on the data in THIS file, not an earlier stage")
+    except Exception as exc:
+        header["NOISEAT"] = (f"failed ({type(exc).__name__})",
+                             "noise refresh failed")
+
+
 def run_auto_finish(
     main_stack: Path,
     shape,
@@ -595,29 +625,7 @@ def run_auto_finish(
             int(n_white or 0),
             "Gaia white stars sampled at SNAPPED positions (card 143)",
         )
-    # Card 143 (user audit 2026-11-24): NOISE* describes the DATA and this
-    # chain changes the data (NLM / guided / SCNR) — refresh at write time
-    # instead of leaving the BE stage's numbers to lie about the final pixels.
-    try:
-        import numpy as _np
-
-        planes = (data if (data.ndim == 3 and data.shape[0] == 3)
-                  else _np.moveaxis(data, -1, 0) if data.ndim == 3
-                  else data[None])
-        for _c in range(min(3, planes.shape[0])):
-            _vals = planes[_c][_np.isfinite(planes[_c])]
-            if _vals.size:
-                _med = float(_np.median(_vals))
-                _sig = 1.4826 * float(_np.median(_np.abs(_vals - _med)))
-                hdu.header[f"NOISE{_c + 1}"] = (
-                    _sig, "robust sigma of THIS data at write (card 143)")
-        hdu.header["NOISEAT"] = (
-            "finish-write",
-            "NOISE* measured on the final data, not the BE stage",
-        )
-    except Exception as exc:
-        hdu.header["NOISEAT"] = (
-            f"failed ({type(exc).__name__})", "noise refresh failed")
+    stamp_noise_provenance(hdu.header, data, stage="finish-write")
     if any(k.startswith("BG") and k != "BGPROC" for k in header):
         hdu.header["BGPROV"] = (
             "BE-stage removed surface",
