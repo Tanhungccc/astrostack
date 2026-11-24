@@ -151,6 +151,22 @@ def resolve_frames(inputs: Any) -> list[Path]:
     return files
 
 
+def _first_header(frames: Sequence[Path]) -> dict:
+    """One representative frame's header (the FIRST) as a plain dict.
+
+    A session has one camera and one filter, so one header answers the
+    regime questions; a header read is not a pixel read (Chronos Đ4).
+    """
+    from astropy.io import fits as _fits
+
+    if not frames:
+        return {}
+    try:
+        return {k: v for k, v in _fits.getheader(frames[0]).items()}
+    except Exception:
+        return {}
+
+
 def _session_pixels(frames: Sequence[Path]) -> tuple[int, int]:
     """``(frame_px, out_px)`` for the pre-run estimate — HEADER read only.
 
@@ -282,6 +298,12 @@ class RunResult:
     #: judged against — the audit shows both, never just the promise.
     estimate: Any = None
     actuals: Any = None
+    #: AP-20 M1 / card 141: the regime as DATA (headers + analysis, no new
+    #: reads) and the outcome the run produced for it — the corpus loop's
+    #: ``(regime, plan, outcome)`` record, so each mistake becomes a golden
+    #: vector instead of an anecdote.
+    regime: Any = None
+    outcome: Any = None
 
     def summary(self) -> str:
         excluded = self.frames_excluded
@@ -374,6 +396,8 @@ class RunResult:
             "warm_sites": self.warm_sites,
             "estimate": self.estimate,
             "actuals": self.actuals,
+            "regime": self.regime,
+            "outcome": self.outcome,
             "services": (self.services.as_dict()
                          if self.services is not None else None),
             "plan": _plan_dict(self.plan),
@@ -569,6 +593,17 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         estimate_info = {"error": f"{type(exc).__name__}: {exc}"}
         _report(progress_callback,
                 f"Estimate unavailable ({type(exc).__name__})", 0.01)
+
+    # AP-20 M1 / card 141: the regime measurement layer — what is this
+    # session, as data.  Classifies only where a named rule exists; every
+    # unmeasured axis stays "unknown" (never a borrowed threshold).
+    regime_info: Any = None
+    try:
+        from astrostack.pilot.regime import infer_regime
+
+        regime_info = infer_regime(_first_header(frames), analysis or {})
+    except Exception as exc:
+        regime_info = {"error": f"{type(exc).__name__}: {exc}"}
 
     if plan is None:
         _report(progress_callback, "Analyzing dataset", 0.02)
@@ -905,13 +940,26 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         history_note = f"HISTORY-SKIP({type(exc).__name__})"
         actuals_info = {"error": history_note}
 
+    # AP-20 M1 / card 141: post-run outcome for the corpus — the sky-glow and
+    # FPN axes are unknown pre-run and get their values HERE from the
+    # measurements the chain already made (self-check block + warm-site map).
+    outcome_info: Any = None
+    try:
+        from astrostack.pilot.regime import fold_outcome
+
+        outcome_info = fold_outcome(regime_info, facts, self_check_info,
+                                    warm_map_info, quality_gate_info)
+    except Exception as exc:
+        outcome_info = {"error": f"{type(exc).__name__}: {exc}"}
+
     res = RunResult(plan=plan, master=out, audit=audit_path_for(out),
                     kwargs=kwargs, n_frames=len(frames), seconds=seconds,
                     engine_facts=facts, services=services_result,
                     route=route, quality_gate=quality_gate_info,
                     self_check=self_check_info,
                     warm_sites=warm_map_info,
-                    estimate=estimate_info, actuals=actuals_info)
+                    estimate=estimate_info, actuals=actuals_info,
+                    regime=regime_info, outcome=outcome_info)
     audit_path_for(out).write_text(json.dumps(res.as_dict(), indent=1,
                                               ensure_ascii=False), encoding="utf-8")
     if self_check_info is not None and not self_check_info["ok"] \
