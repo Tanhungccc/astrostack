@@ -476,3 +476,44 @@ def test_select_frames_by_quality_keeps_unmeasurable_and_zero_threshold():
     assert select_frames_by_quality(scores, 0.0) == [0, 1, 2, 3]
     assert select_frames_by_quality(scores, 50.0) == [0, 1, 3], (
         "an unmeasurable score must be KEPT, never silently dropped")
+
+
+def test_decision_source_is_three_state_provenance():
+    """card 139 / AP-31(b): every decision says WHO signed it —
+    user pin / rule / engine default — without a second truth table."""
+    from astrostack.pilot.plan import (
+        DECISION_FIELDS, RECOMMENDATION_KEYS, _choice, build_plan,
+        choose_drizzle_engine,
+    )
+
+    pinned_choice = _choice("combine", "median", "by rule", pinned=frozenset({"combine"}))
+    assert pinned_choice.source == "user pin"
+    rule_choice = _choice("combine", "median", "by rule", pinned=frozenset())
+    assert rule_choice.source == "rule"
+
+    # the drizzle engine's "not requested" outcome is the ENGINE's default
+    not_requested = choose_drizzle_engine({})
+    assert not_requested.source == "engine default"
+
+    # and the audit dict carries the field for every decision
+    rec = {k: "auto" for k in RECOMMENDATION_KEYS}
+    rec.update({"stacking": "sigma_clip", "registration": "auto",
+                "quality_threshold": 6.0, "equalize_cfa": True,
+                "drizzle": False, "cfa_split": False,
+                "mean_star_count": 100, "median_fwhm": 3.0,
+                "warm_fraction": 0.0, "tile_mb": 64, "device": "cuda",
+                "mode": "lights", "palette": "auto", "reasons": [],
+                "quality_mask": False, "catalog_assisted_registration": False})
+    plan = build_plan(rec, pinned=frozenset({"combine"}))
+    from astrostack.pilot.run import _plan_dict
+    d = _plan_dict(plan)
+    for label in DECISION_FIELDS:
+        assert d[label]["source"] in {"user pin", "rule", "engine default"}, label
+    assert d["combine"]["source"] == "user pin"
+    assert d["normalize"]["source"] == "rule"
+
+
+def test_default_enginechoice_source_is_rule():
+    from astrostack.pilot.plan import EngineChoice
+
+    assert EngineChoice("x", "why").source == "rule"
