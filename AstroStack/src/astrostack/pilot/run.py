@@ -862,6 +862,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             np.asarray(fits.getdata(out), dtype=np.float32),
             session_fwhm_px=session_fwhm,
         )
+        measured_fwhm_px = master_ev.fwhm_px
         if engine_fwhm is not None:
             # anchor the regression check on the stack's own output (card 77)
             import dataclasses
@@ -871,6 +872,15 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         reasons = list(verdict.reasons)
         warnings = list(verdict.warnings)
         measured = dict(verdict.measured)
+        # card 148 (user audit 2026-11-24): the dict used to carry the ENGINE
+        # anchor as fwhm_px beside the post-service n_stars -- two times in
+        # one table with no label.  Both are now named; the check still reads
+        # fwhm_px (card 77's contract).
+        measured["fwhm_px_basis"] = (
+            "engine anchor (card 77)" if engine_fwhm is not None
+            else "post-service measurement")
+        measured["fwhm_px_measured"] = (
+            float(measured_fwhm_px) if measured_fwhm_px is not None else None)
         if final_path != out:
             art_ev = measure_master_evidence(
                 np.asarray(fits.getdata(final_path), dtype=np.float32),

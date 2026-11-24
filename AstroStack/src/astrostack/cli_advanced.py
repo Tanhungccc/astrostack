@@ -491,6 +491,7 @@ def cmd_stack(args):
         rl_psf_size=rl_psf or 15,
         deblend=args.deblend,
         auto_finish=not args.no_auto_finish,
+        finish_crop=not args.no_finish_crop,
         local_bayes=bool(getattr(args, "local_bayes", False)),
         local_bayes_device="auto",
         local_bayes_strict=bool(getattr(args, "local_bayes", False)) is False,
@@ -963,6 +964,9 @@ def main(argv=None):
                    help="Explicit CFA override when FITS metadata is absent/wrong")
     p.add_argument("--color-cal", action="store_true",
                    help="Enable star white-balance color calibration (default off)")
+    p.add_argument("--no-finish-crop", action="store_true",
+                   help="keep the <100%-coverage dither border "
+                        "(card 148: default crops it before the background fit)")
     p.add_argument("--no-auto-finish", action="store_true",
                    help="Disable the automatic post-stack finish (BE + SCNR + denoise)")
     p.add_argument("--palette", choices=["auto", "SHO", "HOO", "FORAXX", "none"],

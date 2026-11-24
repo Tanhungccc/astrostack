@@ -67,6 +67,7 @@ class ServiceOptions:
     deblend: bool = False                    # PAIS watershed + <stem>_sources.fits
     deblend_min_distance: int = 5            # watershed marker separation (px)
     auto_finish: bool = False                # BE -> WB -> SCNR -> denoise -> <stem>_finish.fits
+    finish_crop: bool = True                 # card 148: crop the <100%-coverage dither border first
     finish_scnr: float = 0.6
     finish_denoiser: str = "auto"            # "auto" / "onnx" / "nlmeans"
     finish_denoise_luma: bool = True
@@ -298,6 +299,83 @@ def stamp_noise_provenance(header, data, *, stage: str) -> None:
                              "noise refresh failed")
 
 
+def stamp_chroma_record(header, chroma) -> None:
+    """Stamp the chroma-flatten record as SCALAR cards (card 147).
+
+    The user's B7 audit caught a dict string truncated at the 68-char FITS
+    card limit — the ch2 (B-G) numbers were lost to a ``str(dict)[:68]``.
+    A record that cannot be read is not a record: one card per value.
+    """
+    if not isinstance(chroma, dict):
+        return
+    for key, card in (("tiles", "CHRTILES"),
+                      ("ch0_rms_before", "CHR0BEF"),
+                      ("ch0_rms_after", "CHR0AFT"),
+                      ("ch2_rms_before", "CHR2BEF"),
+                      ("ch2_rms_after", "CHR2AFT")):
+        if key in chroma and isinstance(chroma[key], (int, float)):
+            header[card] = (float(chroma[key]),
+                            f"chroma flatten {key} (card 147)")
+
+
+def coverage_border_from_history(header, shape) -> tuple[int, int, int, int] | None:
+    """``(left, right, top, bottom)`` margins where coverage < 100 % (card 148).
+
+    The engine stamps each registered frame's affine map into HISTORY as
+    ``REG nnnn map0=a,b,tx`` / ``map1=c,d,ty`` (fixed format).  The pixels
+    where EVERY warped frame contributes are the INTERSECTION of the warped
+    footprints; everything outside it is the dither border — measured on the
+    20-frame Helix LP session as ~78 px left / ~60 px top / ~56 px bottom of
+    1.4-1.65x noise that biased the background fit into a central "dome"
+    (user audit 2026-11-24).  Cropping that border BEFORE the background fit
+    is what keeps the QUAD surface honest.
+
+    Returns None when no transform lines are found (nothing to compute from)
+    — an absent measurement is never a zero border.
+    """
+    import math
+    import re
+
+    pat = re.compile(r"REG (\d+) map([01])=(-?[\d.]+),(-?[\d.]+),(-?[\d.]+)")
+    frames: dict[int, dict[int, tuple[float, float, float]]] = {}
+    for card in header.get("HISTORY", []):
+        m = pat.match(str(card).strip())
+        if m:
+            idx, row = int(m.group(1)), m.group(2)   # row stays "0"/"1"
+            frames.setdefault(idx, {})[row] = (
+                float(m.group(3)), float(m.group(4)), float(m.group(5)))
+    full = [tr for tr in frames.values() if "0" in tr and "1" in tr]
+    if not full:
+        return None
+    H, W = int(shape[0]), int(shape[1])
+    min_x, min_y, max_x, max_y = 0.0, 0.0, float(W), float(H)
+    for (a, b, tx), (c, d, ty) in ( (tr["0"], tr["1"]) for tr in full ):
+        # The REG map is the resampling INVERSE map (canvas -> frame): a
+        # canvas pixel (x, y) samples the frame at (a*x + b*y + tx, ...).
+        # So the canvas region a frame COVERS is the preimage of the source
+        # rectangle: x = M^-1 (s - t) over the four source corners.  (Getting
+        # the direction backwards puts the crop on the wrong edge -- the tx
+        # = -78 frames leave the LEFT band uncovered, matching the measured
+        # noisy left edge, card 148.)
+        det = a * d - b * c
+        if abs(det) < 1e-12:
+            return None
+        xs, ys = [], []
+        for (sx, sy) in ((0, 0), (W, 0), (0, H), (W, H)):
+            ux, uy = sx - tx, sy - ty
+            xs.append((d * ux - b * uy) / det)
+            ys.append((-c * ux + a * uy) / det)
+        min_x, max_x = max(min_x, min(xs)), min(max_x, max(xs))
+        min_y, max_y = max(min_y, min(ys)), min(max_y, max(ys))
+    left = int(max(0, math.ceil(min_x)))
+    right = int(max(0, math.ceil(W - max_x)))
+    top = int(max(0, math.ceil(min_y)))
+    bottom = int(max(0, math.ceil(H - max_y)))
+    if left + right >= W or top + bottom >= H:
+        return None
+    return left, right, top, bottom
+
+
 def run_auto_finish(
     main_stack: Path,
     shape,
@@ -309,6 +387,7 @@ def run_auto_finish(
     export_saturation_boost: float = 1.15,
     log: Optional[logging.Logger] = None,
     stage_trace=None,
+    crop_edges: bool = True,
 ) -> Path:
     """One-button post-stack finish: BE → neutralize → SCNR → denoise.
 
@@ -340,10 +419,45 @@ def run_auto_finish(
     n_white = None
     wcs = None
     protect = None
+    protect_info = None
+    chroma_record = None
+    neutralize_ped = None
+
+    # 0. Card 148 (user decision 2026-11-24: auto-crop ON by default, flag
+    # to turn it off): crop the <100 %-coverage dither border BEFORE the
+    # background fit.  The border's missing frames make it 1.4-1.65x noisier
+    # and they dragged the QUAD surface into a central "dome" (measured).
+    # The exact border comes from the engine's own REG transforms — no
+    # guessing and no extra pixel pass.
+    crop_info = None
+    be_input = main_stack
+    if crop_edges:
+        try:
+            with open_fits(main_stack, memmap=False) as _hd:
+                _arr = np.asarray(_hd[0].data, dtype=np.float32)
+                _hdr = _hd[0].header
+            _border = coverage_border_from_history(_hdr, _arr.shape[-2:])
+            if _border and any(_border):
+                _l, _r, _t, _b = _border
+                if _arr.ndim == 3 and _arr.shape[0] == 3 and _arr.shape[-1] != 3:
+                    _cropped = _arr[:, _t:_arr.shape[1] - _b or None,
+                                    _l:_arr.shape[2] - _r or None]
+                else:
+                    _cropped = _arr[_t:_arr.shape[0] - _b or None,
+                                    _l:_arr.shape[1] - _r or None]
+                _cp = tmp_dir / "crop.fits"
+                _fits.PrimaryHDU(np.asarray(_cropped, dtype=np.float32),
+                                 header=_hdr).writeto(_cp, overwrite=True)
+                be_input = _cp
+                crop_info = {"left": _l, "right": _r, "top": _t, "bottom": _b,
+                             "n_frames_transforms": len(_border) and _l >= 0}
+        except Exception as exc:
+            crop_info = {"error": f"{type(exc).__name__}: {exc}"}
+            log.warning("finish crop skipped (%s) — running uncropped", exc)
 
     # 1. Background surface removal.
     process_background_and_noise(
-        main_stack, be_tmp, tile_mb=256, denoise=False,
+        be_input, be_tmp, tile_mb=256, denoise=False,
     )
     with open_fits(be_tmp, memmap=False) as hdus:
         data = np.asarray(hdus[0].data, dtype=np.float32)
@@ -511,6 +625,7 @@ def run_auto_finish(
             # header carried no WCS/WB card at all).
             solve_provenance = (Path(cache_path).name, float(rms))
             protect, ginfo = build_protect_mask(_lum, wcs, cache_path)
+            protect_info = ginfo
             guided = guided_finish_pass(work_hwc, protect)
             guided, wb_gains, n_white = white_balance_from_catalog(
                 guided, wcs, cache_path
@@ -558,7 +673,7 @@ def run_auto_finish(
     # MAD-based NOISE* cards 15-23x, lifts the sky mean by ~sigma/sqrt(2 pi),
     # and destroys the faint negative tail of nebula halos PERMANENTLY.
     # Display paths (export/preview) keep clipping — that is a render choice.
-    data, _ped = background_neutralization(
+    data, neutralize_ped = background_neutralization(
         np.where(np.isfinite(data), data, np.nan),
         clip_negative=False,
     )
@@ -571,7 +686,28 @@ def run_auto_finish(
     # sky's G/R below 1 -> a magenta cast instead of a green one.  max(R, B)
     # leaves emission untouched (where B is brightest, min(G, m) = G) and
     # still trims a real green cast; ``protect`` shields stars/real signal.
+    _g_before = data[..., 1].copy()
     data = scnr_green(data, amount=finish_scnr, mode="max", protect=protect)
+    # card 148: the SCNR's own effect, measured where it ran (in-memory, no
+    # extra pass): protected pixels vs the rest.  The walk's SCNRCORE/SCNRSKY
+    # were target-specific; these two numbers are the generic record.
+    scnr_shift = {"protected": None, "unprotected": None}
+    try:
+        _dg = data[..., 1] - _g_before
+        _fin = np.isfinite(_dg)
+        if protect is not None:
+            _p = np.asarray(protect)
+            _m_prot = _fin & (_p > 0.5)
+            _m_sky = _fin & (_p <= 0.5)
+            scnr_shift["protected"] = (float(np.mean(_dg[_m_prot]))
+                                       if _m_prot.any() else None)
+            scnr_shift["unprotected"] = (float(np.mean(_dg[_m_sky]))
+                                         if _m_sky.any() else None)
+        else:
+            scnr_shift["unprotected"] = float(np.mean(_dg[_fin])) if _fin.any() else None
+    except Exception:
+        pass
+    del _g_before
     if stage_trace is not None:
         stage_trace.stage("scnr", data, note=chain_tag)
     # Chroma flattening (Siril-ColorCalibration look): remove the
@@ -586,11 +722,12 @@ def run_auto_finish(
             # lifetime) — created here, dies with the run.
             from astrostack.stats_memo import StatsMemo
 
-            data, _chroma = flatten_background_chroma(
+            data, chroma_record = flatten_background_chroma(
                 data, memo=StatsMemo()
             )
+            chain_tag += "+CHROMA"
             log.info(
-                "Auto-finish chroma flatten: %s", _chroma
+                "Auto-finish chroma flatten: %s", chroma_record
             )
         except Exception as exc:
             log.warning("chroma flatten skipped: %s", exc)
@@ -611,6 +748,14 @@ def run_auto_finish(
     hdu.header["SCNRAMT"] = (finish_scnr, "SCNR green amount")
     hdu.header["SCNRMODE"] = (
         "max", "SCNR neutral: max(R,B) + protect mask (card 145)")
+    if scnr_shift.get("protected") is not None:
+        hdu.header["SCNRGPRO"] = (
+            float(scnr_shift["protected"]),
+            "mean G shift on protected px, ADU (card 148)")
+    if scnr_shift.get("unprotected") is not None:
+        hdu.header["SCNRGSKY"] = (
+            float(scnr_shift["unprotected"]),
+            "mean G shift on unprotected px, ADU (card 148)")
     if solve_provenance:
         hdu.header["WCSFIELD"] = (
             solve_provenance[0][:68],
@@ -628,6 +773,36 @@ def run_auto_finish(
                 f"failed ({type(exc).__name__})",
                 "WCS cards could not be stamped",
             )
+    # Card 148 (user audit 2026-11-24): the neutralize pedestals and the
+    # catalog-snap counts belong on the product's finish header too — the
+    # walk's files had them while the product's did not (audit drift).
+    try:
+        _peds = np.atleast_1d(np.asarray(neutralize_ped, dtype=float))
+        for _c in range(min(3, _peds.size)):
+            hdu.header[f"NEUTPED{_c + 1}"] = (
+                float(_peds[_c]), f"sky pedestal removed, channel {_c + 1}")
+        hdu.header["NEUTPED"] = (
+            float(np.mean(_peds)), "mean of NEUTPED1..3 (read per-channel)")
+    except Exception:
+        pass
+    if isinstance(protect_info, dict) and protect_info.get("catalog_projected"):
+        hdu.header["CATSNAP"] = (
+            f"{protect_info.get('catalog_snapped')}of"
+            f"{protect_info.get('catalog_projected')}",
+            "catalog stars snapped to image peaks (card 143)",
+        )
+    if crop_info:
+        if "error" in crop_info:
+            hdu.header["CROPFAIL"] = (str(crop_info["error"])[:68],
+                                      "finish crop could not run")
+        else:
+            for key, card in (("left", "CROPX0"), ("right", "CROPX1"),
+                              ("top", "CROPY0"), ("bottom", "CROPY1")):
+                hdu.header[card] = (int(crop_info[key]),
+                                    "dither border cropped (card 148)")
+            hdu.header["COVBORDER"] = (
+                "100% coverage intersection",
+                "border = where fewer than all frames contribute (card 148)")
     # Card 143: the Gaia white balance is an AUDITABLE measurement — the
     # gains actually applied and how many SNAPPED white stars they came from
     # (a gain nobody can read is a gain nobody can check).
@@ -642,6 +817,7 @@ def run_auto_finish(
             "Gaia white stars sampled at SNAPPED positions (card 143)",
         )
     stamp_noise_provenance(hdu.header, data, stage="finish-write")
+    stamp_chroma_record(hdu.header, chroma_record)
     if any(k.startswith("BG") and k != "BGPROC" for k in header):
         hdu.header["BGPROV"] = (
             "BE-stage removed surface",
@@ -974,6 +1150,7 @@ def apply_services(
                     finish_chroma_flatten=options.finish_chroma_flatten,
                     export_saturation_boost=options.export_saturation_boost,
                     stage_trace=stage_trace,
+                    crop_edges=options.finish_crop,
                 )
                 applied.append("auto_finish")
             except Exception as exc:
