@@ -151,6 +151,27 @@ def resolve_frames(inputs: Any) -> list[Path]:
     return files
 
 
+def _session_pixels(frames: Sequence[Path]) -> tuple[int, int]:
+    """``(frame_px, out_px)`` for the pre-run estimate — HEADER read only.
+
+    A header read is not a data read (Chronos Đ4 is about pixel streams), and
+    the estimate runs before the engine so it must not pay for one.  ``out_px``
+    approximates the registered canvas with the frame's own size: CFA mosaics
+    debayer to the same H×W, and a drifted canvas is a second-order term the
+    history's ``scale`` absorbs anyway.
+    """
+    from astropy.io import fits as _fits
+
+    if not frames:
+        return 0, 0
+    try:
+        hdr = _fits.getheader(frames[0])
+        px = int(hdr.get("NAXIS1", 0)) * int(hdr.get("NAXIS2", 0))
+    except Exception:
+        return 0, 0
+    return px, px
+
+
 def analyze(frames: Sequence[Path], *, max_quality_files: int = 10) -> dict:
     """The same analysis dict ``auto_configure`` consumes (no new statistics).
 
@@ -256,6 +277,11 @@ class RunResult:
     #: Card 70 / AP-24: the repeat-site warm map record (n_sites/density or
     #: an error label) — decided AND applied via the engine's site repair.
     warm_sites: Any = None
+    #: AP-31(a) / card 140: the pre-run estimate block (wall/RAM/disk + the
+    #: confidence learned from the local run history) and the actuals it was
+    #: judged against — the audit shows both, never just the promise.
+    estimate: Any = None
+    actuals: Any = None
 
     def summary(self) -> str:
         excluded = self.frames_excluded
@@ -346,6 +372,8 @@ class RunResult:
             "quality_gate": self.quality_gate,
             "self_check": self.self_check,
             "warm_sites": self.warm_sites,
+            "estimate": self.estimate,
+            "actuals": self.actuals,
             "services": (self.services.as_dict()
                          if self.services is not None else None),
             "plan": _plan_dict(self.plan),
@@ -518,6 +546,29 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             raise StackError(
                 "pilot.run: services must be a services.ServiceOptions, got "
                 f"{type(services).__name__} — fix the caller")
+
+    # AP-31(a) / card 140: the pre-run estimate — shown BEFORE anything is
+    # spent ("ước tính wall/RAM/disk trước khi bấm Start"), with the
+    # confidence learned from this machine's own run history.  A failure here
+    # is recorded as a named token and never kills the run (the report must
+    # never be the reason a session dies).
+    estimate_info: Any = None
+    _hist = None
+    _est = None
+    try:
+        from astrostack.pilot.estimate import (
+            estimate_run, load_history, peak_ram_mb, save_history, RunSample)
+
+        _hist = load_history()
+        frame_px, out_px = _session_pixels(frames)
+        _est = estimate_run(len(frames), frame_px, out_px, history=_hist,
+                            with_services=services is not None)
+        estimate_info = _est.as_dict()
+        _report(progress_callback, _est.status_line(), 0.01)
+    except Exception as exc:
+        estimate_info = {"error": f"{type(exc).__name__}: {exc}"}
+        _report(progress_callback,
+                f"Estimate unavailable ({type(exc).__name__})", 0.01)
 
     if plan is None:
         _report(progress_callback, "Analyzing dataset", 0.02)
@@ -814,12 +865,53 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             "warnings": list(verdict.warnings),
             "measured": verdict.measured,
         }
+    # AP-31(a) / card 140: what actually happened is compared against the
+    # promise, and the counted sample teaches the NEXT estimate (runs under
+    # 5 s / failed never count — card 95 §6.1).  The history write cannot
+    # fail the run: a named token lands in the audit instead.
+    actuals_info: Any = None
+    history_note = "not-recorded"
+    try:
+        if _est is not None and "_dry_run" not in facts:
+            from astrostack.pilot.estimate import peak_ram_mb as _peak
+
+            master_disk = out.stat().st_size if out.exists() else None
+            peak = _peak()
+            disk_mb = (None if master_disk is None else master_disk / 1e6)
+            actuals_info = {
+                "wall_s": round(float(seconds), 2),
+                "predicted_wall_s": round(float(_est.wall_s), 2),
+                "error_pct": (round(100.0 * (seconds - _est.wall_s)
+                                    / _est.wall_s, 1)
+                              if _est.wall_s > 0 else None),
+                "peak_ram_mb": peak,
+                "master_disk_mb": disk_mb,
+            }
+            if seconds >= 5.0 and _hist is not None:
+                sample = RunSample(
+                    # the PREDICTION's basis, not the post-gate count:
+                    # predicted/actual must describe the same run
+                    n_frames=_est.n_frames, frame_px=_est.frame_px,
+                    out_px=_est.out_px,
+                    predicted_wall_s=float(_est.wall_s),
+                    actual_wall_s=float(seconds), ok=True,
+                    actual_ram_mb=peak, actual_disk_mb=disk_mb)
+                history_note = save_history(_hist.record(sample))
+            else:
+                # card 95 §6.1: runs under 5 s never teach the machine
+                history_note = "not-counted(<5s)"
+            actuals_info["history"] = history_note
+    except Exception as exc:
+        history_note = f"HISTORY-SKIP({type(exc).__name__})"
+        actuals_info = {"error": history_note}
+
     res = RunResult(plan=plan, master=out, audit=audit_path_for(out),
                     kwargs=kwargs, n_frames=len(frames), seconds=seconds,
                     engine_facts=facts, services=services_result,
                     route=route, quality_gate=quality_gate_info,
                     self_check=self_check_info,
-                    warm_sites=warm_map_info)
+                    warm_sites=warm_map_info,
+                    estimate=estimate_info, actuals=actuals_info)
     audit_path_for(out).write_text(json.dumps(res.as_dict(), indent=1,
                                               ensure_ascii=False), encoding="utf-8")
     if self_check_info is not None and not self_check_info["ok"] \
