@@ -339,6 +339,7 @@ def run_auto_finish(
     wb_gains = None
     n_white = None
     wcs = None
+    protect = None
 
     # 1. Background surface removal.
     process_background_and_noise(
@@ -551,13 +552,26 @@ def run_auto_finish(
     channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
     if channels_first:
         data = np.moveaxis(data, 0, -1)
+    # Card 145 (user B5 audit): ``clip_negative=False`` — the linear science
+    # file must NOT be black-clipped at 0.  Clipping piles ~half the sky
+    # noise into a spike at 0 (a half-normal), which (measured) collapses the
+    # MAD-based NOISE* cards 15-23x, lifts the sky mean by ~sigma/sqrt(2 pi),
+    # and destroys the faint negative tail of nebula halos PERMANENTLY.
+    # Display paths (export/preview) keep clipping — that is a render choice.
     data, _ped = background_neutralization(
-        np.where(np.isfinite(data), data, np.nan)
+        np.where(np.isfinite(data), data, np.nan),
+        clip_negative=False,
     )
     data = np.where(np.isfinite(data), data, 0.0).astype(np.float32)
     if stage_trace is not None:
         stage_trace.stage("neutralize", data, note=chain_tag)
-    data = scnr_green(data, amount=finish_scnr)
+    # Card 145 (user B6 audit): Maximum Neutral + the protect mask.  The old
+    # min(R, B) was the most aggressive neutral: it measured to cut the
+    # [O III] core's G by 26.7 % (same fraction as the sky!) and to drag the
+    # sky's G/R below 1 -> a magenta cast instead of a green one.  max(R, B)
+    # leaves emission untouched (where B is brightest, min(G, m) = G) and
+    # still trims a real green cast; ``protect`` shields stars/real signal.
+    data = scnr_green(data, amount=finish_scnr, mode="max", protect=protect)
     if stage_trace is not None:
         stage_trace.stage("scnr", data, note=chain_tag)
     # Chroma flattening (Siril-ColorCalibration look): remove the
@@ -595,6 +609,8 @@ def run_auto_finish(
         "Auto-finish chain",
     )
     hdu.header["SCNRAMT"] = (finish_scnr, "SCNR green amount")
+    hdu.header["SCNRMODE"] = (
+        "max", "SCNR neutral: max(R,B) + protect mask (card 145)")
     if solve_provenance:
         hdu.header["WCSFIELD"] = (
             solve_provenance[0][:68],

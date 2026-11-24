@@ -640,23 +640,57 @@ __all__ = [
 ]
 
 
-def scnr_green(rgb: np.ndarray, amount: float = 0.6) -> np.ndarray:
-    """FITS-level green reduction (Siril SCNR): blend G toward min(G, R, B).
+def scnr_green(rgb: np.ndarray, amount: float = 0.6, *, mode: str = "min",
+               protect: np.ndarray | None = None) -> np.ndarray:
+    """FITS-level green reduction (Siril SCNR): blend G toward a neutral value.
 
-    ``amount`` in [0, 1]: 0 = off, 1 = full clamp ``G = min(G, R, B)`` per
-    pixel.  Removes the green cast light-pollution leaves in broadband
-    stacks (skyglow is strongest in G for most sensors).  Display-agnostic:
+    ``amount`` in [0, 1]: 0 = off, 1 = full clamp ``G = neutral`` per pixel.
+    Removes the green cast light-pollution leaves in broadband stacks
+    (skyglow is strongest in G for most sensors).  Display-agnostic:
     operates on the linear array, before any stretch.
+
+    ``mode`` picks the neutral value the green is pulled toward (card 145,
+    the user's B6 audit — the old ``min(R, B)`` is the most aggressive of
+    the three and measured to push the sky's G/R BELOW 1, i.e. it trades a
+    green cast for a magenta one):
+
+    * ``"min"`` — ``m = min(R, B)``  (legacy; aggressive)
+    * ``"average"`` — ``m = (R + B) / 2``  (Siril "Average Neutral")
+    * ``"max"`` — ``m = max(R, B)``  ("Maximum Neutral"; safe for emission:
+      where [O III] makes B the brightest channel, ``min(G, m) = G`` and the
+      nebula is untouched — measured: 0 % G loss in the Helix core vs 26.7 %
+      with ``min``)
+
+    ``protect`` (optional float mask in [0, 1], 1 = real signal) scales the
+    correction: protected pixels get ``amount * (1 - protect)`` — the same
+    protect mask the guided pass builds (Gaia stars + photon-recurrence
+    detections), so SCNR cannot eat emission it was never meant to touch.
     """
     rgb = np.asarray(rgb, dtype=np.float32)
     if rgb.ndim != 3 or rgb.shape[-1] != 3:
         raise ValueError(f"Expected RGB (H, W, 3), got {rgb.shape}.")
     if not 0.0 <= amount <= 1.0:
         raise ValueError(f"amount must be in [0, 1], got {amount!r}.")
+    if mode not in ("min", "average", "max"):
+        raise ValueError(f"mode must be min/average/max, got {mode!r}.")
     out = rgb.copy()
-    gmin = np.minimum(out[..., 0], out[..., 2])
+    if mode == "min":
+        neutral = np.minimum(out[..., 0], out[..., 2])
+    elif mode == "average":
+        neutral = 0.5 * (out[..., 0] + out[..., 2])
+    else:
+        neutral = np.maximum(out[..., 0], out[..., 2])
+    if protect is None:
+        a = amount
+    else:
+        p = np.clip(np.asarray(protect, dtype=np.float32), 0.0, 1.0)
+        if p.shape != out.shape[:2]:
+            raise ValueError(
+                f"protect must match the image shape {out.shape[:2]}, "
+                f"got {p.shape}.")
+        a = amount * (1.0 - p)
     out[..., 1] = (
-        out[..., 1] * (1.0 - amount) + np.minimum(out[..., 1], gmin) * amount
+        out[..., 1] * (1.0 - a) + np.minimum(out[..., 1], neutral) * a
     ).astype(np.float32)
     return out
 
