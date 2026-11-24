@@ -306,6 +306,9 @@ def run_auto_finish(
     tmp_dir = Path(tempfile.mkdtemp(prefix="astrostack-finish-"))
     atexit.register(_shutil.rmtree, tmp_dir, ignore_errors=True)
     be_tmp = tmp_dir / "be.fits"
+    wb_gains = None
+    n_white = None
+    wcs = None
 
     # 1. Background surface removal.
     process_background_and_noise(
@@ -478,7 +481,7 @@ def run_auto_finish(
             solve_provenance = (Path(cache_path).name, float(rms))
             protect, ginfo = build_protect_mask(_lum, wcs, cache_path)
             guided = guided_finish_pass(work_hwc, protect)
-            guided, _gains, n_white = white_balance_from_catalog(
+            guided, wb_gains, n_white = white_balance_from_catalog(
                 guided, wcs, cache_path
             )
             # Defence in depth (card 67): a guided pass that LOSES finite
@@ -492,7 +495,7 @@ def run_auto_finish(
                 log.info(
                     "Guided finish: rms %.2f\" | %s | WB stars %d | gains %s",
                     rms, ginfo, n_white,
-                    tuple(round(g, 4) for g in _gains),
+                    tuple(round(g, 4) for g in wb_gains),
                 )
             else:
                 chain_tag += "+GUIDED-REJECTED"
@@ -568,7 +571,63 @@ def run_auto_finish(
             "Gaia cache field the WCS solved against (card 101 gate)",
         )
         hdu.header["WCSRMS"] = (solve_provenance[1], "Solve rms (arcsec)")
-    hdu.writeto(finish_path, overwrite=True)
+        # Card 143 (user audit 2026-11-24): the PROJECTION itself, not just
+        # its name and rms — without the WCS cards the celestial coordinates
+        # die at export and nobody can re-project the finish artifact.
+        try:
+            if wcs is not None:
+                hdu.header.update(wcs.to_header())
+        except Exception as exc:
+            hdu.header["WCSSTAMP"] = (
+                f"failed ({type(exc).__name__})",
+                "WCS cards could not be stamped",
+            )
+    # Card 143: the Gaia white balance is an AUDITABLE measurement — the
+    # gains actually applied and how many SNAPPED white stars they came from
+    # (a gain nobody can read is a gain nobody can check).
+    if wb_gains is not None:
+        hdu.header["WBGAINR"] = (
+            float(wb_gains[0]), "Gaia white-balance gain R (G normalised to 1)")
+        hdu.header["WBGAING"] = (1.0, "Gaia white-balance gain G (reference)")
+        hdu.header["WBGAINB"] = (
+            float(wb_gains[2]), "Gaia white-balance gain B (G normalised to 1)")
+        hdu.header["WBSTARS"] = (
+            int(n_white or 0),
+            "Gaia white stars sampled at SNAPPED positions (card 143)",
+        )
+    # Card 143 (user audit 2026-11-24): NOISE* describes the DATA and this
+    # chain changes the data (NLM / guided / SCNR) — refresh at write time
+    # instead of leaving the BE stage's numbers to lie about the final pixels.
+    try:
+        import numpy as _np
+
+        planes = (data if (data.ndim == 3 and data.shape[0] == 3)
+                  else _np.moveaxis(data, -1, 0) if data.ndim == 3
+                  else data[None])
+        for _c in range(min(3, planes.shape[0])):
+            _vals = planes[_c][_np.isfinite(planes[_c])]
+            if _vals.size:
+                _med = float(_np.median(_vals))
+                _sig = 1.4826 * float(_np.median(_np.abs(_vals - _med)))
+                hdu.header[f"NOISE{_c + 1}"] = (
+                    _sig, "robust sigma of THIS data at write (card 143)")
+        hdu.header["NOISEAT"] = (
+            "finish-write",
+            "NOISE* measured on the final data, not the BE stage",
+        )
+    except Exception as exc:
+        hdu.header["NOISEAT"] = (
+            f"failed ({type(exc).__name__})", "noise refresh failed")
+    if any(k.startswith("BG") and k != "BGPROC" for k in header):
+        hdu.header["BGPROV"] = (
+            "BE-stage removed surface",
+            "BG*/BG** = surface removed at stage 1; NOT re-run later",
+        )
+    hdu.header.add_history(
+        "AstroStack auto-finish: FINCHAIN tags ACCUMULATE from the BE "
+        "stage; background extraction ran ONCE (stage 1) and is never "
+        "repeated by a later tag")
+    hdu.writeto(finish_path, overwrite=True, checksum=True)
     log.info("Auto-finish written to %s", finish_path)
 
     # Display preview from the finished image, next to the main one.

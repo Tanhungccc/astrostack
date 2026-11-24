@@ -330,6 +330,69 @@ def project_catalog(wcs, shape, cache_path, mag_limit: float = 18.0):
             df["bp_rp"].to_numpy()[ok])
 
 
+def snap_catalog_stars(lum, xs, ys, *, max_offset: float = 12.0,
+                       min_peak_sigma: float = 20.0):
+    """Snap blind WCS projections onto the real image stars (card 143).
+
+    The plate fit is not the field: measured on the 20-frame Helix LP master
+    (2026-01-24), the solved CD matrix was ANISOTROPIC — x 3.942"/px vs y
+    3.675"/px where the optics (XPIXSZ 2.9 µm / FOCALLEN 160 mm) give
+    3.740"/px on both axes — so a blind ``all_world2pix`` projection drifts
+    up to ~59 px across the frame (offset slope measured 0.0273 px/px) while
+    the fit's own rms only reports its inliers (5.3").  Every downstream use
+    of the projection — the protect-mask stamps and the Gaia white-balance
+    samples — must therefore land on a DETECTED peak, not on the raw
+    projection.  A projected star whose window finds no real peak is
+    DROPPED (and counted): a wrong stamp protects nothing and a wrong WB
+    sample poisons the colour.
+
+    Returns ``(xs, ys, kept, info)`` with ``info`` naming the counts and the
+    measured snap offsets — the audit shows how blind the projection was.
+    """
+    lum = np.asarray(lum)
+    finite = lum[np.isfinite(lum)]
+    bg = float(np.median(finite)) if finite.size else 0.0
+    mad = float(np.median(np.abs(finite - bg))) if finite.size else 0.0
+    floor = min_peak_sigma * 1.4826 * mad if mad > 0 else 0.0
+    win = int(max_offset)
+    H, W = lum.shape[:2]
+    out_x, out_y, kept = [], [], []
+    offsets = []
+    for i, (x, y) in enumerate(zip(xs, ys)):
+        xi, yi = int(round(float(x))), int(round(float(y)))
+        x0, x1 = max(xi - win, 0), min(xi + win + 1, W)
+        y0, y1 = max(yi - win, 0), min(yi + win + 1, H)
+        if x1 <= x0 or y1 <= y0:
+            kept.append(False)
+            continue
+        patch = lum[y0:y1, x0:x1]
+        if not np.isfinite(patch).any():
+            kept.append(False)
+            continue
+        jy, jx = np.unravel_index(np.nanargmax(patch), patch.shape)
+        px, py = float(x0 + jx), float(y0 + jy)
+        if float(patch[jy, jx]) - bg <= floor:
+            kept.append(False)      # no real star here: drop, never fake it
+            continue
+        if float(np.hypot(px - float(x), py - float(y))) > max_offset:
+            kept.append(False)      # the peak found is not THIS star
+            continue
+        out_x.append(px)
+        out_y.append(py)
+        kept.append(True)
+        offsets.append(float(np.hypot(px - float(x), py - float(y))))
+    info = {
+        "catalog_projected": int(len(xs)),
+        "catalog_snapped": int(len(out_x)),
+        "catalog_dropped": int(len(xs) - len(out_x)),
+        "snap_offset_median_px": (round(float(np.median(offsets)), 2)
+                                  if offsets else None),
+        "snap_max_offset_px": float(max_offset),
+    }
+    return (np.asarray(out_x, dtype=float), np.asarray(out_y, dtype=float),
+            np.asarray(kept, dtype=bool), info)
+
+
 def build_star_mask(shape, xs, ys, mags) -> np.ndarray:
     """Per-star gaussian stamps, radius grows with brightness."""
     H, W = shape[:2]
@@ -374,9 +437,15 @@ def build_protect_mask(lum: np.ndarray, wcs=None, cache_path=None) -> tuple[np.n
     if wcs is not None and cache_path is not None:
         xs, ys, mags, _bprp = project_catalog(wcs, lum.shape, cache_path)
         if len(xs) >= 10:
-            cat = build_star_mask(lum.shape, xs, ys, mags)
+            # card 143: snap the BLIND projection onto real image peaks —
+            # the fit's CD matrix was measured anisotropic (up to ~59 px of
+            # drift), so an un-snapped stamp protects the wrong pixels.
+            xs, ys, kept, snap_info = snap_catalog_stars(lum, xs, ys)
+            mags = mags[kept]
+            cat = build_star_mask(lum.shape, xs, ys, mags) if len(xs) else np.zeros_like(det)
             mask = np.maximum(mask, cat)
             info["catalog_stars"] = int(len(xs))
+            info.update(snap_info)
     info["coverage_pct"] = float(100 * (mask > 0.3).mean())
     return mask, info
 
@@ -392,6 +461,11 @@ def white_balance_from_catalog(rgb: np.ndarray, wcs, cache_path,
     xs, ys, mags, bprp = project_catalog(wcs, rgb.shape, cache_path,
                                          mag_limit=mag_limit)
     G = rgb[..., 1]
+    # card 143: snap the BLIND projection onto real peaks before sampling —
+    # the old ±8 px argmax trusted the fit, which was measured off by up to
+    # ~59 px across the frame (anisotropic CD scale).
+    xs, ys, kept, _snap = snap_catalog_stars(G, xs, ys)
+    bprp = bprp[kept]
     # finite-safe: NaN edges must not poison the sky estimate (card 67)
     bgG = float(np.nanmedian(G)) if np.isfinite(G).any() else 0.0
     samples = []
@@ -399,17 +473,12 @@ def white_balance_from_catalog(rgb: np.ndarray, wcs, cache_path,
         if not np.isfinite(c) or not (0.5 <= c <= 0.9):
             continue
         xi, yi = int(round(x)), int(round(y))
-        if xi < 10 or yi < 10 or xi > W - 10 or yi > H - 10:
+        if xi < 2 or yi < 2 or xi > W - 3 or yi > H - 3:
             continue
-        win = G[yi - 8:yi + 9, xi - 8:xi + 9]
-        if win.shape != (17, 17):
-            continue
-        jy, jx = np.unravel_index(np.argmax(win), win.shape)
-        if win[jy, jx] - bgG < 240:  # SNR gate (bright in G)
-            continue
-        px, py = xi - 8 + jx, yi - 8 + jy
-        stamp = rgb[py - 2:py + 3, px - 2:px + 3]
+        stamp = rgb[yi - 2:yi + 3, xi - 2:xi + 3]
         if stamp.shape != (5, 5, 3) or not np.isfinite(stamp).all():
+            continue
+        if float(np.median(stamp[..., 1])) - bgG < 240:  # SNR gate (bright in G)
             continue
         samples.append([float(np.median(stamp[..., i])) for i in range(3)])
     if len(samples) < 3:
