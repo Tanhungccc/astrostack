@@ -21,6 +21,7 @@ Everything degrades gracefully: no cache, no solve, or too few stars ->
 plain (unguided) finishing with a warning in the info dict.
 """
 from __future__ import annotations
+import itertools
 
 from pathlib import Path
 
@@ -78,26 +79,39 @@ def _triangle_signatures(xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     Returns ``(sigs, idx)`` — ``(C(M,3), 2)`` rows of sorted sides
     ``(s1/s2, s0/s2)`` and the matching ``(i, j, k)`` rows (built
     together so the row correspondence cannot drift).
+
+    Card 131: vectorised — the historical form was a Python triple loop
+    with a ``np.hypot`` per side (measured 11.6 ms for a 30-star
+    catalogue = 4060 triangles, 40 % of the plate solve's field screen).
+    The per-triangle values are the SAME np.hypot/sort/divide on the
+    same inputs in the same (i, j, k) lexicographic row order, so the
+    output is bit-identical: pinned against the old loop in
+    ``tests/test_field_screen_vectorized.py`` (the oracle lives in the
+    test, doctrine #7).
     """
     xy = np.asarray(xy, dtype=np.float64)
     n = int(xy.shape[0])
-    rows: list[tuple[float, float]] = []
-    idx: list[tuple[int, int, int]] = []
-    for i in range(n - 2):
-        for j in range(i + 1, n - 1):
-            d_ij = float(np.hypot(xy[j, 0] - xy[i, 0], xy[j, 1] - xy[i, 1]))
-            for k in range(j + 1, n):
-                sides = sorted((
-                    d_ij,
-                    float(np.hypot(xy[k, 0] - xy[i, 0], xy[k, 1] - xy[i, 1])),
-                    float(np.hypot(xy[k, 0] - xy[j, 0], xy[k, 1] - xy[j, 1])),
-                ))
-                if sides[2] <= 0.0:
-                    continue
-                rows.append((sides[1] / sides[2], sides[0] / sides[2]))
-                idx.append((i, j, k))
-    return (np.asarray(rows, dtype=np.float64).reshape(-1, 2),
-            np.asarray(idx, dtype=np.int64).reshape(-1, 3))
+    if n < 3:
+        return (np.empty((0, 2), dtype=np.float64),
+                np.empty((0, 3), dtype=np.int64))
+    # pairwise distances in one ufunc pass (element-wise hypot is the
+    # same value the per-pair float() calls computed)
+    dx = xy[:, 0][:, None] - xy[:, 0][None, :]
+    dy = xy[:, 1][:, None] - xy[:, 1][None, :]
+    dist = np.hypot(dx, dy)
+    idx = np.asarray(
+        list(itertools.combinations(range(n), 3)), dtype=np.int64)
+    i, j, k = idx[:, 0], idx[:, 1], idx[:, 2]
+    sides = np.sort(
+        np.stack([dist[i, j], dist[i, k], dist[j, k]], axis=1), axis=1)
+    longest = sides[:, 2]
+    keep = longest > 0.0
+    idx = idx[keep]
+    sides = sides[keep]
+    sigs = np.empty((sides.shape[0], 2), dtype=np.float64)
+    sigs[:, 0] = sides[:, 1] / sides[:, 2]
+    sigs[:, 1] = sides[:, 0] / sides[:, 2]
+    return sigs, idx
 
 
 def _field_screen_score(img_xy: np.ndarray, cat_xy: np.ndarray,
@@ -128,15 +142,19 @@ def _field_screen_score(img_xy: np.ndarray, cat_xy: np.ndarray,
     cat_sig, cat_idx = _triangle_signatures(cat_xy)
     if img_sig.size == 0 or cat_sig.size == 0:
         return 10**6
+    # Card 131: the (seed x catalogue-triangle) signature distances for
+    # ALL seeds in one expression, and the stable top-5 per seed from one
+    # argsort along the rows — the same per-row stable order the old
+    # per-seed calls produced (values bit-identical, pinned).  The 5
+    # closest candidates cap is card 101's measured fix (unbounded loops
+    # ran 3000 fits/file); a missed candidate only lowers the score.
+    dist_all = np.abs(
+        cat_sig[None, :, :] - img_sig[:, None, :]).max(axis=2)
+    near_all = np.argsort(dist_all, axis=1, kind="stable")[:, :5]
     best = 0
     for srow in range(int(img_sig.shape[0])):
-        dist = np.abs(cat_sig - img_sig[srow]).max(axis=1)
-        # The 5 CLOSEST catalogue triangles per seed: the true candidate
-        # is the nearest in signature space, and unbounded candidate
-        # loops measured 3000 fits/file (the 35-seed screen cost 21 s
-        # over 106 files — worse than the match it screens).  A missed
-        # candidate only lowers the score; the unfiltered pass covers it.
-        near = np.argsort(dist, kind="stable")[:5]
+        dist = dist_all[srow]
+        near = near_all[srow]
         close = [int(r) for r in near if dist[r] <= tol]
         seed = tuple(int(v) for v in img_idx[srow])
         for row in close:
