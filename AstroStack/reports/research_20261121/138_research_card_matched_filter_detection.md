@@ -138,3 +138,42 @@ The `detect_stars_matched` implementation stays (tested, xp-compatible):
 it is the SNR-optimal detector for the SCORER's star lists and it fixes
 the LoG's false-positive problem; it is simply not the n_stars lever
 the roadmap imagined.
+
+
+## 8. The decisive experiment (run 2026-11-23, both sides fresh — S29)
+
+`measure_master` (OUR definition) on BOTH masters of one fresh bench run:
+
+| master | OUR n_stars | OUR candidates | our fwhm |
+|---|---|---|---|
+| ours | **279** | 293 | 3.473 |
+| Siril's | **191** | 269 | 3.685 |
+
+and the matrix's own row: Siril's detector counts **350** on Siril's
+master.
+
+**The split is decided: the gap is the DETECTION DEFINITION, not the
+image content.**  Our master is star-RICHER than Siril's by our own
+detector (279 vs 191); what differs is what each side COUNTS — ours is
+"local maxima above 10σ, isolated ≥ 30 px, passing the moment rules"
+(`K_DETECT`, `MIN_SEPARATION_PX`, card 47), Siril's is its own
+detection.  Cross-detector counts are therefore not a like-for-like
+quality axis.
+
+## 9. The decision this leaves (the user's call — F52's spirit)
+
+1. **Change what our n_stars counts** (the K_DETECT=10σ threshold
+   and/or the 30 px isolation rule) so the number lands in Siril's
+   class — a METRIC DEFINITION change: it must be named, and the
+   historical matrix loses comparability unless BOTH numbers are
+   reported;
+2. **keep the definition and re-read the matrix**: the n_stars axis
+   measures "isolated stars above 10σ", which is a stricter (and more
+   reproducible) count than a detector-internal star list — then AP-19
+   closes as "content parity proven (§8), definition difference
+   documented", and the quality thesis's axes get a footnote;
+3. **report both numbers** in the matrix (the strict count + a
+   Siril-class count) — the compromise: comparable AND reproducible.
+
+The measurement says our IMAGE is not missing stars.  What was called
+"the last quality axis" is a counting-convention gap.
