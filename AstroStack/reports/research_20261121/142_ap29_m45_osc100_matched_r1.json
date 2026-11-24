@@ -1,0 +1,89 @@
+{
+ "card": "50",
+ "generated_utc": "2026-11-24T10:53:02.919829+00:00",
+ "field": "m45_osc100",
+ "frames": "D:/tmp/bench_ap29/in/*.fit",
+ "frames_seen": 100,
+ "frames_used": 100,
+ "exposure_s_per_frame": 10.0,
+ "cfa_pattern": "GRBG",
+ "ceiling_adu": 65535.0,
+ "siril_version": "siril 1.2.6",
+ "timings_s": {
+  "siril": 16.0,
+  "astrostack": 41.2
+ },
+ "recipes": {
+  "siril": "link -> register -2pass -> seqapplyreg -> stack rej 3 3 -norm=addscale",
+  "astrostack": "stack --register --registration-model translation --combine sigma-clip --sigma-low 3 --sigma-high 3 --normalize addscale --engine auto --tile-mb 128"
+ },
+ "notes": {
+  "siril": "Reading sequence failed, file cannot be opened: seq.seq. | Reading sequence failed, file cannot be opened: seq.seq. | Reading sequence failed, file cannot be opened: r_seq.seq.",
+  "astrostack": "00\nfused: clip 96/100\nfused: clip 100/100\nastrostack: fused registration gate (card 49): scored=99 probe_ok=99 escalated=0 override=0 unreliable=0 unmeasured=0 downloaded=205.3 MB gate=1.63 s\nWARNING: VerifyWarning: Card is too long, comment will be truncated. [astropy.io.fits.card]\n | REGMETH=PHASE"
+ },
+ "metrics": {
+  "astrostack": {
+   "fwhm_px": 3.573096203196429,
+   "fwhm_se": 0.010975479935593911,
+   "elongation": 1.122746723706552,
+   "n_stars": 956,
+   "snr_per_sqrt_s": 0.8048566220144228,
+   "snr_se": 0.017752738927006028,
+   "delta_e_sky": 0.26829527426562894,
+   "hot_residue": 0,
+   "bg_gradient": 4.835982004801394,
+   "bg_gradient_pct": 0.3872973256174354,
+   "sky_level": 1248.6484375,
+   "nan_fraction": 0.0,
+   "frames_kept": 100,
+   "frames_dropped": 0,
+   "knobs_touched": 0,
+   "notes": [
+    "plane=green_channel(rgb)",
+    "stars=auto"
+   ],
+   "layout": "rgb",
+   "shape": [
+    3,
+    3840,
+    2160
+   ],
+   "master": "D:\\tmp\\bench_ap29\\matched_r1\\ours\\ours.fit"
+  },
+  "siril": {
+   "fwhm_px": 3.62397960667771,
+   "fwhm_se": 0.009470740428713468,
+   "elongation": 1.1036504937333582,
+   "n_stars": 912,
+   "snr_per_sqrt_s": 0.8540680562355923,
+   "snr_se": 0.019990811380619273,
+   "delta_e_sky": 0.27350295656796886,
+   "hot_residue": 0,
+   "bg_gradient": 0.00013075799991687197,
+   "bg_gradient_pct": 0.6856459928937843,
+   "sky_level": 0.01907077431678772,
+   "nan_fraction": 0.0,
+   "frames_kept": 100,
+   "frames_dropped": 0,
+   "knobs_touched": 0,
+   "notes": [
+    "plane=green_channel(rgb)",
+    "stars=auto"
+   ],
+   "layout": "cfa_mosaic -> bilinear RGB (same debayer as ours)",
+   "green_mean_diagnostic": {
+    "fwhm_px": 3.0580679121165177,
+    "elongation": 1.1092950580803764,
+    "n_stars": 131
+   },
+   "colour_condition": "debayered with astrostack.cfa (card 50 \u00a72.3)",
+   "shape": [
+    3840,
+    2160
+   ],
+   "master": "D:\\tmp\\bench_ap29\\matched_r1\\seq\\stacked.fit"
+  }
+ },
+ "verdict": null,
+ "verdict_reason": "weights for a composite score are an open user decision (card 50 \u00a77); this harness reports the matrix only."
+}

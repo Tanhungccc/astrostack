@@ -1789,6 +1789,10 @@ def stack_fused_gpu(
     out_header = fits.Header()
     out_header["BUNIT"] = ("ADU", "stacked per-pixel mean")
     out_header["ENGINE"] = ("FUSED", "frame-major fused GPU engine")
+    # S38 / card 83: a device-route wall claim must prove the route engaged,
+    # and the proof belongs on the master (the tiled route stamps STACKDEV at
+    # fits_stack.py:7295 — without this the fused wall number was unstamped).
+    out_header["STACKDEV"] = ("CUDA", "Processing backend (fused = GPU engine)")
     out_header["STACKMTH"] = (
         (
             "WEIGHTED-MEAN" if combine == "mean" else "WEIGHTED-SIGMA"

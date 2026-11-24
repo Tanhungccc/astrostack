@@ -225,6 +225,11 @@ def run_astrostack(frames: list[Path], out_dir: Path, extra: list[str]) -> tuple
     master = out_dir / "ours.fit"
     cmd = [sys.executable, "-m", "astrostack.cli", "stack", str(in_dir), str(master),
            "--register", "--registration-model", "translation",
+           # card 142 §: the fairness pin must be IMPLEMENTED -- without
+           # --combine the CLI defaults to "mean" while Siril runs "rej 3 3",
+           # so "rejection pinned identical" was only a promise (measured:
+           # STACKMTH=MEAN on the master).  sigma-clip @3/3 == rej 3 3 class.
+           "--combine", "sigma-clip",
            "--sigma-low", "3", "--sigma-high", "3", "--normalize", "addscale",
            "--engine", "auto", "--overwrite", *extra]
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
@@ -387,6 +392,7 @@ def main() -> int:
             "siril": "link -> register -2pass -> seqapplyreg -> stack rej 3 3 "
                      "-norm=addscale",
             "astrostack": "stack --register --registration-model translation "
+                          "--combine sigma-clip "
                           f"--sigma-low 3 --sigma-high 3 --normalize addscale "
                           f"--engine {args.engine} --tile-mb {args.tile_mb}",
         },
