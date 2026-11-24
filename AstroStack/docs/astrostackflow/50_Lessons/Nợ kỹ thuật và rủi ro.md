@@ -172,3 +172,24 @@ hỏi doctrine #7) — đặc biệt khi mỗi route có bản copy của cùng 
 cấu trúc của các route nó cover — nó có thể đã được fix từ lâu mà không ai
 để ý; (3) một phép cộng bị đổi cách nhóm (per-frame tuần tự vs sum theo
 batch) là một hợp đồng cần ghi rõ, không phải chi tiết ẩn.
+## S41 — Anchor parity phải ghim cả CỬA + service flags (2026-11-23)
+
+A/B card 139 báo **24,9 M px sai / max 36 ADU** giữa master mới và anchor
+`card135.fits` — cùng code (bisect về `c059bbb` vẫn ra giá trị "mới"), cùng
+frames (md5 20/20), cùng routes (telemetry warp=rawmodule/buffered/cuda
+giống nhau qua 30 run).  Noise sd 19,5 vs 23,1; FWHM 4,26 vs 3,48; n_stars
+650 vs 279 — trông như hai bộ dữ liệu khác nhau, và tôi đã nghi engine hỏng.
+Sai: header anchor có **`SERVICES: local_bayes`** (BAYESD/BAYESF) — master cũ
+đã bị **denoise**.  Hai run đến từ **hai cửa**: `astrostack process` (F52:
+cửa 0-knob luôn truyền `--local-bayes`) vs `astrostack-adv stack` không flag
+(mặc định TẮT, `cli_advanced.py:494`).  Chạy đúng cửa anchor: **0,000000 ADU /
+0 px**, sd 19,511 cả hai.
+
+Bài học: anchor parity phải ghim **cửa + service flags** như ghim code và
+input — "cùng code, cùng frames, cùng routes" vẫn có thể không so được vì bộ
+service mặc định của cửa là một phần của input.  Chẩn đoán nhanh cho lần sau:
+đọc `SERVICES`/BAYES cards trong header **TRƯỚC**, rồi đo noise/FWHM (master
+đã denoise có noise trời thấp ~3× và PSF rộng hơn ~22 %), rồi mới nghi engine.
+Cùng họ với card 50 (không so hai plane khác sampling) và S29 (không chấm
+điểm trên con số đối thủ đã cache).
+
