@@ -411,6 +411,29 @@ def _shared_normalise(
     return np.clip((img - lo) / (hi - lo), 0.0, 1.0).astype(np.float32), lo, hi
 
 
+def _curve_lut_eval(fn, x: np.ndarray, *, grid_n: int = 16384) -> np.ndarray:
+    """Evaluate a 1-D curve through a sampled LUT (card 135).
+
+    PREVIEW CONTRACT (user decision 2026-11-23): the 8-bit JPEG/PNG
+    export may differ from the exact curve by at most 1/255 — invisible
+    after quantisation and irrelevant to any science metric — while the
+    FITS outputs never use this path (they are written from the
+    processed arrays, not through a stretch).  A 16384-point grid with
+    linear interpolation delivers that bound with room to spare (pinned
+    in ``tests/test_export_lut_preview.py``); the exact element-wise
+    curve remains the default everywhere else.
+    """
+    x_arr = np.asarray(x, dtype=np.float32)
+    finite = np.isfinite(x_arr)
+    hi = 1.0
+    if finite.any():
+        hi = max(1.0, float(np.nanmax(x_arr)))
+    grid = np.linspace(0.0, hi, int(grid_n), dtype=np.float64)
+    vals = np.asarray(fn(grid), dtype=np.float64)
+    out = np.interp(np.where(finite, x_arr, 0.0), grid, vals)
+    return np.where(finite, out, np.nan)
+
+
 def color_preserving_stretch(
     image: np.ndarray,
     method: str = "ghs",
@@ -426,8 +449,14 @@ def color_preserving_stretch(
     ghs_lp: float = 0.0,
     ghs_hp: float = 1.0,
     rgb_blend: bool = False,
+    curve_lut: bool = False,
 ) -> np.ndarray:
     """Stretch to [0, 1] float, preserving colour ratios.
+
+    ``curve_lut`` (card 135, PREVIEW-ONLY contract): evaluate the curve
+    through :func:`_curve_lut_eval` instead of the exact element-wise
+    form — the 8-bit JPEG/PNG export path uses it; every FITS output and
+    every measured path keeps the exact curve.
 
     ``method`` is ``"ghs"`` | ``"asinh"`` | ``"mtf"``.  The curve is applied
     to the luminance only; per-pixel gain ``K = S(L)/L`` rescales RGB.
@@ -479,18 +508,21 @@ def color_preserving_stretch(
     lum = luminance(np.where(np.isfinite(normed), normed, 0.0))
 
     if payne:
-        stretched_lum = ghs_payne_curve(
-            lum, stretch_factor, symmetry_point,
-            b=ghs_b, LP=ghs_lp, HP=ghs_hp,
-        )
+        _curve = lambda t: ghs_payne_curve(   # noqa: E731
+            t, stretch_factor, symmetry_point,
+            b=ghs_b, LP=ghs_lp, HP=ghs_hp)
     elif method == "ghs":
-        stretched_lum = ghs_curve(lum, stretch_factor, symmetry_point)
+        _curve = lambda t: ghs_curve(t, stretch_factor, symmetry_point)  # noqa: E731
     elif method == "asinh":
-        stretched_lum = asinh_curve(lum, stretch_factor)
+        _curve = lambda t: asinh_curve(t, stretch_factor)  # noqa: E731
     elif method == "mtf":
-        stretched_lum = mtf_curve(lum, midtones)
+        _curve = lambda t: mtf_curve(t, midtones)  # noqa: E731
     else:
         raise ValueError(f"Unknown stretch method: {method!r}.")
+    if curve_lut:
+        stretched_lum = _curve_lut_eval(_curve, lum)
+    else:
+        stretched_lum = _curve(lum)
 
     with np.errstate(divide="ignore", invalid="ignore"):
         gain = np.where(lum > 1e-9, stretched_lum / np.maximum(lum, 1e-9), 0.0)
@@ -500,10 +532,10 @@ def color_preserving_stretch(
         # per-channel stretch so saturated cores do not fringe colour.
         per_channel = np.empty_like(out)
         for c in range(3):
-            per_channel[..., c] = ghs_payne_curve(
-                normed[..., c], stretch_factor, symmetry_point,
-                b=ghs_b, LP=ghs_lp, HP=ghs_hp,
-            )
+            if curve_lut:
+                per_channel[..., c] = _curve_lut_eval(_curve, normed[..., c])
+            else:
+                per_channel[..., c] = _curve(normed[..., c])
         out = np.clip(
             rgb_blend_clip(out, out, per_channel), 0.0, 1.0
         ).astype(np.float32)

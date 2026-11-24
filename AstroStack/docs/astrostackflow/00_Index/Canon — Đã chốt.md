@@ -21,6 +21,9 @@ nguon: [reports/beauty_20261111/08_CANON.md, docs/08_PROGRESS.md, docs/astrostac
 - **6 bước deterministic**: calibration, debayer, registration, stacking/drizzle, color, stretch.
 - Cấm diffusion/inpaint/GAN super-res/"AI fill".
 
+- **F52 (2026-11-23)** — Audit `local_bayes` **giữ nguyên vẹn**: `measure_noise_ratio` + `_pinned_fwhm_ratio` là bằng chứng audit cho stamp BAYESK. **Từ chối sigma-40 decimation** — không đánh 3–4 s wall lấy việc đổi định nghĩa metric đo lường (hợp đồng card 97/S31).
+- **F53 (2026-11-23)** — **Hợp đồng preview LUT**: đường xuất JPEG/PNG (`stretch_to_8bit`, `curve_lut=True`) được phép lệch **≤ 1/255** sau quantization (ghim test); **mọi file FITS** (`out.fits`, `<master>_finish.fits`) viết từ array đã xử lý, KHÔNG đi qua stretch — **0,000000 ADU bit-exact** (ghim acceptance). Tách rạch ròi: master khoa học vs preview hiển thị.
+
 ## 2. Sự thật đã đo (LOCKED)
 
 | # | Sự thật | Số |
@@ -78,6 +81,7 @@ nguon: [reports/beauty_20261111/08_CANON.md, docs/08_PROGRESS.md, docs/astrostac
 | **F49** | **Không có điểm tổng hợp "đẹp" cho tới khi user chốt trọng số** (2026-11-16): harness chỉ xuất matrix 8 số; verdict = `null` + lý do trong JSON. Lý do: trộn nét/màu/nền thành 1 số sẽ cho phép thứ này mua bằng thứ khác — đúng chỗ self-deception dễ nhất | card 50 §7 |
 | **F50** | **Chính sách loại frame của autopilot** (2026-11-16): warn khi loại >10% phiên; **từ chối chạy** (typed error, kèm hướng dẫn) khi >25% trừ `--force`; mỗi frame loại phải có `reason` trong telemetry (`ramp-v1`, `registration_support`) | user đồng ý; `quality/auto_exclusion.py`, card 48b |
 | **F51** | **Tên chính thức của tầng quản lý dòng chảy dữ liệu = CHRONOS** (2026-11-16, user đặt): đường ống có điều tiết theo 4 luật Đ1–Đ4 — hàng đội có trần theo RAM · dồn ngược (backpressure) · chồng lấp I/O↔tính toán · **một khung hình chỉ đọc một lần** (luật Đ4 đang bị vi phạm, đo = 42 % thời gian run fused 12 frame). Tên của cả phương pháp: **Tuyển chọn theo đo lường**. Quy tắc đi kèm: chỉ đặt tên khi module ra đời (Ananke=gate, Mnemosyne=ngân sách RAM, Metis=chính sách — tất cả *chờ*), và **không** đổi tên code cũ chỉ cho đẹp | [[Phương pháp của dự án]] §1b–§1c |
+| **F52** | **Denoise giải tích (card 61) chỉ mở ở cửa Autopilot** (2026-11-18, user): `ai/agent.py` bật `local_bayes=True` mặc định (0 knob, tự động); **`cli_advanced` và GUI giữ `False`** cho tới khi xong tối ưu tốc độ (Chronos / Numba-fuse, AP-14) — lý do: hai cửa đó dành cho người dùng kiểm soát thủ công từng bước, mở khoá đồng bộ ở giai đoạn hoàn thiện giao diện. Điều kiện tiên quyết đã cưỡng chế trong service: master phải RGB + có `EQCFA` + có tín hiệu sao >20σ; cửa tự động skip **có tên** (`BAYESK=skipped` + warning), yêu cầu tường minh thì raise | card 61 §21, plan §14.31 |
 ## 3. Phương pháp chuẩn
 
 | Bước | Chuẩn | Trạng thái |

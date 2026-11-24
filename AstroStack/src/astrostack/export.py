@@ -23,6 +23,7 @@ def stretch_to_8bit(
     ghs_lp: float = 0.0,
     ghs_hp: float = 1.0,
     rgb_blend: bool = False,
+    curve_lut: bool = True,
 ) -> np.ndarray:
     """Stretch an astro image to 8-bit with colour-ratio preservation.
 
@@ -43,6 +44,14 @@ def stretch_to_8bit(
     The curve is evaluated once on the luminance; a single per-pixel gain
     rescales R, G and B, so hue/saturation survive (no white-bleached
     stars).  See ``astrostack.stretch`` for the maths.
+
+    ``curve_lut`` (card 135, user decision 2026-11-23): the PREVIEW
+    export evaluates the curve through a sampled LUT — the quantised
+    8-bit pixels may differ from the exact curve by at most 1/255
+    (pinned), which is invisible after quantisation and touches no
+    science metric; every FITS output is written from the processed
+    arrays and never through this path.  Pass ``curve_lut=False`` for
+    the exact element-wise curve.
     """
     img = np.asarray(image, dtype=np.float32)
     if img.ndim not in (2, 3) or (img.ndim == 3 and img.shape[2] != 3):
@@ -108,6 +117,7 @@ def stretch_to_8bit(
         ghs_lp=ghs_lp,
         ghs_hp=ghs_hp,
         rgb_blend=rgb_blend,
+        curve_lut=curve_lut,
     )
     return _quantize_uint8(stretched, source="export.stretch_to_8bit")
 
