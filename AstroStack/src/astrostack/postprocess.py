@@ -1139,16 +1139,12 @@ def process_background_and_noise(
                     channel,
                     (height, width),
                 )
-                if background_model == "tiled":
-                    from astrostack.background import tiled_background
-                    data = np.asarray(hdu.data, dtype=np.float32)
-                    bg = tiled_background(data[channel], tile_size=64, sigma_clip=3.0)
-                    data[channel] = data[channel] - bg
-                    hdu.data[:] = data
-                    channel_coefficients = []
-                    noise_sigmas.append(float(np.std(data[channel])))
-                    coefficients.append(channel_coefficients)
-                    continue
+                # card 152: the tiled model used to have a SECOND, earlier
+                # path here (unmasked, tile hardcoded, np.std noise that went
+                # NaN on empty channels, and a `continue` that made the
+                # masked/level-preserving path below subtract a SECOND time).
+                # One implementation: the tile work happens in the tile loop
+                # below, with the extended-object mask and the kept sky level.
                 if background_model == "rbf":
                     # Refit the SAME inlier patch medians with a thin-plate
                     # RBF: store (x, y, value) samples; tiles interpolate.

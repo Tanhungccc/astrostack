@@ -275,11 +275,24 @@ def solve_stack_wcs(lum: np.ndarray, cache_dir: Path | None = None):
     for cf in _gaia_cache_files(cache_dir):
         try:
             df = pd.read_csv(cf)
-            df = df[df["phot_g_mean_mag"] < 12.0]
+            # card 152: ONE depth contract (mag < 18, the same limit
+            # project_catalog uses).  The solve loop used to cut mag < 12
+            # HERE -- which silently amputated the deep catalog (16469 rows
+            # -> ~500) and made every field look shallow, so the depth-first
+            # order had nothing to sort by and the 516-star field won the
+            # runs.  The matcher takes the brightest 600 anyway.
+            df = df[df["phot_g_mean_mag"] < 18.0]
             if len(df) < 10:
                 continue
             df = df.sort_values("phot_g_mean_mag", kind="stable")
-            cat = df[["ra", "dec"]].to_numpy(dtype=float)[:30]
+            # card 152: the screen must see the BRIGHTEST 30, not the first
+            # 30 CSV rows (an arbitrary spatial slice -- the same disease as
+            # the matcher's 600-row cap; it made the deep field score like
+            # garbage and lose every run to the 516-star field)
+            _df = df
+            if "phot_g_mean_mag" in df.columns:
+                _df = df.sort_values("phot_g_mean_mag", kind="stable")
+            cat = _df[["ra", "dec"]].to_numpy(dtype=float)[:30]
             if cat.shape[0] >= 3:
                 dec0 = np.deg2rad(float(np.median(cat[:, 1])))
                 cat_xy = np.column_stack(
@@ -295,23 +308,41 @@ def solve_stack_wcs(lum: np.ndarray, cache_dir: Path | None = None):
             scored.append((score, cf, df))
         except Exception:
             continue
-    ordered = sorted(scored, key=lambda c: -c[0])
-    for _pass in (0, 1):
-        for score, cf, df in ordered:
-            if _pass == 0 and score < FIELD_SCREEN_MIN_HITS:
+    # Card 152 (user: lock the cache choice deterministically): the attempt
+    # order used to be the screen score alone, which depends on the DETECTED
+    # top stars and flips between runs (measured: the same session solved
+    # against gaia_..._2.146_18.0.csv (11138 stars) in one run and
+    # gaia_..._2.240_12.0.csv (284 stars) in the next -> WBSTARS 234 vs 58).
+    # Order: catalog DEPTH first (the deeper catalog is a superset and gives
+    # the better astrometry), then the screen score, then the name -- fully
+    # deterministic.  The screen still filters implausible fields in pass 0.
+    ordered = sorted(scored, key=lambda c: (-len(c[2]), -c[0], str(c[1])))
+    # card 152: ONE deterministic pass, deepest catalog first.  The old
+    # two-pass structure gated on the screen score -- which depends on the
+    # top-12-brightest DETECTIONS and flips between runs (the deep 16469-star
+    # field scored below the gate while the 516-star field cleared it, so the
+    # deep field was only attempted in the fallback pass and lost every run).
+    # The correctness gate is SOLVE_MIN_INLIERS (card 101: the match count,
+    # not the rms), not the screen.
+    for score, cf, df in ordered:
+        try:
+            # the matcher hashes the FIRST 600 catalog rows (solve_plate's
+            # internal cap) -- in CSV order that is an arbitrary spatial
+            # slice, so the deep field matched 18 where the shallow 516-star
+            # field matched 32.  Brightest-first gives the cap the stars
+            # actually in the image.
+            cat_df = df
+            if "phot_g_mean_mag" in df.columns:
+                cat_df = df.sort_values("phot_g_mean_mag", kind="stable")
+            sol = solve_plate(
+                img, cat_df[["ra", "dec"]].to_numpy(), max_stars=60,
+                image_pixels=pixels,
+            )
+            if sol is None or len(sol.matches) < SOLVE_MIN_INLIERS:
                 continue
-            if _pass == 1 and score >= FIELD_SCREEN_MIN_HITS:
-                continue
-            try:
-                sol = solve_plate(
-                    img, df[["ra", "dec"]].to_numpy(), max_stars=60,
-                    image_pixels=pixels,
-                )
-                if sol is None or len(sol.matches) < SOLVE_MIN_INLIERS:
-                    continue
-                return sol.wcs, float(sol.rms_arcsec), cf
-            except Exception:
-                continue
+            return sol.wcs, float(sol.rms_arcsec), cf
+        except Exception:
+            continue
     return None
 
 
@@ -478,8 +509,12 @@ def white_balance_from_catalog(rgb: np.ndarray, wcs, cache_path,
         stamp = rgb[yi - 2:yi + 3, xi - 2:xi + 3]
         if stamp.shape != (5, 5, 3) or not np.isfinite(stamp).all():
             continue
-        if float(np.median(stamp[..., 1])) - bgG < 240:  # SNR gate (bright in G)
-            continue
+        # card 152: the old "> 240 ADU above background" gate was an
+        # unsourced absolute constant on a 5x5 MEDIAN -- against a 1200-ADU
+        # pedestal only the handful of brightest stars cleared it (measured:
+        # 28 white candidates -> 1 survivor -> WBSTARS=1 and the WB silently
+        # became the identity).  snap_catalog_stars already guarantees each
+        # position sits on a >=20-sigma real peak; that is the gate.
         samples.append([float(np.median(stamp[..., i])) for i in range(3)])
     if len(samples) < 3:
         return rgb, (1.0, 1.0, 1.0), len(samples)

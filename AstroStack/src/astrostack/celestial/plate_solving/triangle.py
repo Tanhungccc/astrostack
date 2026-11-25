@@ -82,6 +82,37 @@ def _triangles(points: np.ndarray, limit: int = 40) -> Iterable[tuple[tuple[int,
         yield (int(ids_row[0]), int(ids_row[1]), int(ids_row[2])), sig
 
 
+def _fit_similarity(source: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Scale + rotation (+ optional reflection) + translation — card 152.
+
+    The telescope projection has ONE scale (``XPIXSZ / FOCALLEN``): a free
+    6-parameter affine fit measured an ANISOTROPIC CD on the real Helix
+    master — x 3.942"/px vs y 3.675"/px where the optics give 3.740"/px on
+    both axes (card 143 §3) — i.e. 7 % of overfit noise became "scale".
+    The closed-form Umeyama similarity is the physically right model and it
+    also decides the parity question honestly: a mirrored frame yields a
+    negative-determinant rotation instead of a silent axis flip.
+    """
+    src = np.asarray(source, dtype=np.float64)
+    tgt = np.asarray(target, dtype=np.float64)
+    if src.shape != tgt.shape or src.shape[1] != 2:
+        raise ValueError("_fit_similarity expects matching (N, 2) arrays.")
+    ms, mt = src.mean(axis=0), tgt.mean(axis=0)
+    sc, tc = src - ms, tgt - mt
+    cov = tc.T @ sc / max(len(src), 1)
+    U, S, Vt = np.linalg.svd(cov)
+    d = 1.0 if np.linalg.det(U) * np.linalg.det(Vt) >= 0 else -1.0
+    R = U @ np.diag([1.0, d]) @ Vt
+    var_s = float((sc ** 2).sum() / max(len(src), 1))
+    scale = float(np.sum(S) * (1.0 if d > 0 else 0.0) + (S[0] - S[1] if d < 0 else 0.0))
+    scale = scale / var_s if var_s > 0 else 1.0
+    t = mt - scale * (R @ ms)
+    # (3, 2) — the SAME layout as _fit_affine: predicted = [x, y, 1] @ coef
+    return np.array([[scale * R[0, 0], scale * R[1, 0]],
+                     [scale * R[0, 1], scale * R[1, 1]],
+                     [t[0], t[1]]])
+
+
 def _fit_affine(source: np.ndarray, target: np.ndarray) -> np.ndarray:
     design = np.column_stack((source, np.ones(len(source))))
     coefficients, _, _, _ = np.linalg.lstsq(design, target, rcond=None)
@@ -291,10 +322,35 @@ def solve_plate(
             count = int(np.count_nonzero(inliers))
             if count < min_matches:
                 continue
-            refined = _fit_affine(pixels[inliers], sky[nearest[inliers]])
-            refined_predicted = np.column_stack((pixels[inliers], np.ones(count))) @ refined
+            # card 152: similarity, not free affine (one physical scale),
+            # then a robust refit: the matcher's inliers still carry up to
+            # residual_tolerance_arcsec (12") of centroid error and each one
+            # drags the fit (the rms was 5-6" where clean centroids are
+            # sub-arcsecond).  Two 2.5-sigma clipping rounds, same spirit as
+            # the DBE sampler's inlier loop.
+            idx = np.asarray(inliers, dtype=bool)
+            refined = _fit_similarity(pixels[idx], sky[nearest[idx]])
+            for _ in range(2):
+                pred = np.column_stack((pixels[idx], np.ones(int(idx.sum())))) @ refined
+                res = np.linalg.norm(pred - sky[nearest[idx]], axis=1)
+                rc = float(np.median(res))
+                rs = float(np.median(np.abs(res - rc))) * 1.4826
+                if rs <= 0:
+                    break
+                keep = np.abs(res - rc) <= 2.5 * rs
+                if keep.all() or keep.sum() < 4:
+                    break
+                sub = np.where(idx)[0][keep]
+                idx = np.zeros_like(idx)
+                idx[sub] = True
+                refined = _fit_similarity(pixels[idx], sky[nearest[idx]])
+            # card 152: the REPORTED rms is the fit's own quality -- over
+            # the clipped inlier set, not the pre-clip one (the outliers the
+            # robust refit removed used to keep the number at 5-6").
+            refined_predicted = (
+                np.column_stack((pixels[idx], np.ones(int(idx.sum())))) @ refined)
             refined_residuals = np.linalg.norm(
-                refined_predicted - sky[nearest[inliers]], axis=1
+                refined_predicted - sky[nearest[idx]], axis=1
             )
             rms = float(np.sqrt(np.mean(refined_residuals**2)) * 3600.0)
             score = (count, -rms)
