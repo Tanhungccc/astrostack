@@ -773,6 +773,12 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
 
         _t_engine_start = time.perf_counter()
         _phases["pre_analysis_s"] = round(_t_engine_start - _t_run_start, 3)
+        try:
+            from astrostack.fits_io import io_read_stats as _irs
+
+            _io_mark = _irs()
+        except Exception:
+            _io_mark = {"calls": 0, "seconds": 0.0, "bytes": 0}
         stack_fits(input_paths=[str(f) for f in frames], output_path=str(out),
                   warm_site_map=warm_map,
                    overwrite=overwrite, resume=resume, **kwargs)
@@ -830,6 +836,17 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             engine_fwhm = None
         _t_post_start = time.perf_counter()
         _phases["engine_s"] = round(_t_post_start - _t_engine_start, 3)
+        try:
+            from astrostack.fits_io import io_read_stats as _irs
+
+            _io_eng = _irs()
+            _io_by_phase = {
+                "pre": {k: _io_mark.get(k, 0) for k in ("calls", "bytes")},
+                "engine": {k: _io_eng.get(k, 0) - _io_mark.get(k, 0)
+                           for k in ("calls", "bytes")},
+            }
+        except Exception:
+            _io_by_phase = {}
         services_result = apply_services(out, services,
                                          stage_trace=stage_trace)
     if on_self_check not in ("raise", "record"):
@@ -972,6 +989,9 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 # streamed=true).
                 "io_read_calls": _io.get("calls"),
                 "io_read_s": round(float(_io.get("seconds") or 0.0), 3),
+                "io_read_mb": round(float(_io.get("bytes") or 0) / 1e6, 1),
+                "io_read_contract": "seconds=CUMULATIVE THREAD-TIME (pool overlap), not wall (card 159)",
+                "io_read_by_phase": _io_by_phase,
                 "run_total_s": round(time.perf_counter() - _t_run_start, 3),
                 "predicted_wall_s": round(float(_est.wall_s), 2),
                 "error_pct": (round(100.0 * (seconds - _est.wall_s)

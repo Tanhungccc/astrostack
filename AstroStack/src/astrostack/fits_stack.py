@@ -6139,6 +6139,12 @@ def stack_fits(
         _ramp_policy = ExclusionPolicy()
         ramp_gate_policy_id = _ramp_policy.policy_id
     _t_ramp = time.perf_counter()
+    try:
+        from astrostack.fits_io import io_read_stats as _irs_ramp
+
+        _io_ramp0 = _irs_ramp()
+    except Exception:
+        _io_ramp0 = {"calls": 0, "seconds": 0.0, "bytes": 0}
     # C2' (card 84): when the equalize_cfa gains will be needed, collect
     # the four Bayer-class medians ON the screening read (Đ4) instead of
     # re-reading every frame later; the gains cache is seeded from these at
@@ -6561,6 +6567,15 @@ def stack_fits(
             # here is a gate failure and must stop the run loudly.
             raise StackError(f"auto-exclusion gate failed: {exc}") from exc
         _phases["phase_ramp_gate_s"] = time.perf_counter() - _t_ramp
+    try:
+        _io_ramp1 = _irs_ramp()
+        _phases["phase_ramp_read_calls"] = _io_ramp1["calls"] - _io_ramp0["calls"]
+        _phases["phase_ramp_read_s"] = round(
+            _io_ramp1["seconds"] - _io_ramp0["seconds"], 3)
+        _phases["phase_ramp_read_mb"] = round(
+            (_io_ramp1["bytes"] - _io_ramp0["bytes"]) / 1e6, 1)
+    except Exception:
+        pass
     # P1.1: global full-image normalization (Siril -norm=addscale class).
     # Replaces per-tile statistics with per-frame location/scale estimated
     # once on 1/4-downsampled full reads, so a sky gradient cannot create

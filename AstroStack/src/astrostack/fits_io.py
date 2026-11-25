@@ -153,6 +153,12 @@ def _raw_window_meta(path: Path):
 #: Card 158 (user): how many times the engine really READS a FITS file --
 #: the black box that hid "repeated source reads" under streamed=true.
 #: One perf_counter pair per call (negligible against the FITS decode).
+#:
+#: CARD 159 CONTRACT: ``seconds`` is CUMULATIVE THREAD-TIME, not wall --
+#: read_tile runs on the engine's worker pool, so summing per-call seconds
+#: across threads double-counts wall overlap (this is why 80 calls x 16.6 MB
+#: = 1.33 GB in 24.8 s looked like "only 53 MB/s" -- much of it is FITS
+#: open/header-parse/endian-swap CPU work AND parallel overlap).
 _IO_STATS = {"calls": 0, "seconds": 0.0, "bytes": 0}
 
 
@@ -181,6 +187,7 @@ def read_tile(
         out = _read_tile_inner(path, y_start, y_end, x_start, x_end)
         _IO_STATS["calls"] += 1
         _IO_STATS["seconds"] += _time.perf_counter() - _t0
+        _IO_STATS["bytes"] += int(getattr(out, "nbytes", 0))
         return out
     except Exception:
         _IO_STATS["calls"] += 1
