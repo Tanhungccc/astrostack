@@ -959,11 +959,19 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             master_disk = out.stat().st_size if out.exists() else None
             peak = _peak()
             disk_mb = (None if master_disk is None else master_disk / 1e6)
+            from astrostack.fits_io import io_read_stats as _io_read
+
+            _io = _io_read()
             actuals_info = {
                 "wall_s": round(float(seconds), 2),
                 # AP-29 (card 157): non-overlapping phase split of the wall.
                 "phase_wall_s": dict(_phases),
                 "post_stack_s": round(time.perf_counter() - _t_post_start, 3),
+                # card 158 (user): how many times the engine REALLY read a
+                # FITS file (the hidden repeated-reads question under
+                # streamed=true).
+                "io_read_calls": _io.get("calls"),
+                "io_read_s": round(float(_io.get("seconds") or 0.0), 3),
                 "run_total_s": round(time.perf_counter() - _t_run_start, 3),
                 "predicted_wall_s": round(float(_est.wall_s), 2),
                 "error_pct": (round(100.0 * (seconds - _est.wall_s)

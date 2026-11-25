@@ -150,7 +150,45 @@ def _raw_window_meta(path: Path):
     return meta
 
 
+#: Card 158 (user): how many times the engine really READS a FITS file --
+#: the black box that hid "repeated source reads" under streamed=true.
+#: One perf_counter pair per call (negligible against the FITS decode).
+_IO_STATS = {"calls": 0, "seconds": 0.0, "bytes": 0}
+
+
+def io_read_stats() -> dict:
+    """Cumulative read_tile cost (card 158).  ``reset`` by assigning a copy."""
+    return dict(_IO_STATS)
+
+
+def io_read_stats_reset() -> None:
+    _IO_STATS["calls"] = 0
+    _IO_STATS["seconds"] = 0.0
+    _IO_STATS["bytes"] = 0
+
+
 def read_tile(
+    path: Path,
+    y_start: int,
+    y_end: int,
+    x_start: int = 0,
+    x_end: int | None = None,
+) -> np.ndarray:
+    import time as _time
+
+    _t0 = _time.perf_counter()
+    try:
+        out = _read_tile_inner(path, y_start, y_end, x_start, x_end)
+        _IO_STATS["calls"] += 1
+        _IO_STATS["seconds"] += _time.perf_counter() - _t0
+        return out
+    except Exception:
+        _IO_STATS["calls"] += 1
+        _IO_STATS["seconds"] += _time.perf_counter() - _t0
+        raise
+
+
+def _read_tile_inner(
     path: Path,
     y_start: int,
     y_end: int,
