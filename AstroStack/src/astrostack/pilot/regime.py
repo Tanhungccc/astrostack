@@ -168,7 +168,7 @@ def infer_regime(headers: Mapping[str, Any] | None,
             "band": "FILTER string -> pilot.regime.FILTER_CLASSES",
             "exposure": "analysis['exposures'] (header EXPTIME)",
             "high_noise": "agent.py:372 (median_snr < 15.0)",
-            "dither": "header DITHERED/DITHER claim (NOT measured)",
+            "dither": "header claim, OR MEASURED from the engine REG maps after the run (card 154)",
             "crowding": "mean_star_count / frame area (raw, unclassified)",
         },
     }
