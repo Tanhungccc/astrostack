@@ -95,3 +95,44 @@ def test_strength_zero_returns_input_bit_identical():
         chroma_denoise_mid(img, strength=1.5)
     with pytest.raises(ValueError):
         chroma_denoise_mid(img[..., :2])
+
+
+def test_background_rbf_works_on_non_square_images(tmp_path):
+    """The RBF background model crashed on every non-square image.
+
+    scipy's Rbf does not broadcast: the old call passed (1, W) and (H, 1)
+    sample grids and raised "Array lengths must be equal" whenever H != W
+    (the square test images hid it until the real 3723x2080 frame).
+    """
+    from astropy.io import fits
+
+    from astrostack.postprocess import process_background_and_noise
+
+    rng = np.random.default_rng(11)
+    # 480x320: the sampler needs a >= 3x3 lattice of 64-px patches for the
+    # thin-plate RBF to be well-posed (below 9 samples it falls back to a
+    # plane -- see _rbf_surface)
+    img = (np.full((3, 480, 320), 1000.0, dtype=np.float32)
+           + rng.normal(0, 3.0, size=(3, 480, 320)).astype(np.float32))
+    # a real gradient the model must follow
+    yy, xx = np.mgrid[0:480, 0:320]
+    img += (0.02 * yy + 0.01 * xx).astype(np.float32)
+    src = tmp_path / "in.fits"
+    fits.PrimaryHDU(img).writeto(src)
+    out = tmp_path / "out.fits"
+    process_background_and_noise(src, out, tile_mb=32, denoise=False,
+                                 background_model="rbf", overwrite=True)
+    res = np.asarray(fits.getdata(out), dtype=np.float32)
+    assert res.shape == img.shape
+    h = fits.getheader(out)
+    assert "RBF" in str(h.get("BGPROC", ""))
+    # the sky LEVEL is kept (contract A4) and the 12.8-ADU corner-to-corner
+    # gradient is gone
+    def corners(a):
+        return [float(np.median(a[y:y+64, x:x+64])) for (y, x) in
+                ((0, 0), (0, a.shape[1]-64), (a.shape[0]-64, 0),
+                 (a.shape[0]-64, a.shape[1]-64))]
+    c_in, c_out = corners(img[1]), corners(res[1])
+    assert max(c_in) - min(c_in) > 10.0              # the input HAS the tilt
+    assert max(c_out) - min(c_out) < 1.5             # the fit removed it
+    assert float(np.mean(res[1])) == pytest.approx(1000.0, abs=10.0)

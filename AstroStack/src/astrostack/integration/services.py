@@ -69,6 +69,7 @@ class ServiceOptions:
     auto_finish: bool = False                # BE -> WB -> SCNR -> denoise -> <stem>_finish.fits
     finish_crop: bool = True                 # card 148: crop the <100%-coverage dither border first
     finish_chroma_denoise: bool = True       # card 149: mid-scale chroma denoise
+    finish_bg_model: str = "tiled"            # card 150: BE model (tiled measured best)
     finish_scnr: float = 0.6
     finish_denoiser: str = "auto"            # "auto" / "onnx" / "nlmeans"
     finish_denoise_luma: bool = True
@@ -386,6 +387,7 @@ def run_auto_finish(
     finish_denoise_luma: bool = True,
     finish_chroma_flatten: bool = True,
     finish_chroma_denoise: bool = True,
+    finish_bg_model: str = "tiled",
     export_saturation_boost: float = 1.15,
     log: Optional[logging.Logger] = None,
     stage_trace=None,
@@ -457,9 +459,15 @@ def run_auto_finish(
             crop_info = {"error": f"{type(exc).__name__}: {exc}"}
             log.warning("finish crop skipped (%s) — running uncropped", exc)
 
-    # 1. Background surface removal.
+    # 1. Background surface removal.  Card 150 (user: BE upgrade, the #1
+    # aesthetic): the TILED model measured best on the noflat smartscope
+    # regime -- sky ring spread 0.274 ADU and centre-vs-ring -0.190 vs the
+    # QUAD's 1.421 / +2.091 (the QUAD INFLATED the nebula's outer halo by
+    # 1.2 ADU), with the halo preserved (+0.30).  A/B on the 20-frame Helix
+    # LP master (card 150).
     process_background_and_noise(
         be_input, be_tmp, tile_mb=256, denoise=False,
+        background_model=finish_bg_model,
     )
     with open_fits(be_tmp, memmap=False) as hdus:
         data = np.asarray(hdus[0].data, dtype=np.float32)
@@ -829,7 +837,9 @@ def run_auto_finish(
     stamp_noise_provenance(hdu.header, data, stage="finish-write")
     stamp_chroma_record(hdu.header, chroma_record)
     if any(k.startswith("BG") and k != "BGPROC" for k in header):
-        hdu.header["BGPROV"] = (
+        hdu.header["BGMODEL"] = (str(finish_bg_model),
+                                  "background model of THIS finish run (card 150)")
+    hdu.header["BGPROV"] = (
             "BE-stage removed surface",
             "BG*/BG** = surface removed at stage 1; NOT re-run later",
         )
@@ -1159,6 +1169,7 @@ def apply_services(
                     finish_denoise_luma=options.finish_denoise_luma,
                     finish_chroma_flatten=options.finish_chroma_flatten,
                     finish_chroma_denoise=options.finish_chroma_denoise,
+                    finish_bg_model=options.finish_bg_model,
                     export_saturation_boost=options.export_saturation_boost,
                     stage_trace=stage_trace,
                     crop_edges=options.finish_crop,

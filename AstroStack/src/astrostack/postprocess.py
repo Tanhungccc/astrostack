@@ -280,18 +280,36 @@ def _rbf_surface(
     vals = np.asarray(values, dtype=np.float64).ravel()
     finite = np.isfinite(vals)
     pts, vals = pts[finite], vals[finite]
-    if len(vals) < 4:
+    def _plane() -> np.ndarray:
         # plane fallback: [1, x, y] least squares
         coef, *_ = np.linalg.lstsq(
             np.column_stack([np.ones(len(vals)), pts[:, 0], pts[:, 1]]),
             vals, rcond=None
         ) if len(vals) else (np.zeros(3),)
-        return (coef[0] + coef[1] * grid_x + coef[2] * grid_y).astype(np.float32)
+        # same contract as the RBF: the sky LEVEL is kept (A4)
+        return (coef[1] * grid_x + coef[2] * grid_y).astype(np.float32)
+
+    if len(vals) < 9:
+        # Thin-plate RBF through a 2x2 / 3x3 lattice interpolates exactly
+        # and EXPLODES outside the sample hull (measured: 4 samples gave a
+        # surface from -24658 to +3989 ADU where the samples span 1001-1002).
+        # A plane is the honest answer below a 3x3 lattice.
+        return _plane()
     kwargs = {"function": function}
     if float(smooth) > 0:
         kwargs["smooth"] = float(smooth)
     rbf = Rbf(pts[:, 0], pts[:, 1], vals, **kwargs)
-    return rbf(grid_x, grid_y).astype(np.float32)
+    surface = rbf(grid_x, grid_y).astype(np.float32)
+    span = float(np.max(vals) - np.min(vals))
+    if float(np.nanmax(surface) - np.nanmin(surface)) > 10.0 * (span + 1e-6):
+        # named tripwire: an RBF that leaves the sample range by >10x is
+        # extrapolation blow-up, not a background
+        return _plane()
+    # Card 150: KEEP the sky level, exactly like the polynomial path does
+    # (audit finding A4: "coefficient[0] is the fitted sky level and is kept
+    # by construction").  The RBF used to subtract the level too, so the two
+    # models left different skies behind (1200 ADU vs 0) -- one contract.
+    return (surface - float(np.median(vals))).astype(np.float32)
     rbf = Rbf(pts[:, 0], pts[:, 1], vals, **kwargs)
     return rbf(grid_x, grid_y).astype(np.float32)
 
@@ -1239,19 +1257,28 @@ def process_background_and_noise(
                             if background_model == "tiled":
                                 surface = np.zeros_like(image, dtype=np.float32)
                             elif rbf_payload is not None:
-                                from scipy.interpolate import Rbf
+                                # ONE implementation (doctrine #7): the
+                                # shared _rbf_surface owns the fit, the
+                                # plane fallback and the blow-up tripwire.
+                                # (This call site used to build its own
+                                # Rbf with non-broadcastable (1, W)/(H, 1)
+                                # grids -- it crashed on every non-square
+                                # image, card 150.)
+                                from astrostack.postprocess import (
+                                    _rbf_surface as _rbf_eval,
+                                )
 
-                                rbf = Rbf(
-                                    rbf_payload["x"],
-                                    rbf_payload["y"],
+                                grid_x, grid_y = np.meshgrid(
+                                    x_coordinates.astype(np.float64),
+                                    y_coordinates.astype(np.float64))
+                                surface = _rbf_eval(
+                                    np.column_stack([
+                                        rbf_payload["x"], rbf_payload["y"]]),
                                     rbf_payload["v"],
+                                    grid_x, grid_y,
                                     function="thin_plate",
                                     smooth=float(rbf_smooth),
                                 )
-                                surface = rbf(
-                                    x_coordinates[None, :].astype(np.float64),
-                                    y_coordinates[:, None].astype(np.float64),
-                                ).astype(np.float32)
                             else:
                                 surface = (
                                     coefficient[1] * x_coordinates[None, :]
@@ -1268,7 +1295,12 @@ def process_background_and_noise(
                             if background_model == "tiled":
                                 from astrostack.background import tiled_background
                                 region_bg = tiled_background(image, tile_size=64, sigma_clip=3.0)
-                                corrected = image - region_bg
+                                # Card 150: the A4 contract -- the sky LEVEL
+                                # is kept by every model.  The tiled path used
+                                # to subtract it too (sky -> 0) while the
+                                # polynomial kept it (~1200): one contract.
+                                corrected = image - (
+                                    region_bg - float(np.median(region_bg)))
                             else:
                                 corrected = image - surface
                             finite = np.isfinite(corrected)
