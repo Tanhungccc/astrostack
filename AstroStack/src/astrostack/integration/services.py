@@ -68,6 +68,7 @@ class ServiceOptions:
     deblend_min_distance: int = 5            # watershed marker separation (px)
     auto_finish: bool = False                # BE -> WB -> SCNR -> denoise -> <stem>_finish.fits
     finish_crop: bool = True                 # card 148: crop the <100%-coverage dither border first
+    finish_chroma_denoise: bool = True       # card 149: mid-scale chroma denoise
     finish_scnr: float = 0.6
     finish_denoiser: str = "auto"            # "auto" / "onnx" / "nlmeans"
     finish_denoise_luma: bool = True
@@ -384,6 +385,7 @@ def run_auto_finish(
     finish_denoiser: str = "auto",
     finish_denoise_luma: bool = True,
     finish_chroma_flatten: bool = True,
+    finish_chroma_denoise: bool = True,
     export_saturation_boost: float = 1.15,
     log: Optional[logging.Logger] = None,
     stage_trace=None,
@@ -726,6 +728,14 @@ def run_auto_finish(
                 data, memo=StatsMemo()
             )
             chain_tag += "+CHROMA"
+            if finish_chroma_denoise:
+                # card 149: the mid-scale chroma denoise (the leopard-spot
+                # sky the coarse grid cannot touch).  Linear opponent split,
+                # luminance invariant, feathered SNR protect ramp.
+                from astrostack.stretch import chroma_denoise_mid
+
+                data = chroma_denoise_mid(data)
+                chain_tag += "+CHROMADN"
             log.info(
                 "Auto-finish chroma flatten: %s", chroma_record
             )
@@ -1148,6 +1158,7 @@ def apply_services(
                     finish_denoiser=options.finish_denoiser,
                     finish_denoise_luma=options.finish_denoise_luma,
                     finish_chroma_flatten=options.finish_chroma_flatten,
+                    finish_chroma_denoise=options.finish_chroma_denoise,
                     export_saturation_boost=options.export_saturation_boost,
                     stage_trace=stage_trace,
                     crop_edges=options.finish_crop,

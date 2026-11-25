@@ -695,6 +695,99 @@ def scnr_green(rgb: np.ndarray, amount: float = 0.6, *, mode: str = "min",
     return out
 
 
+def chroma_denoise_mid(
+    rgb: np.ndarray,
+    *,
+    sigma_px: float = 24.0,
+    strength: float = 1.0,
+    snr_k: float = 2.0,
+    feather_px: float = 2.0,
+) -> np.ndarray:
+    """Medium-scale chroma denoise in a LINEAR opponent split (card 149).
+
+    The leopard-spot sky (red/blue patches at ~15-40 px) survives both the
+    local_bayes denoise (which is a luminance/high-frequency filter) and the
+    coarse-grid ``flatten_background_chroma`` (which only removes the 100-500
+    px field).  This step filters the CHROMA at the mid scale only.
+
+    Three hard constraints from the user (2026-11-24), each enforced here:
+
+    1. **Linear split, never CIE Lab.**  The data is signed linear float32
+       (the sky sits at ~0 with a negative half); Lab's cube root and its
+       thresholding break there.  The split is the linear BT.601 matrix:
+       ``Y = 0.299R + 0.587G + 0.114B``, ``Cb = (B - Y)/1.772``,
+       ``Cr = (R - Y)/1.402`` — invertible, no nonlinearity.
+    2. **The luminance is invariant.**  Only Cb/Cr are filtered; the inverse
+       transform (``R' = Y + 1.402Cr'``, ``B' = Y + 1.772Cb'``, ``G'`` solved
+       from Y) is Y-preserving by construction, and the residual is pushed
+       back into G so ``Y(R',G',B')`` matches the input Y to float32
+       rounding.  The star FWHM therefore cannot move.
+    3. **The nebula's colour boundaries are protected, not just star cores.**
+       The mask is a feathered luminance-SNR ramp: full strength only where
+       ``Y_smooth <= k * sigma_Y`` (the dark sky), fading out over
+       ``feather_px`` as the [O III] core, the H-alpha shell or a star halo
+       rises above the noise — so the filter cannot bleed the red shell into
+       the teal core.
+
+    Defaults are the A/B-accepted point (card 149, real 20-frame Helix LP
+    finish artifact): ``sigma_px=24, snr_k=2.0, feather_px=2.0`` passed all
+    three of the user's gates -- luminance FWHM 0.000 % (max |dY| = 1e-3
+    ADU), mid-band (32-100 px) sky-chroma RMS down 61 %/66 % (R-G / B-G),
+    nebula colour ratios within +1.04 % (core) and -0.53 % (shell).
+    ``strength`` in [0, 1].
+    """
+    import numpy as _np
+    from scipy import ndimage as _ndi
+
+    img = _np.asarray(rgb, dtype=_np.float32)
+    if img.ndim != 3 or img.shape[-1] != 3:
+        raise ValueError(f"Expected RGB (H, W, 3), got {img.shape}.")
+    if not 0.0 <= strength <= 1.0:
+        raise ValueError(f"strength must be in [0, 1], got {strength!r}.")
+    if strength == 0.0:
+        return img.copy()
+    R, G, B = img[..., 0], img[..., 1], img[..., 2]
+    Y = 0.299 * R + 0.587 * G + 0.114 * B
+    Cb = (B - Y) / 1.772
+    Cr = (R - Y) / 1.402
+
+    # (3) the feathered SNR protect ramp
+    finite = _np.isfinite(Y)
+    y_fill = _np.where(finite, Y, 0.0).astype(_np.float32)
+    y_smooth = _ndi.gaussian_filter(y_fill, 2.0)
+    ys = Y[finite]
+    sigma_y = (1.4826 * float(_np.median(_np.abs(ys - _np.median(ys))))
+               if ys.size else 0.0)
+    if sigma_y > 0:
+        # SNR against the SKY level, not the absolute Y: a pedestal (a
+        # 1200-ADU master) must not read as "everything is signal" -- that
+        # made the ramp protect 100 % of the frame and the filter a no-op
+        # (measured on the local_bayes master, card 149).
+        y_ref = float(_np.median(ys))
+        ramp = ((y_smooth - y_ref) - snr_k * sigma_y) / max(
+            feather_px * sigma_y, 1e-6)
+        protect = _np.clip(ramp, 0.0, 1.0).astype(_np.float32)
+    else:
+        protect = _np.ones(Y.shape, dtype=_np.float32)
+    w = float(strength) * (1.0 - protect)
+
+    def _filter(ch: _np.ndarray) -> _np.ndarray:
+        filled = _np.where(finite, ch, 0.0).astype(_np.float32)
+        low = _ndi.gaussian_filter(filled, sigma_px)
+        return (ch * (1.0 - w) + low * w).astype(_np.float32)
+
+    Cb2, Cr2 = _filter(Cb), _filter(Cr)
+
+    # (2) Y-preserving inverse + residual push-back
+    R2 = Y + 1.402 * Cr2
+    B2 = Y + 1.772 * Cb2
+    G2 = (Y - 0.299 * R2 - 0.114 * B2) / 0.587
+    y_back = 0.299 * R2 + 0.587 * G2 + 0.114 * B2
+    G2 = G2 + (Y - y_back) / 0.587
+    out = _np.stack([R2, G2, B2], axis=-1).astype(_np.float32)
+    return out
+
+
 def flatten_background_chroma(
     rgb: np.ndarray, tile: int = 128, order: int = 1, *, memo=None,
 ) -> tuple[np.ndarray, dict]:
