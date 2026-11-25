@@ -43,12 +43,36 @@ class PlateSolution:
 
 
 def _tangent(catalog: np.ndarray) -> tuple[np.ndarray, float, float]:
-    ra0 = float(np.mean(catalog[:, 0]))
-    dec0 = float(np.mean(catalog[:, 1]))
-    cos_dec = max(np.cos(np.deg2rad(dec0)), 1e-6)
-    xy = np.column_stack(
-        ((catalog[:, 0] - ra0) * cos_dec, catalog[:, 1] - dec0)
-    )
+    """True GNOMONIC tangent-plane coordinates (xi, eta) in degrees — card 153.
+
+    The old version used the flat approximation ``(dRA*cos(dec0), dDec)`` and
+    ``_make_wcs`` then divided the first CD row by ``cos(dec0)`` to
+    compensate.  That is NOT the FITS RA---TAN convention: a conforming
+    reader (Astropy, Siril, ASTAP, DS9) maps pixels to the tangent plane and
+    applies the gnomonic projection itself, so the extra division made every
+    reader divide cos(dec) a second time — a measured +7 % RA-scale error
+    (PC22/PC11 = 0.934606 = cos(-20.8358 deg) to six digits, user audit).
+    The spherical term the flat form drops (about -xi*eta*tan(dec0)) is also
+    what made the residuals look like "lens distortion" (5-16" over a
+    2.1 x 3.8 deg field).
+
+    Standard gnomonic about (ra0, dec0):
+        D  = sin(d0)sin(d) + cos(d0)cos(d)cos(da)
+        xi = cos(d) sin(da) / D
+        eta= (cos(d0)sin(d) - sin(d0)cos(d)cos(da)) / D
+    """
+    ra = np.deg2rad(np.asarray(catalog[:, 0], dtype=np.float64))
+    dec = np.deg2rad(np.asarray(catalog[:, 1], dtype=np.float64))
+    ra0 = float(np.mean(np.asarray(catalog[:, 0], dtype=np.float64)))
+    dec0 = float(np.mean(np.asarray(catalog[:, 1], dtype=np.float64)))
+    r0 = np.deg2rad(ra0)
+    d0 = np.deg2rad(dec0)
+    da = ra - r0
+    D = np.sin(d0) * np.sin(dec) + np.cos(d0) * np.cos(dec) * np.cos(da)
+    D = np.where(np.abs(D) < 1e-12, 1e-12, D)
+    xi = np.cos(dec) * np.sin(da) / D
+    eta = (np.cos(d0) * np.sin(dec) - np.sin(d0) * np.cos(dec) * np.cos(da)) / D
+    xy = np.rad2deg(np.column_stack((xi, eta)))
     return xy, ra0, dec0
 
 
@@ -100,12 +124,15 @@ def _fit_similarity(source: np.ndarray, target: np.ndarray) -> np.ndarray:
     ms, mt = src.mean(axis=0), tgt.mean(axis=0)
     sc, tc = src - ms, tgt - mt
     cov = tc.T @ sc / max(len(src), 1)
-    U, S, Vt = np.linalg.svd(cov)
-    d = 1.0 if np.linalg.det(U) * np.linalg.det(Vt) >= 0 else -1.0
-    R = U @ np.diag([1.0, d]) @ Vt
-    var_s = float((sc ** 2).sum() / max(len(src), 1))
-    scale = float(np.sum(S) * (1.0 if d > 0 else 0.0) + (S[0] - S[1] if d < 0 else 0.0))
-    scale = scale / var_s if var_s > 0 else 1.0
+    U, _S, Vt = np.linalg.svd(cov)
+    # Orthogonal Procrustes WITHOUT the det=+1 constraint: an astro frame may
+    # legitimately be mirrored and the fit must show it (card 153 parity).
+    R = U @ Vt
+    # least-squares scale GIVEN the orthogonal part (correct for rotations
+    # AND reflections -- the Umeyama det-trick formula collapsed to ~0 on
+    # mirrored inputs, measured)
+    denom = float((sc ** 2).sum())
+    scale = (float(np.sum((sc @ R.T) * tc)) / denom) if denom > 0 else 1.0
     t = mt - scale * (R @ ms)
     # (3, 2) — the SAME layout as _fit_affine: predicted = [x, y, 1] @ coef
     return np.array([[scale * R[0, 0], scale * R[1, 0]],
@@ -126,18 +153,39 @@ def _make_wcs(
     dec0: float,
     image_shape: tuple[int, int],
 ) -> WCS:
+    """Build a STANDARD FITS RA---TAN WCS — card 153.
+
+    ``coefficients`` map pixels to the gnomonic tangent plane (xi, eta) in
+    degrees (see ``_tangent``).  The FITS TAN convention wants exactly that
+    map as the CD matrix — square pixels must give |CD11| = |CD22| and
+    |CD12| = |CD21|.  The old code divided the first row by cos(dec0),
+    which broke every conforming reader (a +7 % RA scale error, user audit
+    2026-11-24: PC22/PC11 == cos(dec_field) to six digits).
+    """
     height, width = image_shape
     center = np.array([width / 2.0, height / 2.0, 1.0])
     center_tangent = center @ coefficients
-    cos_dec = max(np.cos(np.deg2rad(dec0)), 1e-6)
     header = WCS(naxis=2)
-    header.wcs.crpix = [width / 2.0, height / 2.0]
-    header.wcs.crval = [ra0 + center_tangent[0] / cos_dec, dec0 + center_tangent[1]]
+    # CRPIX is the pixel where (xi, eta) = (0, 0); CRVAL is the tangent
+    # point (ra0, dec0).  Solving coef @ [x, y, 1] = 0 keeps the linear part
+    # untouched so the CD matrix stays the fit's own map.
+    coef = np.asarray(coefficients, dtype=np.float64)   # (3, 2): [x, y, 1] @ coef
+    lin = coef[:2, :2].T                                 # the map (x, y) -> (xi, eta)
+    trans = coef[2, :]
+    try:
+        crpix_xy = -np.linalg.solve(lin, trans)          # where (xi, eta) = (0, 0)
+        crpix = [float(crpix_xy[0]), float(crpix_xy[1])]
+    except np.linalg.LinAlgError:
+        crpix = [width / 2.0, height / 2.0]
+    # FITS CRPIX is 1-BASED; crpix_xy above is 0-based numpy pixels.  The
+    # 1-px disagreement was invisible while the cos(dec) bug made everything
+    # 7 % wrong, and showed up the moment the matrix became isotropic
+    # (card 153, unit test).
+    header.wcs.crpix = [crpix[0] + 1.0, crpix[1] + 1.0]
+    header.wcs.crval = [ra0, dec0]
     header.wcs.cd = np.asarray(
-        [
-            [coefficients[0, 0] / cos_dec, coefficients[1, 0] / cos_dec],
-            [coefficients[0, 1], coefficients[1, 1]],
-        ],
+        [[coefficients[0, 0], coefficients[1, 0]],
+         [coefficients[0, 1], coefficients[1, 1]]],
         dtype=float,
     )
     header.wcs.ctype = ["RA---TAN", "DEC--TAN"]

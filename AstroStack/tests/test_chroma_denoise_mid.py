@@ -172,3 +172,89 @@ def ndimage_dilate(m):
     from scipy import ndimage
 
     return ndimage.binary_dilation(m, structure=np.ones((9, 9), bool))
+
+
+def test_wcs_pc_matrix_is_isotropic_at_nonzero_dec():
+    """card 153: the FITS TAN convention has NO cos(dec) in the CD matrix.
+
+    The old _make_wcs divided the first CD row by cos(dec_field): every
+    conforming reader then divided cos(dec) a second time (a +7 % RA scale
+    error).  Measured tell: PC22/PC11 == cos(dec) to six digits.  The ground
+    truth here is astropy's own TAN projection: the solver must reproduce it.
+    """
+    from astropy.wcs import WCS
+
+    from astrostack.celestial.plate_solving.triangle import (
+        _fit_similarity, _make_wcs, _tangent,
+    )
+
+    rng = np.random.default_rng(17)
+    for dec0 in (-20.0, -60.0):
+        ra0 = 337.4
+        scale = 0.001021                       # deg/px (~3.68 "/px)
+        ref = WCS(naxis=2)
+        ref.wcs.crpix = [1000.0, 1000.0]
+        ref.wcs.crval = [ra0, dec0]
+        ref.wcs.cd = [[-scale, 0.0], [0.0, scale]]
+        ref.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        pix = rng.uniform(100, 1900, size=(40, 2))
+        ra, dec = ref.wcs_pix2world(pix[:, 0], pix[:, 1], 0)
+
+        tan_xy, r0, d_ = _tangent(np.column_stack((ra, dec)))
+        coef = _fit_similarity(pix, tan_xy)
+        w = _make_wcs(coef, ra0=r0, dec0=d_, image_shape=(2000, 2000))
+        cd = w.wcs.cd
+        # (1) isotropy: no cos(dec) anywhere in the matrix
+        assert abs(abs(cd[1, 1]) / abs(cd[0, 0]) - 1.0) < 1e-3, dec0
+        assert abs(abs(cd[1, 0]) / abs(cd[0, 1]) - 1.0) < 1e-3, dec0
+        # (2) the scale is the physical one, not scaled by cos(dec)
+        assert abs(abs(cd[0, 0]) - scale) / scale < 1e-2, dec0
+        # (3) astropy's own TAN round trip recovers the pixels
+        x2, y2 = w.all_world2pix(ra, dec, 0)
+        assert float(np.max(np.hypot(x2 - pix[:, 0], y2 - pix[:, 1]))) < 0.5, dec0
+
+
+def test_gaia_wb_uses_sky_subtracted_flux_not_pedestal_diluted():
+    """card 153: a 10 % colour signal on a 1200-ADU pedestal must be seen."""
+    from astrostack.finish_guided import white_balance_from_catalog
+
+    H = W = 96
+    img = np.zeros((H, W, 3), dtype=np.float32)
+    img[...] = 1200.0                            # the pedestal
+    # three "white" stars whose R is 10 % fainter than G and B
+    for (y, x) in ((30, 30), (30, 66), (66, 48)):
+        yy, xx = np.mgrid[y - 6:y + 7, x - 6:x + 7]
+        g = 300.0 * np.exp(-(((yy - y) ** 2 + (xx - x) ** 2) / (2 * 2.0 ** 2)))
+        img[y - 6:y + 7, x - 6:x + 7, 0] += 0.90 * g     # R: 10 % low
+        img[y - 6:y + 7, x - 6:x + 7, 1] += g
+        img[y - 6:y + 7, x - 6:x + 7, 2] += g
+
+    class _FakeWCS:                                  # the positions are exact
+        def all_world2pix(self, ra, dec, origin):
+            return np.asarray(ra), np.asarray(dec)
+
+    import pandas as pd
+    rows = [{"ra": 30.0, "dec": 30.0, "phot_g_mean_mag": 10.0, "bp_rp": 0.7},
+            {"ra": 30.0, "dec": 66.0, "phot_g_mean_mag": 10.0, "bp_rp": 0.7},
+            {"ra": 66.0, "dec": 48.0, "phot_g_mean_mag": 10.0, "bp_rp": 0.7}]
+    # project_catalog reads ra/dec as pixels through the fake WCS
+    import astrostack.finish_guided as fg
+    import pytest as _pytest
+
+    def _fake_project(wcs, shape, cache_path, mag_limit=18.0):
+        return (np.array([30.0, 30.0, 66.0]),
+                np.array([30.0, 66.0, 48.0]),
+                np.array([10.0, 10.0, 10.0]),
+                np.array([0.7, 0.7, 0.7]))
+
+    orig = fg.project_catalog
+    fg.project_catalog = _fake_project
+    try:
+        out, gains, n = white_balance_from_catalog(img, _FakeWCS(), "x.csv")
+    finally:
+        fg.project_catalog = orig
+    assert n == 3
+    # the measured colour is R 10 % low -> gains must fix it (~1/0.9)
+    assert gains[0] == _pytest.approx(1.0 / 0.90, rel=0.05)
+    assert gains[1] == 1.0
+    assert gains[2] == _pytest.approx(1.0, abs=0.05)

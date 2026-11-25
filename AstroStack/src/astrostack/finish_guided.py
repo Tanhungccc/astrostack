@@ -504,18 +504,29 @@ def white_balance_from_catalog(rgb: np.ndarray, wcs, cache_path,
         if not np.isfinite(c) or not (0.5 <= c <= 0.9):
             continue
         xi, yi = int(round(x)), int(round(y))
-        if xi < 2 or yi < 2 or xi > W - 3 or yi > H - 3:
+        if xi < 12 or yi < 12 or xi > W - 13 or yi > H - 13:
             continue
-        stamp = rgb[yi - 2:yi + 3, xi - 2:xi + 3]
-        if stamp.shape != (5, 5, 3) or not np.isfinite(stamp).all():
+        # card 153 (user audit 2026-11-24): the colour must come from the
+        # SKY-SUBTRACTED star signal (aperture minus local annulus), never
+        # from raw pixels that still carry the ~1200-ADU pedestal.  The old
+        # raw 5x5 medians diluted a real 10-15 % colour signal about 50x
+        # ((1200+20)/(1200+23) = 0.9975) so the gains read as identity and
+        # the WB was a no-op wearing a measurement's clothes.
+        big = rgb[yi - 11:yi + 12, xi - 11:xi + 12]
+        if big.shape != (23, 23, 3) or not np.isfinite(big).all():
             continue
-        # card 152: the old "> 240 ADU above background" gate was an
-        # unsourced absolute constant on a 5x5 MEDIAN -- against a 1200-ADU
-        # pedestal only the handful of brightest stars cleared it (measured:
-        # 28 white candidates -> 1 survivor -> WBSTARS=1 and the WB silently
-        # became the identity).  snap_catalog_stars already guarantees each
-        # position sits on a >=20-sigma real peak; that is the gate.
-        samples.append([float(np.median(stamp[..., i])) for i in range(3)])
+        yy, xx = np.mgrid[yi - 11:yi + 12, xi - 11:xi + 12]
+        rr = np.hypot(yy - yi, xx - xi)
+        annulus = (rr >= 6.0) & (rr <= 11.0)
+        aperture = rr <= 2.5
+        if int(annulus.sum()) < 20 or int(aperture.sum()) < 5:
+            continue
+        sky_c = [float(np.median(big[..., ch][annulus])) for ch in range(3)]
+        sig = [float(np.median(big[..., ch][aperture])) - sky_c[ch]
+               for ch in range(3)]
+        if not np.isfinite(sig).all() or sig[1] <= 0:
+            continue                       # no real G signal here
+        samples.append(sig)
     if len(samples) < 3:
         return rgb, (1.0, 1.0, 1.0), len(samples)
     med = np.nanmedian(np.asarray(samples), axis=0)
