@@ -564,6 +564,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         so falling back to ``IntegratedPipeline.process`` here would reintroduce
         the bug in a new file.
     """
+    _t_run_start = time.perf_counter()
+    _phases: dict[str, float] = {}
     frames = resolve_frames(inputs)
     out = Path(output)
     if services is not None:
@@ -769,6 +771,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     else:
         from astrostack.fits_stack import stack_fits
 
+        _t_engine_start = time.perf_counter()
+        _phases["pre_analysis_s"] = round(_t_engine_start - _t_run_start, 3)
         stack_fits(input_paths=[str(f) for f in frames], output_path=str(out),
                   warm_site_map=warm_map,
                    overwrite=overwrite, resume=resume, **kwargs)
@@ -824,6 +828,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             ).fwhm_px
         except Exception:
             engine_fwhm = None
+        _t_post_start = time.perf_counter()
+        _phases["engine_s"] = round(_t_post_start - _t_engine_start, 3)
         services_result = apply_services(out, services,
                                          stage_trace=stage_trace)
     if on_self_check not in ("raise", "record"):
@@ -955,6 +961,10 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             disk_mb = (None if master_disk is None else master_disk / 1e6)
             actuals_info = {
                 "wall_s": round(float(seconds), 2),
+                # AP-29 (card 157): non-overlapping phase split of the wall.
+                "phase_wall_s": dict(_phases),
+                "post_stack_s": round(time.perf_counter() - _t_post_start, 3),
+                "run_total_s": round(time.perf_counter() - _t_run_start, 3),
                 "predicted_wall_s": round(float(_est.wall_s), 2),
                 "error_pct": (round(100.0 * (seconds - _est.wall_s)
                                     / _est.wall_s, 1)
