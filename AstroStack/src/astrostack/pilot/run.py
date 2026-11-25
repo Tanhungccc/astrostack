@@ -861,6 +861,33 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 session_fwhm = float(analysis.get("median_fwhm") or 0.0) or None
             except (TypeError, ValueError):
                 session_fwhm = None
+        # card 156 (user): the regression check used TWO estimators -- the
+        # master's fwhm from measure_master_evidence (beauty basis) against
+        # the session median from the analyzer (star-detection basis).  On
+        # M45 those disagree 1.21x on the SAME frames (3.45 vs 2.86 px),
+        # which is what pushed master/session to 1.227 at 20 frames and
+        # tripped the 1.30 gate at 3 frames (3.56 vs 2.57).  The measured
+        # reality in ONE basis (both sides beauty): 1.03-1.07 across
+        # N = 3/5/10/20 -- the master fwhm is constant in N (3.55-3.60), so
+        # this is NOT small-sample noise; the widening floor is the
+        # debayer/warp interpolation (~0.9 px in quadrature).  The session
+        # median is therefore re-measured in the BEAUTY basis from up to 3
+        # frames, so both sides of the ratio are one estimator.
+        if frames:
+            try:
+                from astrostack.qc.beauty_metrics import measure_master as _mb
+
+                _basis = []
+                for _fp in frames[:3]:
+                    _img = np.asarray(fits.getdata(_fp), dtype=np.float32)
+                    if _img.ndim == 3:
+                        _img = _img[0]
+                    _basis.append(_mb(_img, pattern=None, exposure_s=1.0,
+                                      ceiling=None).fwhm_px)
+                if _basis:
+                    session_fwhm = float(np.median(_basis))
+            except Exception:
+                pass
         master_ev = measure_master_evidence(
             np.asarray(fits.getdata(out), dtype=np.float32),
             session_fwhm_px=session_fwhm,

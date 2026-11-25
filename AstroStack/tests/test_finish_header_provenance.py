@@ -217,3 +217,29 @@ def test_chroma_record_cards_are_scalars():
     stamp_chroma_record(h2, {"tiles": 2, "status": "too few background tiles"})
     assert h2["CHRTILES"] == 2
     assert "CHR0BEF" not in h2
+
+
+def test_scnrnpro_is_stamped_on_the_written_artifact(tmp_path):
+    """Card 155 (user): SCNRNPRO -- the protected-pixel count the user asked
+    for in card 145 -- was NOT on the exported header (grep found it nowhere
+    in the product).  This pins it on the actual .fits artefact, and pins the
+    UNIT of the G-shift cards: ADU, not percent (a table of mine labelled
+    them % again -- the header comment is the contract)."""
+    from astropy.io import fits as _fits
+
+    from astrostack.integration.services import run_auto_finish
+
+    main = tmp_path / "m.fits"
+    rng = np.random.default_rng(11)
+    data = np.full((3, 256, 256), 900.0, dtype=np.float32)
+    data += rng.normal(0.0, 3.0, data.shape).astype(np.float32)   # real noise
+    data[0] += 2.0
+    data[1, 20, 20] = 5000.0      # a star so the protect mask is non-empty
+    _fits.writeto(main, data, overwrite=True)
+    finish_path = run_auto_finish(main, None)
+    h = _fits.getheader(finish_path)
+    assert h["SCNRNPRO"] >= 0                      # the evidence card exists
+    # the G-shift cards are ADU (the header comment is the unit contract)
+    for key in ("SCNRGPRO", "SCNRGSKY"):
+        if h.get(key) is not None:
+            assert "ADU" in str(_fits.getheader(finish_path).comments[key])

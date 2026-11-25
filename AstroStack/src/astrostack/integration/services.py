@@ -733,9 +733,11 @@ def run_auto_finish(
     # card 148: the SCNR's own effect, measured where it ran (in-memory, no
     # extra pass): protected pixels vs the rest.  The walk's SCNRCORE/SCNRSKY
     # were target-specific; these two numbers are the generic record.
+    # card 155: always stamped -- 0 is honest provenance ("the SCNR ran with
+    # NO protection"), an absent card is not.
     scnr_shift = {"protected": None, "unprotected": None,
                   "nprotect": (int(np.count_nonzero(protect))
-                               if protect is not None else None)}
+                               if protect is not None else 0)}
     try:
         _dg = data[..., 1] - _g_before
         _fin = np.isfinite(_dg)
@@ -808,7 +810,7 @@ def run_auto_finish(
         hdu.header["SCNRGSKY"] = (
             float(scnr_shift["unprotected"]),
             "mean G shift on unprotected px, ADU (card 148)")
-    if scnr_shift.get("nprotect") is not None:
+    if scnr_shift.get("nprotect") is not None:   # always (0 = unprotected)
         hdu.header["SCNRNPRO"] = (
             int(scnr_shift["nprotect"]),
             "px protected from SCNR (card 145 evidence, card 155)")
