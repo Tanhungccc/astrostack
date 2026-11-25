@@ -24,8 +24,14 @@ Model (every constant carries its source — doctrine #9; history rescales it)::
   export 3.6 s + guided/BE/protect 2.0 s).
 * ``FULLFRAME_BYTES_PER_PX = 28 * 4`` — card 132 measured ONE full-frame
   service call at 28× the frame's float32 size (the largest allocation class
-  in the chain).
-* ``MASTER_BYTES_PER_PX = 12`` — the master is a float32 ``(3, H, W)``.
+  in a single call).  ``CHAIN_INFLIGHT = 5`` — the whole finish chain holds
+  several such buffers at once: measured peak 4767.6 MB on the 8.29-Mpx
+  session = 5.1× the single-call footprint (card 154; the old model guessed
+  ONE call and underestimated the peak 4.6× — the planner then said
+  ``streamed: false`` while the run was already over the machine's free
+  RAM).
+* ``MASTER_BYTES_PER_PX = 12
+CHAIN_INFLIGHT = 5        # card 154: measured chain-wide buffer multiplier`` — the master is a float32 ``(3, H, W)``.
 
 The estimator is deliberately simple and *measured*: its job is to say "about
 this long, and here is how sure I am", not to be exact.  ``scale`` (median of
@@ -58,6 +64,7 @@ SEED_FRAME_S = 1.25
 SEED_MPX_S = 1.218
 FULLFRAME_BYTES_PER_PX = 28 * 4
 MASTER_BYTES_PER_PX = 12
+CHAIN_INFLIGHT = 5        # card 154: measured chain-wide buffer multiplier
 
 # --- history rules (card 95 §6.1) -----------------------------------------
 SEED_CONFIDENCE = 0.10          # "seed 10 % (timing from another machine)"
@@ -83,10 +90,17 @@ def need_ram_bytes(frame_px: int, out_px: int) -> int:
     """What the run will want in RAM: one full-frame service call + the master.
 
     The engine streams frames (Chronos Đ1), so this does NOT grow with the
-    frame count — it grows with the biggest single allocation class (a
-    full-frame call, card 132) plus the float32 master that stays resident.
+    frame count — it grows with the biggest allocation class (a full-frame
+    call, card 132) times how many of them the chain holds at once (card
+    154), plus the float32 master that stays resident.
+
+    This number drives the ``streamed`` flag (``need > 3/4 free RAM``): an
+    underestimate here is operational, not cosmetic — it leaves the planner
+    claiming "no streaming needed" while the run is already past the
+    machine's free RAM (measured: need 1028 MB vs peak 4767 MB on free RAM
+    3908 MB).
     """
-    return int(frame_px * FULLFRAME_BYTES_PER_PX
+    return int(frame_px * FULLFRAME_BYTES_PER_PX * CHAIN_INFLIGHT
                + out_px * MASTER_BYTES_PER_PX)
 
 

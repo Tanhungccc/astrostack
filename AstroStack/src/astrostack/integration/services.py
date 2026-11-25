@@ -321,6 +321,35 @@ def stamp_chroma_record(header, chroma) -> None:
                             f"chroma flatten {key} (card 147)")
 
 
+def registration_shifts_from_history(header) -> dict | None:
+    """The registration shifts the engine recorded — card 154.
+
+    ``{"dx_px": [min, max], "dy_px": [min, max], "n": n}`` from the ``REG
+    nnnn map0/map1`` affine translations (the authoritative transform, in
+    pixels).  This is the MEASURED dither: the regime layer used to record
+    only the header's DITHERED/DITHER claim ("header-claim:no" on a session
+    whose frames jump 78 px), which is exactly the decided-vs-applied
+    honesty problem (S31) at the measurement level.
+    """
+    import re
+
+    pat = re.compile(r"REG (\d+) map([01])=(-?[\d.]+),(-?[\d.]+),(-?[\d.]+)")
+    frames: dict[int, dict[int, tuple[float, float, float]]] = {}
+    for card in header.get("HISTORY", []):
+        m = pat.match(str(card).strip())
+        if m:
+            frames.setdefault(int(m.group(1)), {})[m.group(2)] = (
+                float(m.group(3)), float(m.group(4)), float(m.group(5)))
+    full = [tr for tr in frames.values() if "0" in tr and "1" in tr]
+    if not full:
+        return None
+    tx = [tr["0"][2] for tr in full]
+    ty = [tr["1"][2] for tr in full]
+    return {"dx_px": [round(min(tx), 2), round(max(tx), 2)],
+            "dy_px": [round(min(ty), 2), round(max(ty), 2)],
+            "n": len(full)}
+
+
 def coverage_border_from_history(header, shape) -> tuple[int, int, int, int] | None:
     """``(left, right, top, bottom)`` margins where coverage < 100 % (card 148).
 

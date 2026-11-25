@@ -50,13 +50,20 @@ def test_seed_wall_model_matches_the_measured_20_frame_ledger():
     assert model_wall_s(0, 8_294_400) == 0.0
 
 
-def test_ram_model_is_the_measured_fullframe_footprint_plus_the_master():
+def test_ram_model_is_the_measured_chain_inflight_footprint():
     """Card 132: one full-frame service call = 28x the frame's float32 size;
-    the resident master is a float32 (3, H, W) = 12 B/output px."""
+    card 154: the finish chain holds CHAIN_INFLIGHT=5 of them at once
+    (measured peak 4767.6 MB on the 8.29-Mpx session); the resident master
+    is a float32 (3,H,W) = 12 B/output px.  The number drives the streamed
+    flag, so an underestimate is operational (measured: 1028 MB predicted vs
+    4767 MB peak on 3908 MB free -- the planner said "no streaming needed"
+    while the run was already past the machine's free RAM).
+    """
+    from astrostack.pilot.estimate import CHAIN_INFLIGHT
+
     need = need_ram_bytes(8_294_400, 8_294_400)
-    assert need == 8_294_400 * (28 * 4 + 12)
-    # streaming means the frame COUNT does not grow the footprint
-    assert need_ram_bytes(8_294_400, 8_294_400) == need
+    assert need == 8_294_400 * (28 * 4 * CHAIN_INFLIGHT + 12)
+    assert abs(need / 1e6 - 4767.6) / 4767.6 < 0.05   # within 5 % of measured
 
 
 def test_disk_model_names_its_two_variants():

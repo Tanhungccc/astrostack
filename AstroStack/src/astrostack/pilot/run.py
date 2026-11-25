@@ -304,6 +304,9 @@ class RunResult:
     #: vector instead of an anecdote.
     regime: Any = None
     outcome: Any = None
+    #: card 154: the plan as AUDITED (the applied flags follow the services
+    #: that actually ran) — frozen dataclass, so it travels as a field.
+    plan_audit: Any = None
 
     def summary(self) -> str:
         excluded = self.frames_excluded
@@ -400,7 +403,7 @@ class RunResult:
             "outcome": self.outcome,
             "services": (self.services.as_dict()
                          if self.services is not None else None),
-            "plan": _plan_dict(self.plan),
+            "plan": self.plan_audit or _plan_dict(self.plan),
             "engine_kwargs": {k: (str(v) if isinstance(v, Path) else v)
                               for k, v in self.kwargs.items()},
         }
@@ -953,6 +956,26 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     # AP-20 M1 / card 141: post-run outcome for the corpus — the sky-glow and
     # FPN axes are unknown pre-run and get their values HERE from the
     # measurements the chain already made (self-check block + warm-site map).
+    # card 154 (user): the regime's dither axis must carry the MEASURED
+    # shifts from the engine's REG transforms, not just the header claim
+    # ("header-claim:no" on a session whose frames jump 78 px).
+    if isinstance(regime_info, dict) and "error" not in regime_info:
+        try:
+            from astrostack.integration.services import (
+                registration_shifts_from_history as _shifts,
+            )
+
+            from astropy.io import fits as _fits
+
+            shifts = _shifts(_fits.getheader(out))
+            if shifts:
+                regime_info["dither"] = (
+                    f"measured:dx{shifts['dx_px']}dy{shifts['dy_px']}px")
+                regime_info["dither_source"] = (
+                    f"engine REG maps ({shifts['n']} frames)")
+        except Exception:
+            pass
+
     outcome_info: Any = None
     try:
         from astrostack.pilot.regime import fold_outcome
@@ -962,6 +985,32 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     except Exception as exc:
         outcome_info = {"error": f"{type(exc).__name__}: {exc}"}
 
+    # card 154 (user): decided != applied means the audit must follow the
+    # SERVICES that actually ran (S31).  The plan labels `colour` (the Gaia
+    # WB / PCC) and `finish` (the auto-finish chain) used to report
+    # applied=false even when both ran.
+    plan_audit = _plan_dict(plan)
+    if services_result is not None:
+        ran = set(getattr(services_result, "applied", []) or [])
+        if "auto_finish" in ran or getattr(services_result, "finish_path", None):
+            plan_audit["finish"]["applied"] = True
+            plan_audit["finish"]["applied_by"] = (
+                "auto_finish service (finish artifact written)")
+        if "color_calibrate" in ran:
+            plan_audit["colour"]["applied"] = True
+            plan_audit["colour"]["applied_by"] = "color_calibrate service"
+        _fp = getattr(services_result, "finish_path", None)
+        if _fp:
+            try:
+                from astropy.io import fits as _fits
+
+                if int(_fits.getheader(_fp).get("WBSTARS") or 0) > 0:
+                    plan_audit["colour"]["applied"] = True
+                    plan_audit["colour"]["applied_by"] = (
+                        "Gaia WB (guided pass, WBSTARS>0)")
+            except Exception:
+                pass
+
     res = RunResult(plan=plan, master=out, audit=audit_path_for(out),
                     kwargs=kwargs, n_frames=len(frames), seconds=seconds,
                     engine_facts=facts, services=services_result,
@@ -969,7 +1018,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                     self_check=self_check_info,
                     warm_sites=warm_map_info,
                     estimate=estimate_info, actuals=actuals_info,
-                    regime=regime_info, outcome=outcome_info)
+                    regime=regime_info, outcome=outcome_info,
+                    plan_audit=plan_audit)
     audit_path_for(out).write_text(json.dumps(res.as_dict(), indent=1,
                                               ensure_ascii=False), encoding="utf-8")
     if self_check_info is not None and not self_check_info["ok"] \
