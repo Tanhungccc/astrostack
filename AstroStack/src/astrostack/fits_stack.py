@@ -3142,6 +3142,55 @@ def _frame_rejection_reason(
     return None
 
 
+def screening_stats_from_data(
+    data: np.ndarray,
+    path: Path,
+    shape: tuple[int, int],
+    *,
+    stat_policy=None,
+    cfa_pattern: str | None = None,
+    want_medians: bool = False,
+    want_class_mads: bool = False,
+    want_warm: bool = False,
+):
+    """The screening verdict + statistics for ONE frame's already-read bytes.
+
+    Card 161 (user): one implementation shared by the engine's screening
+    read and by any pass that ALREADY holds the frame (the quality gate's
+    read) -- reusing those bytes is what drops the ramp_gate's 100 extra
+    full-frame reads.  Values are identical to the screening route because
+    the same functions see the same float32 array.
+
+    Returns ``(reason, stat, medians, class_mads, warm_flags)``.
+    """
+    from astrostack.quality.auto_exclusion import frame_stats_from_data
+
+    reason = _frame_rejection_reason(path, shape, data=data)
+    stat = (
+        None
+        if reason is not None
+        else frame_stats_from_data(path, data, stat_policy)
+    )
+    medians = None
+    if want_medians and stat is not None and cfa_pattern is not None:
+        medians = _cfa_class_medians(data, cfa_pattern)
+    class_mads = None
+    warm_flags = None
+    if want_warm and stat is not None:
+        from astrostack.cosmetic import warm_excess_flags
+
+        _mads_holder: dict = {}
+        warm_flags = warm_excess_flags(
+            data, sigma=8.0, class_mads=None, class_mads_out=_mads_holder,
+        )
+        class_mads = _mads_holder.get("class_mads")
+    elif want_class_mads and stat is not None:
+        from astrostack.cosmetic import _class_mads_from, class_mads_device_module
+
+        class_mads = _class_mads_from(data, cp=class_mads_device_module())
+    return reason, stat, medians, class_mads, warm_flags
+
+
 def _screen_frames(
     paths: Sequence[Path],
     shape: tuple[int, int],
@@ -3153,6 +3202,7 @@ def _screen_frames(
     cfa_medians_out: dict[Path, dict[str, float]] | None = None,
     cosmetic_mads_out: dict[Path, np.ndarray] | None = None,
     warm_flags_out: dict[Path, np.ndarray] | None = None,
+    precomputed: dict | None = None,
 ) -> tuple[list[tuple[Path, str]], dict[Path, "FrameStat"]]:
     """Black/corrupt screening riding ONE contiguous read per frame (C1b).
 
@@ -3181,6 +3231,26 @@ def _screen_frames(
     stats: dict[Path, "FrameStat"] = {}
     if height * width < _FRAME_REJECTION_MIN_PIXELS:
         return rejected, stats
+    # card 161 (user): stats already computed on bytes another pass held --
+    # skip the extra full-frame read for those frames entirely.
+    cached_paths = set((precomputed or {}).keys())
+    if cached_paths:
+        for _p in list(paths):
+            _res = (precomputed or {}).get(_p)
+            if _res is None:
+                continue
+            _reason, _stat, _med, _cm, _wf = _res
+            if _reason is not None:
+                rejected.append((_p, _reason))
+            else:
+                stats[_p] = _stat
+                if cfa_medians_out is not None and _med is not None:
+                    cfa_medians_out[_p] = _med
+                if cosmetic_mads_out is not None and _cm is not None:
+                    cosmetic_mads_out[_p] = _cm
+                if warm_flags_out is not None and _wf is not None:
+                    warm_flags_out[_p] = _wf
+        paths = [p for p in paths if p not in cached_paths]
     if stat_policy is None:
         for path in paths:
             reason = _frame_rejection_reason(path, shape, rgb_input=rgb_input)
@@ -3205,51 +3275,14 @@ def _screen_frames(
     ) -> tuple[Path, str | None, "FrameStat | None", dict[str, float] | None,
                np.ndarray | None]:
         data = _read_tile(path, 0, height)
-        reason = _frame_rejection_reason(path, shape, data=data)
-        stat = (
-            None
-            if reason is not None
-            else frame_stats_from_data(path, data, stat_policy)
+        reason, stat, medians, class_mads, warm_flags = screening_stats_from_data(
+            data, path, shape,
+            stat_policy=stat_policy,
+            cfa_pattern=(cfa_patterns or {}).get(path),
+            want_medians=cfa_medians_out is not None,
+            want_class_mads=cosmetic_mads_out is not None and warm_flags_out is None,
+            want_warm=warm_flags_out is not None,
         )
-        # C2' (card 84): the equalize_cfa whole-frame class medians ride
-        # THIS read too (Chronos Đ4 — one frame is read once).  Values are
-        # bit-identical to the standalone reader route: both apply
-        # _cfa_class_medians to the same raw-mosaic pixels.
-        medians: dict[str, float] | None = None
-        if cfa_medians_out is not None and stat is not None:
-            pattern = (cfa_patterns or {}).get(path)
-            if pattern is not None:
-                medians = _cfa_class_medians(data, pattern)
-        # Card 89/127/129: the cosmetic colour-class floors are whole-frame
-        # statistics (the window-local statistic made the hot/warm
-        # thresholds tile-geometry dependent).  Card 129: they ride the
-        # warm-flag device pass itself — ONE device pass per frame
-        # computes both the flags and the floors (Chronos Đ4), so the
-        # separate serialised class-MAD call (9.4 s of the 20-frame
-        # screening, card 127's stage map) is gone.  Values are the same
-        # whole-frame floors (the shared pure core of card 89/105 pins).
-        class_mads: np.ndarray | None = None
-        warm_flags: np.ndarray | None = None
-        if warm_flags_out is not None and stat is not None:
-            from astrostack.cosmetic import warm_excess_flags
-
-            _mads_holder: dict = {}
-            warm_flags = warm_excess_flags(
-                data, sigma=8.0, class_mads=None,
-                class_mads_out=_mads_holder,
-            )
-            class_mads = _mads_holder.get("class_mads")
-        elif cosmetic_mads_out is not None and stat is not None:
-            from astrostack.cosmetic import (
-                _class_mads_from, class_mads_device_module,
-            )
-
-            # Card 105: the device path releases the GIL that np.median
-            # holds (25 % of the engine's thread time was serialised
-            # here); values are bit-identical, pinned.
-            class_mads = _class_mads_from(
-                data, cp=class_mads_device_module()
-            )
         return path, reason, stat, medians, class_mads, warm_flags
 
     workers = workers if workers and workers > 0 else _cpu_worker_count()
@@ -5495,6 +5528,7 @@ def stack_fits(
     reject_saturated: bool = False,
     warm_fraction: float = 0.0,
     warm_site_map: np.ndarray | None = None,
+    screening_cache: "dict | None" = None,
     cfa_split: bool = False,
     normalize: str = "none",
     filter_fwhm_min: float | None = None,
@@ -6171,6 +6205,7 @@ def stack_fits(
     )
     rejected_frames, ramp_stats_by_path = _screen_frames(
         paths, shape,
+        precomputed=screening_cache,
         rgb_input=rgb_input,
         stat_policy=_ramp_policy,
         workers=workers,

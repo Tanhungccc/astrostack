@@ -448,7 +448,7 @@ def format_audit(plan: Plan) -> str:
     return "\n".join(lines)
 
 
-def quality_gate_scores(frames, analysis) -> list:
+def quality_gate_scores(frames, analysis, out_cache: dict | None = None) -> list:
     """The quality gate's per-frame scores (card 106).
 
     The brain's analysis already scored its sample with THIS SAME scorer
@@ -485,6 +485,34 @@ def quality_gate_scores(frames, analysis) -> list:
     ]
     results: dict[int, float | None] = {}
 
+    def _screening_stats(f, data) -> None:
+        # card 161 (user): the screening statistics ride THIS read (the same
+        # float32 full-frame bytes the engine's ramp gate would re-read) --
+        # identical values, one pass instead of two.
+        if out_cache is None:
+            return
+        try:
+            from astrostack.fits_stack import screening_stats_from_data
+            from astrostack.quality.auto_exclusion import ExclusionPolicy
+
+            _hdr = _fits.getheader(f)
+            _pat = None
+            try:
+                from astrostack.fits_io import detect_cfa_pattern
+
+                _pat = detect_cfa_pattern(_hdr)
+            except Exception:
+                _pat = None
+            out_cache[f] = screening_stats_from_data(
+                data, f, (data.shape[0], data.shape[1]),
+                stat_policy=ExclusionPolicy(),
+                cfa_pattern=_pat,
+                want_medians=True,
+                want_warm=True,
+            )
+        except Exception:
+            pass
+
     def _score_one(item) -> None:
         index, f = item
         try:
@@ -492,6 +520,7 @@ def quality_gate_scores(frames, analysis) -> list:
             results[index] = (
                 float(assess_image_quality(data)["score"]) if data.size else None
             )
+            _screening_stats(f, data)
         except Exception:
             results[index] = None
 
@@ -565,7 +594,12 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         the bug in a new file.
     """
     _t_run_start = time.perf_counter()
+    _t_post_start = _t_run_start          # overwritten after the engine
+    _io_by_phase: dict = {}
     _phases: dict[str, float] = {}
+    #: card 161: screening statistics computed on the quality gate's own
+    #: bytes -- the ramp gate must not re-read frames that are already here.
+    screening_cache: dict = {}
     frames = resolve_frames(inputs)
     out = Path(output)
     if services is not None:
@@ -653,7 +687,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
 
         from astrostack.integration.pipeline import assess_image_quality
 
-        scored: list = quality_gate_scores(frames, analysis)
+        scored: list = quality_gate_scores(frames, analysis, out_cache=screening_cache)
         keep = select_frames_by_quality(
             scored, float(plan.quality_threshold.value)
         )
@@ -679,6 +713,41 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 f"({len(dropped)} scored below {plan.quality_threshold.value}); "
                 "lower the threshold — nothing to stack"
             )
+
+    # card 161: fill the cache for frames the gate did not re-read (their
+    # score came from the analysis sample) -- this read REPLACES the ramp
+    # gate's own full-frame read for those frames.
+    if screening_cache is not None:
+        import numpy as np
+        from astropy.io import fits as _fits
+
+        def _fill_one(_f):
+            if _f in screening_cache:
+                return
+            try:
+                _d = np.asarray(_fits.getdata(_f, memmap=False),
+                                dtype=np.float32)
+                _hdr = _fits.getheader(_f)
+                try:
+                    from astrostack.fits_io import detect_cfa_pattern
+
+                    _pat = detect_cfa_pattern(_hdr)
+                except Exception:
+                    _pat = None
+                from astrostack.fits_stack import screening_stats_from_data
+                from astrostack.quality.auto_exclusion import ExclusionPolicy
+
+                screening_cache[_f] = screening_stats_from_data(
+                    _d, _f, (_d.shape[0], _d.shape[1]),
+                    stat_policy=ExclusionPolicy(), cfa_pattern=_pat,
+                    want_medians=True, want_warm=True)
+            except Exception:
+                pass
+
+        from concurrent.futures import ThreadPoolExecutor as _Pool
+
+        with _Pool(max_workers=min(8, max(2, len(frames)))) as _pool:
+            list(_pool.map(_fill_one, frames))
 
     # Card 70 / AP-24: the session's repeat-site warm/hot map — sites flagged
     # in >= 75 % of the frames at the same detector coordinate are thermal
@@ -780,6 +849,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         except Exception:
             _io_mark = {"calls": 0, "seconds": 0.0, "bytes": 0}
         stack_fits(input_paths=[str(f) for f in frames], output_path=str(out),
+                   screening_cache=screening_cache,
                   warm_site_map=warm_map,
                    overwrite=overwrite, resume=resume, **kwargs)
     seconds = time.perf_counter() - t0
