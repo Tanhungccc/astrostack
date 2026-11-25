@@ -979,6 +979,40 @@ def _epf_denoise_plane(plane: np.ndarray) -> np.ndarray:
     return np.where(valid, out, np.nan).astype(np.float32)
 
 
+def extended_object_mask(image: np.ndarray, *, k: float = 2.0,
+                         smooth: float = 6.0, dilate: int = 9) -> np.ndarray:
+    """Boolean mask of REAL extended signal (nebula, stars) — card 151.
+
+    ``True`` where the local (lightly smoothed) level sits ``k`` robust
+    sigmas above the sky: the tiles the background fit must NOT sample.
+    This is what stops a tiled BE from eating the [O III] core of a nebula
+    that is bigger than a tile.
+    """
+    img = np.asarray(image, dtype=np.float32)
+    finite = np.isfinite(img)
+    filled = np.where(finite, img, 0.0).astype(np.float32)
+    if smooth and smooth > 0:
+        from scipy import ndimage as _ndi
+
+        level = _ndi.gaussian_filter(filled, float(smooth))
+    else:
+        level = filled
+    vals = img[finite]
+    if vals.size == 0:
+        return np.zeros(img.shape, dtype=bool)
+    med = float(np.median(vals))
+    rs = 1.4826 * float(np.median(np.abs(vals - med)))
+    if rs <= 0:
+        return np.zeros(img.shape, dtype=bool)
+    m = (level > med + float(k) * rs) & finite
+    if dilate and dilate > 1:
+        from scipy import ndimage as _ndi
+
+        m = _ndi.binary_dilation(
+            m, structure=np.ones((int(dilate), int(dilate)), bool))
+    return m
+
+
 def process_background_and_noise(
     input_path: Path,
     output_path: Path,
@@ -990,6 +1024,7 @@ def process_background_and_noise(
     ghost_mask: bool = False,
     transient_mask: bool = False,
     background_model: str = "low-order",
+    background_tile: int = 64,
     rbf_smooth: float = 0.0,
     deconv_mode: str | None = None,
     deconv_iters: int = 12,
@@ -1294,7 +1329,15 @@ def process_background_and_noise(
                                     )
                             if background_model == "tiled":
                                 from astrostack.background import tiled_background
-                                region_bg = tiled_background(image, tile_size=64, sigma_clip=3.0)
+                                # card 151: a tile far smaller than the
+                                # object turns the fit into a high-pass
+                                # filter (the [O III] core was eaten hollow
+                                # at tile 64).  The extended-object mask
+                                # keeps every tile sample on real sky.
+                                region_bg = tiled_background(
+                                    image, tile_size=int(background_tile),
+                                    sigma_clip=3.0,
+                                    mask=extended_object_mask(image))
                                 # Card 150: the A4 contract -- the sky LEVEL
                                 # is kept by every model.  The tiled path used
                                 # to subtract it too (sky -> 0) while the
@@ -1532,8 +1575,12 @@ def process_background_and_noise(
                             f"Channel {channel} robust noise sigma",
                         )
                     header.add_history(
-                        "AstroStack subtracted a robust fitted linear or quadratic "
-                        "background surface while preserving the channel center level."
+                        "AstroStack subtracted a robust background surface "
+                        f"({background_model}"
+                        + (f", tile {int(background_tile)}"
+                           if background_model == "tiled" else "")
+                        + ", extended-object masked) while preserving the "
+                        "channel center level."
                     )
                     if denoise:
                         history_noise = {

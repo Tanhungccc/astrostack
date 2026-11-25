@@ -69,7 +69,8 @@ class ServiceOptions:
     auto_finish: bool = False                # BE -> WB -> SCNR -> denoise -> <stem>_finish.fits
     finish_crop: bool = True                 # card 148: crop the <100%-coverage dither border first
     finish_chroma_denoise: bool = True       # card 149: mid-scale chroma denoise
-    finish_bg_model: str = "tiled"            # card 150: BE model (tiled measured best)
+    finish_bg_model: str = "tiled"            # card 151: BE model
+    finish_bg_tile: int = 64                  # card 151: accepted A/B point (with the extended-object mask)
     finish_scnr: float = 0.6
     finish_denoiser: str = "auto"            # "auto" / "onnx" / "nlmeans"
     finish_denoise_luma: bool = True
@@ -388,6 +389,7 @@ def run_auto_finish(
     finish_chroma_flatten: bool = True,
     finish_chroma_denoise: bool = True,
     finish_bg_model: str = "tiled",
+    finish_bg_tile: int = 64,
     export_saturation_boost: float = 1.15,
     log: Optional[logging.Logger] = None,
     stage_trace=None,
@@ -468,6 +470,7 @@ def run_auto_finish(
     process_background_and_noise(
         be_input, be_tmp, tile_mb=256, denoise=False,
         background_model=finish_bg_model,
+        background_tile=finish_bg_tile,
     )
     with open_fits(be_tmp, memmap=False) as hdus:
         data = np.asarray(hdus[0].data, dtype=np.float32)
@@ -475,7 +478,7 @@ def run_auto_finish(
 
     # 4. Denoise: Noise2Astro N2V (ONNX, trained on the user's own
     # stack) when a model is installed; NL-means fallback.
-    chain_tag = "BE(low-order)"
+    chain_tag = f"BE({finish_bg_model})"
     if stage_trace is not None:
         stage_trace.stage("background_extract", data, note=chain_tag)
     channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
@@ -1170,6 +1173,7 @@ def apply_services(
                     finish_chroma_flatten=options.finish_chroma_flatten,
                     finish_chroma_denoise=options.finish_chroma_denoise,
                     finish_bg_model=options.finish_bg_model,
+                    finish_bg_tile=options.finish_bg_tile,
                     export_saturation_boost=options.export_saturation_boost,
                     stage_trace=stage_trace,
                     crop_edges=options.finish_crop,

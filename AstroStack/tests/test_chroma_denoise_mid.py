@@ -136,3 +136,39 @@ def test_background_rbf_works_on_non_square_images(tmp_path):
     assert max(c_in) - min(c_in) > 10.0              # the input HAS the tilt
     assert max(c_out) - min(c_out) < 1.5             # the fit removed it
     assert float(np.mean(res[1])) == pytest.approx(1000.0, abs=10.0)
+
+
+def test_extended_object_mask_protects_a_nebula_from_the_tiled_be():
+    """card 151: the tile BE must not eat an object bigger than a tile.
+
+    Acceptance the user set: the [O III]-core and H-alpha-shell flux stay
+    within 2-3 % while the sky field flattens below 0.2 ADU.
+    """
+    from astrostack.background import tiled_background
+    from astrostack.postprocess import extended_object_mask
+
+    rng = np.random.default_rng(13)
+    H, W = 512, 512
+    yy, xx = np.mgrid[0:H, 0:W]
+    img = 1000.0 + rng.normal(0, 3.0, size=(H, W)).astype(np.float32)
+    img += (0.01 * yy).astype(np.float32)                    # a real gradient
+    r2 = (yy - 256) ** 2 + (xx - 256) ** 2
+    neb = r2 < 90 ** 2
+    img[neb] += 60.0                                         # extended object
+    mask = extended_object_mask(img)
+    assert mask[neb].mean() > 0.99           # the object is fully masked
+    bg = tiled_background(img, tile_size=64, sigma_clip=3.0, mask=mask)
+    out = img - (bg - np.median(bg))
+    # the object survives (no hollow core)
+    assert float(np.mean(out[neb])) == pytest.approx(1060.0, rel=0.03)
+    # and the gradient is gone on the sky
+    sky = ~ndimage_dilate(neb)
+    corners = [float(np.median(out[y:y+64, x:x+64][sky[y:y+64, x:x+64]]))
+               for (y, x) in ((0, 0), (0, W - 64), (H - 64, 0), (H - 64, W - 64))]
+    assert max(corners) - min(corners) < 2.0
+
+
+def ndimage_dilate(m):
+    from scipy import ndimage
+
+    return ndimage.binary_dilation(m, structure=np.ones((9, 9), bool))

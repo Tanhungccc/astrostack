@@ -29,44 +29,91 @@ from astrostack.errors import StackError
 
 
 def tiled_background(image: np.ndarray, tile_size: int = 64,
-                     sigma_clip: float = 3.0, order: int = 3) -> np.ndarray:
+                     sigma_clip: float = 3.0, order: int = 3,
+                     mask: np.ndarray | None = None) -> np.ndarray:
     """Estimate a smooth background surface via tiled median + interpolation.
 
     Returns a 2D float32 background map with the same shape as image.
+
+    Card 151 (the user's two regressions on the tiled BE):
+
+    * **Full coverage.**  The tile grid used to run ``h // tile_size`` tiles
+      from y=0, leaving the ``h % tile_size`` residual strip at the bottom /
+      right OUTSIDE the grid and therefore extrapolated -- measured as a
+      strip of blue/red spots down the right edge (2080 % 64 = 32 px).  The
+      grid now covers every pixel (ceil, partial last tile included).
+    * **Extended-object mask + tile rejection.**  With small tiles the
+      nebula's core IS the tile median and gets subtracted as "local sky"
+      (the [O III] core was eaten hollow at tile 64).  ``mask`` (True =
+      signal) excludes those pixels from the tile statistic, and any tile
+      whose value stays > ``sigma_clip`` robust sigmas above the tile-value
+      median (or has too few unmasked pixels) is REJECTED and filled from
+      its valid neighbours before the smooth interpolation -- a background
+      fit never samples the inside of an extended object.
     """
     img = np.asarray(image, dtype=np.float64)
     if img.ndim != 2:
         raise ValueError("Expected 2D image")
     h, w = img.shape
-    # tile grid
-    nty = max(1, h // tile_size)
-    ntx = max(1, w // tile_size)
+    mask_arr = None if mask is None else np.asarray(mask, dtype=bool)
+    if mask_arr is not None and mask_arr.shape != img.shape:
+        raise ValueError(f"mask must match the image, got {mask_arr.shape}")
+    # FULL coverage: include the partial bottom/right tile (card 151).
+    nty = max(1, -(-h // tile_size))
+    ntx = max(1, -(-w // tile_size))
     ty = np.zeros(nty, dtype=np.float64)
     tx = np.zeros(ntx, dtype=np.float64)
     grid = np.zeros((nty, ntx), dtype=np.float64)
+    valid = np.zeros((nty, ntx), dtype=bool)
+    min_pixels = max(16, (tile_size * tile_size) // 20)   # >=5 % unmasked
     for iy in range(nty):
         for ix in range(ntx):
-            y0 = int(iy * tile_size)
-            y1 = min(h, y0 + tile_size)
-            x0 = int(ix * tile_size)
-            x1 = min(w, x0 + tile_size)
+            y0, y1 = iy * tile_size, min(h, (iy + 1) * tile_size)
+            x0, x1 = ix * tile_size, min(w, (ix + 1) * tile_size)
             patch = img[y0:y1, x0:x1]
-            finite = patch[np.isfinite(patch)]
-            if finite.size == 0:
-                grid[iy, ix] = 0.0
-            else:
-                med = np.median(finite)
-                sd = np.std(finite) + 1e-12
-                inl = finite[np.abs(finite - med) < sigma_clip * sd]
-                grid[iy, ix] = float(np.median(inl)) if inl.size else float(med)
-            # Place the sample at the TILE CENTRE, not its top-left corner.
+            keep = np.isfinite(patch)
+            if mask_arr is not None:
+                keep &= ~mask_arr[y0:y1, x0:x1]
+            vals = patch[keep]
+            if vals.size < min_pixels:
+                valid[iy, ix] = False
+                grid[iy, ix] = np.nan
+                ty[iy] = (y0 + y1 - 1) / 2.0
+                tx[ix] = (x0 + x1 - 1) / 2.0
+                continue
+            med = np.median(vals)
+            sd = np.std(vals) + 1e-12
+            inl = vals[np.abs(vals - med) < sigma_clip * sd]
+            grid[iy, ix] = float(np.median(inl)) if inl.size else float(med)
+            valid[iy, ix] = True
             ty[iy] = (y0 + y1 - 1) / 2.0
             tx[ix] = (x0 + x1 - 1) / 2.0
-    # Guard interpolation order: cubic/quintic need enough grid points.
-    if nty < 2 or ntx < 2:
-        # Constant background (single tile) -- no interpolation possible.
-        return np.full((h, w), float(grid[0, 0]) if grid.size else 0.0,
-                       dtype=np.float32)
+    # Reject outlier tiles (an extended object the mask missed): >3 robust
+    # sigmas from the tile-value median, then fill from valid neighbours.
+    if valid.sum() >= 3:
+        tv = grid[valid]
+        med = float(np.median(tv))
+        rs = float(np.median(np.abs(tv - med))) * 1.4826
+        if rs > 0:
+            out = valid & (np.abs(grid - med) > sigma_clip * rs)
+            valid &= ~out
+            grid[valid & ~np.isfinite(grid)] = med
+    for _ in range(8):
+        holes = ~valid
+        if not holes.any():
+            break
+        filled = np.where(valid, grid, np.nan)
+        for iy, ix in zip(*np.where(holes)):
+            y0, y1 = max(iy - 1, 0), min(iy + 2, nty)
+            x0, x1 = max(ix - 1, 0), min(ix + 2, ntx)
+            nb = filled[y0:y1, x0:x1]
+            nb = nb[np.isfinite(nb)]
+            if nb.size:
+                grid[iy, ix] = float(np.median(nb))
+                valid[iy, ix] = True
+    if not valid.any():
+        return np.zeros((h, w), dtype=np.float32)
+    grid = np.where(valid, grid, float(np.nanmedian(grid[valid])))
     if order >= 3:
         method = "cubic"
     elif order >= 2:

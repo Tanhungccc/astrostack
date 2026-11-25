@@ -112,8 +112,11 @@ def test_finish_header_stamps_noise_refresh_and_provenance(tmp_path):
     from astrostack.integration.services import run_auto_finish
 
     rng = np.random.default_rng(7)
-    data = (np.full((3, 96, 96), 1000.0, dtype=np.float32)
-            + rng.normal(0, 5.0, size=(3, 96, 96)).astype(np.float32))
+    # 256x256 so the chroma flatten has real tiles (its tile is 128 px; on a
+    # smaller frame the step is SKIPPED by design and the cards must not be
+    # expected -- card 147's pin needs the step to actually run)
+    data = (np.full((3, 256, 256), 1000.0, dtype=np.float32)
+            + rng.normal(0, 5.0, size=(3, 256, 256)).astype(np.float32))
     master = tmp_path / "master.fits"
     fits.PrimaryHDU(data).writeto(master)
 
@@ -131,6 +134,13 @@ def test_finish_header_stamps_noise_refresh_and_provenance(tmp_path):
         assert "FINCHAIN" in h
         # the chain-tag semantics are on the record
         assert any("ACCUMULATE" in str(card) for card in h["HISTORY"])
+        # card 147: the chroma record is SCALAR cards, never a dict string
+        # (a dict string truncates at the 68-char card limit and loses values).
+        # On this tiny synthetic the flatten fits no surface ("too few
+        # background tiles") -- CHRTILES is stamped from whatever it measured,
+        # and the per-channel rms cards appear only when a surface was fitted
+        # (pinned separately in test_chroma_record_cards_are_scalars).
+        assert h["CHRTILES"] >= 1   # the record exists; the count is data-dependent
         # the checksum the write claims is VALID (S32-family integrity)
         assert hdul[0].verify_checksum() == 1
 
@@ -181,3 +191,29 @@ def test_finish_header_stamps_wb_gains_when_the_guided_pass_engages(
         assert h["WCSFIELD"] == "c.csv"
         assert h["CTYPE1"] == "RA---TAN"      # the projection itself, stamped
         assert hdul[0].verify_checksum() == 1
+
+def test_chroma_record_cards_are_scalars():
+    """card 147: every value of the record gets its own readable card."""
+    from astropy.io import fits
+
+    from astrostack.integration.services import stamp_chroma_record
+
+    h = fits.Header()
+    stamp_chroma_record(h, {"tiles": 264, "ch0_rms_before": 0.3411,
+                            "ch0_rms_after": 0.3218,
+                            "ch2_rms_before": 0.5047,
+                            "ch2_rms_after": 0.4262})
+    assert h["CHRTILES"] == 264
+    assert h["CHR0BEF"] == pytest.approx(0.3411)
+    assert h["CHR0AFT"] == pytest.approx(0.3218)
+    assert h["CHR2BEF"] == pytest.approx(0.5047)
+    assert h["CHR2AFT"] == pytest.approx(0.4262)
+    # every card is a scalar FITS value, not a truncated dict string
+    for k in ("CHRTILES", "CHR0BEF", "CHR0AFT", "CHR2BEF", "CHR2AFT"):
+        assert isinstance(h[k], float)
+        assert len(str(h[k])) < 20
+    # a partial record stamps only what exists (a skipped fit is honest)
+    h2 = fits.Header()
+    stamp_chroma_record(h2, {"tiles": 2, "status": "too few background tiles"})
+    assert h2["CHRTILES"] == 2
+    assert "CHR0BEF" not in h2
