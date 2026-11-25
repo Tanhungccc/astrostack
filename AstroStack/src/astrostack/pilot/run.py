@@ -992,6 +992,9 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 "io_read_mb": round(float(_io.get("bytes") or 0) / 1e6, 1),
                 "io_read_contract": "seconds=CUMULATIVE THREAD-TIME (pool overlap), not wall (card 159)",
                 "io_read_by_phase": _io_by_phase,
+                # card 160: the post-stack service split (from ServiceResult)
+                "post_phase_s": dict(getattr(services_result, "phase_wall_s", {})
+                                     or {}),
                 "run_total_s": round(time.perf_counter() - _t_run_start, 3),
                 "predicted_wall_s": round(float(_est.wall_s), 2),
                 "error_pct": (round(100.0 * (seconds - _est.wall_s)

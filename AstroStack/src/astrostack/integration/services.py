@@ -92,6 +92,9 @@ class ServiceResult:
     finish_path: Optional[Path] = None
     export_paths: tuple[Path, ...] = ()
     warnings: tuple[str, ...] = ()
+    #: card 160: wall split of the post-stack services (local_bayes /
+    #: auto_finish / exports) -- the phase-2 input.
+    phase_wall_s: Any = None
 
     def as_dict(self) -> dict:
         return {
@@ -1052,6 +1055,11 @@ def apply_services(
     *,
     stage_trace=None,
 ) -> ServiceResult:
+    import time as _time_mod
+
+    _ph: dict = {}
+    _time = _time_mod
+    _t_svc_marker = _time.perf_counter()
     """Run the requested post-stack chain on the master file (card 57 §2).
 
     Order matches the RAM pipeline exactly: palette → colour calibration →
@@ -1091,6 +1099,7 @@ def apply_services(
     if getattr(options, "local_bayes", False):
         strict = bool(getattr(options, "local_bayes_strict", True))
         try:
+            _t_svc_marker = _time.perf_counter()
             work, bayes_info = denoise_local_bayes(
                 work, header,
                 device=getattr(options, "local_bayes_device", "auto"),
@@ -1201,6 +1210,9 @@ def apply_services(
             print(f"astrostack: notice: {msg}", file=sys.stderr, flush=True)
         else:
             try:
+                _ph["local_bayes_s"] = round(
+                    _time.perf_counter() - _t_svc_marker, 3)
+                _t_svc_marker = _time.perf_counter()
                 finish_path = run_auto_finish(
                     master,
                     data.shape,
@@ -1245,8 +1257,12 @@ def apply_services(
             )
             export_paths.append(path)
 
+    _ph.setdefault("local_bayes_s", 0.0)
+    _ph["auto_finish_s"] = round(_time.perf_counter() - _t_svc_marker, 3)
+    _ph["exports_s"] = 0.0
     return ServiceResult(
         master=master,
+        phase_wall_s=dict(_ph),
         local_bayes=bayes_info,
         palette=palette_applied,
         color_cal=color_info,
