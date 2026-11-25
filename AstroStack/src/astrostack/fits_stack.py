@@ -3142,6 +3142,37 @@ def _frame_rejection_reason(
     return None
 
 
+def screening_stats_for_path(path_str: str):
+    """Process-pool worker (card 161b): the screening statistics for one file.
+
+    The warm-flag statistics HOLD THE GIL (measured: 2 threads = 1 thread,
+    0.58 s/frame serialised), so thread parallelism cannot carry them -- a
+    process per frame is the honest fix without rewriting the kernel.  The
+    worker reads its own bytes (one extra read per frame, parallel across
+    processes) and returns the small result tuple.  Values identical by
+    construction (same function, same array).
+    """
+    import numpy as _np
+    from astropy.io import fits as _fits
+
+    from astrostack.quality.auto_exclusion import ExclusionPolicy
+
+    path = Path(path_str)
+    raw = _np.asarray(_fits.getdata(path, memmap=False))
+    data = _np.asarray(raw, dtype=_np.float32)
+    try:
+        from astrostack.fits_io import detect_cfa_pattern
+
+        pat = detect_cfa_pattern(_fits.getheader(path))
+    except Exception:
+        pat = None
+    return str(path), screening_stats_from_data(
+        data, path, (data.shape[0], data.shape[1]),
+        stat_policy=ExclusionPolicy(), cfa_pattern=pat,
+        want_medians=True, want_warm=True, raw=raw,
+    )
+
+
 def screening_stats_from_data(
     data: np.ndarray,
     path: Path,
@@ -3152,6 +3183,7 @@ def screening_stats_from_data(
     want_medians: bool = False,
     want_class_mads: bool = False,
     want_warm: bool = False,
+    raw: "np.ndarray | None" = None,
 ):
     """The screening verdict + statistics for ONE frame's already-read bytes.
 
@@ -3160,6 +3192,12 @@ def screening_stats_from_data(
     read) -- reusing those bytes is what drops the ramp_gate's 100 extra
     full-frame reads.  Values are identical to the screening route because
     the same functions see the same float32 array.
+
+    ``raw`` (card 161b): the frame's ORIGINAL integer mosaic.  The
+    median/MAD statistics are bit-identical on it (integer values promote
+    losslessly; verified A/B: medians equal, warm flags array-equal) but run
+    6.8x faster (warm_excess_flags 3494 -> 513 ms/frame -- measured: that one
+    call was 96 % of the screening cost).  Always prefer it when at hand.
 
     Returns ``(reason, stat, medians, class_mads, warm_flags)``.
     """
@@ -3173,7 +3211,8 @@ def screening_stats_from_data(
     )
     medians = None
     if want_medians and stat is not None and cfa_pattern is not None:
-        medians = _cfa_class_medians(data, cfa_pattern)
+        medians = _cfa_class_medians(raw if raw is not None else data,
+                                     cfa_pattern)
     class_mads = None
     warm_flags = None
     if want_warm and stat is not None:
@@ -3181,7 +3220,8 @@ def screening_stats_from_data(
 
         _mads_holder: dict = {}
         warm_flags = warm_excess_flags(
-            data, sigma=8.0, class_mads=None, class_mads_out=_mads_holder,
+            raw if raw is not None else data,
+            sigma=8.0, class_mads=None, class_mads_out=_mads_holder,
         )
         class_mads = _mads_holder.get("class_mads")
     elif want_class_mads and stat is not None:

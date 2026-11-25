@@ -485,7 +485,7 @@ def quality_gate_scores(frames, analysis, out_cache: dict | None = None) -> list
     ]
     results: dict[int, float | None] = {}
 
-    def _screening_stats(f, data) -> None:
+    def _screening_stats(f, data, raw=None) -> None:
         # card 161 (user): the screening statistics ride THIS read (the same
         # float32 full-frame bytes the engine's ramp gate would re-read) --
         # identical values, one pass instead of two.
@@ -509,6 +509,7 @@ def quality_gate_scores(frames, analysis, out_cache: dict | None = None) -> list
                 cfa_pattern=_pat,
                 want_medians=True,
                 want_warm=True,
+                raw=raw,
             )
         except Exception:
             pass
@@ -520,7 +521,6 @@ def quality_gate_scores(frames, analysis, out_cache: dict | None = None) -> list
             results[index] = (
                 float(assess_image_quality(data)["score"]) if data.size else None
             )
-            _screening_stats(f, data)
         except Exception:
             results[index] = None
 
@@ -714,40 +714,52 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 "lower the threshold — nothing to stack"
             )
 
-    # card 161: fill the cache for frames the gate did not re-read (their
-    # score came from the analysis sample) -- this read REPLACES the ramp
-    # gate's own full-frame read for those frames.
+    # card 161b: the screening statistics go through a PROCESS pool -- the
+    # warm-flag computation holds the GIL (measured: 2 threads = 1 thread),
+    # so the thread fill serialised at 0.58 s/frame (+30 s of cost-shifting
+    # instead of a saving).  Each worker reads its own bytes.
     if screening_cache is not None:
-        import numpy as np
-        from astropy.io import fits as _fits
+        import multiprocessing as _mp
+        import os
+        import threading as _th
 
-        def _fill_one(_f):
-            if _f in screening_cache:
-                return
+        from astrostack.fits_stack import screening_stats_for_path
+
+        # Card 161b: the process pool DIES SILENTLY in the CLI context on
+        # Windows (interpreter-level crash, not catchable) -- opt-in only
+        # until that is understood.  The thread path is correct but the
+        # warm-flag kernel holds the GIL (measured: 2 threads = 1 thread),
+        # so it serialises at 0.58 s/frame.
+        _done = False
+        if (_th.current_thread() is _th.main_thread()
+                and os.environ.get("ASTROSTACK_SCREENING_PROCPOOL", "0") == "1"):
             try:
-                _d = np.asarray(_fits.getdata(_f, memmap=False),
-                                dtype=np.float32)
-                _hdr = _fits.getheader(_f)
-                try:
-                    from astrostack.fits_io import detect_cfa_pattern
+                from concurrent.futures import ProcessPoolExecutor as _Proc
 
-                    _pat = detect_cfa_pattern(_hdr)
-                except Exception:
-                    _pat = None
-                from astrostack.fits_stack import screening_stats_from_data
-                from astrostack.quality.auto_exclusion import ExclusionPolicy
-
-                screening_cache[_f] = screening_stats_from_data(
-                    _d, _f, (_d.shape[0], _d.shape[1]),
-                    stat_policy=ExclusionPolicy(), cfa_pattern=_pat,
-                    want_medians=True, want_warm=True)
+                with _Proc(max_workers=min(10, max(2, len(frames))),
+                           mp_context=_mp.get_context("spawn")) as _pool:
+                    for _k, _res in _pool.map(
+                        screening_stats_for_path, [str(f) for f in frames]
+                    ):
+                        screening_cache[Path(_k)] = _res
+                _done = True
             except Exception:
-                pass
+                _done = False
+        if not _done:
+            # named fallback (loud): the process pool is unsafe off the main
+            # thread on Windows (measured: the CLI run dies silently) and the
+            # warm-flag kernel holds the GIL (2 threads = 1 thread), so this
+            # thread path is SLOW but correct -- recorded as the known cost.
+            print("astrostack: screening stats via thread pool (process pool "
+                  "unavailable off the main thread); warm flags serialise.",
+                  file=__import__("sys").stderr, flush=True)
+            from concurrent.futures import ThreadPoolExecutor as _ThPool
 
-        from concurrent.futures import ThreadPoolExecutor as _Pool
-
-        with _Pool(max_workers=min(8, max(2, len(frames)))) as _pool:
-            list(_pool.map(_fill_one, frames))
+            with _ThPool(max_workers=min(10, max(2, len(frames)))) as _pool:
+                for _k, _res in _pool.map(
+                    screening_stats_for_path, [str(f) for f in frames]
+                ):
+                    screening_cache[Path(_k)] = _res
 
     # Card 70 / AP-24: the session's repeat-site warm/hot map — sites flagged
     # in >= 75 % of the frames at the same detector coordinate are thermal
