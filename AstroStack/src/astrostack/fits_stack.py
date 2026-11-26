@@ -2693,6 +2693,19 @@ _HOT: dict[str, float] = {"prep": 0.0, "h2d": 0.0, "warp_dev": 0.0,
                           "d2h": 0.0, "warp_cpu": 0.0, "combine": 0.0}
 
 
+def _hot_wrap(key):
+    """Wall-time one hot-loop kernel into _HOT (card 162 tap 3a)."""
+    def _dec(fn):
+        def _w(*a, **k):
+            _t0 = time.perf_counter()
+            try:
+                return fn(*a, **k)
+            finally:
+                _HOT[key] += time.perf_counter() - _t0
+        return _w
+    return _dec
+
+
 def _h2d_timed(cp, a_batch):
     _t = time.perf_counter()
     out = cp.asarray(a_batch)
@@ -4340,6 +4353,7 @@ def _device_warp_enabled() -> bool:
     )
 
 
+@_hot_wrap("warp_cpu")
 def _keys_remap_channel(
     values: np.ndarray,
     finite: np.ndarray,
@@ -4443,6 +4457,7 @@ def _warp_tile_rgb_keys(
     )[0]
 
 
+@_hot_wrap("warp_cpu")
 def _cpu_keys_warp_batch(
     rgb_batch: np.ndarray,
     acoeffs: np.ndarray,

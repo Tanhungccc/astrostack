@@ -117,7 +117,9 @@ def _raw_window_meta(path: Path):
     key = (str(path), st.st_size, st.st_mtime_ns)
     with _RAW_META_LOCK:
         if key in _RAW_META_CACHE:
+            _IO_STATS["header_hits"] += 1
             return _RAW_META_CACHE[key]
+        _IO_STATS["header_opens"] += 1
     meta = None
     try:
         with open_fits(path, memmap=False) as hdus:
@@ -159,7 +161,8 @@ def _raw_window_meta(path: Path):
 #: across threads double-counts wall overlap (this is why 80 calls x 16.6 MB
 #: = 1.33 GB in 24.8 s looked like "only 53 MB/s" -- much of it is FITS
 #: open/header-parse/endian-swap CPU work AND parallel overlap).
-_IO_STATS = {"calls": 0, "seconds": 0.0, "bytes": 0}
+_IO_STATS = {"calls": 0, "seconds": 0.0, "bytes": 0,
+             "header_opens": 0, "header_hits": 0}
 
 
 def io_read_stats() -> dict:

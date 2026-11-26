@@ -1058,6 +1058,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 "io_read_calls": _io.get("calls"),
                 "io_read_s": round(float(_io.get("seconds") or 0.0), 3),
                 "io_read_mb": round(float(_io.get("bytes") or 0) / 1e6, 1),
+                "header_opens": _io.get("header_opens"),
+                "header_hits": _io.get("header_hits"),
                 "io_read_contract": "seconds=CUMULATIVE THREAD-TIME (pool overlap), not wall (card 159)",
                 "io_read_by_phase": _io_by_phase,
                 # card 160: the post-stack service split (from ServiceResult)
