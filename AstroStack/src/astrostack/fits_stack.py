@@ -8112,9 +8112,14 @@ def stack_fits(
         )
         warp_block_reason: str | None = None
         if warp_eligible:
-            if normalize != "none":
-                warp_block_reason = "normalize_active"
-            elif sentinel_z_work is not None:
+            # card 162 tap 3b (user): the normalize_active block is LIFTED.
+            # The host order is warp -> normalize (the normalization wraps the
+            # ALIGNED tile source), and the device path keeps exactly that
+            # order (prep -> warp -> D2H -> normalize -> combine), so the math
+            # sequence is unchanged; the difference is the warp KERNEL
+            # (keys-cubic device vs cv2.INTER_CUBIC host) and the parity gate
+            # is max_abs_diff / RMS / FWHM / delta_e_sky + the edge check.
+            if sentinel_z_work is not None:
                 warp_block_reason = "sentinel_active"
             elif combine not in ("mean", "sigma-clip", "opt_wmean"):
                 warp_block_reason = "combiner_unsupported"
