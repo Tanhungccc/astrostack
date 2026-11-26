@@ -23,7 +23,9 @@ from astropy.io import fits
 from dataclasses import dataclass
 
 from astrostack.atomic_memmap import AtomicMemmap
-from astrostack.backends import BackendError, CpuBackend, CudaBackend, create_backend
+from astrostack.backends import (
+    HOT_BACKEND as _HOTBK, BackendError, CpuBackend, CudaBackend, create_backend,
+)
 
 try:  # Older backend modules may predate the dedicated CUDA OOM class.
     from astrostack.backends import CudaOutOfMemoryError
@@ -7249,6 +7251,7 @@ def stack_fits(
             "device": device,
             **_phases,
             **{f"hot_{k}_s": round(v, 3) for k, v in _HOT.items()},
+            **{f"hotbk_{k}_s": round(v, 3) for k, v in _HOTBK.items()},
         },
         output_path,
     )
@@ -8928,6 +8931,7 @@ def stack_fits(
                                 job_pattern,
                                 _frame_cfa_gains(job_path, job_pattern),
                             )
+                    _t_bp = time.perf_counter()
                     rgb_dev = backend.fused_grbg_prep_batch(
                         np.stack(raw_frames, axis=0),
                         bias=bias_tile,
@@ -8960,9 +8964,11 @@ def stack_fits(
                             },
                             output_path,
                         )
-                    a_batch = cp.asarray(
+                    _HOT["prep"] += time.perf_counter() - _t_bp
+                    a_batch = _h2d_timed(cp, (
                         acoeffs[batch_start:batch_start + len(batch_jobs)]
-                    )
+                    ))
+                    _t_bw = time.perf_counter()
                     warped = backend.warp_device_batch(
                         rgb_dev,
                         a_batch,
@@ -8980,7 +8986,10 @@ def stack_fits(
                         filled = n1
                         del warped
                     else:
+                        _HOT["warp_dev"] += time.perf_counter() - _t_bw
+                        _t_bc = time.perf_counter()
                         backend.add_frame_batch_device(acc, warped)
+                        _HOT["combine"] += time.perf_counter() - _t_bc
                         del warped
                 del rgb_dev
                 if combine == "mean":

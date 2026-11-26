@@ -28,6 +28,26 @@ except ImportError:
     clamp_float32 = None
 
 
+#: Card 162: hot-loop wall-time accumulators (kept HERE so fits_stack can
+#: read them without a circular import).
+HOT_BACKEND: dict[str, float] = {"prep": 0.0, "warp_dev": 0.0, "combine": 0.0}
+
+
+def hot_timed(key):
+    """Time one backend kernel into HOT_BACKEND (wall per call)."""
+    import time as _t
+
+    def _decor(fn):
+        def _wrap(*a, **k):
+            _t0 = _t.perf_counter()
+            try:
+                return fn(*a, **k)
+            finally:
+                HOT_BACKEND[key] += _t.perf_counter() - _t0
+        return _wrap
+    return _decor
+
+
 class BackendError(RuntimeError):
     """Raised when a requested processing backend is unavailable."""
 
@@ -798,6 +818,7 @@ class CudaBackend:
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("batched moment accumulation", exc) from exc
 
+    @hot_timed("combine")
     def add_frame_batch_device(
         self,
         accumulator: tuple[Any, Any],
@@ -931,6 +952,7 @@ class CudaBackend:
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("batched frame calibration", exc) from exc
 
+    @hot_timed("prep")
     def fused_grbg_prep_batch(
         self,
         frames: np.ndarray,
@@ -1247,6 +1269,7 @@ class CudaBackend:
         )
         return rgb, luminance
 
+    @hot_timed("warp_dev")
     def warp_device_batch(
         self,
         rgb_dev: Any,
