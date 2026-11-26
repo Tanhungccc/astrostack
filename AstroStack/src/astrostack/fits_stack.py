@@ -411,6 +411,42 @@ def _estimate_frame_normalization_cfa(
     return locations, scales
 
 
+def normalization_affine(locations, scales, mode: str):
+    """Per-frame, per-channel (scale, offset) of the global normalisation.
+
+    One implementation shared by the HOST combiner (``_apply_frame_normalization``)
+    and the DEVICE band (card 164 fold) so the two can never drift:
+
+    * ``add``:      x + (loc0 - loc_i)            -> (1, loc0 - loc_i)
+    * ``addscale``: (x - loc_i) * (scl0/scl_i) + loc0
+                    -> (scl0/scl_i, loc0 - loc_i * scl0/scl_i)
+    * ``mul`` / ``mulscale``: x * (scl0/scl_i)    -> (scl0/scl_i, 0)
+
+    Anchor rule (unchanged): frame 0 for mono, the population median over all
+    frames for the ``-rgb`` variants (the first frame's colour can be an
+    outlier; the median is the robust consensus colour).
+    """
+    rgb_mode = mode.endswith("-rgb")
+    if rgb_mode:
+        mode = mode[: -len("-rgb")]
+    if mode not in {"add", "mul", "addscale", "mulscale"}:
+        raise StackError(f"Unknown normalization mode: {mode!r}")
+    locations = np.asarray(locations, dtype=np.float64)
+    scales = np.asarray(scales, dtype=np.float64)
+    if rgb_mode and locations.ndim == 2:
+        ref_loc = np.median(locations, axis=0)
+        ref_scl = np.median(scales, axis=0)
+    else:
+        ref_loc = locations[0]
+        ref_scl = scales[0]
+    ratio = ref_scl / scales
+    if mode == "add":
+        return np.ones_like(ratio), (ref_loc - locations) * np.ones_like(ratio)
+    if mode == "addscale":
+        return ratio, ref_loc - locations * ratio
+    return ratio, np.zeros_like(ratio)   # mul | mulscale
+
+
 def _apply_frame_normalization(
     tiles,
     locations: np.ndarray,
@@ -8855,6 +8891,21 @@ def stack_fits(
                 ``(stacked_tile_host, identity_frames, launches, batch)``.
                 """
                 cp = backend._cp
+                # card 164 (user): the device-combine path used to skip the
+                # global normalisation entirely (a +3 % production bug).  The
+                # fold below applies the SAME per-frame, per-channel affine
+                # the host combiner applies, right after the warp and before
+                # the combine -- one implementation via normalization_affine.
+                norm_s = norm_t = None
+                if normalize != "none":
+                    if norm_coeffs is None:
+                        raise BackendError(
+                            "normalize_device_unsupported: per-tile "
+                            "normalisation has no device fold -- falling "
+                            "back to the host combiner (card 164, never "
+                            "silently skip the normalisation again)")
+                    _loc, _scl = norm_coeffs
+                    norm_s, norm_t = normalization_affine(_loc, _scl, normalize)
                 source_maps = [
                     np.asarray(estimate.source_map, dtype=np.float32)
                     for _path, estimate, _pattern in jobs
@@ -9036,6 +9087,13 @@ def stack_fits(
                     else:
                         _HOT["warp_dev"] += time.perf_counter() - _t_bw
                         _t_bc = time.perf_counter()
+                        if norm_s is not None:
+                            _i0 = batch_start
+                            _s = cp.asarray(norm_s[_i0:_i0 + warped.shape[0]],
+                                            dtype=cp.float32)
+                            _tv = cp.asarray(norm_t[_i0:_i0 + warped.shape[0]],
+                                             dtype=cp.float32)
+                            warped = warped * _s + _tv
                         backend.add_frame_batch_device(acc, warped)
                         _HOT["combine"] += time.perf_counter() - _t_bc
                         del warped
@@ -9817,6 +9875,14 @@ def stack_fits(
                 raise StackError(
                     f"Could not write sentinel sidecar {sentinel_map_path}: {exc}"
                 ) from exc
+        _telemetry(
+            {
+                "event": "hot_loop",
+                **{f"hot_{k}_s": round(v, 3) for k, v in _HOT.items()},
+                **{f"hotbk_{k}_s": round(v, 3) for k, v in _HOTBK.items()},
+            },
+            output_path,
+        )
         _telemetry(
             {
                 "event": "done",
