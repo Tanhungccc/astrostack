@@ -3142,7 +3142,7 @@ def _frame_rejection_reason(
     return None
 
 
-def screening_stats_for_path(path_str: str):
+def screening_stats_for_path(path_str: str, want_warm: bool = True):
     """Process-pool worker (card 161b): the screening statistics for one file.
 
     The warm-flag statistics HOLD THE GIL (measured: 2 threads = 1 thread,
@@ -3169,7 +3169,8 @@ def screening_stats_for_path(path_str: str):
     return str(path), screening_stats_from_data(
         data, path, (data.shape[0], data.shape[1]),
         stat_policy=ExclusionPolicy(), cfa_pattern=pat,
-        want_medians=True, want_warm=True, raw=raw,
+        want_medians=True, want_warm=want_warm,
+        want_class_mads=not want_warm, raw=raw,
     )
 
 
@@ -3227,7 +3228,13 @@ def screening_stats_from_data(
     elif want_class_mads and stat is not None:
         from astrostack.cosmetic import _class_mads_from, class_mads_device_module
 
-        class_mads = _class_mads_from(data, cp=class_mads_device_module())
+        # card 161c: the DEVICE path (22 ms after the kernel warm-up vs
+        # 172 ms host, and GIL-free: 18 ms/frame across 4 threads) -- the
+        # 1171 ms first call is JIT, never a reason to stay on the host.
+        class_mads = _class_mads_from(
+            raw if raw is not None else data,
+            cp=class_mads_device_module(),
+        )
     return reason, stat, medians, class_mads, warm_flags
 
 
