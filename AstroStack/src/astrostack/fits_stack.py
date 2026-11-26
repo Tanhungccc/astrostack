@@ -2689,6 +2689,30 @@ _COSMETIC_DEVICE_FALLBACKS = 0
 
 
 #: Card 162: hot-loop phase accumulators (one GIL-held += per call).
+#: Card 163c: every telemetry event carries the RUN_ID of the stack_fits call
+#: that emitted it.  The misreading of appended .jsonl files (first line of a
+#: multi-run file) has now happened FOUR times -- the reader must check the
+#: run identity, not the file's shape.
+_RUN_ID: str = "unset"
+
+
+def read_run_events(telemetry_path, run_id: str) -> list[dict]:
+    """All events of ONE run; raises when the run_id is absent (card 163c)."""
+    import json as _json
+
+    events = []
+    with open(telemetry_path, encoding="utf-8") as stream:
+        for line in stream:
+            rec = _json.loads(line)
+            if rec.get("run_id") == run_id:
+                events.append(rec)
+    if not events:
+        raise AssertionError(
+            f"telemetry run_id {run_id!r} not found in {telemetry_path} "
+            "-- wrong run or unstamped events (card 163c)")
+    return events
+
+
 _HOT: dict[str, float] = {"prep": 0.0, "h2d": 0.0, "warp_dev": 0.0,
                           "d2h": 0.0, "warp_cpu": 0.0, "combine": 0.0}
 
@@ -2723,7 +2747,8 @@ def _telemetry(event: dict, output_path: Path | None) -> None:
     """
     global _TELEMETRY_WRITE_FAILURES, _TELEMETRY_WARNING_EMITTED
     try:
-        record = {"ts": datetime.now(timezone.utc).isoformat(), **event}
+        record = {"ts": datetime.now(timezone.utc).isoformat(),
+                  "run_id": _RUN_ID, **event}
         directory = (
             Path(output_path).parent if output_path is not None else Path.cwd()
         )
@@ -5804,6 +5829,9 @@ def stack_fits(
     record provenance on the stack, and a ``dark_optim`` telemetry event
     carries k0 min/median/max, frame count and objective evaluations.
     """
+    global _RUN_ID
+    import uuid as _uuid
+    _RUN_ID = _uuid.uuid4().hex[:12]
     # A new run must not reuse tiles read by an earlier run in this process.
     _READ_TILE_CACHE.clear()
     paths = [Path(path).resolve() for path in input_paths]
