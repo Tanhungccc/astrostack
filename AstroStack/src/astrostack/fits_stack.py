@@ -2686,6 +2686,18 @@ _TELEMETRY_WARNING_EMITTED = False
 _COSMETIC_DEVICE_FALLBACKS = 0
 
 
+#: Card 162: hot-loop phase accumulators (one GIL-held += per call).
+_HOT: dict[str, float] = {"prep": 0.0, "h2d": 0.0, "warp_dev": 0.0,
+                          "d2h": 0.0, "warp_cpu": 0.0, "combine": 0.0}
+
+
+def _h2d_timed(cp, a_batch):
+    _t = time.perf_counter()
+    out = cp.asarray(a_batch)
+    _HOT["h2d"] += time.perf_counter() - _t
+    return out
+
+
 def _telemetry(event: dict, output_path: Path | None) -> None:
     """Append one JSON telemetry line beside the output (best-effort).
 
@@ -7236,6 +7248,7 @@ def stack_fits(
             "method": combine,
             "device": device,
             **_phases,
+            **{f"hot_{k}_s": round(v, 3) for k, v in _HOT.items()},
         },
         output_path,
     )
@@ -8365,6 +8378,7 @@ def stack_fits(
                                     a_batch[_b, 6] = np.float32(_fdx)
                                     a_batch[_b, 7] = np.float32(_fdy)
                                     _identity_frames += 1
+                        _t_hp = time.perf_counter()
                         rgb_dev = backend.fused_grbg_prep_batch(
                             np.stack(raw_frames, axis=0),
                             bias=bias_tile,
@@ -8397,11 +8411,13 @@ def stack_fits(
                                 output_path,
                             )
                         processed = None
+                        _HOT["prep"] += time.perf_counter() - _t_hp
                         if _device_warp_enabled() and not fused_warp_latched_off:
                             try:
+                                _t_hw = time.perf_counter()
                                 warped_dev = backend.warp_device_batch(
                                     rgb_dev,
-                                    cp.asarray(a_batch),
+                                    _h2d_timed(cp, a_batch),
                                     out_shape=(y_end - y_start, x_end - x_start),
                                     x_start=x_start,
                                     y_start=y_start,
@@ -8409,7 +8425,10 @@ def stack_fits(
                                     off_y=source_y_start,
                                     clamp_bounds=clamp_bounds,
                                 )
+                                _HOT["warp_dev"] += time.perf_counter() - _t_hw
+                                _t_hdd = time.perf_counter()
                                 processed = cp.asnumpy(warped_dev)
+                                _HOT["d2h"] += time.perf_counter() - _t_hdd
                                 del warped_dev, rgb_dev
                                 _warp_launches += 1
                             except (
@@ -8460,6 +8479,7 @@ def stack_fits(
                             # B-spline route remains (PR4+5 unification).
                             rgb_host = cp.asnumpy(rgb_dev)
                             del rgb_dev
+                            _t_hwc = time.perf_counter()
                             processed = _cpu_keys_warp_batch(
                                 rgb_host,
                                 a_batch,
