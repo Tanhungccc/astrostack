@@ -8617,6 +8617,7 @@ def stack_fits(
                     and not cfa_split
                 ):
                     raw_frames = []
+                    _t_bias = time.perf_counter()
                     bias_tile = None
                     dark_tile = None
                     flat_tile = None
@@ -8637,6 +8638,7 @@ def stack_fits(
                                     batch_jobs,
                                 )
                             )
+                        _HOT["read"] += time.perf_counter() - _t_bias
                         if masters["bias"] is not None:
                             bias_tile = _read_tile(
                                 masters["bias"], y_start, y_end, x_start, x_end
