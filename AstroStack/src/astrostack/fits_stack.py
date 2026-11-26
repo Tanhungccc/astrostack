@@ -2750,7 +2750,8 @@ def read_run_events(telemetry_path, run_id: str) -> list[dict]:
 
 
 _HOT: dict[str, float] = {"prep": 0.0, "h2d": 0.0, "warp_dev": 0.0,
-                          "d2h": 0.0, "warp_cpu": 0.0, "combine": 0.0}
+                          "d2h": 0.0, "warp_cpu": 0.0, "combine": 0.0,
+                          "read": 0.0}
 
 
 def _hot_wrap(key):
@@ -8419,6 +8420,7 @@ def stack_fits(
                     _identity_frames = 0
                     for batch_start in range(0, len(jobs), batch_size):
                         batch_jobs = jobs[batch_start:batch_start + batch_size]
+                        _t_read = time.perf_counter()
                         with ThreadPoolExecutor(
                             max_workers=min(registration_workers, len(batch_jobs), _OPEN_FITS_LIMIT.capacity)
                         ) as executor:
@@ -8431,6 +8433,7 @@ def stack_fits(
                                     batch_jobs,
                                 )
                             )
+                        _HOT["read"] += time.perf_counter() - _t_read
                         if equalize_cfa:
                             # Siril -equalize_cfa parity: per-frame class
                             # gains on the host, BEFORE the fused
@@ -8622,6 +8625,7 @@ def stack_fits(
                     )
                     for batch_start in range(0, len(jobs), batch_size):
                         batch_jobs = jobs[batch_start:batch_start + batch_size]
+                        _t_read = time.perf_counter()
                         with ThreadPoolExecutor(
                             max_workers=min(registration_workers, len(batch_jobs), _OPEN_FITS_LIMIT.capacity)
                         ) as executor:
