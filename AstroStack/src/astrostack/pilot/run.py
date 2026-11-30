@@ -189,6 +189,28 @@ def _session_pixels(frames: Sequence[Path]) -> tuple[int, int]:
     return 0, 0
 
 
+def estimate_for_files(
+    frames: Any,
+    *,
+    with_services: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    """Compute AP-31(a) pre-run estimate for CLI/GUI display before clicking Start."""
+    try:
+        from astrostack.pilot.estimate import estimate_run, load_history
+
+        frame_list = resolve_frames(frames) if not isinstance(frames, (list, tuple)) else [Path(p) for p in frames]
+        if not frame_list:
+            return None, {"error": "empty frame list"}
+        frame_px, out_px = _session_pixels(frame_list)
+        hist = load_history()
+        est = estimate_run(
+            len(frame_list), frame_px, out_px, history=hist, with_services=with_services
+        )
+        return est, est.as_dict()
+    except Exception as exc:
+        return None, {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def analyze(frames: Sequence[Path], *, max_quality_files: int = 10) -> dict:
     """The same analysis dict ``auto_configure`` consumes (no new statistics).
 
@@ -317,6 +339,88 @@ def resolve_calibration_groups(
     return calib, skipped
 
 
+def _collect_left_out_by(
+    quality_gate_info: dict | None,
+    engine_frames: Sequence[Path],
+    master: Path,
+) -> list[dict[str, Any]]:
+    """Collect AP-31(b) per-frame ``left_out_by`` records from quality gate + master header."""
+    rows: list[dict[str, Any]] = []
+    if isinstance(quality_gate_info, dict):
+        for entry in quality_gate_info.get("dropped") or ():
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name", ""))
+            dropper = str(entry.get("dropper", "rule:quality_threshold"))
+            score = entry.get("score")
+            by = "user" if dropper == "user pin" else "gate"
+            reason = (
+                f"{dropper} (score={float(score):.1f})"
+                if isinstance(score, (int, float))
+                else dropper
+            )
+            rows.append({"frame": name, "by": by, "stage": "quality_gate", "reason": reason})
+
+    if not master.exists():
+        return rows
+    try:
+        from astropy.io import fits as _fits
+
+        with _fits.open(master, memmap=True) as _hd:
+            hdr = _hd[0].header
+            hist = [str(x) for x in hdr.get("HISTORY", [])]
+            exclpol = str(hdr.get("EXCLPOL") or "ramp-v1")
+    except Exception:
+        return rows
+
+    regfiles: set[str] = set()
+    excluded_names: set[str] = set()
+    saw_regfile = False
+    in_excl = False
+    excl_buf: list[str] = []
+    for line in hist:
+        if line.startswith("REGFILE "):
+            saw_regfile = True
+            parts = line.split(None, 2)
+            if len(parts) >= 3:
+                regfiles.add(parts[2].strip())
+        if line.startswith("EXCLUDED:"):
+            in_excl = True
+            excl_buf.append(line.split(":", 1)[1])
+        elif in_excl:
+            if line.startswith("AstroStack"):
+                in_excl = False
+            else:
+                excl_buf.append(line)
+    if excl_buf:
+        for chunk in ",".join(excl_buf).split(","):
+            nm = chunk.strip()
+            if nm:
+                excluded_names.add(nm)
+                rows.append({
+                    "frame": nm,
+                    "by": "rule",
+                    "stage": "auto_exclusion",
+                    "reason": f"rule:auto_exclusion ({exclpol})",
+                })
+    if saw_regfile:
+        has_reg_cull = any("cull" in l.lower() for l in hist)
+        for p in engine_frames:
+            nm = Path(p).name
+            if nm not in regfiles and nm not in excluded_names:
+                rows.append({
+                    "frame": nm,
+                    "by": "gate" if has_reg_cull else "integration",
+                    "stage": "registration" if has_reg_cull else "screening",
+                    "reason": (
+                        "registration support gate cull"
+                        if has_reg_cull
+                        else "screening/integration rejection"
+                    ),
+                })
+    return rows
+
+
 def _engine_facts(master: Path) -> dict[str, Any]:
     from astropy.io import fits
 
@@ -373,6 +477,8 @@ class RunResult:
     #: card 154: the plan as AUDITED (the applied flags follow the services
     #: that actually ran) — frozen dataclass, so it travels as a field.
     plan_audit: Any = None
+    #: AP-31(b): per-frame exclusion ledger (user/rule/gate/integration).
+    left_out_by: list[dict[str, Any]] = field(default_factory=list)
 
     def summary(self) -> str:
         excluded = self.frames_excluded
@@ -472,6 +578,7 @@ class RunResult:
             "services": (self.services.as_dict()
                          if self.services is not None else None),
             "plan": self.plan_audit or _plan_dict(self.plan),
+            "left_out_by": list(self.left_out_by),
             "engine_kwargs": {k: (str(v) if isinstance(v, Path) else v)
                               for k, v in self.kwargs.items()},
         }
@@ -495,7 +602,7 @@ def _plan_dict(plan: Plan) -> dict:
         out[label] = {"value": (str(choice.value) if isinstance(choice.value, Path)
                                 else choice.value),
                       "reason": choice.reason, "evidence": choice.evidence,
-                      "source": choice.source,
+                      "source": choice.source, "decided_by": choice.source,
                       "applied": label in _APPLIED_LABELS}
     out["deferred"] = list(plan.deferred)
     out["pinned"] = sorted(plan.pinned)
@@ -633,7 +740,7 @@ def quality_gate_scores(
         import os as _os
         from concurrent.futures import ThreadPoolExecutor
 
-        workers = max(1, min(8, len(missing),
+        workers = max(1, min(5, len(missing),
                              math.ceil((_os.cpu_count() or 2) * 0.5)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(_score_one, missing))
@@ -1563,6 +1670,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             except Exception:
                 pass
 
+    left_out_by = _collect_left_out_by(quality_gate_info, frames, out)
     res = RunResult(plan=plan, master=out, audit=audit_path_for(out),
                     kwargs=kwargs, n_frames=len(frames), seconds=seconds,
                     engine_facts=facts, services=services_result,
@@ -1571,7 +1679,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                     warm_sites=warm_map_info,
                     estimate=estimate_info, actuals=actuals_info,
                     regime=regime_info, outcome=outcome_info,
-                    plan_audit=plan_audit)
+                    plan_audit=plan_audit,
+                    left_out_by=left_out_by)
     audit_path_for(out).write_text(json.dumps(res.as_dict(), indent=1,
                                               ensure_ascii=False), encoding="utf-8")
     if self_check_info is not None and not self_check_info["ok"] \

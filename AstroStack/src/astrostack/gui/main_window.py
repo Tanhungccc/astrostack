@@ -443,9 +443,13 @@ class ProcessWorker(QThread):
                 if key in PANEL_PINS or key == "mode"
             }
             analysis = pilot_analyze(self._files)
+            # Only apply _MODE_DEFAULTS when the user explicitly pinned "mode";
+            # an AI-suggested mode label ("best"/"fast") must not clobber
+            # recommend_config's dataset-calibrated quality_threshold with 70/30.
+            explicit_mode = self._mode if "mode" in pinned_keys else None
             recommendation, plan_pins = route_user_choices(
                 recommend_config(analysis), choices, pinned_keys,
-                mode=self._mode,
+                mode=explicit_mode,
             )
             palette = (
                 self._narrowband_palette
@@ -1020,6 +1024,12 @@ class ProcessingPanel(QWidget):
         layout.addWidget(self.progress_bar)
         self.stage_label = QLabel("Idle")
         layout.addWidget(self.stage_label)
+
+        self.estimate_label = QLabel("")
+        self.estimate_label.setWordWrap(True)
+        self.estimate_label.setStyleSheet("color: #9dc3e6; font-size: 11px;")
+        self.estimate_label.setVisible(False)
+        layout.addWidget(self.estimate_label)
 
         self.workflow_text = QTextEdit()
         self.workflow_text.setReadOnly(True)
@@ -2911,7 +2921,24 @@ class AstroStackMainWindow(QMainWindow):
     def _on_files_loaded(self, files: list):
         self._files = files
         self.log.append(f"Loaded {len(files)} FITS files")
-        self.statusBar().showMessage(f"{len(files)} frames loaded — assess quality or run pipeline")
+        try:
+            from astrostack.pilot.run import estimate_for_files
+
+            est, est_dict = estimate_for_files(files, with_services=True)
+            self.session_doc.pre_run_estimate = est_dict
+            if est is not None:
+                line = est.status_line()
+                self.processing.estimate_label.setText(line)
+                self.processing.estimate_label.setVisible(True)
+                self.statusBar().showMessage(f"{len(files)} frames loaded — {line}")
+            else:
+                self.processing.estimate_label.setVisible(False)
+                self.statusBar().showMessage(f"{len(files)} frames loaded — assess quality or run pipeline")
+        except Exception as exc:
+            self.processing.estimate_label.setVisible(False)
+            self.statusBar().showMessage(f"{len(files)} frames loaded ({exc})")
+        if hasattr(self, "rules_panel"):
+            self.rules_panel.refresh()
 
     @Slot(Path)
     def _on_file_selected(self, path: Path):

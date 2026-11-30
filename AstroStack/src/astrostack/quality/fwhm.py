@@ -37,20 +37,16 @@ def compute_radial_profile(star_image: np.ndarray, center: Tuple[float, float],
     # Create radial bins
     bin_edges = np.linspace(0, max_r, num_bins + 1)
     bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
-    
-    # Average intensity in each bin
-    profile = np.zeros(num_bins)
-    counts = np.zeros(num_bins)
-    
-    for i in range(num_bins):
-        mask = (r >= bin_edges[i]) & (r < bin_edges[i + 1])
-        if np.any(mask):
-            profile[i] = np.mean(star_image[mask])
-            counts[i] = np.sum(mask)
-    
-    # Filter out empty bins
+
+    r_flat = r.ravel()
+    idx = np.searchsorted(bin_edges, r_flat, side="right") - 1
+    in_range = (idx >= 0) & (idx < num_bins)
+    idx_v = idx[in_range]
+    vals_v = star_image.ravel()[in_range]
+    counts = np.bincount(idx_v, minlength=num_bins)
+    sums = np.bincount(idx_v, weights=vals_v, minlength=num_bins)
     valid = counts > 0
-    return bin_centers[valid], profile[valid]
+    return bin_centers[valid], sums[valid] / counts[valid]
 
 
 def measure_fwhm_profile(star_image: np.ndarray, center: Tuple[float, float]) -> float:
@@ -71,7 +67,8 @@ def measure_fwhm_profile(star_image: np.ndarray, center: Tuple[float, float]) ->
     
     # Find maximum and background
     peak = np.max(profile)
-    background = np.percentile(profile[-5:] if len(profile) > 5 else profile, 50)
+    tail = profile[-5:] if len(profile) > 5 else profile
+    background = float(np.median(tail))
     
     # Half maximum above background
     half_max = background + (peak - background) / 2

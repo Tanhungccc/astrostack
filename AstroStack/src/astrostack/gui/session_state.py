@@ -45,6 +45,7 @@ class SessionDocument:
     )
     pinned: set[str] = field(default_factory=set)
     last_run_result: Any = None
+    pre_run_estimate: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.view_mode not in VALID_VIEW_MODES:
@@ -277,7 +278,7 @@ class SessionDocument:
             for label, entry in plan_audit.items():
                 if not isinstance(entry, dict):
                     continue
-                decided_by = entry.get("source") or (
+                decided_by = entry.get("decided_by") or entry.get("source") or (
                     "user pin" if label in self.pinned else "rule"
                 )
                 rows.append(
@@ -326,3 +327,55 @@ class SessionDocument:
                 }
             )
         return rows
+
+    def build_estimate_summary(self) -> str:
+        """Project AP-31(a) pre-run estimate and post-run actuals for Rules/Summary display."""
+        res = self.last_run_result
+        est = getattr(res, "estimate", None) if res is not None else self.pre_run_estimate
+        act = getattr(res, "actuals", None) if res is not None else None
+        if not isinstance(est, dict) or "wall_s" not in est:
+            return "Estimate: chưa có ước lượng (hãy mở thư mục FITS để tính trước khi chạy)."
+        conf = int(round(float(est.get("confidence", 0.1)) * 100))
+        tag = " [STREAMED]" if est.get("streamed") else ""
+        base = (
+            f"Estimate: {est.get('n_frames', 0)} frames · "
+            f"~{float(est.get('wall_s', 0.0)):.1f} s ({conf}% confident) · "
+            f"RAM {float(est.get('need_ram_mb', 0.0)):.0f} MB / "
+            f"{float(est.get('free_ram_mb', 0.0)):.0f} MB free · "
+            f"Disk ~{float(est.get('disk_mb_with_services', 0.0)):.0f} MB{tag}"
+        )
+        if isinstance(act, dict) and "run_total_s" in act:
+            peak = act.get("peak_ram_mb")
+            peak_s = f", Peak RAM {float(peak):.0f} MB" if isinstance(peak, (int, float)) else ""
+            base += f" | Actual: total {float(act['run_total_s']):.1f} s (engine {float(act.get('wall_s', 0.0)):.1f} s){peak_s}"
+        return base
+
+    def build_left_out_rows(self) -> list[dict[str, str]]:
+        """Project AP-31(b) per-frame ``left_out_by`` provenance rows."""
+        res = self.last_run_result
+        if res is None:
+            return []
+        rows = getattr(res, "left_out_by", None)
+        if isinstance(rows, list) and rows:
+            return [
+                {
+                    "frame": str(r.get("frame", "")),
+                    "by": str(r.get("by", "")),
+                    "reason": str(r.get("reason", "")),
+                }
+                for r in rows
+                if isinstance(r, dict)
+            ]
+        qgate = getattr(res, "quality_gate", None)
+        if isinstance(qgate, dict):
+            out: list[dict[str, str]] = []
+            for d in qgate.get("dropped") or ():
+                if isinstance(d, dict):
+                    dropper = str(d.get("dropper", "rule:quality_threshold"))
+                    out.append({
+                        "frame": str(d.get("name", "")),
+                        "by": "user" if dropper == "user pin" else "gate",
+                        "reason": dropper,
+                    })
+            return out
+        return []

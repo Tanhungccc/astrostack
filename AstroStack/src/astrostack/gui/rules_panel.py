@@ -40,6 +40,11 @@ class RulesPanel(QWidget):
         self.summary_label.setStyleSheet("color: #c8c8c8;")
         layout.addWidget(self.summary_label)
 
+        self.estimate_label = QLabel("")
+        self.estimate_label.setWordWrap(True)
+        self.estimate_label.setStyleSheet("color: #9dc3e6;")
+        layout.addWidget(self.estimate_label)
+
         self.not_applied_label = QLabel("")
         self.not_applied_label.setWordWrap(True)
         self.not_applied_label.setStyleSheet("color: #f0b429; font-weight: bold;")
@@ -74,9 +79,24 @@ class RulesPanel(QWidget):
         self.decisions_table.verticalHeader().setVisible(False)
         layout.addWidget(self.decisions_table)
 
+        left_title = QLabel("<b>Excluded / Left-Out Frames (left_out_by)</b>")
+        layout.addWidget(left_title)
+
+        self.left_out_table = QTableWidget(0, 3)
+        self.left_out_table.setHorizontalHeaderLabels(["Frame", "By", "Reason"])
+        self.left_out_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.left_out_table.setColumnWidth(0, 150)
+        self.left_out_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.left_out_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.left_out_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.left_out_table.verticalHeader().setVisible(False)
+        self.left_out_table.setMaximumHeight(140)
+        layout.addWidget(self.left_out_table)
+
         self.refresh()
 
     def refresh(self) -> None:
+        self.estimate_label.setText(self.session_doc.build_estimate_summary())
         flow = self.session_doc.build_rules_flow()
         self.flow_table.setRowCount(len(flow))
         for row_idx, node in enumerate(flow):
@@ -97,6 +117,18 @@ class RulesPanel(QWidget):
             self.decisions_table.setItem(row_idx, 2, QTableWidgetItem(dec["decided_by"]))
             self.decisions_table.setItem(row_idx, 3, QTableWidgetItem(applied_str))
             self.decisions_table.setItem(row_idx, 4, QTableWidgetItem(dec["reason"]))
+
+        left_rows = self.session_doc.build_left_out_rows()
+        self.left_out_table.setRowCount(len(left_rows))
+        for row_idx, lr in enumerate(left_rows):
+            f_it = QTableWidgetItem(lr["frame"])
+            f_it.setToolTip(lr["frame"])
+            b_it = QTableWidgetItem(lr["by"])
+            r_it = QTableWidgetItem(lr["reason"])
+            r_it.setToolTip(lr["reason"])
+            self.left_out_table.setItem(row_idx, 0, f_it)
+            self.left_out_table.setItem(row_idx, 1, b_it)
+            self.left_out_table.setItem(row_idx, 2, r_it)
 
         if self.session_doc.last_run_result is None:
             self.summary_label.setText(

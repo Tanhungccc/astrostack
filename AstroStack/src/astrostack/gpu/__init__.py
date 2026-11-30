@@ -268,73 +268,76 @@ def _try_import() -> Any:
 
 def _try_import_locked():
     global _cp, _device_info, _import_error, _import_tried
-    _import_tried = True
-
-    if _mode() in ("0", "false", "off", "no", "cpu"):
-        _import_error = "disabled by ASTROSTACK_GPU"
-        return None
-
-    _register_cuda_dlls()
+    # Set _import_tried only after _cp / _import_error are published so
+    # lock-free readers in _try_import never observe (_import_tried=True, _cp=None).
     try:
-        import warnings
+        if _mode() in ("0", "false", "off", "no", "cpu"):
+            _import_error = "disabled by ASTROSTACK_GPU"
+            return None
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=".*CUDA path could not be detected.*")
-            import cupy as cp  # type: ignore
-
-        count = cp.cuda.runtime.getDeviceCount()
-        if count <= 0:
-            raise RuntimeError("no CUDA device found")
-        # CUDA 13.x headers need C++17; apply the NVRTC patch before the
-        # probe so the probe runs under the same dialect as later kernels.
-        _patch_nvrtc_cxx17(cp)
-        # CuPy wheels must be able to *compile* kernels for the installed
-        # toolkit.  A 12.x wheel with only a 13.x toolkit imports fine but
-        # fails at compile time; rather than sniff versions, probe a tiny
-        # kernel.  This also covers cupy-cuda13x wheels on 13.x toolkits,
-        # which are valid and must keep working.
-        kernel_reason = _probe_cupy_kernel(cp)
-        if kernel_reason is not None:
-            raise RuntimeError(kernel_reason)
-        props = cp.cuda.runtime.getDeviceProperties(0)
-        name = props["name"]
-        if isinstance(name, bytes):
-            name = name.decode(errors="replace")
-        total = cp.cuda.runtime.memGetInfo()
-        _device_info = {
-            "name": name,
-            "device_id": int(cp.cuda.runtime.getDevice()),
-            "total_mb": total[1] / (1024 * 1024),
-            "free_mb": total[0] / (1024 * 1024),
-            "compute_capability": f"{props['major']}.{props['minor']}",
-            "cupy_version": cp.__version__,
-        }
-        _cp = cp
-        # Cap the pool at min(90% total, tile estimate + headroom). The tile
-        # estimate mirrors the VRAM-aware sizing in device.optimal_tile_mb.
-        # NOTE: only apply this import-time cap when the pool is still
-        # unlimited (limit 0) or configured smaller — a caller that already
-        # set a larger cap (e.g. CudaBackend re-tuned to measured free VRAM,
-        # which imports cupy directly and runs before our lazy init) must not
-        # be shrunk by this default, or the first late GPU touch silently
-        # starves the pool and the CPU fallback takes over.
+        _register_cuda_dlls()
         try:
-            pool = cp.get_default_memory_pool()
-            tile_mb = 256  # default working-set estimate; CLI re-tunes later
-            cap_bytes = estimate_memory_cap_bytes(tile_mb, _device_info["total_mb"])
-            current_limit = pool.get_limit() or 0
-            if current_limit == 0 or current_limit < cap_bytes:
-                pool.set_limit(size=cap_bytes)
-        except Exception:
-            pass
-        logger.info("GPU acceleration enabled: %s (%s)", name, _device_info["compute_capability"])
-    except Exception as exc:  # pragma: no cover - hardware dependent
-        _import_error = str(exc)
-        logger.info("GPU unavailable, using CPU: %s", exc)
+            import warnings
 
-    if _mode() in ("1", "true", "on", "yes", "gpu") and _cp is None:
-        raise RuntimeError(f"ASTROSTACK_GPU=1 but CUDA is unavailable: {_import_error}")
-    return _cp
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=".*CUDA path could not be detected.*")
+                import cupy as cp  # type: ignore
+
+            count = cp.cuda.runtime.getDeviceCount()
+            if count <= 0:
+                raise RuntimeError("no CUDA device found")
+            # CUDA 13.x headers need C++17; apply the NVRTC patch before the
+            # probe so the probe runs under the same dialect as later kernels.
+            _patch_nvrtc_cxx17(cp)
+            # CuPy wheels must be able to *compile* kernels for the installed
+            # toolkit.  A 12.x wheel with only a 13.x toolkit imports fine but
+            # fails at compile time; rather than sniff versions, probe a tiny
+            # kernel.  This also covers cupy-cuda13x wheels on 13.x toolkits,
+            # which are valid and must keep working.
+            kernel_reason = _probe_cupy_kernel(cp)
+            if kernel_reason is not None:
+                raise RuntimeError(kernel_reason)
+            props = cp.cuda.runtime.getDeviceProperties(0)
+            name = props["name"]
+            if isinstance(name, bytes):
+                name = name.decode(errors="replace")
+            total = cp.cuda.runtime.memGetInfo()
+            _device_info = {
+                "name": name,
+                "device_id": int(cp.cuda.runtime.getDevice()),
+                "total_mb": total[1] / (1024 * 1024),
+                "free_mb": total[0] / (1024 * 1024),
+                "compute_capability": f"{props['major']}.{props['minor']}",
+                "cupy_version": cp.__version__,
+            }
+            _cp = cp
+            # Cap the pool at min(90% total, tile estimate + headroom). The tile
+            # estimate mirrors the VRAM-aware sizing in device.optimal_tile_mb.
+            # NOTE: only apply this import-time cap when the pool is still
+            # unlimited (limit 0) or configured smaller — a caller that already
+            # set a larger cap (e.g. CudaBackend re-tuned to measured free VRAM,
+            # which imports cupy directly and runs before our lazy init) must not
+            # be shrunk by this default, or the first late GPU touch silently
+            # starves the pool and the CPU fallback takes over.
+            try:
+                pool = cp.get_default_memory_pool()
+                tile_mb = 256  # default working-set estimate; CLI re-tunes later
+                cap_bytes = estimate_memory_cap_bytes(tile_mb, _device_info["total_mb"])
+                current_limit = pool.get_limit() or 0
+                if current_limit == 0 or current_limit < cap_bytes:
+                    pool.set_limit(size=cap_bytes)
+            except Exception:
+                pass
+            logger.info("GPU acceleration enabled: %s (%s)", name, _device_info["compute_capability"])
+        except Exception as exc:  # pragma: no cover - hardware dependent
+            _import_error = str(exc)
+            logger.info("GPU unavailable, using CPU: %s", exc)
+
+        if _mode() in ("1", "true", "on", "yes", "gpu") and _cp is None:
+            raise RuntimeError(f"ASTROSTACK_GPU=1 but CUDA is unavailable: {_import_error}")
+        return _cp
+    finally:
+        _import_tried = True
 
 
 _probe_result: "tuple[bool, str] | None" = None

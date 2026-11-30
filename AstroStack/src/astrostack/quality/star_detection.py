@@ -5,10 +5,42 @@ Detects point sources (stars) and refines centroids to sub-pixel accuracy.
 Reference: Siril quality.c - blob detection algorithms
 """
 
+import os
+import threading
 import numpy as np
 from scipy.ndimage import laplace, gaussian_filter, median_filter, zoom
 from typing import List, Tuple, Optional
 import warnings
+
+_GPU_MEDIAN_LOCK = threading.Lock()
+
+
+def _coarse_median_filter(small: np.ndarray, k_small: int) -> np.ndarray:
+    """Exact 2D reflect median filter; uses CuPy when available for large float fields."""
+    if (
+        small.size >= 16_384
+        and k_small > 5
+        and small.dtype.kind == "f"
+        and os.environ.get("ASTROSTACK_BG_DEVICE", "").strip().lower() != "cpu"
+        and np.isfinite(small).all()
+    ):
+        try:
+            from astrostack.gpu import gpu_available, get_cupy
+
+            if gpu_available():
+                import cupyx.scipy.ndimage as _cnd
+
+                cp = get_cupy()
+                with _GPU_MEDIAN_LOCK:
+                    dev = cp.asarray(small)
+                    return cp.asnumpy(_cnd.median_filter(dev, size=k_small))
+        except Exception as exc:
+            warnings.warn(
+                f"estimate_background GPU median_filter failed ({exc}); using CPU",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    return median_filter(small, size=k_small)
 
 
 class StarDetection:
@@ -91,7 +123,7 @@ def estimate_background(image: np.ndarray, window_size: int = 50,
             pass
     h2, w2 = height // 2 * 2, width // 2 * 2
     small = image[:h2, :w2].reshape(h2 // 2, 2, w2 // 2, 2).mean(axis=(1, 3))
-    bg_small = median_filter(small, size=max(3, window_size // 2))
+    bg_small = _coarse_median_filter(small, max(3, window_size // 2))
     background = zoom(bg_small, 2.0, order=1, mode="nearest")
     if background.shape[0] < height or background.shape[1] < width:
         background = np.pad(
@@ -142,6 +174,7 @@ def detect_stars_log(image: np.ndarray, sigma: float = 2.0,
     background_std = float(np.std(host_image - background))
     if xp is not np:
         background = xp.asarray(background)
+        image = xp.asarray(image)
 
     # Subtract background
     image_sub = image - background
@@ -186,13 +219,23 @@ def detect_stars_log(image: np.ndarray, sigma: float = 2.0,
     weights = log.ravel()
     size = num_features + 1
 
-    counts = xp.bincount(flat_labels, minlength=size)[1:]
-    sum_w = xp.bincount(flat_labels, weights=weights, minlength=size)[1:]
-    pixel_idx = xp.arange(flat_labels.size, dtype=xp.float64)
-    sum_wy = xp.bincount(flat_labels, weights=weights * (pixel_idx // w),
-                         minlength=size)[1:]
-    sum_wx = xp.bincount(flat_labels, weights=weights * (pixel_idx % w),
-                         minlength=size)[1:]
+    if xp is np:
+        nz = np.nonzero(flat_labels)[0]
+        nz_labels = flat_labels[nz]
+        nz_w = weights[nz]
+        counts = np.bincount(nz_labels, minlength=size)[1:]
+        sum_w = np.bincount(nz_labels, weights=nz_w, minlength=size)[1:]
+        nz_y, nz_x = np.divmod(nz, w)
+        sum_wy = np.bincount(nz_labels, weights=nz_w * nz_y, minlength=size)[1:]
+        sum_wx = np.bincount(nz_labels, weights=nz_w * nz_x, minlength=size)[1:]
+    else:
+        counts = xp.bincount(flat_labels, minlength=size)[1:]
+        sum_w = xp.bincount(flat_labels, weights=weights, minlength=size)[1:]
+        pixel_idx = xp.arange(flat_labels.size, dtype=xp.float64)
+        sum_wy = xp.bincount(flat_labels, weights=weights * (pixel_idx // w),
+                             minlength=size)[1:]
+        sum_wx = xp.bincount(flat_labels, weights=weights * (pixel_idx % w),
+                             minlength=size)[1:]
 
     # Back to host for the small star list (both paths: identical code)
     if xp is not np:
@@ -217,33 +260,56 @@ def detect_stars_log(image: np.ndarray, sigma: float = 2.0,
     else:
         snr_arr = np.zeros(num_features)
 
-    stars = [
+    valid_idx = np.flatnonzero(valid)
+    if valid_idx.size == 0:
+        return []
+    # Stable descending brightness sort matching list.sort(reverse=True) tie order.
+    order = valid_idx[np.argsort(-brightness_arr[valid_idx], kind="mergesort")]
+    sep2 = float(min_separation) * float(min_separation)
+    kept_indices: list[int] = []
+    if sep2 <= 0.0:
+        kept_indices = [int(i) for i in (order[:max_stars] if max_stars is not None else order)]
+    else:
+        cell_size = float(min_separation)
+        inv_cell = 1.0 / cell_size
+        grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+        x_list = x_com.tolist()
+        y_list = y_com.tolist()
+        for idx_np in order:
+            idx = int(idx_np)
+            sx = float(x_list[idx])
+            sy = float(y_list[idx])
+            gx = int(sx * inv_cell)
+            gy = int(sy * inv_cell)
+            too_close = False
+            for nx in (gx - 1, gx, gx + 1):
+                for ny in (gy - 1, gy, gy + 1):
+                    bucket = grid.get((nx, ny))
+                    if bucket is None:
+                        continue
+                    for kx, ky in bucket:
+                        dx = sx - kx
+                        dy = sy - ky
+                        if dx * dx + dy * dy < sep2:
+                            too_close = True
+                            break
+                    if too_close:
+                        break
+                if too_close:
+                    break
+            if not too_close:
+                kept_indices.append(idx)
+                grid.setdefault((gx, gy), []).append((sx, sy))
+                if max_stars is not None and len(kept_indices) >= max_stars:
+                    break
+
+    return [
         StarDetection(
             float(x_com[i]), float(y_com[i]),
             float(brightness_arr[i]), float(bg_arr[i]), float(snr_arr[i]),
         )
-        for i in range(num_features) if valid[i]
+        for i in kept_indices
     ]
-
-    # Sort by brightness (descending)
-    stars.sort(key=lambda s: s.brightness, reverse=True)
-
-    # Apply minimum separation
-    filtered_stars = []
-    for star in stars:
-        too_close = False
-        for detected_star in filtered_stars:
-            dx = star.x - detected_star.x
-            dy = star.y - detected_star.y
-            if dx * dx + dy * dy < min_separation * min_separation:
-                too_close = True
-                break
-        if not too_close:
-            filtered_stars.append(star)
-            if max_stars is not None and len(filtered_stars) >= max_stars:
-                break
-
-    return filtered_stars
 
 
 
