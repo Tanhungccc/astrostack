@@ -902,6 +902,31 @@ def _fits_to_display_array(
     return np.rint(normalized * 255.0).astype(np.uint8)
 
 
+def _downsample_preview_area(data: np.ndarray, max_dim: int) -> np.ndarray:
+    """Anti-aliased INTER_AREA downsampling when max(H, W) > max_dim.
+
+    Replaces point-striding (``[::step, ::step]``) so sub-2px stars do not
+    alias and single-pixel shot noise is area-averaged rather than kept at
+    100% variance.  NaN pixels are weighted out where partially present.
+    """
+    h, w = data.shape[:2]
+    if max(h, w) <= max_dim:
+        return data
+    scale = max_dim / float(max(h, w))
+    out_w = max(1, int(round(w * scale)))
+    out_h = max(1, int(round(h * scale)))
+    arr = np.ascontiguousarray(data, dtype=np.float32)
+    if np.isfinite(arr).all():
+        return cv2.resize(arr, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    valid = np.isfinite(arr).astype(np.float32)
+    safe = np.where(valid > 0.0, arr, 0.0)
+    num = cv2.resize(safe, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    den = cv2.resize(valid, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    out = np.full_like(num, np.nan, dtype=np.float32)
+    np.divide(num, den, out=out, where=den > 1e-6)
+    return out
+
+
 def _load_fits_preview(
     path: Path,
     max_dim: int = 2048,
@@ -941,13 +966,8 @@ def _load_fits_preview(
             cfa_pattern_override=cfa_pattern_override,
         )
 
-    # Downsample for very large images
-    if max(data.shape[:2]) > max_dim:
-        step = int(np.ceil(max(data.shape[:2]) / max_dim))
-        if data.ndim == 2:
-            data = data[::step, ::step]
-        else:
-            data = data[::step, ::step, :]
+    # Anti-aliased area downsample for large images (> max_dim)
+    data = _downsample_preview_area(data, max_dim)
 
     if palette:
         # A scientifically palette-mapped image must never be colour-corrected:

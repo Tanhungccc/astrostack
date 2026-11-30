@@ -398,3 +398,41 @@ def test_native_mode_is_linear_identity_v_shift_8() -> None:
     frame2[10, 10] = (25700.0, 25700.0, 25700.0)
     out2 = render_display_asif(frame2, stretch="native", awb=True)
     assert abs(int(out2[10, 10, 1]) - (25700 >> 8)) <= 1
+
+
+def test_load_fits_preview_uses_area_downsample_not_point_stride(
+    tmp_path: Path,
+) -> None:
+    """Large preview downsampling must use INTER_AREA rather than [::step, ::step].
+
+    Point striding drops odd-row/col sub-2px stars completely and preserves 100%
+    of single-pixel shot-noise variance. Area downsampling averages high-freq
+    sky noise cleanly and keeps isolated signals at odd coordinates visible.
+    """
+    from astrostack.preview import _downsample_preview_area, _load_fits_preview
+
+    rng = np.random.default_rng(77)
+    sky = rng.normal(100.0, 10.0, size=(3, 256, 256)).astype(np.float32)
+    # Plant a compact peak exclusively on an odd coordinate block that [::2, ::2] misses
+    sky[:, 63, 63] = 900.0
+    # Add one isolated corner NaN to confirm finite-safe area weighted mean
+    sky[:, 255, 255] = np.nan
+
+    path = tmp_path / "large_preview.fits"
+    fits.PrimaryHDU(data=sky).writeto(path)
+
+    # Direct area downsample must reduce sky std (~2x for 256->128) and retain (63,63) peak
+    arr_hwc = np.transpose(sky, (1, 2, 0))
+    ds = _downsample_preview_area(arr_hwc, max_dim=128)
+    assert ds.shape == (128, 128, 3)
+    assert np.isfinite(ds).all()
+    assert float(ds[31, 31].mean()) > 200.0
+    # 2x2 average cuts white noise std by ~2x (~5.0 vs raw ~10.0; point-stride would stay ~10.0)
+    assert float(np.std(ds[64:, 64:, 1])) < 6.5
+
+    # Full _load_fits_preview path stays bounded and preserves the odd-coordinate signal
+    rendered = _load_fits_preview(path, max_dim=128, stretch="linear")
+    assert rendered.shape == (128, 128, 3)
+    assert rendered.dtype == np.uint8
+    assert int(rendered[31, 31].max()) > int(np.median(rendered[64:, 64:])) + 30
+
