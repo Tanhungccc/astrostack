@@ -60,7 +60,7 @@ def stretch_to_8bit(
     if img.ndim == 3 and img.shape[2] == 3 and neutralize:
         from astrostack.stretch import background_neutralization
 
-        img, _ = background_neutralization(img)
+        img, _ = background_neutralization(img, clip_negative=(method != "auto_ghs"))
 
     if not np.isfinite(img).any():
         raise StackError(
@@ -80,6 +80,12 @@ def stretch_to_8bit(
             stretched = np.log1p(normed * 9) / np.log1p(9)
         else:
             stretched = normed
+        return _quantize_uint8(stretched, source="export.stretch_to_8bit")
+
+    if method == "auto_ghs":
+        from astrostack.stretch import auto_ghs_stretch
+
+        stretched = auto_ghs_stretch(img)
         return _quantize_uint8(stretched, source="export.stretch_to_8bit")
 
     if method not in {"ghs", "asinh", "mtf"}:
@@ -125,7 +131,7 @@ def stretch_to_8bit(
 def save_jpg_preview(
     image: np.ndarray,
     output_path: Path,
-    stretch_method: str = "ghs",
+    stretch_method: str = "auto_ghs",
     quality: int = 95,
     midtones: float = 0.12,
     shadows_percentile: float = 3.0,
@@ -167,7 +173,7 @@ def save_jpg_preview(
             rgb_blend=rgb_blend,
         ).astype(np.uint8)
 
-        if saturation_boost != 1.0:
+        if saturation_boost != 1.0 and stretch_method != "auto_ghs":
             # Boost saturation in HSV space (cheap, like Siril's color sat)
             # NOTE: only for the legacy look — with ratio-preserving GHS the
             # default 1.0 already keeps hue; >1.0 pushes reds toward clipping.
@@ -208,7 +214,7 @@ def save_jpg_preview(
 def save_png_preview(
     image: np.ndarray,
     output_path: Path,
-    stretch_method: str = "ghs",
+    stretch_method: str = "auto_ghs",
     midtones: float = 0.12,
     shadows_percentile: float = 3.0,
     saturation_boost: float = 1.0,
@@ -235,7 +241,7 @@ def save_png_preview(
             ghs_b=ghs_b, ghs_lp=ghs_lp, ghs_hp=ghs_hp,
             rgb_blend=rgb_blend,
         ).astype(np.uint8)
-        if saturation_boost != 1.0:
+        if saturation_boost != 1.0 and stretch_method != "auto_ghs":
             hsv = cv2.cvtColor(img_8bit, cv2.COLOR_RGB2HSV).astype(np.float32)
             hsv[..., 1] = np.clip(hsv[..., 1] * saturation_boost, 0, 255)
             img_8bit = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB)

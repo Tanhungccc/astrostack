@@ -258,3 +258,31 @@ def test_gaia_wb_uses_sky_subtracted_flux_not_pedestal_diluted():
     assert gains[0] == _pytest.approx(1.0 / 0.90, rel=0.05)
     assert gains[1] == 1.0
     assert gains[2] == _pytest.approx(1.0, abs=0.05)
+
+
+def test_chroma_denoise_mid_does_not_bleed_saturated_core_into_halo():
+    """2026-11-27 NGC 7023 fix: a bright magenta-clipped star core (R,B >> G)
+    must not bleed its chroma into the surrounding faint blue reflection halo."""
+    rng = np.random.default_rng(21)
+    H = W = 128
+    img = rng.normal(0.0, 2.0, size=(H, W, 3)).astype(np.float32)
+    yy, xx = np.mgrid[0:H, 0:W]
+    rr = np.hypot(yy - 64.0, xx - 64.0)
+    # Faint blue reflection halo (+20 R, +22 G, +28 B)
+    halo = (rr >= 10.0) & (rr <= 35.0)
+    img[halo, 0] += 20.0
+    img[halo, 1] += 22.0
+    img[halo, 2] += 28.0
+    # Saturated central star with clipped Green -> magenta core
+    core = rr < 8.0
+    img[core, 0] += 60000.0
+    img[core, 1] += 40000.0
+    img[core, 2] += 60000.0
+
+    out = chroma_denoise_mid(img, sigma_px=16.0)
+    ring = (rr >= 14.0) & (rr <= 26.0)
+    g_before = float(np.mean(img[..., 1][ring]))
+    g_after = float(np.mean(out[..., 1][ring]))
+    # Halo G must not be collapsed downward by bleeding core Cb/Cr
+    assert g_after >= g_before - 1.5, (g_before, g_after)
+

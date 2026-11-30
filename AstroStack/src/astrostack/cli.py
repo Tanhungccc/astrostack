@@ -889,10 +889,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     preview_parser.add_argument(
         "--stretch",
-        choices=("linear", "asinh", "ghs"),
+        choices=("linear", "asinh", "ghs", "auto_ghs"),
         default="linear",
         help="display stretch applied after automatic ZScale limits "
-             "(ghs = generalized hyperbolic, best for faint nebulae)",
+             "(ghs = generalized hyperbolic, auto_ghs = AutoGHS3)",
     )
     preview_parser.add_argument(
         "--asinh-q",
@@ -1482,11 +1482,13 @@ def cmd_process(args) -> int:
     """
     from astrostack.cli_advanced import main as adv_main
 
-    argv = ["stack", str(args.input_dir), "-o", str(args.output),
-            # F52: the analytic denoise is ON in the one-command autopilot.  A master
-            # that fails a precondition degrades to a loud named skip (BAYESK), so the
-            # door stays 0-knob but never claims a denoise it did not get.
-            "--local-bayes"]
+    argv = ["stack", str(args.input_dir), "-o", str(args.output)]
+    # 2026-11-27 4-arm real-data ablation (NGC7293_benchmark20 & NGC7023):
+    # local_bayes=True left un-denoised 6-px RGB confetti islands around stars
+    # & nebula knots, 15-30 px independent R/G/B blotches, bloated FWHM
+    # (3.479 -> 4.261), hot_residue (0 -> 475 -> 2804), and overwrote the
+    # linear master. Keep local_bayes OFF by default so the linear master stays
+    # untouched and run_auto_finish handles clean denoising.
     if getattr(args, "quiet", False):
         argv.append("--quiet")
     if getattr(args, "stage_trace", False):

@@ -372,6 +372,12 @@ def stack_drizzle_v2(
                 dark_bias_subtracted=dark_bias_subtracted,
                 flat=flat, flat_mean=flat_mean,
             )
+        if frame_gains_for is not None:
+            from astrostack.fits_stack import _apply_cfa_gains_inplace
+
+            gains = frame_gains_for(path)
+            if gains:
+                _apply_cfa_gains_inplace(data, pattern, gains)
         if normalize != "none":
             loc_i = float(norm_locs[index])
             scl_i = float(norm_scales[index])
@@ -389,13 +395,15 @@ def stack_drizzle_v2(
     scale_f = float(scale)
     affines = []
     if params.model == "homography":
+        s_mat = np.diag([scale_f, scale_f, 1.0])
         for est in estimates:
             if est.homography is None:
                 raise StackError(
                     "homography registration produced no matrix; refusing "
                     "to fall back to affine silently."
                 )
-            affines.append(np.asarray(est.homography, dtype=np.float64))
+            h_mat = np.asarray(est.homography, dtype=np.float64)
+            affines.append(s_mat @ h_mat if scale_f != 1.0 else h_mat)
     else:
         affines = [
             forward_affine_from_source_map(est.source_map, scale_f)

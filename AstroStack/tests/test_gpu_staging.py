@@ -75,3 +75,14 @@ def test_pool_drops_when_cap_would_be_exceeded(monkeypatch):
 
 def test_cap_is_sane():
     assert _MAX_STAGED_BYTES >= 256 * 1024 * 1024
+
+
+def test_uint16_staged_upload_casts_to_float32_on_device():
+    """Card 165 Tap 4: uint16 H2D transfer casts to float32 bit-exactly."""
+    rng = np.random.default_rng(17)
+    host_u16 = rng.integers(0, 65535, size=(4, 128, 128), dtype=np.uint16)
+    expected = cp.asarray(host_u16, dtype=cp.float32)
+    got = staged_upload(cp, host_u16, dtype=cp.float32, copy=True)
+    assert got.dtype == cp.float32
+    cp.testing.assert_array_equal(expected, got)
+    _free_all()

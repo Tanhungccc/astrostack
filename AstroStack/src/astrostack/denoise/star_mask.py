@@ -17,12 +17,12 @@ from astrostack.quality.star_detection import detect_and_refine_stars
 
 def _luminance(image: np.ndarray) -> np.ndarray:
     if image.ndim == 2:
-        return np.asarray(image, dtype=np.float64)
+        return np.asarray(image, dtype=np.float32)
     return (
-        0.2126 * image[..., 0]
-        + 0.7152 * image[..., 1]
-        + 0.0722 * image[..., 2]
-    ).astype(np.float64)
+        np.float32(0.2126) * image[..., 0]
+        + np.float32(0.7152) * image[..., 1]
+        + np.float32(0.0722) * image[..., 2]
+    ).astype(np.float32, copy=False)
 
 
 def make_star_mask(
@@ -57,6 +57,7 @@ def make_star_mask(
     stars = detect_and_refine_stars(
         lum.astype(np.float32), threshold=threshold,
         min_separation=min_separation, refine=False, max_stars=max_stars,
+        fast_bg=True,
     )
     mask = np.zeros(lum.shape, dtype=np.float32)
     if not stars:

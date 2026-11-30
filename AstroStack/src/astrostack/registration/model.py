@@ -89,16 +89,16 @@ __all__ = [
     "rotation_from_paired_centroids",
 ]
 
-#: The corner displacement below which translation is *known* to cost nothing.
-#: ``None`` on purpose: card 52 measured the A/B (tiled route, same 4 frames, same
-#: rectangle) and translation lost on **every** axis -- fwhm 3.778 vs 3.427 (9.3 %
-#: worse), n_stars 132 vs 162, peak/sky 10.50 vs 11.17, snr 6.35 vs 6.69 -- at a
-#: measured corner displacement of only 0.16 px.  So the 1.5 px gate tolerance is
-#: not the right bound, and no replacement is established yet: inventing, say,
-#: 0.15 px from one data point would be exactly the kind of fake precision this
-#: project's method forbids.  Until AP-7b measures the FWHM-vs-smear curve, an
-#: unmeasured session gets the model that measured better.
-SAFE_CORNER_PX: float | None = None
+#: The corner displacement below which translation is *known* to cost < 2 % FWHM.
+#: Measured across 4 real Seestar datasets (AP-7b, 2026-11-27, card 63 cross-check):
+#:   * M 45 24.6m (rot 0.0183 deg -> 0.352 sp px): fwhm +0.9 %, outer +0.5 %, n* -1.1 %
+#:   * M 45 42.0m (rot 0.0384 deg -> 0.738 sp px): outer fwhm +1.8 %, n* -2.9 %
+#:   * NGC 7293 13.5m (1.039 sp px): fwhm +5.7 %, outer +6.8 %, n* -7.5 %, SNR -20 %
+#:   * M 33 14.6m (1.284 sp px): fwhm +5.4 %, outer +8.1 %, n* -4.3 %, SNR -10 %
+#: Setting ``SAFE_CORNER_PX = 0.4`` superpixel px (0.8 full-res px, matching
+#: card 63's <= 0.4 px threshold for < +2 % FWHM) admits low-rotation sessions
+#: while sending rotated sessions cleanly to the affine ``star`` model.
+SAFE_CORNER_PX: float | None = 0.4
 
 #: Scale window of the production star guard (``registration/pipeline.py:632``),
 #: reused rather than re-invented (doctrine #7).

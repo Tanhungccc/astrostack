@@ -67,27 +67,71 @@ def tiled_background(image: np.ndarray, tile_size: int = 64,
     valid = np.zeros((nty, ntx), dtype=bool)
     min_pixels = max(16, (tile_size * tile_size) // 20)   # >=5 % unmasked
     for iy in range(nty):
-        for ix in range(ntx):
-            y0, y1 = iy * tile_size, min(h, (iy + 1) * tile_size)
-            x0, x1 = ix * tile_size, min(w, (ix + 1) * tile_size)
-            patch = img[y0:y1, x0:x1]
-            keep = np.isfinite(patch)
-            if mask_arr is not None:
-                keep &= ~mask_arr[y0:y1, x0:x1]
-            vals = patch[keep]
-            if vals.size < min_pixels:
-                valid[iy, ix] = False
-                grid[iy, ix] = np.nan
-                ty[iy] = (y0 + y1 - 1) / 2.0
-                tx[ix] = (x0 + x1 - 1) / 2.0
-                continue
-            med = np.median(vals)
-            sd = np.std(vals) + 1e-12
-            inl = vals[np.abs(vals - med) < sigma_clip * sd]
-            grid[iy, ix] = float(np.median(inl)) if inl.size else float(med)
-            valid[iy, ix] = True
-            ty[iy] = (y0 + y1 - 1) / 2.0
-            tx[ix] = (x0 + x1 - 1) / 2.0
+        y0, y1 = iy * tile_size, min(h, (iy + 1) * tile_size)
+        ty[iy] = (y0 + y1 - 1) / 2.0
+    for ix in range(ntx):
+        x0, x1 = ix * tile_size, min(w, (ix + 1) * tile_size)
+        tx[ix] = (x0 + x1 - 1) / 2.0
+
+    nty_f, ntx_f = h // tile_size, w // tile_size
+    if nty_f >= 1 and ntx_f >= 1:
+        h_f, w_f = nty_f * tile_size, ntx_f * tile_size
+        blk = (
+            img[:h_f, :w_f]
+            .reshape(nty_f, tile_size, ntx_f, tile_size)
+            .transpose(0, 2, 1, 3)
+            .reshape(nty_f, ntx_f, tile_size * tile_size)
+        )
+        keep_blk = np.isfinite(blk)
+        if mask_arr is not None:
+            m_blk = (
+                mask_arr[:h_f, :w_f]
+                .reshape(nty_f, tile_size, ntx_f, tile_size)
+                .transpose(0, 2, 1, 3)
+                .reshape(nty_f, ntx_f, tile_size * tile_size)
+            )
+            keep_blk &= ~m_blk
+        cnt = keep_blk.sum(axis=2)
+        good = cnt >= min_pixels
+        grid[:nty_f, :ntx_f] = np.nan
+        if good.any():
+            wg = np.where(keep_blk[good], blk[good], np.nan)
+            med_g = np.nanmedian(wg, axis=1)
+            sd_g = np.nanstd(wg, axis=1) + 1e-12
+            inl_mask = np.isfinite(wg) & (
+                np.abs(wg - med_g[:, None]) < sigma_clip * sd_g[:, None]
+            )
+            has_inl = inl_mask.any(axis=1)
+            out_g = med_g.copy()
+            if has_inl.any():
+                wg_inl = np.where(inl_mask[has_inl], wg[has_inl], np.nan)
+                out_g[has_inl] = np.nanmedian(wg_inl, axis=1)
+            grid[:nty_f, :ntx_f][good] = out_g
+            valid[:nty_f, :ntx_f][good] = True
+
+    edge_coords = [
+        (iy, ix)
+        for iy in range(nty)
+        for ix in range(ntx)
+        if iy >= nty_f or ix >= ntx_f
+    ]
+    for iy, ix in edge_coords:
+        y0, y1 = iy * tile_size, min(h, (iy + 1) * tile_size)
+        x0, x1 = ix * tile_size, min(w, (ix + 1) * tile_size)
+        patch = img[y0:y1, x0:x1]
+        keep = np.isfinite(patch)
+        if mask_arr is not None:
+            keep &= ~mask_arr[y0:y1, x0:x1]
+        vals = patch[keep]
+        if vals.size < min_pixels:
+            valid[iy, ix] = False
+            grid[iy, ix] = np.nan
+            continue
+        med = np.median(vals)
+        sd = np.std(vals) + 1e-12
+        inl = vals[np.abs(vals - med) < sigma_clip * sd]
+        grid[iy, ix] = float(np.median(inl)) if inl.size else float(med)
+        valid[iy, ix] = True
     # Reject outlier tiles (an extended object the mask missed): >3 robust
     # sigmas from the tile-value median, then fill from valid neighbours.
     if valid.sum() >= 3:
@@ -116,8 +160,6 @@ def tiled_background(image: np.ndarray, tile_size: int = 64,
     grid = np.where(valid, grid, float(np.nanmedian(grid[valid])))
     if order >= 3:
         method = "cubic"
-    elif order >= 2:
-        method = "linear"
     elif order >= 1:
         method = "linear"
     else:
@@ -125,15 +167,27 @@ def tiled_background(image: np.ndarray, tile_size: int = 64,
     # Downgrade if not enough points for the requested order.
     if method == "cubic" and (nty < 4 or ntx < 4):
         method = "linear"
-    try:
-        interp = RegularGridInterpolator((ty, tx), grid, method=method,
-                                         bounds_error=False, fill_value=None)
-    except ValueError:
-        interp = RegularGridInterpolator((ty, tx), grid, method="linear",
-                                         bounds_error=False, fill_value=None)
-    yy, xx = np.mgrid[0:h, 0:w]
-    pts = np.column_stack([yy.ravel(), xx.ravel()])
-    bg = interp(pts).reshape(h, w)
+    if method in ("cubic", "linear") and nty >= 2 and ntx >= 2:
+        from scipy.interpolate import RectBivariateSpline
+
+        kx = 3 if (method == "cubic" and nty >= 4) else 1
+        ky = 3 if (method == "cubic" and ntx >= 4) else 1
+        spline = RectBivariateSpline(ty, tx, grid, kx=kx, ky=ky)
+        bg = spline(
+            np.arange(h, dtype=np.float64),
+            np.arange(w, dtype=np.float64),
+            grid=True,
+        )
+    else:
+        try:
+            interp = RegularGridInterpolator((ty, tx), grid, method=method,
+                                             bounds_error=False, fill_value=None)
+        except ValueError:
+            interp = RegularGridInterpolator((ty, tx), grid, method="linear",
+                                             bounds_error=False, fill_value=None)
+        yy, xx = np.mgrid[0:h, 0:w]
+        pts = np.column_stack([yy.ravel(), xx.ravel()])
+        bg = interp(pts).reshape(h, w)
     bg = np.nan_to_num(bg, nan=0.0)
     return bg.astype(np.float32)
 

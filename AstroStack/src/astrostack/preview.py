@@ -406,6 +406,7 @@ def render_display_uint8(
     ghs_lp: float = 0.0,
     ghs_hp: float = 1.0,
     rgb_blend: bool = False,
+    mono: bool = False,
 ) -> np.ndarray:
     """Apply one shared display stretch to mono or RGB data.
 
@@ -508,6 +509,27 @@ def render_display_uint8(
         work = _attenuate_stars(work, strength=float(starless_strength))
 
     # stash + auto-SP path (kept in order: status first, then stretch)
+    if stretch == "auto_ghs":
+        from astrostack.stretch import _quantize_uint8, auto_ghs_stretch, luminance
+
+        img_in = work if work.shape[2] == 3 else work[..., 0]
+        if mono and img_in.ndim == 3 and img_in.shape[2] == 3:
+            img_in = luminance(img_in)
+        stretched = auto_ghs_stretch(img_in)
+        result = _quantize_uint8(
+            stretched, source="preview.render_display_uint8"
+        )
+        if mono and result.ndim == 2 and array.ndim == 3:
+            result = np.repeat(result[..., None], 3, axis=2)
+        elif result.ndim == 2:
+            result = result[..., None]
+        try:
+            result = np.ascontiguousarray(result)
+            setattr(result, "_astrostack_channel_status", channel_status)
+        except Exception:
+            pass
+        return result[..., 0] if array.ndim == 2 else result
+
     if stretch == "ghs":
         # The GHS path re-derives its limits from the CURRENT work array, so
         # display knobs above (black point / SCNR / starless) must be visible
@@ -659,8 +681,10 @@ def create_preview(
         )
     if max_size < 64:
         raise StackError("--max-size must be at least 64 pixels.")
-    if stretch not in {"linear", "asinh", "ghs"}:
-        raise StackError("Preview stretch must be 'linear', 'asinh' or 'ghs'.")
+    if stretch not in {"linear", "asinh", "ghs", "auto_ghs"}:
+        raise StackError(
+            "Preview stretch must be 'linear', 'asinh', 'ghs' or 'auto_ghs'."
+        )
     if not math.isfinite(asinh_q) or asinh_q <= 0:
         raise StackError("--asinh-q must be finite and positive.")
     # SCNR (green-cast removal) is a DISPLAY toggle, like Siril's: it never
@@ -721,53 +745,78 @@ def create_preview(
             scale = max(1, math.ceil(max(height, width) / max_size))
             preview_height = math.ceil(height / scale)
             preview_width = math.ceil(width / scale)
-            preview = np.empty(
-                (preview_height, preview_width, channels), dtype=np.float32
-            )
-            for output_y, source_y in enumerate(range(0, height, scale)):
-                source_y_end = min(height, source_y + scale)
-                for channel, (lower, upper) in enumerate(limits):
-                    tile = (
-                        image_data[source_y:source_y_end, 0:width]
-                        if axis_order == "gray"
-                        else image_data[source_y:source_y_end, 0:width, channel]
-                    )
-                    resized = cv2.resize(
-                        np.asarray(tile, dtype=np.float32),
-                        (preview_width, 1),
+            if stretch == "auto_ghs":
+                from astrostack.stretch import auto_ghs_stretch, background_neutralization
+
+                arr_f = np.asarray(image_data, dtype=np.float32)
+                if not np.isfinite(arr_f).all():
+                    med = float(np.nanmedian(arr_f)) if np.isfinite(arr_f).any() else 0.0
+                    arr_f = np.where(np.isfinite(arr_f), arr_f, np.float32(med))
+                work_img = (
+                    arr_f
+                    if (preview_height == height and preview_width == width)
+                    else cv2.resize(
+                        arr_f,
+                        (preview_width, preview_height),
                         interpolation=cv2.INTER_AREA,
-                    ).reshape(preview_width)
-                    normalized = np.clip(
-                        (resized - lower) / (upper - lower), 0.0, 1.0
                     )
-                    if stretch == "asinh":
-                        normalized = (
-                            np.arcsinh(asinh_q * normalized)
-                            / np.arcsinh(asinh_q)
+                )
+                if channels == 3:
+                    work_img, _ = background_neutralization(work_img, clip_negative=False)
+                stretched = auto_ghs_stretch(work_img)
+                if stretched.ndim == 2:
+                    stretched = stretched[..., None]
+                preview = np.nan_to_num(
+                    stretched, nan=0.0, posinf=1.0, neginf=0.0
+                ).astype(np.float32)
+            else:
+                preview = np.empty(
+                    (preview_height, preview_width, channels), dtype=np.float32
+                )
+                for output_y, source_y in enumerate(range(0, height, scale)):
+                    source_y_end = min(height, source_y + scale)
+                    for channel, (lower, upper) in enumerate(limits):
+                        tile = (
+                            image_data[source_y:source_y_end, 0:width]
+                            if axis_order == "gray"
+                            else image_data[source_y:source_y_end, 0:width, channel]
                         )
-                    elif stretch == "ghs":
-                        if ghs_b is not None:
-                            from astrostack.stretch import ghs_payne_curve
+                        resized = cv2.resize(
+                            np.asarray(tile, dtype=np.float32),
+                            (preview_width, 1),
+                            interpolation=cv2.INTER_AREA,
+                        ).reshape(preview_width)
+                        normalized = np.clip(
+                            (resized - lower) / (upper - lower), 0.0, 1.0
+                        )
+                        if stretch == "asinh":
+                            normalized = (
+                                np.arcsinh(asinh_q * normalized)
+                                / np.arcsinh(asinh_q)
+                            )
+                        elif stretch == "ghs":
+                            if ghs_b is not None:
+                                from astrostack.stretch import ghs_payne_curve
 
-                            # Payne GHS preview (item 21): shared luminance
-                            # normalisation like legacy, with bias/shadow/
-                            # highlight protection optics.
-                            normalized = ghs_payne_curve(
-                                normalized, 5.0, 0.08,
-                                b=ghs_b, LP=ghs_lp, HP=ghs_hp,
-                            ).astype(np.float32)
-                        else:
-                            from astrostack.stretch import ghs_curve
+                                # Payne GHS preview (item 21): shared luminance
+                                # normalisation like legacy, with bias/shadow/
+                                # highlight protection optics.
+                                normalized = ghs_payne_curve(
+                                    normalized, 5.0, 0.08,
+                                    b=ghs_b, LP=ghs_lp, HP=ghs_hp,
+                                ).astype(np.float32)
+                            else:
+                                from astrostack.stretch import ghs_curve
 
-                            # GHS preview must share ONE normalisation across
-                            # channels (per-channel re-normalisation here is what
-                            # bleached colour in the old export path).
-                            normalized = ghs_curve(
-                                normalized, stretch_factor=5.0, symmetry_point=0.08
-                            ).astype(np.float32)
-                    preview[output_y, :, channel] = np.nan_to_num(
-                        normalized, nan=0.0, posinf=1.0, neginf=0.0
-                    )
+                                # GHS preview must share ONE normalisation across
+                                # channels (per-channel re-normalisation here is what
+                                # bleached colour in the old export path).
+                                normalized = ghs_curve(
+                                    normalized, stretch_factor=5.0, symmetry_point=0.08
+                                ).astype(np.float32)
+                        preview[output_y, :, channel] = np.nan_to_num(
+                            normalized, nan=0.0, posinf=1.0, neginf=0.0
+                        )
     except StackError:
         raise
     except (OSError, ValueError, cv2.error) as exc:
@@ -938,4 +987,5 @@ def _load_fits_preview(
         ghs_lp=ghs_lp,
         ghs_hp=ghs_hp,
         rgb_blend=rgb_blend,
+        mono=mono,
     )

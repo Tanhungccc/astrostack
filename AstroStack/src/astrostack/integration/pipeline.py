@@ -332,6 +332,8 @@ def assess_image_quality(
     image: np.ndarray,
     max_dim: int = 1200,
     use_gpu: Optional[bool] = None,
+    *,
+    compute_background: bool = True,
 ) -> Dict:
     """
     Assess image quality using the Phase 2 quality module.
@@ -365,7 +367,7 @@ def assess_image_quality(
     import cv2
 
     image = np.asarray(image, dtype=np.float32)
-    background = float(np.median(image))
+    background = float(np.median(image)) if compute_background else 0.0
 
     if max(image.shape) > max_dim:
         scale = max_dim / max(image.shape)

@@ -965,6 +965,7 @@ class CudaBackend:
         pattern: str,
         warm_fraction: float,
         class_mads: np.ndarray | None = None,
+        cfa_gains: Sequence[dict[str, float] | None] | None = None,
     ) -> Any:
         """Calibrate, cosmetically repair and debayer a GRBG batch on CUDA.
 
@@ -984,6 +985,24 @@ class CudaBackend:
         cp = self._cp
         try:
             values = staged_upload(cp, frames, dtype=cp.float32, copy=True)
+            if cfa_gains is not None:
+                _bayer_layouts = {
+                    "RGGB": {"R": (0, 0), "G1": (0, 1), "G2": (1, 0), "B": (1, 1)},
+                    "GRBG": {"G1": (0, 0), "R": (0, 1), "B": (1, 0), "G2": (1, 1)},
+                    "BGGR": {"B": (0, 0), "G1": (0, 1), "G2": (1, 0), "R": (1, 1)},
+                    "GBRG": {"G1": (0, 0), "B": (0, 1), "R": (1, 0), "G2": (1, 1)},
+                }
+                layout = _bayer_layouts.get(str(pattern).strip().upper())
+                if layout is not None:
+                    for _b, _gains in enumerate(cfa_gains):
+                        if not _gains:
+                            continue
+                        for _cname, _gval in _gains.items():
+                            _g32 = np.float32(_gval)
+                            if _g32 == np.float32(1.0) or _cname not in layout:
+                                continue
+                            _dr, _dc = layout[_cname]
+                            values[_b, _dr::2, _dc::2] *= _g32
             gpu_bias = None if bias is None else cp.asarray(bias, dtype=cp.float32)
             if dark is not None and not dark_bias_subtracted:
                 values -= cp.asarray(dark, dtype=cp.float32)

@@ -26,11 +26,30 @@ XP_GRID_NM = np.arange(336.0, 1020.01, 2.0)
 #: 550 nm normalisation index (Siril spcc.c uses XPSAMPLED index 82 = 550 nm).
 _I550 = int(np.argmin(np.abs(XP_GRID_NM - 550.0)))
 
-#: Where user-installed sensor profiles live (same semantics as the Siril
-#: pack env vars: unset = repo default, empty = disable, non-empty = path).
-PROFILES_DIR = Path(
-    os.environ.get("ASTROSTACK_SENSOR_PROFILES", "data/calib/sensor_profiles")
+#: Default repo-anchored directory for user-installed sensor profiles
+#: (same semantics as Siril pack env vars: unset = repo default,
+#: empty = disable user lookup, non-empty = override path).
+_REPO_PROFILES_DIR = (
+    Path(__file__).resolve().parents[4] / "data" / "calib" / "sensor_profiles"
 )
+PROFILES_DIR = Path(
+    os.environ.get("ASTROSTACK_SENSOR_PROFILES") or str(_REPO_PROFILES_DIR)
+)
+
+
+def resolve_profiles_dir(profiles_dir: Path | None = None) -> Path | None:
+    """Resolve the active sensor-profile directory (AP-11 contract).
+
+    Order: explicit ``profiles_dir`` -> ``ASTROSTACK_SENSOR_PROFILES`` env
+    (empty string disables user-dir lookup and returns ``None``) -> repo
+    ``PROFILES_DIR``.
+    """
+    if profiles_dir is not None:
+        return Path(profiles_dir)
+    env_val = os.environ.get("ASTROSTACK_SENSOR_PROFILES")
+    if env_val is not None:
+        return Path(env_val) if env_val.strip() else None
+    return PROFILES_DIR
 
 
 @dataclass(frozen=True)
@@ -81,21 +100,24 @@ def load_curve_json(path: str | Path) -> list[ResponseCurve]:
 
 def load_sensor_profile(
     name: str, *, profiles_dir: Path | None = None
-) -> dict[str, ResponseCurve]:
-    """Load a user-installed sensor profile by short name.
+) -> tuple[dict[str, ResponseCurve], list[ResponseCurve]]:
+    """Load a sensor profile by short name or explicit JSON path.
 
-    ``<profiles_dir>/<name>.json`` must contain three OSC_SENSOR records
-    (channels RED/GREEN/BLUE) and optionally one OSC_FILTER record (the
-    built-in UV/IR or LP filter — multiplied into every channel response).
-    Returns ``{"RED": ..., "GREEN": ..., "BLUE": ...}`` response curves
-    (sensor × filter).
+    ``<profiles_dir>/<name>.json`` must contain three ``OSC_SENSOR`` records
+    with canonical uppercase channel keys ``"RED"``, ``"GREEN"``, ``"BLUE"``
+    (never ``"R"``/``"G"``/``"B"``), plus optional ``OSC_FILTER`` / ``OSC_LPF``
+    records.  Returns ``(sensor, filt)`` where ``sensor`` maps
+    ``{"RED": ..., "GREEN": ..., "BLUE": ...}`` to :class:`ResponseCurve`
+    and ``filt`` is the list of filter curves (multiplied at grid time).
     """
-    d = Path(profiles_dir or PROFILES_DIR)
+    d = resolve_profiles_dir(profiles_dir)
     name_arg = str(name)
     if "/" in name_arg or "\\" in name_arg or name_arg.endswith(".json"):
         path = Path(name_arg)  # direct path (bench/vendor files)
-    else:
+    elif d is not None:
         path = d / f"{name}.json"
+    else:
+        path = Path("__disabled__")
     if not path.is_file():
         # bundled model profiles ship inside the package
         bundled = Path(__file__).parent / "profiles" / f"{name}.json"
@@ -215,8 +237,15 @@ def white_reference_spectrum(
         return blackbody_spectrum(float(white_ref.split(":", 1)[1]), grid_nm)
     if white_ref.startswith("sed:"):
         arg = white_ref.split(":", 1)[1]
-        d = Path(profiles_dir or PROFILES_DIR)
-        path = Path(arg) if ("/" in arg or "\\" in arg or arg.endswith(".json")) else d / f"sed_{arg}.json"
+        d = resolve_profiles_dir(profiles_dir)
+        if "/" in arg or "\\" in arg or arg.endswith(".json"):
+            path = Path(arg)
+        elif d is not None:
+            path = d / f"sed_{arg}.json"
+        else:
+            raise FileNotFoundError(
+                f"white-reference SED '{arg}' unavailable (user profiles dir disabled)"
+            )
         if not path.is_file():
             raise FileNotFoundError(f"white-reference SED not found: {path}")
         curve = load_curve_json(path)[0]
@@ -230,6 +259,7 @@ __all__ = [
     "ResponseCurve",
     "XP_GRID_NM",
     "PROFILES_DIR",
+    "resolve_profiles_dir",
     "load_curve_json",
     "load_sensor_profile",
     "photon_weight",

@@ -2,6 +2,8 @@
 blackbody colours, curve loading — every test pins the docstring contract.
 """
 
+import json
+
 import numpy as np
 import pytest
 
@@ -90,3 +92,43 @@ def test_generic_profile_bundled_and_missing_raises():
     assert len(filt) == 1
     with pytest.raises(FileNotFoundError):
         synphot.load_sensor_profile("does_not_exist_xyz")
+
+
+def test_ap11_profiles_dir_and_env_short_name_contract(tmp_path, monkeypatch):
+    """AP-11: PROFILES_DIR exists, ASTROSTACK_SENSOR_PROFILES resolves short names,
+    empty env disables user dir, and sensor dict uses canonical RED/GREEN/BLUE keys."""
+    assert synphot.PROFILES_DIR.is_dir()
+
+    prof = tmp_path / "my_cam.json"
+    prof.write_text(
+        json.dumps([
+            {"type": "OSC_SENSOR", "model": "cam_r", "channel": "RED",
+             "wavelength": [400, 650, 700], "values": [0.1, 0.9, 0.2]},
+            {"type": "OSC_SENSOR", "model": "cam_g", "channel": "GREEN",
+             "wavelength": [400, 550, 700], "values": [0.2, 1.0, 0.1]},
+            {"type": "OSC_SENSOR", "model": "cam_b", "channel": "BLUE",
+             "wavelength": [400, 450, 700], "values": [0.8, 0.9, 0.05]},
+        ]),
+        encoding="utf-8",
+    )
+    sed = tmp_path / "sed_my_ref.json"
+    sed.write_text(
+        json.dumps([
+            {"name": "my_ref", "wavelength": [336, 550, 1020], "values": [1.0, 1.0, 1.0]}
+        ]),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("ASTROSTACK_SENSOR_PROFILES", str(tmp_path))
+    sensor, filt = synphot.load_sensor_profile("my_cam")
+    assert set(sensor) == {"RED", "GREEN", "BLUE"}
+    assert filt == []
+    spec = synphot.white_reference_spectrum("sed:my_ref", synphot.XP_GRID_NM)
+    assert np.allclose(spec, 1.0)
+
+    # Empty env disables user dir lookup while bundled profiles still resolve
+    monkeypatch.setenv("ASTROSTACK_SENSOR_PROFILES", "")
+    with pytest.raises(FileNotFoundError):
+        synphot.load_sensor_profile("my_cam")
+    bundled_sensor, _ = synphot.load_sensor_profile("generic_osc_uvir")
+    assert set(bundled_sensor) == {"RED", "GREEN", "BLUE"}

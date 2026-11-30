@@ -203,14 +203,12 @@ def recommend_postprocess(
     deconv = str(recommendation.get("deconv_method") or "none")
     denoise = str(recommendation.get("denoise_method") or "none")
 
-    if stars >= STAR_WB_MIN_STARS:
-        colour = ("star_wb",
-                  f"star white balance: {stars:g} stars >= {STAR_WB_MIN_STARS:g} "
-                  "sample; PCC needs WCS+catalog (auto-PCC policy, card 65)")
-    else:
-        colour = ("none",
-                  f"too few stars for a trustworthy star-WB "
-                  f"({stars:g} < {STAR_WB_MIN_STARS:g})")
+    # Standalone colour_calibrate clips negative sky near 0 (Pha 3: dE_sky
+    # 8.57-43.51 standalone); neutralisation + Gaia/star WB + FINPED run inside
+    # auto_finish instead, so standalone color_calibrate stays OFF by default.
+    colour = ("none",
+              f"standalone color_calibrate OFF by default (stars={stars:g}; "
+              "background neutralisation + WB run safely inside auto_finish)")
 
     if deconv == "richardson_lucy":
         rl = (RL_ITERS_DEFAULT,
@@ -228,8 +226,8 @@ def recommend_postprocess(
     denoise_out = (denoise,
                    "brain's denoise recommendation reaches the executor "
                    "through the finish chain")
-    stretch = ("mtf",
-               "display stretch on EXPORT only — the master stays linear")
+    stretch = ("auto_ghs",
+               "AutoGHS3 display stretch on EXPORT/preview — the master stays linear")
     return {
         "colour": colour,
         "finish": finish,
@@ -300,6 +298,8 @@ class Plan:
     pinned: frozenset[str] = frozenset()
     deferred: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    regime_policy: tuple[str, ...] = ()
+    service_overrides: tuple[tuple[str, Any], ...] = ()
 
     def decision_lines(self) -> tuple[str, ...]:
         return tuple(f"{label}={getattr(self, attr).value} :: "
@@ -395,7 +395,9 @@ def route_user_choices(recommendation: Mapping[str, Any],
 
 def build_plan(recommendation: Mapping[str, Any], *,
                pinned: Any = (), palette_hint: str | None = None,
-               rotation_decision: Any = None) -> Plan:
+               rotation_decision: Any = None,
+               regime: Mapping[str, Any] | None = None,
+               analysis: Mapping[str, Any] | None = None) -> Plan:
     """Turn a ``recommend_config`` mapping into a :class:`Plan`.
 
     Raises on an unknown key (silent drop is the failure mode this module
@@ -508,6 +510,65 @@ def build_plan(recommendation: Mapping[str, Any], *,
                            pinned=pins, evidence="quality/auto_exclusion.py ramp-v1")
     drizzle = _choice("drizzle", bool(recommendation["drizzle"]),
                       "recommended by dataset size/scale", pinned=pins)
+    palette = str(palette_hint or recommendation.get("palette") or "RGB").upper()
+    post = recommend_postprocess(recommendation)
+    colour = _choice(
+        "colour", post["colour"][0], post["colour"][1],
+        pinned=pins, evidence="card 68 / AP-16; pipeline.py:1183")
+    finish = _choice(
+        "finish", post["finish"][0], post["finish"][1],
+        pinned=pins, evidence="card 51 §1; AP-17; card 68 / AP-16")
+    deconv = _choice(
+        "deconv", post["rl"][0], post["rl"][1],
+        pinned=pins, evidence="card 68 / AP-16; pipeline.improved_rl_deconvolution")
+
+    regime_tags: tuple[str, ...] = ()
+    svc_overrides: tuple[tuple[str, Any], ...] = ()
+    if regime is not None:
+        from astrostack.pilot.regime import resolve_regime_policy
+
+        rpol = resolve_regime_policy(regime, analysis)
+        regime_tags = rpol.active_tags
+        svc_overrides = tuple(sorted(rpol.service_overrides.items()))
+        pov = rpol.plan_overrides
+        if "cfa_split" in pov and "cfa_split" not in pins:
+            cfa_split = EngineChoice(
+                bool(pov["cfa_split"]),
+                rpol.reasons["cfa_split"],
+                rpol.evidence["cfa_split"],
+                rpol.decided_by,
+            )
+        if "equalize_cfa" in pov and "equalize_cfa" not in pins:
+            equalize = EngineChoice(
+                bool(pov["equalize_cfa"]),
+                rpol.reasons["equalize_cfa"],
+                rpol.evidence["equalize_cfa"],
+                rpol.decided_by,
+            )
+        if "quality_threshold_max" in pov and "quality_threshold" not in pins:
+            qmax = float(pov["quality_threshold_max"])
+            if float(quality.value) > qmax:
+                quality = EngineChoice(
+                    qmax,
+                    rpol.reasons["quality_threshold"],
+                    rpol.evidence["quality_threshold"],
+                    rpol.decided_by,
+                )
+        if "registration" in pov and "registration_model" not in pins:
+            reg = EngineChoice(
+                _REGISTRATION_MAP[str(pov["registration"])],
+                rpol.reasons["registration_model"],
+                rpol.evidence["registration_model"],
+                rpol.decided_by,
+            )
+        if "deconv" in pov and "deconv" not in pins:
+            deconv = EngineChoice(
+                pov["deconv"],
+                rpol.reasons["deconv"],
+                rpol.evidence["deconv"],
+                rpol.decided_by,
+            )
+
     request = {
         "drizzle": bool(drizzle.value),
         "register_grbg": True,
@@ -528,17 +589,6 @@ def build_plan(recommendation: Mapping[str, Any], *,
         "filters": None,
     }
     drizzle_engine = choose_drizzle_engine(request)
-    palette = str(palette_hint or recommendation.get("palette") or "RGB").upper()
-    post = recommend_postprocess(recommendation)
-    colour = _choice(
-        "colour", post["colour"][0], post["colour"][1],
-        pinned=pins, evidence="card 68 / AP-16; pipeline.py:1183")
-    finish = _choice(
-        "finish", post["finish"][0], post["finish"][1],
-        pinned=pins, evidence="card 51 §1; AP-17; card 68 / AP-16")
-    deconv = _choice(
-        "deconv", post["rl"][0], post["rl"][1],
-        pinned=pins, evidence="card 68 / AP-16; pipeline.improved_rl_deconvolution")
 
     notes = []
     if palette in ("SHO", "HOO") and not cfa_split.value:
@@ -553,7 +603,9 @@ def build_plan(recommendation: Mapping[str, Any], *,
                 drizzle_engine=drizzle_engine, colour=colour, finish=finish,
                 deconv=deconv,
                 pinned=frozenset(pins), deferred=deferred,
-                notes=tuple(notes))
+                notes=tuple(notes),
+                regime_policy=regime_tags,
+                service_overrides=svc_overrides)
 
 
 def to_stack_kwargs(plan: Plan) -> dict:

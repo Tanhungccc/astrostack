@@ -345,9 +345,9 @@ def affine_star_support(
     # Sample the moving frame where each reference star claims its content
     # lives, then take the nearest detected moving star.
     sampled = ref @ lin.T + tr
-    dist = np.linalg.norm(sampled[:, None, :] - mov[None, :, :], axis=2)
-    nearest = dist.min(axis=1)
-    n_confirmed = int(np.count_nonzero(nearest <= tol))
+    diff = sampled[:, None, :] - mov[None, :, :]
+    nearest2 = (diff[..., 0] * diff[..., 0] + diff[..., 1] * diff[..., 1]).min(axis=1)
+    n_confirmed = int(np.count_nonzero(nearest2 <= tol * tol))
     return n_confirmed, float(n_confirmed / len(ref))
 
 

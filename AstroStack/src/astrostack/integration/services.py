@@ -451,7 +451,208 @@ def run_auto_finish(
     main_stack = Path(main_stack)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="astrostack-finish-"))
-    atexit.register(_shutil.rmtree, tmp_dir, ignore_errors=True)
+    try:
+        return _run_auto_finish_inner(
+            tmp_dir,
+            main_stack,
+            shape,
+            finish_scnr=finish_scnr,
+            finish_denoiser=finish_denoiser,
+            finish_denoise_luma=finish_denoise_luma,
+            finish_chroma_flatten=finish_chroma_flatten,
+            finish_chroma_denoise=finish_chroma_denoise,
+            finish_bg_model=finish_bg_model,
+            finish_bg_tile=finish_bg_tile,
+            export_saturation_boost=export_saturation_boost,
+            log=log,
+            stage_trace=stage_trace,
+            crop_edges=crop_edges,
+        )
+    finally:
+        _shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+_LP_FILTER_KEYS = (
+    "lp", "l-extreme", "lextreme", "l-enhance", "lenhance",
+    "dual", "ha", "oiii", "narrowband", " nb",
+)
+
+
+def _spcc_assets_for_header(header) -> tuple[str | None, str | None, Any]:
+    """Locate local SPCC sensor/filter profiles & Siril XP pack when present."""
+    data_root = Path(__file__).resolve().parents[3] / "data"
+    if not data_root.is_dir():
+        data_root = Path("data")
+    xp_dir = data_root / "catalogs" / "siril"
+    sensor = data_root / "calib" / "spcc_response_bench" / "seestar.json"
+    lp_file = data_root / "calib" / "spcc_response_bench" / "seestar_lp.json"
+    filt = str(header.get("FILTER", "") or "").lower()
+    is_lp = any(k in filt for k in _LP_FILTER_KEYS)
+    filter_curves = None
+    if is_lp and lp_file.is_file():
+        try:
+            from astrostack.celestial.calib.synphot import load_curve_json
+
+            filter_curves = load_curve_json(lp_file)
+        except Exception:
+            filter_curves = None
+    return (
+        str(xp_dir) if xp_dir.is_dir() else None,
+        str(sensor) if sensor.is_file() else None,
+        filter_curves,
+    )
+
+
+def _apply_preflat_2d(
+    tmp_dir: Path, be_input: Path, log: logging.Logger
+) -> tuple[Path, bool]:
+    """Cụm A: run 2-D chromatic sky flattening BEFORE BE(tiled) when sky > 0.
+
+    Dividing multiplicative edge colour gradients requires a strictly positive
+    sky pedestal before ``BE(tiled)`` subtracts the sky surface (AP-18b /
+    Cụm A ``B2_PreFlat2D_BestWB``).  NaN borders stay NaN; mono or
+    zero-pedestal inputs skip cleanly without failing the finish chain.
+    """
+    from astropy.io import fits as _fits
+
+    from astrostack.color_calib import flatten_chromatic_sky
+
+    with open_fits(be_input, memmap=False) as _hd:
+        arr = np.asarray(_hd[0].data, dtype=np.float32)
+        hdr = _hd[0].header.copy()
+    if arr.ndim != 3:
+        return be_input, False
+    ch_first = arr.shape[0] == 3 and arr.shape[-1] != 3
+    if not ch_first and arr.shape[-1] != 3:
+        return be_input, False
+    hwc = np.moveaxis(arr, 0, -1) if ch_first else arr
+    work, bad = _finite_fill(hwc)
+    ch_meds = [
+        float(np.median(work[..., c])) for c in range(3)
+    ]
+    if not all(np.isfinite(m) and m > 0.0 for m in ch_meds):
+        return be_input, False
+    try:
+        flat_hwc, sky_info = flatten_chromatic_sky(work)
+        if not np.isfinite(flat_hwc).all():
+            return be_input, False
+        if bad.any():
+            flat_hwc = np.where(bad, np.nan, flat_hwc).astype(np.float32)
+        out_arr = np.moveaxis(flat_hwc, -1, 0) if ch_first else flat_hwc
+        preflat_path = tmp_dir / "preflat.fits"
+        _fits.PrimaryHDU(
+            np.asarray(out_arr, dtype=np.float32), header=hdr
+        ).writeto(preflat_path, overwrite=True)
+        log.info("Auto-finish pre-BE Flat2D applied (%s)", sky_info)
+        return preflat_path, True
+    except Exception as exc:
+        log.warning("Auto-finish pre-BE Flat2D skipped (%s)", exc)
+        return be_input, False
+
+
+def _solve_wcs_offline_fallback(
+    lum: np.ndarray, header, hint_radec, tmp_dir: Path
+):
+    """Offline WCS fallback via GaiaCatalogProvider + solve_plate when cache misses."""
+    try:
+        import pandas as pd
+
+        from astrostack.celestial.catalog_provider import GaiaCatalogProvider
+        from astrostack.celestial.plate_solving import solve_plate
+        from astrostack.finish_guided import detect_solve_stars_cached
+
+        if hint_radec is None:
+            return None
+        ra, dec = hint_radec
+        prov = GaiaCatalogProvider(allow_network=False)
+        res = prov.query_cone(ra, dec, 1.5, mag_limit=16.0)
+        if len(res) < 20:
+            return None
+        rows = [
+            {
+                "ra": float(r.ra),
+                "dec": float(r.dec),
+                "phot_g_mean_mag": float(r.phot_g_mean_mag),
+                "bp_rp": np.nan,
+            }
+            for r in res.records
+            if r.phot_g_mean_mag is not None
+        ]
+        if len(rows) < 10:
+            return None
+        df = pd.DataFrame(rows).sort_values("phot_g_mean_mag", kind="stable")
+        img = np.nan_to_num(np.asarray(lum, dtype=np.float32))
+        det = detect_solve_stars_cached(img, threshold_factor=3.0, max_stars=60)
+        if len(det) < 10:
+            return None
+        px = np.array([(s.x, s.y) for s in det[:60]], dtype=float)
+        psol = solve_plate(
+            img, df[["ra", "dec"]].to_numpy(), max_stars=60, image_pixels=px
+        )
+        if psol is None or len(psol.matches) < 10:
+            return None
+        csv_p = tmp_dir / "gaia_provider_fallback.csv"
+        df.to_csv(csv_p, index=False)
+        return psol.wcs, float(psol.rms_arcsec), csv_p
+    except Exception:
+        return None
+
+
+def _apply_star_wb_safe(rgb_hwc: np.ndarray):
+    """Run ``star_white_balance(..., enable_fallback=False)`` relative to sky median.
+
+    Scaling signal around per-channel finite sky medians preserves background
+    neutrality even when ``rgb_hwc`` carries a non-zero sky pedestal.
+    Returns ``(balanced_hwc, gains_rgb, n_stars)`` or ``None`` if unsafe.
+    """
+    from astrostack.color_calib import star_white_balance
+
+    arr = np.asarray(rgb_hwc, dtype=np.float32)
+    sky = np.array(
+        [
+            float(np.nanmedian(arr[..., c])) if np.isfinite(arr[..., c]).any() else 0.0
+            for c in range(3)
+        ],
+        dtype=np.float32,
+    )
+    anchor = np.float32(sky[1])
+    _swb, _sgains, _sn = star_white_balance(
+        arr - sky[None, None, :], enable_fallback=False
+    )
+    if not (
+        _sn >= 3
+        and np.all(np.isfinite(_sgains))
+        and float(np.min(_sgains)) > 0.4
+        and float(np.max(_sgains)) < 2.5
+    ):
+        return None
+    out = np.asarray(_swb, dtype=np.float32) + anchor
+    if int(np.isfinite(out).sum()) < int(np.isfinite(arr).sum()):
+        return None
+    return out, tuple(float(g) for g in _sgains), int(_sn)
+
+
+def _run_auto_finish_inner(
+    tmp_dir: Path,
+    main_stack: Path,
+    shape,
+    *,
+    finish_scnr: float,
+    finish_denoiser: str,
+    finish_denoise_luma: bool,
+    finish_chroma_flatten: bool,
+    finish_chroma_denoise: bool,
+    finish_bg_model: str,
+    finish_bg_tile: int,
+    export_saturation_boost: float,
+    log: logging.Logger,
+    stage_trace: Any,
+    crop_edges: bool,
+) -> Path:
+    from astropy.io import fits as _fits
+
+    from astrostack.postprocess import process_background_and_noise
+    from astrostack.stretch import background_neutralization, scnr_green
     be_tmp = tmp_dir / "be.fits"
     wb_gains = None
     n_white = None
@@ -493,7 +694,11 @@ def run_auto_finish(
             crop_info = {"error": f"{type(exc).__name__}: {exc}"}
             log.warning("finish crop skipped (%s) — running uncropped", exc)
 
-    # 1. Background surface removal.  Card 150 (user: BE upgrade, the #1
+    # 1. Cụm A (B2_PreFlat2D_BestWB): 2-D chromatic sky flat BEFORE BE(tiled)
+    # whenever sky medians are positive, then tiled BE background subtraction.
+    be_input, preflat_applied = _apply_preflat_2d(tmp_dir, be_input, log)
+
+    # 2. Background surface removal.  Card 150 (user: BE upgrade, the #1
     # aesthetic): the TILED model measured best on the noflat smartscope
     # regime -- sky ring spread 0.274 ADU and centre-vs-ring -0.190 vs the
     # QUAD's 1.421 / +2.091 (the QUAD INFLATED the nebula's outer halo by
@@ -510,13 +715,14 @@ def run_auto_finish(
 
     # 4. Denoise: Noise2Astro N2V (ONNX, trained on the user's own
     # stack) when a model is installed; NL-means fallback.
-    chain_tag = f"BE({finish_bg_model})"
+    chain_tag = ("Flat2D+" if preflat_applied else "") + f"BE({finish_bg_model})"
     if stage_trace is not None:
         stage_trace.stage("background_extract", data, note=chain_tag)
     channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
     work = np.moveaxis(data, 0, -1) if channels_first else data
     denoiser = None
     denoiser_note = None
+    _nlm_mask = None
 
     def _model_sidecar_source(model_path: str) -> str:
         import json as _json
@@ -637,9 +843,19 @@ def run_auto_finish(
         log.info("Finish denoiser: N2V ONNX (%s, mode=%s)",
                  denoiser.model_path, _mode)
     elif not skip_denoise:
+        from astrostack.denoise.star_mask import make_star_mask
         from astrostack.postprocess import nlmeans_denoise
 
-        work = nlmeans_denoise(work)
+        _nlm_mask = make_star_mask(
+            work,
+            star_radius=5.0,
+            dilate=2,
+            feather=2.0,
+            max_stars=1500,
+            threshold=3.5,
+            min_separation=6,
+        )
+        work = nlmeans_denoise(work, protect_mask=_nlm_mask)
         chain_tag += "+NLmeans"
         if denoiser_note:
             chain_tag += "+S25-FALLBACK"
@@ -647,13 +863,27 @@ def run_auto_finish(
     if stage_trace is not None:
         stage_trace.stage("denoise", work, note=chain_tag)
 
-    # GUIDED PASS (catalog + photon-recurrence): protect real signal
-    # (Gaia stars + >2.8-sigma stack detections), denoise everything
-    # else, then multiplicative WB from Gaia white stars.  All
-    # offline; silently skipped when no cache solves the field.
+    # Neutralize the per-channel sky pedestal BEFORE catalog white balance:
+    # multiplying a ~1200 ADU sky glow pedestal by star WB gains (e.g. 0.78,
+    # 1.0, 0.86 on Helix LP) created a ~160 ADU channel offset before
+    # neutralization.  Card 145 (B5): clip_negative=False keeps the Gaussian
+    # negative noise tail intact (never black-clipped at 0).
     channels_first_pass = work.ndim == 3 and work.shape[0] == 3 and work.shape[-1] != 3
     work_hwc = np.moveaxis(work, 0, -1) if channels_first_pass else work
+    if work_hwc.ndim == 3 and work_hwc.shape[2] == 3:
+        work_hwc, neutralize_ped = background_neutralization(
+            np.where(np.isfinite(work_hwc), work_hwc, np.nan),
+            clip_negative=False,
+        )
+    if stage_trace is not None:
+        stage_trace.stage("neutralize", work_hwc, note=chain_tag)
+
+    # BEST WB PASS (Cụm A: SPCC v2 -> Gaia white-star WB -> safe star_wb):
+    # Protect real signal (Gaia stars + >2.8-sigma stack detections), then
+    # calibrate channel ratios on the pedestal-free signal without ever
+    # falling back to sky-clipping color_calibrate.
     solve_provenance = None
+    wb_method = None
     try:
         from astrostack.finish_guided import (
             build_protect_mask, guided_finish_pass, solve_stack_wcs,
@@ -662,7 +892,26 @@ def run_auto_finish(
 
         _lum = 0.299 * work_hwc[..., 0] + 0.587 * work_hwc[..., 1] \
             + 0.114 * work_hwc[..., 2]
-        sol = solve_stack_wcs(_lum)
+        _hint_radec = None
+        for _rk, _dk in (("CRVAL1", "CRVAL2"), ("RA", "DEC")):
+            if _rk in header and _dk in header:
+                try:
+                    _rv, _dv = float(header[_rk]), float(header[_dk])
+                    if (
+                        np.isfinite(_rv) and np.isfinite(_dv)
+                        and 0.0 <= _rv <= 360.0 and -90.0 <= _dv <= 90.0
+                    ):
+                        _hint_radec = (_rv, _dv)
+                        break
+                except (TypeError, ValueError):
+                    pass
+        sol = (
+            solve_stack_wcs(_lum, hint_radec=_hint_radec)
+            if _hint_radec is not None
+            else solve_stack_wcs(_lum)
+        )
+        if sol is None and _hint_radec is not None:
+            sol = _solve_wcs_offline_fallback(_lum, header, _hint_radec, tmp_dir)
         if sol is not None:
             wcs, rms, cache_path = sol
             # Card 101: the solved FIELD is stamped into the finish header
@@ -670,11 +919,92 @@ def run_auto_finish(
             # header carried no WCS/WB card at all).
             solve_provenance = (Path(cache_path).name, float(rms))
             protect, ginfo = build_protect_mask(_lum, wcs, cache_path)
+            if _nlm_mask is not None and _nlm_mask.shape == protect.shape:
+                protect = np.maximum(protect, _nlm_mask)
             protect_info = ginfo
             guided = guided_finish_pass(work_hwc, protect)
-            guided, wb_gains, n_white = white_balance_from_catalog(
-                guided, wcs, cache_path
-            )
+            xp_dir, sensor_prof, filter_curves = _spcc_assets_for_header(header)
+            spcc_done = False
+            spcc_neutral = False
+            if xp_dir is not None and sensor_prof is not None:
+                try:
+                    from astrostack.celestial.calib.pcc_v2 import (
+                        PCCv2Error,
+                        PCCv2Params,
+                        photometric_color_calibration_v2,
+                    )
+
+                    _pcc_res = photometric_color_calibration_v2(
+                        guided,
+                        wcs,
+                        fallback_method="none",
+                        params=PCCv2Params(white_ref="teff:6500"),
+                        sensor_profile=sensor_prof,
+                        filter_curves=filter_curves,
+                        xp_pack_dir=xp_dir,
+                    )
+                    _fb = str(getattr(_pcc_res, "fallback_reason", "") or "")
+                    _prov = getattr(_pcc_res, "provenance", None)
+                    _n_u = int(
+                        getattr(_prov, "n_usable", getattr(_pcc_res, "n_matches", 0)) or 0
+                    )
+                    if getattr(_pcc_res, "method", "none") != "none" and not _fb:
+                        guided = _pcc_res.rgb
+                        wb_gains = _pcc_res.gains
+                        n_white = _n_u
+                        wb_method = "SPCC-V2"
+                        spcc_done = True
+                    elif "gain_not_significant" in _fb:
+                        spcc_neutral = True
+                        log.info(
+                            "Auto-finish SPCC v2 neutral (%s) — trying star WB", _fb
+                        )
+                except PCCv2Error as pcc_exc:
+                    if "gain_not_significant" in str(pcc_exc):
+                        spcc_neutral = True
+                        log.info(
+                            "Auto-finish SPCC v2 neutral (%s) — trying star WB", pcc_exc
+                        )
+                except Exception as pcc_exc:
+                    if "gain_not_significant" in str(pcc_exc):
+                        spcc_neutral = True
+                        log.info(
+                            "Auto-finish SPCC v2 neutral (%s) — trying star WB",
+                            pcc_exc,
+                        )
+                    else:
+                        log.warning("SPCC v2 unavailable, using Gaia/star WB: %s", pcc_exc)
+            if not spcc_done:
+                def _try_gaia_wb():
+                    nonlocal guided, wb_gains, n_white, wb_method
+                    try:
+                        _g_out, _g_gains, _g_n = white_balance_from_catalog(
+                            guided, wcs, cache_path
+                        )
+                        if _g_n and int(_g_n) >= 3:
+                            guided = _g_out
+                            wb_gains = _g_gains
+                            n_white = _g_n
+                            wb_method = "GAIA-WB"
+                            return True
+                    except Exception as _gaia_exc:
+                        log.info("Auto-finish Gaia WB unavailable (%s)", _gaia_exc)
+                    return False
+
+                if not spcc_neutral:
+                    _try_gaia_wb()
+                if wb_method is None:
+                    try:
+                        _swb_res = _apply_star_wb_safe(guided)
+                    except Exception as _swb_exc:
+                        _swb_res = None
+                        log.info("Auto-finish star WB fallback unavailable (%s)", _swb_exc)
+                    if _swb_res is not None:
+                        guided, wb_gains, n_white = _swb_res
+                        wb_method = "SPCC-FALLBACK-STARWB" if spcc_neutral else "STAR-WB"
+                    elif spcc_neutral and not _try_gaia_wb():
+                        wb_gains = (1.0, 1.0, 1.0)
+                        wb_method = "SPCC-NEUTRAL"
             # Defence in depth (card 67): a guided pass that LOSES finite
             # pixels is rejected with a named fallback — never silently
             # written (the NaN-medians bug wrote an all-zero finish once).
@@ -682,11 +1012,11 @@ def run_auto_finish(
             n_out = int(np.isfinite(guided).sum())
             if n_out >= n_in:
                 work_hwc = guided
-                chain_tag += "+GUIDED"
+                chain_tag += f"+{wb_method or 'GUIDED'}"
                 log.info(
-                    "Guided finish: rms %.2f\" | %s | WB stars %d | gains %s",
-                    rms, ginfo, n_white,
-                    tuple(round(g, 4) for g in wb_gains),
+                    "Finish WB (%s): rms %.2f\" | %s | stars %s | gains %s",
+                    wb_method or "GUIDED", rms, ginfo, n_white,
+                    tuple(round(g, 4) for g in wb_gains) if wb_gains else None,
                 )
             else:
                 chain_tag += "+GUIDED-REJECTED"
@@ -696,9 +1026,27 @@ def run_auto_finish(
                     n_in, n_out,
                 )
         else:
-            log.info(
-                "Guided finish skipped: no Gaia cache solves this field"
-            )
+            # No Gaia cache solves this field -> safe broadband star WB without
+            # gray-world fallback (Cụm A: star_white_balance enable_fallback=False).
+            try:
+                _swb_res = _apply_star_wb_safe(work_hwc)
+                if _swb_res is not None:
+                    work_hwc, wb_gains, n_white = _swb_res
+                    wb_method = "STAR-WB"
+                    chain_tag += "+STARWB"
+                    log.info(
+                        "Finish star WB fallback: %d stars | gains %s",
+                        n_white, tuple(round(float(g), 4) for g in wb_gains),
+                    )
+                else:
+                    log.info(
+                        "Guided finish skipped: no Gaia cache solves this field"
+                    )
+            except Exception as _swb_exc:
+                log.info(
+                    "Guided finish skipped: no Gaia cache and star WB unavailable (%s)",
+                    _swb_exc,
+                )
     except Exception as exc:
         log.warning("Guided finish failed (continuing): %s", exc)
     work = work_hwc
@@ -706,25 +1054,12 @@ def run_auto_finish(
     if stage_trace is not None:
         stage_trace.stage("guided", work, note=chain_tag)
 
-    # 2+3. Equalize residual per-channel sky, then gentle green
-    # reduction (LP skyglow is strongest in G).  The saved stack is
-    # channels-first; the in-memory colour ops want channels-last.
+    # Gentle green reduction (LP skyglow is strongest in G).  The saved stack
+    # is channels-first; the in-memory colour ops want channels-last.
     channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
     if channels_first:
         data = np.moveaxis(data, 0, -1)
-    # Card 145 (user B5 audit): ``clip_negative=False`` — the linear science
-    # file must NOT be black-clipped at 0.  Clipping piles ~half the sky
-    # noise into a spike at 0 (a half-normal), which (measured) collapses the
-    # MAD-based NOISE* cards 15-23x, lifts the sky mean by ~sigma/sqrt(2 pi),
-    # and destroys the faint negative tail of nebula halos PERMANENTLY.
-    # Display paths (export/preview) keep clipping — that is a render choice.
-    data, neutralize_ped = background_neutralization(
-        np.where(np.isfinite(data), data, np.nan),
-        clip_negative=False,
-    )
     data = np.where(np.isfinite(data), data, 0.0).astype(np.float32)
-    if stage_trace is not None:
-        stage_trace.stage("neutralize", data, note=chain_tag)
     # Card 145 (user B6 audit): Maximum Neutral + the protect mask.  The old
     # min(R, B) was the most aggressive neutral: it measured to cut the
     # [O III] core's G by 26.7 % (same fraction as the sky!) and to drag the
@@ -790,6 +1125,39 @@ def run_auto_finish(
             log.warning("chroma flatten skipped: %s", exc)
     if stage_trace is not None:
         stage_trace.stage("chroma_flatten", data, note=chain_tag)
+
+    # Re-align the three channels' dark-sky medians onto a uniform, small,
+    # non-clipping positive pedestal (fin_ped).  Without this final alignment,
+    # SCNR + chroma passes leave the sky near 0 (with ~1 ADU R/G residual or
+    # med < 0), inflating ratio-based delta_e_sky to 50-70 on ~0 denominators.
+    # Pure additive shift per channel (no clipping): preserves 100 % of the
+    # Gaussian noise tail (Card 145) and 100 % of MTF/GHS stretch contrast.
+    fin_ped = None
+    if data.ndim == 3 and data.shape[2] == 3:
+        _lum_f = 0.299 * data[..., 0] + 0.587 * data[..., 1] + 0.114 * data[..., 2]
+        _fin_m = np.isfinite(_lum_f)
+        if _fin_m.any():
+            _lum_vals = _lum_f[_fin_m]
+            _med_l = float(np.median(_lum_vals))
+            _sig_l = 1.4826 * float(np.median(np.abs(_lum_vals - _med_l)))
+            _orig_ped = (
+                float(np.mean(np.atleast_1d(np.asarray(neutralize_ped, dtype=float))))
+                if neutralize_ped is not None else 0.0
+            )
+            _target = 20.0 * max(_sig_l, 1e-6)
+            if _orig_ped > 0.0:
+                _target = min(_orig_ped, max(_target, 0.05 * _orig_ped))
+            fin_ped = float(_target)
+            _sky_band = _fin_m & (_lum_f <= _med_l)
+            if int(_sky_band.sum()) >= 16:
+                for _ch in range(3):
+                    _ch_med = float(np.median(data[..., _ch][_sky_band]))
+                    data[..., _ch] = np.where(
+                        _fin_m,
+                        data[..., _ch] + np.float32(fin_ped - _ch_med),
+                        data[..., _ch],
+                    )
+
     if channels_first:
         data = np.moveaxis(data, -1, 0)
 
@@ -797,7 +1165,14 @@ def run_auto_finish(
         stage_trace.stage("finish", data, note=chain_tag)
     finish_path = main_stack.with_name(main_stack.stem + "_finish.fits")
     hdu = _fits.PrimaryHDU(data=data.astype(np.float32), header=header)
+    if fin_ped is not None:
+        hdu.header["FINPED"] = (
+            fin_ped, "uniform neutral sky pedestal on finish (no clip)"
+        )
     hdu.header["AUTOFIN"] = (True, "Auto-finish chain applied")
+    hdu.header["PREFLAT"] = (bool(preflat_applied), "Pre-BE 2-D chromatic sky flat (Cum A)")
+    if wb_method:
+        hdu.header["WBMETH"] = (str(wb_method), "White balance method (SPCC-V2/GAIA-WB/STAR-WB)")
     hdu.header["FINCHAIN"] = (
         f"{chain_tag}+WB+SCNR{finish_scnr:g}",
         "Auto-finish chain",
@@ -1239,9 +1614,15 @@ def apply_services(
     export_paths: list[Path] = []
     fmt = str(options.export_format or "none").lower()
     if fmt in {"jpg", "png", "both"}:
+        from astropy.io import fits
         from astrostack.export import save_jpg_preview, save_png_preview
 
         final = work
+        if finish_path is not None and Path(finish_path).exists():
+            fin_arr = np.asarray(fits.getdata(finish_path), dtype=np.float32)
+            if fin_arr.ndim == 3 and fin_arr.shape[0] in (1, 3) and fin_arr.shape[-1] not in (1, 3):
+                fin_arr = np.moveaxis(fin_arr, 0, -1)
+            final = fin_arr
         if fmt in {"jpg", "both"}:
             path = master.with_suffix(".jpg")
             save_jpg_preview(

@@ -115,6 +115,10 @@ def staged_upload(
     device = cp.empty(array.shape, dtype=array.dtype)
     device.set(staged)
     entry.event.record()
+    if dtype is not None and device.dtype != cp.dtype(dtype):
+        # Cast on GPU (e.g. uint16 -> float32 after half-byte PCIe transfer);
+        # astype() already returns a fresh device array.
+        return device.astype(dtype)
     if copy:
         device = device.copy()
     return device

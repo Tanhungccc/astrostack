@@ -91,7 +91,7 @@ nguon: [reports/audit_20261112/01_stacking_audit.md, reports/audit_20261112/02_p
 
 ## Liên kết
 
-- [[AstroStack Brain]] · [[Canon — Đã chốt]] · [[Drizzle]] · [[Drizzle integration]] · [[BGE và photometric]] · [[DBE]] · [[SPCC]] · [[PCC]] · [[Deconvolution]] · [[Registration]] · [[Nợ kỹ thuật và rủi ro]] · [[Lịch sử và tiến trình]] · [[2026-11-13]] · [[Kế hoạch PCC, WCS và plate solving]]
+- [[AstroStack Brain]] · [[Canon — Đã chốt]] · [[Drizzle]] · [[postprocess và background]] · [[Kế hoạch PCC, WCS và plate solving]] · [[registration]] · [[Nợ kỹ thuật và rủi ro]] · [[Lịch sử và tiến trình]] · [[2026-11-13]]
 
 > [!tip] Cập nhật 2026-11-15
 > Mở research chiến lược riêng: **[[Chiến lược vượt Siril]]** — scorecard có số đo

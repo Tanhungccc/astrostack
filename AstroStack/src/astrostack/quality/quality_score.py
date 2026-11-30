@@ -306,12 +306,14 @@ def compute_quality_score(image: np.ndarray, ideal_fwhm: float = 2.5,
     
     # CPU path (the legacy native-CUDA quality kernel was removed; GPU
     # image processing runs through the CuPy backends instead).
-    # Detect stars once and reuse for FWHM, SNR, and count
+    # Detect all separation-filtered stars for true density/star_count while
+    # refining only the brightest ``num_stars`` for FWHM/SNR estimation.
     from .star_detection import detect_and_refine_stars
+    total_out: List[int] = []
     stars = detect_and_refine_stars(image_norm, sigma=2.0, threshold=3.0,
                                     min_separation=10, max_stars=num_stars,
-                                    refine=True)
-    num_detected = len(stars)
+                                    refine=True, count_out=total_out)
+    num_detected = total_out[0] if total_out else len(stars)
 
     # Measure FWHM from the detected stars (avoids a second detection pass)
     fwhm_pixels = _median_fwhm_from_stars(stars, image_norm)

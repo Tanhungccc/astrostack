@@ -62,7 +62,7 @@ Ladder bắt lỗi, log reason, rồi **tiếp tục stack không WCS** (loud-bu
 
 ## Liên kết
 
-- [[celestial]] · [[registration]] · [[star_recovery]] · [[Bản đồ báo cáo và research]]
+- [[celestial]] · [[registration]] · [[star_recovery]] · [[Bản đồ báo cáo và research]] · [[Kế hoạch PCC, WCS và plate solving]]
 
 > [!question]- Tự kiểm tra
 > 1. Vì sao cần seed RA/Dec?

@@ -596,6 +596,14 @@ def stretch_to_8bit(
             "stretch.stretch_to_8bit: every pixel is non-finite (NaN/Inf); " 
             "refusing to write a black image."
         )
+    if method == "auto_ghs":
+        work = img
+        if neutralize and work.ndim == 3 and work.shape[2] == 3:
+            work, _ = background_neutralization(work, clip_negative=False)
+        return _quantize_uint8(
+            auto_ghs_stretch(work),
+            source="stretch.stretch_to_8bit",
+        )
     sp = symmetry_point
     if method == "ghs" and sp is None:
         lum = img if img.ndim == 2 else luminance(
@@ -636,6 +644,9 @@ __all__ = [
     "asinh_curve",
     "mtf_curve",
     "color_preserving_stretch",
+    "AutoGHSParams",
+    "auto_ghs_params",
+    "auto_ghs_stretch",
     "stretch_to_8bit",
 ]
 
@@ -751,13 +762,33 @@ def chroma_denoise_mid(
     Cb = (B - Y) / 1.772
     Cr = (R - Y) / 1.402
 
+    def _gauss(arr: np.ndarray, sig: float) -> np.ndarray:
+        if sig <= 0.0:
+            return arr
+        try:
+            import cv2 as _cv2
+
+            return _cv2.GaussianBlur(
+                arr, (0, 0), float(sig), borderType=_cv2.BORDER_REFLECT101
+            )
+        except Exception:
+            return _ndi.gaussian_filter(arr, float(sig))
+
     # (3) the feathered SNR protect ramp
     finite = _np.isfinite(Y)
     y_fill = _np.where(finite, Y, 0.0).astype(_np.float32)
-    y_smooth = _ndi.gaussian_filter(y_fill, 2.0)
+    y_smooth = _gauss(y_fill, 2.0)
     ys = Y[finite]
-    sigma_y = (1.4826 * float(_np.median(_np.abs(ys - _np.median(ys))))
-               if ys.size else 0.0)
+    sigma_global = (1.4826 * float(_np.median(_np.abs(ys - _np.median(ys))))
+                    if ys.size else 0.0)
+    # High-pass sky noise estimate so extended reflection/emission nebulae do
+    # not inflate sigma_y above the nebula halo itself (measured on NGC 7023:
+    # global sigma_Y = 32.6 ADU left the +28-45 ADU reflection halo unprotected).
+    y_hp = y_fill - _gauss(y_fill, 8.0)
+    y_hp_fin = y_hp[finite]
+    sigma_hp = (1.4826 * float(_np.median(_np.abs(y_hp_fin - _np.median(y_hp_fin))))
+                if y_hp_fin.size else 0.0)
+    sigma_y = min(sigma_global, sigma_hp) if sigma_hp > 0 else sigma_global
     if sigma_y > 0:
         # SNR against the SKY level, not the absolute Y: a pedestal (a
         # 1200-ADU master) must not read as "everything is signal" -- that
@@ -771,12 +802,24 @@ def chroma_denoise_mid(
         protect = _np.ones(Y.shape, dtype=_np.float32)
     w = float(strength) * (1.0 - protect)
 
-    def _filter(ch: _np.ndarray) -> _np.ndarray:
-        filled = _np.where(finite, ch, 0.0).astype(_np.float32)
-        low = _ndi.gaussian_filter(filled, sigma_px)
-        return (ch * (1.0 - w) + low * w).astype(_np.float32)
+    # Normalized convolution over unprotected background pixels only: bright or
+    # saturated star cores (where protect -> 1, e.g. HD 200775 in NGC 7023)
+    # must NEVER bleed their chroma across sigma_px into the surrounding halo.
+    weight_map = _np.where(finite, 1.0 - protect, 0.0).astype(_np.float32)
 
-    Cb2, Cr2 = _filter(Cb), _filter(Cr)
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=3) as _pool:
+        _f_den = _pool.submit(_gauss, weight_map, sigma_px)
+        _f_cb = _pool.submit(_gauss, _np.where(finite, Cb, 0.0).astype(_np.float32) * weight_map, sigma_px)
+        _f_cr = _pool.submit(_gauss, _np.where(finite, Cr, 0.0).astype(_np.float32) * weight_map, sigma_px)
+        denom = _f_den.result()
+        _den_safe = _np.maximum(denom, 1e-6)
+        _m = denom > 1e-6
+        Cb_low = _np.where(_m, _f_cb.result() / _den_safe, _np.where(finite, Cb, 0.0))
+        Cr_low = _np.where(_m, _f_cr.result() / _den_safe, _np.where(finite, Cr, 0.0))
+        Cb2 = (Cb * (1.0 - w) + Cb_low * w).astype(_np.float32)
+        Cr2 = (Cr * (1.0 - w) + Cr_low * w).astype(_np.float32)
 
     # (2) Y-preserving inverse + residual push-back
     R2 = Y + 1.402 * Cr2
@@ -874,9 +917,8 @@ def flatten_background_chroma(
         coef, *_ = np.linalg.lstsq(A[keep], resid[keep], rcond=None)
         return coef, A @ coef, resid - (A @ coef)
 
-    yy, xx = np.mgrid[0:h, 0:w]
-    nxg = xx / max(w - 1, 1)
-    nyg = yy / max(h - 1, 1)
+    nxg = (np.arange(w, dtype=np.float64) / max(w - 1, 1))[None, :]
+    nyg = (np.arange(h, dtype=np.float64) / max(h - 1, 1))[:, None]
     out = rgb.copy()
     for ch, samples in ((0, samples_rg), (2, samples_bg)):
         coef, fit, resid = robust_fit(np.asarray(samples))
@@ -888,5 +930,286 @@ def flatten_background_chroma(
                         + coef[5] * nyg * nyg)
         out[..., ch] -= surface.astype(np.float32)
     return out, info
+
+
+from dataclasses import dataclass as _dataclass
+
+
+@_dataclass(frozen=True)
+class AutoGHSParams:
+    """Parameters solved automatically by ``auto_ghs_params`` (AutoGHS3)."""
+
+    lo: float
+    hi: float
+    sky_med: float
+    sky_sig: float
+    p9985: float
+    core_snr: float
+    dr_hi: float
+    k_black: float
+    gamma: float
+    sp1: float
+    d1: float
+    b1: float
+    hp: float
+    target_sky: float
+    degenerate: bool = False
+
+
+def auto_ghs_params(
+    image: np.ndarray,
+    *,
+    target_sky: float = 0.038,
+    border_frac: float = 0.06,
+    b1: float = 2.0,
+) -> AutoGHSParams:
+    """Estimate AutoGHS3 stretch parameters from linear stacked pixels.
+
+    Pure parameter solver (no I/O). Excludes the outer ``border_frac`` margin
+    (default 6% dither border), computes 2-pass kappa-clipped sky statistics,
+    detects extended cores on 3x3 median-despiked interior P99.85 for a smooth
+    ``HP`` ramp in ``[0.76, 0.93]``, adapts ``k_black`` in ``[1.0, 2.8]``
+    plus a continuous shadow-toe ``gamma`` on low-DR inputs so ``sp1 <= 0.45 *
+    target_sky`` (prevents grey sky fog while preserving a healthy stretch on
+    compact nebulae), and solves ``D1 in [0.1, 10.0]`` by bisection.
+    """
+    from scipy.ndimage import median_filter
+
+    arr = np.asarray(image, dtype=np.float32)
+    if arr.ndim not in (2, 3) or (arr.ndim == 3 and arr.shape[2] != 3):
+        raise StackError(f"Unsupported image shape: {arr.shape}.")
+
+    lum = arr if arr.ndim == 2 else luminance(
+        np.where(np.isfinite(arr), arr, np.nan)
+    )
+    if not np.isfinite(lum).any():
+        raise StackError(
+            "auto_ghs_params: every pixel is non-finite (NaN/Inf)."
+        )
+
+    h, w = lum.shape
+    y0 = int(round(border_frac * h)) if h >= 24 else 0
+    x0 = int(round(border_frac * w)) if w >= 24 else 0
+    interior = lum[y0:max(y0 + 1, h - y0), x0:max(x0 + 1, w - x0)]
+    finite_int = interior[np.isfinite(interior)]
+    if finite_int.size < 16:
+        finite_int = lum[np.isfinite(lum)]
+
+    med0 = float(np.median(finite_int))
+    mad0 = 1.4826 * float(np.median(np.abs(finite_int - med0)))
+    if mad0 > 0.0:
+        sky_sample = finite_int[finite_int <= med0 + 2.5 * mad0]
+        if sky_sample.size < 16:
+            sky_sample = finite_int
+    else:
+        sky_sample = finite_int
+    sky_med = float(np.median(sky_sample))
+    sky_sig = 1.4826 * float(np.median(np.abs(sky_sample - sky_med)))
+
+    p999 = float(np.percentile(finite_int, 99.9))
+    if sky_sig <= 1e-9 and p999 > sky_med + 1e-12:
+        # Guard against zero-clipped sky inputs where >=50% of background pixels
+        # sit pinned at sky_med: estimate noise sigma from the lower 60% of the
+        # positive sky tail instead of collapsing eff_sig to 1e-3 * span.
+        pos = finite_int[finite_int > sky_med + 1e-9]
+        if pos.size >= 32:
+            cut = float(np.percentile(pos, 60.0))
+            sky_pos = pos[pos <= cut]
+            if sky_pos.size >= 16:
+                med_pos = float(np.median(sky_pos))
+                sky_sig = max(
+                    (med_pos - sky_med) * 1.4826,
+                    1.4826 * float(np.median(np.abs(sky_pos - med_pos))),
+                )
+    if interior.shape[0] >= 3 and interior.shape[1] >= 3:
+        import cv2
+
+        clean_int = np.where(np.isfinite(interior), interior, sky_med).astype(np.float32)
+        despiked = cv2.medianBlur(clean_int, 3)
+        p9985 = float(np.percentile(despiked, 99.85))
+    elif interior.size >= 9:
+        clean_int = np.where(np.isfinite(interior), interior, sky_med)
+        despiked = median_filter(clean_int, size=3)
+        p9985 = float(np.percentile(despiked, 99.85))
+    else:
+        p9985 = p999
+
+    hi = max(p999, p9985)
+    if hi <= sky_med + 1e-12:
+        return AutoGHSParams(
+            lo=sky_med,
+            hi=sky_med + 1.0,
+            sky_med=sky_med,
+            sky_sig=0.0,
+            p9985=p9985,
+            core_snr=0.0,
+            dr_hi=0.0,
+            k_black=2.8,
+            gamma=1.0,
+            sp1=target_sky,
+            d1=0.1,
+            b1=b1,
+            hp=0.93,
+            target_sky=target_sky,
+            degenerate=True,
+        )
+
+    eff_sig = max(sky_sig, (hi - sky_med) * 1e-3, 1e-9)
+    core_snr = max(0.0, (p9985 - sky_med) / eff_sig)
+    # Smooth highlight-protection ramp: 0.93 for diffuse/compact targets -> 0.76
+    # for high-SNR extended cores (e.g. M42 Trapezium) across log10(SNR) 1.6..2.4.
+    t_hdr = float(np.clip((np.log10(max(core_snr, 1.0)) - 1.6) / 0.8, 0.0, 1.0))
+    hp = 0.93 - 0.17 * t_hdr
+
+    dr_hi = (hi - sky_med) / eff_sig
+    sp_cap = 0.45 * target_sky
+    k_ideal = dr_hi * sp_cap / max(1.0 - sp_cap, 1e-9)
+    k_black = float(np.clip(k_ideal, 1.0, 2.8))
+    lo = sky_med - k_black * eff_sig
+
+    x_sky = float(np.clip((sky_med - lo) / max(hi - lo, 1e-12), 1e-5, 0.95))
+    if x_sky > sp_cap:
+        gamma = float(np.clip(np.log(sp_cap) / np.log(x_sky), 1.0, 6.0))
+        sp1 = float(np.clip(x_sky ** gamma, 1e-5, 0.95))
+    else:
+        gamma = 1.0
+        sp1 = x_sky
+
+    lo_d, hi_d = 0.1, 10.0
+    sp_arr = np.array([sp1], dtype=np.float32)
+    for _ in range(28):
+        mid = 0.5 * (lo_d + hi_d)
+        val = float(ghs_payne_curve(sp_arr, mid, sp1, b1, 0.0, hp)[0])
+        if val < target_sky:
+            lo_d = mid
+        else:
+            hi_d = mid
+    d1 = 0.5 * (lo_d + hi_d)
+
+    return AutoGHSParams(
+        lo=lo,
+        hi=hi,
+        sky_med=sky_med,
+        sky_sig=sky_sig,
+        p9985=p9985,
+        core_snr=core_snr,
+        dr_hi=dr_hi,
+        k_black=k_black,
+        gamma=gamma,
+        sp1=sp1,
+        d1=d1,
+        b1=b1,
+        hp=hp,
+        target_sky=target_sky,
+        degenerate=False,
+    )
+
+
+def _eval_curve_fast(x: np.ndarray, fn) -> np.ndarray:
+    """Evaluate a monotone [0, 1] -> [0, 1] curve via 65536 LUT on large arrays."""
+    if x.size <= 65536:
+        return fn(x)
+    grid = np.linspace(0.0, 1.0, 65536, dtype=np.float32)
+    lut = fn(grid)
+    idx = np.clip(x, 0.0, 1.0) * 65535.0
+    i0 = idx.astype(np.int32)
+    i1 = np.minimum(i0 + 1, 65535)
+    frac = (idx - i0).astype(np.float32)
+    return lut[i0] + frac * (lut[i1] - lut[i0])
+
+
+def auto_ghs_stretch(
+    image: np.ndarray,
+    *,
+    target_sky: float = 0.038,
+    contrast_d: float = 0.65,
+    sat_boost: float = 1.22,
+    border_frac: float = 0.06,
+    params: AutoGHSParams | None = None,
+    return_params: bool = False,
+) -> np.ndarray | tuple[np.ndarray, AutoGHSParams]:
+    """AutoGHS3 colour-preserving stretch for deep-sky linear masters.
+
+    Pure float transform returning values in ``[0, 1]`` (with original non-finite
+    pixels preserved as NaN).  Applies adaptive ``k_black`` + low-DR toe guard,
+    2-pass Payne GHS with SNR-masked midtone contrast lift and SNR-masked
+    saturation boost so sky noise stays clean near ``target_sky`` (~9.7/255).
+    """
+    arr = np.asarray(image, dtype=np.float32)
+    p = params if params is not None else auto_ghs_params(
+        arr, target_sky=target_sky, border_frac=border_frac
+    )
+
+    valid_all = np.isfinite(arr)
+    if p.degenerate:
+        fill = float(p.target_sky if p.sky_med > 0.0 else 0.0)
+        out = np.where(valid_all, np.float32(fill), np.nan).astype(np.float32)
+        return (out, p) if return_params else out
+
+    if arr.ndim == 2:
+        lum_valid = valid_all
+        lum_safe = np.where(lum_valid, arr, p.sky_med)
+    else:
+        lum_valid = valid_all.all(axis=2)
+        arr_safe = np.where(valid_all, arr, p.sky_med)
+        lum_safe = luminance(arr_safe)
+
+    span = max(p.hi - p.lo, 1e-12)
+    x_lin = np.clip((lum_safe - p.lo) / span, 0.0, 1.0).astype(np.float32)
+    x_adj = np.power(x_lin, p.gamma, dtype=np.float32) if p.gamma > 1.001 else x_lin
+
+    y1 = _eval_curve_fast(
+        x_adj, lambda t: ghs_payne_curve(t, p.d1, p.sp1, p.b1, 0.0, p.hp)
+    )
+
+    sig_for_mask = p.sky_sig if p.sky_sig > 1e-9 else max(span * 1e-3, 1e-6)
+    need_mask = (contrast_d > 0.0) or (arr.ndim == 3 and abs(sat_boost - 1.0) > 1e-4)
+    if need_mask:
+        from astrostack.wavelets import snr_mask
+
+        mask = snr_mask(
+            lum_safe, sig_for_mask, low_snr=1.5, high_snr=6.0, smooth_px=16
+        )
+    else:
+        mask = None
+
+    if contrast_d > 0.0 and mask is not None:
+        y2 = _eval_curve_fast(
+            y1, lambda t: ghs_payne_curve(t, float(contrast_d), 0.22, 1.5, 0.05, p.hp)
+        )
+        y_lum = np.clip(y1 + mask * (y2 - y1), 0.0, 1.0).astype(np.float32)
+    else:
+        y_lum = np.clip(y1, 0.0, 1.0).astype(np.float32)
+
+    if arr.ndim == 2:
+        out = np.where(lum_valid, y_lum, np.nan).astype(np.float32)
+        return (out, p) if return_params else out
+
+    rgb_pos = np.maximum((arr_safe - p.lo) / span, 0.0)
+    gain = np.where(x_lin > 1e-5, y_lum / np.maximum(x_lin, 1e-5), 0.0)
+    out_rgb = np.where(
+        x_lin[..., None] > 1e-5,
+        rgb_pos * gain[..., None],
+        y_lum[..., None],
+    ).astype(np.float32)
+    over = (out_rgb > 1.0).any(axis=2)
+    if over.any():
+        rgb_sub = np.clip(rgb_pos[over], 0.0, 1.0).astype(np.float32)
+        if p.gamma > 1.001:
+            rgb_sub = np.power(rgb_sub, p.gamma, dtype=np.float32)
+        tf = ghs_payne_curve(rgb_sub, p.d1, p.sp1, p.b1, 0.0, p.hp)
+        if contrast_d > 0.0 and mask is not None:
+            tf2 = ghs_payne_curve(tf, float(contrast_d), 0.22, 1.5, 0.05, p.hp)
+            tf = np.clip(tf + mask[over, None] * (tf2 - tf), 0.0, 1.0)
+        out_rgb[over] = rgb_blend_clip(rgb_sub, out_rgb[over], tf).astype(np.float32)
+    out_rgb = np.clip(out_rgb, 0.0, 1.0).astype(np.float32)
+
+    if abs(sat_boost - 1.0) > 1e-4 and mask is not None:
+        y_cur = luminance(out_rgb)[..., None]
+        sat_map = 1.0 + (float(sat_boost) - 1.0) * mask[..., None]
+        out_rgb = np.clip(y_cur + (out_rgb - y_cur) * sat_map, 0.0, 1.0).astype(np.float32)
+
+    out = np.where(valid_all, out_rgb, np.nan).astype(np.float32)
+    return (out, p) if return_params else out
 
 

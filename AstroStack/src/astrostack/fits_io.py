@@ -67,13 +67,194 @@ def open_fits(path: Path, *, memmap: bool = False, limit: bool = True,
             yield hdus
 
 
+UNCOMPRESSED_FITS_SUFFIXES = (".fits", ".fit", ".fts")
+COMPRESSED_FITS_SUFFIXES = (
+    ".fits.fz",
+    ".fit.fz",
+    ".fts.fz",
+    ".fz",
+    ".fits.gz",
+    ".fit.gz",
+    ".fts.gz",
+)
+ALL_FITS_SUFFIXES = UNCOMPRESSED_FITS_SUFFIXES + COMPRESSED_FITS_SUFFIXES
+
+
+def is_fits_file(path: Path) -> bool:
+    """Return True if ``path`` has a supported FITS (or compressed FITS) suffix."""
+    low = path.name.lower()
+    return any(low.endswith(ext) for ext in ALL_FITS_SUFFIXES)
+
+
+def is_compressed_fits(path: Path) -> bool:
+    """Return True if ``path`` is a compressed FITS container (``.fz`` / ``.gz``)."""
+    low = path.name.lower()
+    return any(low.endswith(ext) for ext in COMPRESSED_FITS_SUFFIXES)
+
+
+def _first_image_hdu(hdus):
+    """Return the first HDU carrying 2D/3D image metadata (handles CompImageHDU)."""
+    for hdu in hdus:
+        hdr = hdu.header
+        naxis = int(hdr.get("ZNAXIS", hdr.get("NAXIS", 0)) or 0)
+        if naxis >= 2:
+            return hdu
+    return hdus[0]
+
+
+def estimate_unpacked_fits_bytes(paths: Sequence[Path]) -> int:
+    """Estimate total uncompressed FITS bytes on disk from headers alone."""
+    total = 0
+    for p in paths:
+        p = Path(p)
+        try:
+            with open_fits(p, memmap=True, do_not_scale=True) as hdus:
+                hdu = _first_image_hdu(hdus)
+                hdr = hdu.header
+                naxis = int(hdr.get("ZNAXIS", hdr.get("NAXIS", 0)) or 0)
+                bitpix = abs(int(hdr.get("ZBITPIX", hdr.get("BITPIX", 16)) or 16))
+                n_px = 1
+                for ax in range(1, naxis + 1):
+                    n_px *= max(1, int(hdr.get(f"ZNAXIS{ax}", hdr.get(f"NAXIS{ax}", 1)) or 1))
+                data_bytes = n_px * max(1, bitpix // 8)
+                padded = 2880 + ((data_bytes + 2879) // 2880) * 2880
+                total += max(padded, 2880)
+        except Exception:
+            try:
+                total += max(2880, int(p.stat().st_size) * 4)
+            except OSError:
+                total += 16 * 1024 * 1024
+    return int(total)
+
+
+def unpack_compressed_fits_to_cache(
+    paths: Sequence[Path],
+    cache_dir: Path,
+    *,
+    min_free_margin_bytes: int = 128 * 1024 * 1024,
+) -> tuple[list[Path], dict[str, int | str]]:
+    """Unpack ``.fz`` / ``.gz`` FITS inputs to an uncompressed cache atomically.
+
+    AP-30 contract:
+    - Computes exact needed free space and calls ``shutil.disk_usage`` BEFORE
+      unpacking anything; insufficient disk raises a loud ``StackError``
+      (named-stop, never a silent fallback or mid-unpack disk fill).
+    - Cleans stale ``.tmp`` leftovers from cancelled runs and reuses intact
+      cached ``.fits`` files so ``--resume`` continues cleanly from cache.
+    """
+    import hashlib
+    import shutil
+
+    in_paths = [Path(p) for p in paths]
+    compressed = [p for p in in_paths if is_compressed_fits(p)]
+    if not compressed:
+        return in_paths, {"compressed": 0, "unpacked": 0, "reused": 0}
+
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for stale_tmp in cache_dir.glob("*.tmp"):
+        try:
+            stale_tmp.unlink()
+        except OSError:
+            pass
+
+    targets: list[tuple[Path, Path | None]] = []
+    to_unpack: list[tuple[Path, Path]] = []
+    reused = 0
+    for p in in_paths:
+        if not is_compressed_fits(p):
+            targets.append((p, None))
+            continue
+        try:
+            st = p.stat()
+            sig = f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}"
+        except OSError as exc:
+            raise StackError(f"Compressed FITS input not readable: {p}: {exc}") from exc
+        digest = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:12]
+        base = p.name
+        for ext in COMPRESSED_FITS_SUFFIXES:
+            if base.lower().endswith(ext):
+                base = base[: -len(ext)]
+                break
+        dst = cache_dir / f"{base}_{digest}.fits"
+        if dst.is_file() and dst.stat().st_size >= 2880:
+            reused += 1
+        else:
+            to_unpack.append((p, dst))
+        targets.append((p, dst))
+
+    if to_unpack:
+        need_bytes = estimate_unpacked_fits_bytes([p for p, _ in to_unpack]) + int(
+            min_free_margin_bytes
+        )
+        try:
+            free_bytes = int(shutil.disk_usage(cache_dir).free)
+        except OSError as exc:
+            raise StackError(
+                f"Cannot probe free disk space for unpack cache {cache_dir}: {exc}"
+            ) from exc
+        if free_bytes < need_bytes:
+            raise StackError(
+                f"Insufficient disk space to unpack {len(to_unpack)} compressed FITS "
+                f"frame(s) into {cache_dir}: need ~{need_bytes / 1e6:.1f} MB "
+                f"(including {min_free_margin_bytes / 1e6:.0f} MB margin), "
+                f"free {free_bytes / 1e6:.1f} MB (named stop)."
+            )
+
+    _TILE_KEYS = (
+        "SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "NAXIS3", "BZERO",
+        "BSCALE", "BLANK", "ZIMAGE", "ZTENSION", "ZBITPIX", "ZNAXIS", "ZNAXIS1",
+        "ZNAXIS2", "ZNAXIS3", "ZTILE1", "ZTILE2", "ZCMPTYPE", "ZQUANTIZ",
+        "ZDITHER0", "PCOUNT", "GCOUNT", "EXTNAME", "CHECKSUM", "DATASUM",
+    )
+    unpacked = 0
+    for src, dst in to_unpack:
+        tmp = dst.with_suffix(".fits.tmp")
+        try:
+            with open_fits(src, memmap=False, do_not_scale=False) as hdus:
+                hdu = _first_image_hdu(hdus)
+                data = hdu.data
+                if data is None:
+                    raise StackError(f"Compressed FITS contains no image data: {src}")
+                hdr = hdu.header.copy()
+                for k in _TILE_KEYS:
+                    hdr.pop(k, None)
+                for k in list(hdr.keys()):
+                    if k.startswith(("ZNAME", "ZVAL")):
+                        hdr.pop(k, None)
+                primary = fits.PrimaryHDU(data=data, header=hdr)
+                primary.writeto(tmp, overwrite=True)
+            os.replace(tmp, dst)
+            unpacked += 1
+        except Exception as exc:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            if isinstance(exc, StackError):
+                raise
+            raise StackError(
+                f"Failed to unpack compressed FITS {src} -> {dst}: {exc}"
+            ) from exc
+
+    resolved = [dst if dst is not None else src for src, dst in targets]
+    info = {
+        "compressed": len(compressed),
+        "unpacked": unpacked,
+        "reused": reused,
+        "cache_dir": str(cache_dir),
+    }
+    return resolved, info
+
+
 def discover_fits_files(input_dir: Path) -> list[Path]:
     if not input_dir.is_dir():
         raise StackError(f"Input directory does not exist: {input_dir}")
     files = sorted(
         path
         for path in input_dir.iterdir()
-        if path.is_file() and path.suffix.lower() in {".fits", ".fit", ".fts"}
+        if path.is_file() and is_fits_file(path)
     )
     if not files:
         raise StackError(f"No FITS files found in: {input_dir}")
@@ -182,12 +363,21 @@ def read_tile(
     y_end: int,
     x_start: int = 0,
     x_end: int | None = None,
+    *,
+    preserve_uint16: bool = False,
 ) -> np.ndarray:
     import time as _time
 
     _t0 = _time.perf_counter()
     try:
-        out = _read_tile_inner(path, y_start, y_end, x_start, x_end)
+        out = _read_tile_inner(
+            path,
+            y_start,
+            y_end,
+            x_start,
+            x_end,
+            preserve_uint16=preserve_uint16,
+        )
         _IO_STATS["calls"] += 1
         _IO_STATS["seconds"] += _time.perf_counter() - _t0
         _IO_STATS["bytes"] += int(getattr(out, "nbytes", 0))
@@ -204,6 +394,8 @@ def _read_tile_inner(
     y_end: int,
     x_start: int = 0,
     x_end: int | None = None,
+    *,
+    preserve_uint16: bool = False,
 ) -> np.ndarray:
     try:
         meta = _raw_window_meta(path)
@@ -236,6 +428,16 @@ def _read_tile_inner(
             raise OSError(f"short read: {len(buf)} of {need} bytes")
         raw = np.frombuffer(buf, dtype=meta["dtype"]).reshape(rows, width)
         raw = raw[:, x_start:x_stop]
+        if (
+            preserve_uint16
+            and meta["dtype"] == np.dtype(">i2")
+            and meta["bzero"] == 32768.0
+        ):
+            # Card 165 Tap 4: bit-exact to (int16 + 32768) in float32,
+            # without float64 promotion and at half the host/PCIe bytes.
+            return np.bitwise_xor(
+                raw.view(">u2").astype(np.uint16), np.uint16(0x8000)
+            )
         if meta["dtype"].kind == "f":
             return raw.astype(np.float32)
         return (raw.astype(np.float64) + meta["bzero"]).astype(np.float32)
@@ -551,7 +753,7 @@ def find_fits_files(directory: Path) -> list[Path]:
             path
             for path in directory.iterdir()
             if path.is_file()
-            and path.suffix.lower() in {".fits", ".fit", ".fts"}
+            and is_fits_file(path)
             and not path.name.startswith(".")
             and not path.name.startswith("fitsview_tmp")
         ),

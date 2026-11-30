@@ -755,9 +755,11 @@ def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
     except Exception:
         denoise_method = "none"
 
-    # Deconvolution: RL if FWHM large (poor seeing), else none.
+    # Deconvolution: OFF by default in Autopilot (Pha 3 measured RL swelling
+    # FWHM 3.31-4.57 -> 3.74-5.28 px with -18..-158 sigma dark ringing moats
+    # on real masters; keep RL explicit opt-in via --deconv-mode).
     fwhm = analysis.get("median_fwhm", 0.0)
-    deconv_method = "richardson_lucy" if (isinstance(fwhm, (int, float)) and fwhm and fwhm > 4.0) else "none"
+    deconv_method = "none"
 
     # Source extraction: MTObjects for faint/LSB, SExtractor otherwise.
     quality = analysis.get("mean_quality", 50.0)
@@ -1021,9 +1023,27 @@ class AstroStackAgent:
             #    two pipes while the gated engine held the registration gate
             #    (cards 48b/49), sentinel repair and drizzle.  A pilot failure
             #    returns status=error below; it never re-runs the RAM path.
-            from astrostack.pilot.run import run as pilot_run
+            from astrostack.pilot.run import (
+                resolve_calibration_groups,
+                run as pilot_run,
+            )
             from astrostack.integration.services import ServiceOptions
             from astrostack.pilot.plan import recommend_postprocess
+
+            cal_groups: Dict[str, List[Path]] = {}
+            for _f in analysis["files"]:
+                _tp = _f.get("type")
+                if _tp in ("bias", "dark", "flat") and "error" not in _f:
+                    cal_groups.setdefault(_tp, []).append(Path(_f["path"]))
+            agent_calib: Optional[Dict[str, Any]] = None
+            if cal_groups:
+                _built_cal, _cal_skipped = resolve_calibration_groups(
+                    cal_groups, output_dir
+                )
+                if _built_cal or _cal_skipped:
+                    agent_calib = dict(_built_cal)
+                    if _cal_skipped:
+                        agent_calib["calib_skipped"] = _cal_skipped
 
             output_path = output_dir / "stacked_result.fits"
             report("execute", 0.18, "plan -> stack_fits (gated engine)")
@@ -1044,11 +1064,11 @@ class AstroStackAgent:
                 color_calibrate=(post["colour"][0] == "star_wb"),
                 rl_iters=post["rl"][0],
                 auto_finish=(post["finish"][0] == "noise2astro"),
-                # Card 61 §21: the analytic denoise runs in the autonomous door.  It is
-                # advisory, so a failed precondition (master not CFA-equalised, e.g. an
-                # addscale-rgb build) must degrade to a LOUD NAMED skip, never sink the
-                # run and never claim it ran.
-                local_bayes=True,
+                # 2026-11-27 4-arm ablation (NGC7293_benchmark20): keep
+                # local_bayes OFF by default so the linear master is never
+                # overwritten with 6-px un-denoised RGB confetti halos around
+                # stars/nebula or 15-30 px independent R/G/B sky blotches.
+                local_bayes=False,
                 local_bayes_device="auto",
                 local_bayes_strict=False,
                 export_format="jpg",
@@ -1058,6 +1078,7 @@ class AstroStackAgent:
                 output_path,
                 analysis=analysis,        # Chronos D4: do not read the frames twice
                 recommendation=recommendation,
+                calib=agent_calib,
                 services=services,
                 overwrite=True,
                 on_self_check=on_self_check,
@@ -1101,6 +1122,9 @@ class AstroStackAgent:
                 "services": (result.services.as_dict()
                              if result.services is not None else None),
                 "not_applied": result.not_applied,
+                "calib_skipped": list(
+                    (result.engine_facts or {}).get("calib_skipped") or []
+                ),
                 "deferred": list(plan_view.get("deferred", [])),
                 "pinned": list(plan_view.get("pinned", [])),
                 "recommendation": recommendation,

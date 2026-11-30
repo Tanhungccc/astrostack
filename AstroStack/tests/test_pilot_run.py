@@ -676,3 +676,93 @@ def test_quality_gate_scores_parallel_matches_sequential(monkeypatch):
         got = pr.quality_gate_scores(frames, analysis)
         assert got[:3] == [0.5, 1.5, 2.5]
         assert got[3:] == [None, None, None]
+
+
+def test_quality_gate_scores_populates_out_cache_on_same_read(tmp_path, monkeypatch):
+    """Đ4: screening stats ride the quality_gate_scores read without re-reading."""
+    import astrostack.pilot.run as pr
+    from astropy.io import fits
+
+    frames = []
+    for i in range(4):
+        p = tmp_path / f"f{i}.fits"
+        fits.PrimaryHDU(np.full((16, 16), 100.0 + i, dtype=np.float32)).writeto(p)
+        frames.append(p)
+
+    monkeypatch.setattr(
+        "astrostack.integration.pipeline.assess_image_quality",
+        lambda data: {"score": 10.0},
+    )
+    analysis = {"files": [{"path": str(frames[0]), "quality": 10.0}]}
+    cache: dict = {}
+    got = pr.quality_gate_scores(frames, analysis, out_cache=cache)
+    assert len(got) == 4
+    # frames[1..3] were read and scored -> populated in out_cache on the same read;
+    # frames[0] came from analysis -> not in cache yet.
+    assert Path(frames[0]) not in cache
+    for i in (1, 2, 3):
+        assert Path(frames[i]) in cache
+
+
+def test_disk_precheck_refuses_insufficient_space_loudly(tmp_path, monkeypatch):
+    """AP-30: check_disk_space must raise StackError before stacking on full disk."""
+    from types import SimpleNamespace
+    from astrostack.pilot.estimate import check_disk_space
+
+    monkeypatch.setattr(
+        "shutil.disk_usage",
+        lambda _p: SimpleNamespace(total=1000, used=999, free=1024),
+    )
+    with pytest.raises(StackError, match="Insufficient disk space"):
+        check_disk_space(
+            tmp_path / "out.fits",
+            n_frames=1000,
+            out_px=3840 * 2160,
+            with_services=True,
+        )
+
+
+def test_missing_dark_flat_falls_back_loudly_with_provenance(tmp_path):
+    """AP-30: missing dark/flat in pilot.run falls back with named provenance."""
+    frames = _grbg_session(tmp_path, n=3)
+    res = run(
+        frames,
+        tmp_path / "m.fits",
+        analysis=_analysis(frames),
+        calib={
+            "dark_path": tmp_path / "missing_dark.fits",
+            "flat_path": tmp_path / "missing_flat.fits",
+        },
+        on_self_check="record",
+    )
+    skipped = res.engine_facts.get("calib_skipped", [])
+    assert {s["kind"] for s in skipped} == {"dark", "flat"}
+    assert "dark_path" not in res.kwargs and "flat_path" not in res.kwargs
+
+
+def test_corrupt_first_frame_does_not_break_header_or_pixel_probe(tmp_path):
+    """AP-30: corrupt frames[0] must not zero out _first_header or _session_pixels."""
+    from astrostack.pilot.run import _first_header, _session_pixels
+
+    bad = tmp_path / "00_corrupt.fits"
+    bad.write_bytes(b"NOT_A_FITS_FILE")
+    good = _grbg_session(tmp_path, n=1)[0]
+    hdr = _first_header([bad, good])
+    px = _session_pixels([bad, good])
+    assert hdr.get("BAYERPAT") == "GRBG"
+    assert px[0] > 0 and px[1] > 0
+
+
+def test_registration_cache_reused_on_rerun(tmp_path, capsys):
+    """AP-30: re-running pilot.run reuses persisted .registration.json cache."""
+    frames = _grbg_session(tmp_path, n=4)
+    out = tmp_path / "m.fits"
+    an = _analysis(frames)
+    run(frames, out, analysis=an, overwrite=True, on_self_check="record")
+    reg_files = list(tmp_path.glob(".astrostack-*.registration.json"))
+    assert len(reg_files) == 1
+    capsys.readouterr()
+
+    run(frames, out, analysis=an, overwrite=True, on_self_check="record")
+    captured = capsys.readouterr()
+    assert "reusing persisted registration estimates" in captured.err

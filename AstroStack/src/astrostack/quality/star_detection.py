@@ -27,7 +27,8 @@ class StarDetection:
 
 
 def estimate_background(image: np.ndarray, window_size: int = 50,
-                        *, coarse: bool | None = None) -> np.ndarray:
+                        *, coarse: bool | None = None,
+                        fast_4x: bool = False) -> np.ndarray:
     """
     Estimate background using median filtering.
 
@@ -57,6 +58,37 @@ def estimate_background(image: np.ndarray, window_size: int = 50,
     if not coarse or min(image.shape) < 64:
         return median_filter(image, size=window_size)
     height, width = image.shape[:2]
+    # Opt-in 4x4 + OpenCV medianBlur(k=5) path (used by make_star_mask on 2K-4K
+    # images; keeps quality-gate thresholds exact on the default 2x2 path).
+    if (
+        fast_4x
+        and min(height, width) >= 512
+        and window_size >= 15
+        and np.isfinite(image).all()
+    ):
+        try:
+            import cv2 as _cv2
+
+            h4, w4 = (height // 4) * 4, (width // 4) * 4
+            small4 = (
+                image[:h4, :w4]
+                .astype(np.float32, copy=False)
+                .reshape(h4 // 4, 4, w4 // 4, 4)
+                .mean(axis=(1, 3))
+            )
+            k4 = max(3, (int(window_size) // 4) | 1)
+            if k4 <= 5:
+                bg4 = _cv2.medianBlur(small4, int(k4))
+            else:
+                bg4 = median_filter(small4, size=max(3, int(window_size) // 4))
+            background = _cv2.resize(
+                bg4, (width, height), interpolation=_cv2.INTER_LINEAR
+            )
+            if image.dtype.kind == "f":
+                return background.astype(image.dtype, copy=False)
+            return background.astype(np.float32, copy=False)
+        except Exception:
+            pass
     h2, w2 = height // 2 * 2, width // 2 * 2
     small = image[:h2, :w2].reshape(h2 // 2, 2, w2 // 2, 2).mean(axis=(1, 3))
     bg_small = median_filter(small, size=max(3, window_size // 2))
@@ -77,7 +109,7 @@ def estimate_background(image: np.ndarray, window_size: int = 50,
 def detect_stars_log(image: np.ndarray, sigma: float = 2.0,
                      threshold: float = 3.0, min_separation: int = 5,
                      max_stars: Optional[int] = None,
-                     *, xp=None) -> List[StarDetection]:
+                     *, xp=None, fast_bg: bool = False) -> List[StarDetection]:
     """
     Detect stars using Laplacian of Gaussian (LoG).
 
@@ -103,8 +135,10 @@ def detect_stars_log(image: np.ndarray, sigma: float = 2.0,
 
     # Estimate background (host code for both modules — see the docstring)
     host_image = image if xp is np else xp.asnumpy(image)
+    bg_kwargs = {"fast_4x": True} if fast_bg else {}
     background = estimate_background(host_image,
-                                     window_size=int(sigma * 5) * 2 + 1)
+                                     window_size=int(sigma * 5) * 2 + 1,
+                                     **bg_kwargs)
     background_std = float(np.std(host_image - background))
     if xp is not np:
         background = xp.asarray(background)
@@ -397,7 +431,9 @@ def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,
                            threshold: float = 3.0, min_separation: int = 5,
                            max_stars: Optional[int] = None,
                            refine: bool = True,
-                           *, method: str = "log", xp=None) -> List[StarDetection]:
+                           *, method: str = "log", xp=None,
+                           count_out: Optional[List[int]] = None,
+                           fast_bg: bool = False) -> List[StarDetection]:
     """
     Detect stars and optionally refine centroids.
 
@@ -409,7 +445,10 @@ def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,
 
     When ``refine`` is True and ``max_stars`` is set, detection is first run
     without a cap and the brightest ``max_stars`` candidates are refined;
-    this bounds the per-star Powell fit cost.
+    this bounds the per-star Powell fit cost.  If ``count_out`` is supplied,
+    the separation-filtered pre-truncation star count is recorded as
+    ``count_out[:] = [total_count]`` so callers (e.g. ``pilot.regime`` crowding)
+    still observe true field density even when FWHM sampling caps ``max_stars``.
 
     Card 115: THIS is the one detection+refine definition for BOTH
     quality scorers (the doctrine's rule 3).  ``xp`` reaches the
@@ -418,13 +457,19 @@ def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,
     image for both paths, so the star lists (and therefore the fwhm the
     shared estimator reads from them) are identical by construction.
     """
-    if refine and max_stars is not None:
-        candidates = _detect_stars(image, sigma, threshold, min_separation,
-                                  max_stars=None, method=method, xp=xp)
-        candidates = candidates[:max_stars]
+    if (refine or count_out is not None) and max_stars is not None:
+        all_candidates = _detect_stars(image, sigma, threshold, min_separation,
+                                       max_stars=None, method=method, xp=xp,
+                                       fast_bg=fast_bg)
+        total_count = len(all_candidates)
+        candidates = all_candidates[:max_stars]
     else:
         candidates = _detect_stars(image, sigma, threshold, min_separation,
-                                  max_stars=max_stars, method=method, xp=xp)
+                                  max_stars=max_stars, method=method, xp=xp,
+                                  fast_bg=fast_bg)
+        total_count = len(candidates)
+    if count_out is not None:
+        count_out[:] = [int(total_count)]
 
     if refine:
         # The Powell fit runs on the HOST float64 values for BOTH paths
@@ -445,11 +490,11 @@ def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,
 
 
 def _detect_stars(image, sigma, threshold, min_separation, *, max_stars,
-                  method, xp):
+                  method, xp, fast_bg: bool = False):
     """The detection dispatch (card 138): one place routes the method."""
     if method == "log":
         return detect_stars_log(image, sigma, threshold, min_separation,
-                                max_stars=max_stars, xp=xp)
+                                max_stars=max_stars, xp=xp, fast_bg=fast_bg)
     if method == "matched":
         return detect_stars_matched(
             image, sigma_psf=sigma, threshold_sigma=threshold,

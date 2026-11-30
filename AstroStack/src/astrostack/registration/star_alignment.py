@@ -8,12 +8,20 @@ used in Siril's registration.c for complex transformations.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
+import hashlib
+import threading
 from typing import List, Tuple
 
 import numpy as np
 from scipy import ndimage
 from scipy.spatial import KDTree
+
+_GRID_RANGE = np.arange(0, 32768, dtype=np.intp)
+_DETECT_MEMO: OrderedDict[tuple, list] = OrderedDict()
+_DETECT_MEMO_LOCK = threading.Lock()
+_DETECT_MEMO_CAP = 128
 
 
 @dataclass
@@ -75,6 +83,27 @@ def detect_stars(
     if img.ndim == 3:
         # luminance
         img = img[..., :3] @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float64)
+
+    memo_key = None
+    if img.ndim == 2 and img.size >= 16_384:
+        step_y = max(1, img.shape[0] // 64)
+        step_x = max(1, img.shape[1] // 64)
+        sample = np.ascontiguousarray(img[::step_y, ::step_x], dtype=np.float32)
+        sig = hashlib.sha1(sample.tobytes()).hexdigest()
+        memo_key = (
+            img.shape,
+            str(img.dtype),
+            float(sigma),
+            float(threshold_factor),
+            float(min_separation),
+            int(max_stars),
+            sig,
+        )
+        with _DETECT_MEMO_LOCK:
+            cached = _DETECT_MEMO.get(memo_key)
+            if cached is not None:
+                _DETECT_MEMO.move_to_end(memo_key)
+                return list(cached)
 
     # GPU fast path (CuPy): gaussian + maximum filters and the robust
     # background run on the device for large frames; only the candidate
@@ -145,16 +174,7 @@ def detect_stars(
     intensities = np.array([f[2] for f in filtered]) if filtered else np.array([], dtype=float)
 
     def _subpixel_centroid(xc: int, yc: int) -> Tuple[float, float]:
-        """Flux-weighted centroid in a fixed 13x13 window (bg-subtracted).
-
-        The integer local maximum alone quantises positions to whole pixels,
-        which caps registration accuracy at ~±0.5 px and smears stars in the
-        stack.  The window is FIXED around the integer peak — re-centring it
-        on the running estimate makes the centroid oscillate between two
-        truncations (observed 0.17 px stuck bias).  With radius 6 the PSF
-        core is covered and the truncation bias is < 0.01 px for a symmetric
-        star.
-        """
+        """Flux-weighted centroid in a fixed 13x13 window (bg-subtracted)."""
         radius = 6
         x0, x1 = xc - radius, xc + radius + 1
         y0, y1 = yc - radius, yc + radius + 1
@@ -165,7 +185,8 @@ def detect_stars(
         total = float(window.sum())
         if total <= 0:
             return float(xc), float(yc)
-        ys, xs = np.mgrid[y0:y1, x0:x1]
+        xs = (_GRID_RANGE[x0:x1] if x1 <= _GRID_RANGE.shape[0] else np.arange(x0, x1, dtype=np.intp))[None, :]
+        ys = (_GRID_RANGE[y0:y1] if y1 <= _GRID_RANGE.shape[0] else np.arange(y0, y1, dtype=np.intp))[:, None]
         return (
             float((window * xs).sum() / total),
             float((window * ys).sum() / total),
@@ -178,7 +199,13 @@ def detect_stars(
 
     # Sort by brightness, keep top N
     candidates.sort(key=lambda s: s.intensity, reverse=True)
-    return candidates[:max_stars]
+    out = candidates[:max_stars]
+    if memo_key is not None:
+        with _DETECT_MEMO_LOCK:
+            _DETECT_MEMO[memo_key] = list(out)
+            if len(_DETECT_MEMO) > _DETECT_MEMO_CAP:
+                _DETECT_MEMO.popitem(last=False)
+    return out
 
 
 def build_triangle_patterns(stars: List[StarCandidate], max_triangles: int = 200) -> List[TrianglePattern]:
@@ -409,21 +436,27 @@ def compute_affine_transform(
     # self-consistent affines and the sampler must explore them the same
     # way every time).
     ransac_rng = np.random.default_rng(12345)
+    thr2 = float(ransac_threshold) * float(ransac_threshold)
+    seen_slices: set[int] = set()
+    n_groups = len(group_slices)
     for _ in range(ransac_iterations):
         # Sample one triangle match (3 consistent correspondences)
-        if not group_slices:
+        if not n_groups:
             break
-        g0, g1 = group_slices[ransac_rng.integers(len(group_slices))]
+        g_idx = int(ransac_rng.integers(n_groups))
+        if g_idx in seen_slices:
+            continue
+        seen_slices.add(g_idx)
+        g0, g1 = group_slices[g_idx]
         ref_sample = ref_pts[g0:g1]
         mov_sample = mov_pts[g0:g1]
 
-        # Solve for affine transform mapping moving points to reference points
         matrix = _estimate_affine_from_points(mov_sample, ref_sample)
         if matrix is None:
             continue
         # Skip degenerate (near-singular) matrices during search.
         linear = matrix[:2, :2]
-        det = float(np.linalg.det(linear))
+        det = float(linear[0, 0] * linear[1, 1] - linear[0, 1] * linear[1, 0])
         if abs(det) < 0.5 or not np.isfinite(matrix).all():
             continue
         scale = float(np.sqrt(abs(det)))
@@ -433,23 +466,18 @@ def compute_affine_transform(
         if abs(rot) > 45.0:
             continue
 
-        # Count inlier points (original semantics: ngưỡng ransac/min_inliers
-        # and confidence are calibrated on this scale; see note on confidence)
-        mov_transformed = _apply_affine_to_points(mov_pts, matrix)
-        distances = np.linalg.norm(mov_transformed - ref_pts, axis=1)
-        inlier_mask = distances < ransac_threshold
-        num_inliers = int(np.sum(inlier_mask))
-        unique_inlier_pairs = {
-            (int(pair_ids[i, 0]), int(pair_ids[i, 1]))
-            for i in range(len(pair_ids))
-            if inlier_mask[i]
-        }
-        num_unique_inliers = len(unique_inlier_pairs)
-
+        # Count inlier points without sqrt or repeated full-matrix hstack
+        diff = (mov_pts @ linear.T + matrix[:2, 2]) - ref_pts
+        inlier_mask = (diff[:, 0] * diff[:, 0] + diff[:, 1] * diff[:, 1]) < thr2
+        num_inliers = int(np.count_nonzero(inlier_mask))
         if num_inliers > best_unique_inliers:
             best_unique_inliers = num_inliers
             best_matrix = matrix
-            best_unique_confidence_inliers = num_unique_inliers
+            best_unique_confidence_inliers = len(
+                {(int(pair_ids[i, 0]), int(pair_ids[i, 1])) for i in np.nonzero(inlier_mask)[0]}
+            )
+        if len(seen_slices) >= n_groups:
+            break
 
     if best_matrix is None or best_unique_inliers < min_inliers:
         return None, 0.0

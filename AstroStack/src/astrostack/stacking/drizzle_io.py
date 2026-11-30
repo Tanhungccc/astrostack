@@ -145,11 +145,16 @@ def drizzle_fits_reference(
                 ]
             )
             if params.model == "homography":
-                matrix = np.asarray(estimate.homography, dtype=np.float64)
-                if matrix.shape != (3, 3):
+                raw_h = np.asarray(estimate.homography, dtype=np.float64)
+                if raw_h.shape != (3, 3):
                     raise StackError(
                         "homography band driver needs a 3x3 estimate.homography"
                     )
+                matrix = (
+                    np.diag([scale, scale, 1.0]) @ raw_h
+                    if scale != 1.0
+                    else raw_h
+                )
                 try:
                     inverse = np.linalg.inv(matrix)
                 except np.linalg.LinAlgError as exc:

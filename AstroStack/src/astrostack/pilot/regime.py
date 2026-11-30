@@ -40,9 +40,23 @@ name to be pretty.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Mapping
 
-__all__ = ["FILTER_CLASSES", "infer_regime", "fold_outcome", "regime_key"]
+__all__ = [
+    "CROWDING_MIN_DENSITY",
+    "FILTER_CLASSES",
+    "REGIME_ACCEPTANCE_BANDS",
+    "REGIME_POLICIES",
+    "RegimePolicy",
+    "VerifyVerdict",
+    "fold_outcome",
+    "infer_regime",
+    "is_alt_az",
+    "regime_key",
+    "resolve_regime_policy",
+    "verify_regime_outcome",
+]
 
 
 #: FILTER string -> band class, rules-as-data (card 95 §6.3's spirit).
@@ -233,3 +247,269 @@ def regime_key(regime: Mapping[str, Any]) -> str:
         "flat" if r.get("has_flat") else "noflat",
         "noise" if r.get("high_noise") else "lownoise",
     ])
+
+
+# ------------------------------------------------------------------ AP-20 M2
+CROWDING_MIN_DENSITY = 50.0  # stars/Mpx: dense Milky Way / cluster fields vs Helix LP (~3.6/Mpx)
+
+#: Base policy table by band (rules-as-data).  Only fields with a measured
+#: regime rationale are listed; unlisted axes stay untouched.
+REGIME_POLICIES: dict[str, dict[str, Any]] = {
+    "broadband": {
+        "finish_bg_model": "tiled",
+        "scnr_amount": 0.6,
+        "reason": "broadband baseline: tiled BE (card 150) + standard SCNR",
+        "evidence": "card 150 + card 68",
+    },
+    "broadband_lp": {
+        "finish_bg_model": "tiled",
+        "scnr_amount": 0.6,
+        "reason": "broadband_lp: tiled BE (card 150) + CFA equalisation when noflat",
+        "evidence": "card 54 (delta_e 1.243->0.0795) + card 150",
+    },
+    "narrowband": {
+        "cfa_split_on_osc": True,
+        "equalize_cfa": False,
+        "quality_threshold_max": 0.0,
+        "scnr_amount": 0.0,
+        "reason": "narrowband: split OSC planes, skip CFA equalisation & SCNR, relax quality gate",
+        "evidence": "card 54 (cfa_split hazard) + AP-20 M2",
+    },
+    "dual_band": {
+        "cfa_split_on_osc": False,
+        "scnr_amount": 0.0,
+        "quality_threshold_max": 0.0,
+        "reason": "dual_band (Ha/OIII): keep OSC RGB, disable SCNR to preserve OIII green emission, relax quality gate",
+        "evidence": "AP-20 M2",
+    },
+    "mixed": {
+        "fallback": True,
+        "reason": "mixed filter classes: conservative fallback without borrowed thresholds",
+        "evidence": "AP-20 M2 fallback",
+    },
+    "unknown": {
+        "fallback": True,
+        "reason": "unknown band: conservative fallback without borrowed thresholds",
+        "evidence": "AP-20 M2 fallback",
+    },
+}
+
+
+def is_alt_az(eqmode_raw: Any) -> bool:
+    """Case-insensitive EQMODE classification (0 / 'ALTAZ' / 'AZ' -> True)."""
+    if eqmode_raw is None:
+        return False
+    if isinstance(eqmode_raw, bool):
+        return not eqmode_raw
+    if isinstance(eqmode_raw, (int, float)):
+        return int(eqmode_raw) == 0
+    s = str(eqmode_raw).strip().lower()
+    if s in {"0", "false", "altaz", "alt-az", "alt_az", "az"}:
+        return True
+    if s in {"1", "true", "eq", "equatorial"}:
+        return False
+    return False
+
+
+@dataclass(frozen=True)
+class RegimePolicy:
+    """Resolved M2 policy for a session: overrides + reasons + provenance."""
+
+    regime_key: str
+    active_tags: tuple[str, ...]
+    plan_overrides: dict[str, Any]
+    service_overrides: dict[str, Any]
+    reasons: dict[str, str]
+    evidence: dict[str, str]
+
+    @property
+    def decided_by(self) -> str:
+        return f"regime:{self.regime_key}"
+
+
+def resolve_regime_policy(
+    regime: Mapping[str, Any] | None,
+    analysis: Mapping[str, Any] | None = None,
+) -> RegimePolicy:
+    """Build deterministic M2 overrides from ``regime`` with explicit merge order.
+
+    Merge order (later overlays refine earlier ones):
+      1. Base band policy (``broadband`` / ``broadband_lp`` / ``narrowband`` /
+         ``dual_band`` / ``fallback:mixed`` / ``fallback:unknown``).
+      2. ``crowding`` overlay (``star_density_per_mpx >= CROWDING_MIN_DENSITY``).
+      3. ``alt_az`` overlay (``is_alt_az(eqmode_raw)``).
+    """
+    r = dict(regime or {})
+    an = dict(analysis or {})
+    rkey = regime_key(r)
+    band = str(r.get("band", "unknown"))
+    sensor = str(r.get("sensor", "unknown"))
+    base = REGIME_POLICIES.get(band, REGIME_POLICIES["unknown"])
+
+    tags: list[str] = [
+        f"fallback:{band}" if base.get("fallback") else band
+    ]
+    plan_ov: dict[str, Any] = {}
+    svc_ov: dict[str, Any] = {}
+    reasons: dict[str, str] = {}
+    evidence: dict[str, str] = {}
+
+    if not base.get("fallback"):
+        if "cfa_split_on_osc" in base and sensor == "osc_cfa":
+            plan_ov["cfa_split"] = bool(base["cfa_split_on_osc"])
+            reasons["cfa_split"] = base["reason"]
+            evidence["cfa_split"] = base["evidence"]
+        if "equalize_cfa" in base:
+            plan_ov["equalize_cfa"] = bool(base["equalize_cfa"])
+            reasons["equalize_cfa"] = base["reason"]
+            evidence["equalize_cfa"] = base["evidence"]
+        if "quality_threshold_max" in base:
+            q_max = float(base["quality_threshold_max"])
+            plan_ov["quality_threshold_max"] = q_max
+            reasons["quality_threshold"] = base["reason"]
+            evidence["quality_threshold"] = base["evidence"]
+        if "finish_bg_model" in base:
+            svc_ov["finish_bg_model"] = base["finish_bg_model"]
+        if "scnr_amount" in base:
+            svc_ov["finish_scnr"] = float(base["scnr_amount"])
+
+    # Overlay 1: crowding (require real-frame star count / area so tiny test stamps
+    # do not trip density thresholds on 2-3 synthetic stars).
+    density = r.get("star_density_per_mpx")
+    n_stars_mean = float(an.get("mean_star_count") or 0.0)
+    if (
+        density is not None
+        and float(density) >= CROWDING_MIN_DENSITY
+        and (n_stars_mean == 0.0 or n_stars_mean >= 100.0)
+    ):
+        tags.append("crowding")
+        plan_ov["registration"] = "star"
+        reasons["registration_model"] = (
+            f"crowding ({density} stars/Mpx >= {CROWDING_MIN_DENSITY}): "
+            "star-triangle affine required"
+        )
+        evidence["registration_model"] = "AP-20 M2 crowding"
+        plan_ov["deconv"] = None
+        reasons["deconv"] = "crowding: disable deconvolution to avoid ringing/merging"
+        evidence["deconv"] = "AP-20 M2 crowding"
+
+    # Overlay 2: alt_az field rotation
+    if is_alt_az(r.get("eqmode_raw")):
+        tags.append("alt_az")
+        plan_ov["registration"] = "star"
+        reasons["registration_model"] = (
+            "alt_az mount (EQMODE): star affine required to remove field rotation"
+        )
+        evidence["registration_model"] = "card 52 + AP-20 M2 alt_az"
+        svc_ov["crop_edges"] = True
+
+    return RegimePolicy(
+        regime_key=rkey,
+        active_tags=tuple(tags),
+        plan_overrides=plan_ov,
+        service_overrides=svc_ov,
+        reasons=reasons,
+        evidence=evidence,
+    )
+
+
+# ------------------------------------------------------------------ AP-20 M3
+REGIME_ACCEPTANCE_BANDS: dict[str, dict[str, float | None]] = {
+    "broadband": {
+        "max_nan_fraction": 0.5,
+        "min_peak_sky_ratio": 1.5,
+        "max_delta_e_sky": 2.0,
+        "min_n_stars": 5.0,
+    },
+    "broadband_lp": {
+        "max_nan_fraction": 0.5,
+        "min_peak_sky_ratio": 1.5,
+        "max_delta_e_sky": 2.0,
+        "min_n_stars": 5.0,
+    },
+    "dual_band": {
+        "max_nan_fraction": 0.5,
+        "min_peak_sky_ratio": 1.2,
+        "max_delta_e_sky": None,
+        "min_n_stars": 3.0,
+    },
+    "narrowband": {
+        "max_nan_fraction": 0.5,
+        "min_peak_sky_ratio": 1.2,
+        "max_delta_e_sky": None,
+        "min_n_stars": 3.0,
+    },
+    "unknown": {
+        "max_nan_fraction": 0.5,
+        "min_peak_sky_ratio": 1.3,
+        "max_delta_e_sky": None,
+        "min_n_stars": 3.0,
+    },
+}
+
+
+@dataclass(frozen=True)
+class VerifyVerdict:
+    """Pure M3 post-run verification verdict against regime acceptance bands."""
+
+    ok: bool
+    failed_axes: tuple[str, ...]
+    reasons: tuple[str, ...]
+
+
+def verify_regime_outcome(
+    regime: Mapping[str, Any] | None,
+    outcome: Mapping[str, Any] | None,
+    self_check: Mapping[str, Any] | None,
+) -> VerifyVerdict:
+    """Verify post-run measurements against the regime's acceptance band (pure)."""
+    r = dict(regime or {})
+    sc = dict(self_check or {})
+    measured = dict(sc.get("measured") or {})
+    band = str(r.get("band", "unknown"))
+    thresholds = REGIME_ACCEPTANCE_BANDS.get(
+        band, REGIME_ACCEPTANCE_BANDS["unknown"]
+    )
+
+    failed: list[str] = []
+    reasons: list[str] = []
+
+    if sc.get("ok") is False:
+        for rsn in sc.get("reasons") or ["self_check_failed"]:
+            reasons.append(str(rsn))
+        for axis in ("fwhm_widened", "excess_drop"):
+            if any(axis in str(x) for x in reasons):
+                failed.append(axis)
+        if not failed:
+            failed.append("self_check")
+
+    nan_frac = measured.get("nan_fraction")
+    max_nan = thresholds.get("max_nan_fraction")
+    if nan_frac is not None and max_nan is not None and float(nan_frac) > float(max_nan):
+        failed.append("nan_fraction")
+        reasons.append(f"nan_fraction={nan_frac:.3f} > {max_nan}")
+
+    peak_sky = measured.get("peak_sky_ratio")
+    min_peak = thresholds.get("min_peak_sky_ratio")
+    if peak_sky is not None and min_peak is not None and float(peak_sky) < float(min_peak):
+        failed.append("low_peak_sky")
+        reasons.append(f"peak_sky_ratio={peak_sky:.2f} < {min_peak}")
+
+    de_sky = measured.get("delta_e_sky")
+    max_de = thresholds.get("max_delta_e_sky")
+    if de_sky is not None and max_de is not None and float(de_sky) > float(max_de):
+        failed.append("delta_e_sky_high")
+        reasons.append(f"delta_e_sky={de_sky:.3f} > {max_de}")
+
+    n_stars = measured.get("n_stars")
+    min_stars = thresholds.get("min_n_stars")
+    if n_stars is not None and min_stars is not None and float(n_stars) < float(min_stars):
+        failed.append("low_n_stars")
+        reasons.append(f"n_stars={int(n_stars)} < {int(min_stars)}")
+
+    dedup_axes = tuple(dict.fromkeys(failed))
+    return VerifyVerdict(
+        ok=(len(dedup_axes) == 0),
+        failed_axes=dedup_axes,
+        reasons=tuple(reasons),
+    )

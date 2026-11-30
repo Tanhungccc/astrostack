@@ -100,3 +100,18 @@ def test_postprocess_removes_quadratic_gradient_and_preserves_extended_signal(
         background_sample = float(np.median(result[1, 32:48, 32:48]))
         assert abs(center - 109) < 1.0
         assert abs(background_sample - 100) < 1.0
+
+
+def test_epf_denoise_rgb_with_protect_stars() -> None:
+    """epf_denoise must broadcast 2-D protect_mask across (H, W, 3) RGB."""
+    from astrostack.postprocess import epf_denoise
+
+    rng = np.random.default_rng(17)
+    y, x = np.mgrid[:64, :64]
+    star = 500.0 * np.exp(-((x - 32.0) ** 2 + (y - 32.0) ** 2) / (2 * 1.4**2))
+    rgb = np.stack([100.0 + star + rng.normal(0, 2.0, (64, 64)) for _ in range(3)], axis=-1).astype(np.float32)
+
+    out = epf_denoise(rgb, sigma_color=0.1, sigma_spatial=3.0, protect_stars=True)
+    assert out.shape == rgb.shape
+    assert np.all(np.isfinite(out))
+    assert float(out[32, 32, 1]) == float(rgb[32, 32, 1])

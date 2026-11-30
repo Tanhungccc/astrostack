@@ -4080,7 +4080,6 @@ def _estimate_registrations(
             # The two-key guard accepts on (phase agreement) OR (star
             # support): an aliased wrong matrix has few supporting stars,
             # a real matrix has many, whichever way phase leans.
-            phase = estimate_translation_hierarchical(reference, moving)
             source_map = None
             if matrix is not None:
                 try:
@@ -4092,48 +4091,46 @@ def _estimate_registrations(
                         file=sys.stderr,
                         flush=True,
                     )
+            phase = None
+            agree = False
             if source_map is not None:
                 star_dx = float(source_map[0][2])
                 star_dy = float(source_map[1][2])
-                phase_dx = float(phase.dx) * scale
-                phase_dy = float(phase.dy) * scale
-                agree = np.hypot(star_dx - phase_dx, star_dy - phase_dy) <= 5.0
-                if not agree:
-                    # affine_star_support works in superpixel star
-                    # coordinates; the source map translation is full-res.
-                    sm_sp = np.asarray(source_map, dtype=np.float64).copy()
-                    sm_sp[:, 2] /= scale
-                    n_pairs, frac = affine_star_support(
-                        get_reference_stars(), detect_stars(moving), sm_sp
-                    )
-                    # Pair floor 6 = the RANSAC inlier floor in
-                    # _register_stars; fraction 0.25 sits between the
-                    # measured real solutions (53-54%) and the measured
-                    # wrong/degenerate ones (0-4%) with margin both ways.
-                    if n_pairs >= 6 and frac >= 0.25:
+                sm_sp = np.asarray(source_map, dtype=np.float64).copy()
+                sm_sp[:, 2] /= scale
+                n_pairs, frac = affine_star_support(
+                    get_reference_stars(), detect_stars(moving), sm_sp
+                )
+                # Fast star-support confirmation first: when >= 6 stars and
+                # >= 25% support already confirm the affine matrix, skip the
+                # expensive phase FFT correlation (~90 ms/frame).
+                if n_pairs >= 6 and frac >= 0.25:
+                    agree = True
+                else:
+                    phase = estimate_translation_hierarchical(reference, moving)
+                    phase_dx = float(phase.dx) * scale
+                    phase_dy = float(phase.dy) * scale
+                    if np.hypot(star_dx - phase_dx, star_dy - phase_dy) <= 5.0:
                         agree = True
+                    else:
+                        source_map = None
+                        confidence = 0.0
                         print(
-                            f"astrostack: notice: phase translation on "
-                            f"{path.name} looks degenerate (({phase_dx:.1f}, "
-                            f"{phase_dy:.1f}) px); star affine confirmed by "
-                            f"{n_pairs} stars ({frac * 100:.0f}% support).",
+                            f"astrostack: notice: star affine on {path.name} "
+                            f"disagrees with phase by "
+                            f"{np.hypot(star_dx - phase_dx, star_dy - phase_dy):.1f} px; "
+                            "using phase translation.",
                             file=sys.stderr,
                             flush=True,
                         )
-                if not agree:
-                    source_map = None
-                    confidence = 0.0
-                    print(
-                        f"astrostack: notice: star affine on {path.name} "
-                        f"disagrees with phase by "
-                        f"{np.hypot(star_dx - phase_dx, star_dy - phase_dy):.1f} px; "
-                        "using phase translation.",
-                        file=sys.stderr,
-                        flush=True,
-                    )
             if source_map is None:
+                if phase is None:
+                    phase = estimate_translation_hierarchical(reference, moving)
                 # Star-poor/ambiguous frame: phase translation is the loud
-                # fallback; the global quality guard does not apply to star.
+                # fallback; pass it through the same card-48 star-support gate
+                # as ``model="translation"`` so a degenerate (0, 0) or bogus
+                # off-target peak (+443, -659) is repaired or culled instead of
+                # warping an unaligned frame (and cropping the stack) blindly.
                 estimate = RegistrationEstimate(
                     source_map=(
                         (1.0, 0.0, phase.dx * scale),
@@ -4149,6 +4146,10 @@ def _estimate_registrations(
                     f"{path.name}; falling back to phase translation.",
                     file=sys.stderr,
                     flush=True,
+                )
+                estimate, _ = _support_gate_translation(
+                    reference, moving, estimate,
+                    scale=scale, name=path.name, tally=gate_tally,
                 )
             else:
                 estimate = RegistrationEstimate(
@@ -4362,6 +4363,15 @@ def _estimate_registrations(
             + ", ".join(f"{key}={value}" for key, value in sorted(gate_tally.items())),
             file=sys.stderr, flush=True,
         )
+    elif model == "star" and gate_tally:
+        estimates = _cull_unsupported_frames(paths, estimates, gate_tally)
+        if on_telemetry is not None:
+            on_telemetry({"event": "registration_support", **gate_tally})
+        print(
+            "astrostack: registration star-support gate (star PHASE_FALLBACK, card 48): "
+            + ", ".join(f"{key}={value}" for key, value in sorted(gate_tally.items())),
+            file=sys.stderr, flush=True,
+        )
     if (os.environ.get("ASTROSTACK_REG", "").strip().lower() == "lattice"
             and not rgb_input
             and model == "translation" and len(paths) >= 20):
@@ -4461,6 +4471,8 @@ def _warp_tile_rgb_keys(
     y_start: int,
     off_x: int,
     off_y: int,
+    frame_dither: tuple[float, float] | None = None,
+    clamp_bounds: tuple[float, float, float, float] | None = None,
 ) -> np.ndarray:
     """Keys-contract registration resample of one host RGB tile (PR4+5).
 
@@ -4477,9 +4489,12 @@ def _warp_tile_rgb_keys(
     route never applies the virtual dither).
     """
     cp = getattr(backend, "_cp", None)
+    acoeffs = np.zeros((1, 8), dtype=np.float32)
+    acoeffs[0, :6] = np.asarray(source_map, dtype=np.float32).reshape(6)
+    if frame_dither is not None:
+        acoeffs[0, 6] = np.float32(frame_dither[0])
+        acoeffs[0, 7] = np.float32(frame_dither[1])
     if cp is not None and _device_warp_enabled():
-        acoeffs = np.zeros((1, 8), dtype=np.float32)
-        acoeffs[0, :6] = np.asarray(source_map, dtype=np.float32).reshape(6)
         src_dev = cp.asarray(
             np.ascontiguousarray(rgb_source[None]), dtype=cp.float32
         )
@@ -4491,22 +4506,13 @@ def _warp_tile_rgb_keys(
             y_start=y_start,
             off_x=off_x,
             off_y=off_y,
+            clamp_bounds=clamp_bounds,
         )
         return cp.asnumpy(out_dev)[0]
-    # Loud CPU fallback = the CANONICAL warp contract (card 75 s3): the
-    # plain ``cv2.remap`` that used to live here is a THIRD implementation
-    # outside the pinned 1e-5 warp contract (measured, same machine state:
-    # every pixel differs, median 1.9 ADU = rel ~5e-4, max 1259.9 ADU at
-    # star cores) and it ZERO-fills out-of-bounds where the device kernel
-    # produces NaN.  Routing through ``_cpu_keys_warp_batch`` — the exact
-    # two-remap chain ``_host_cv2_reference`` that
-    # tests/test_fused_warp_parity.py pins — keeps the fallback within
-    # contract by construction (device ~= chain <= 1e-5, chain == chain
-    # bit-exact) and inherits the kernel's NaN out-of-bounds semantics.
-    # Dither-free: the per-frame route passes fdx=fdy=0 (the clamp branch
-    # cannot fire), matching the device call above.
-    acoeffs = np.zeros((1, 8), dtype=np.float32)
-    acoeffs[0, :6] = np.asarray(source_map, dtype=np.float32).reshape(6)
+    # Loud CPU fallback = the CANONICAL warp contract (card 75 s3): routing
+    # through ``_cpu_keys_warp_batch`` keeps the fallback within contract by
+    # construction and applies ``frame_dither`` + ``clamp_bounds`` identically
+    # to the device path (card 165 anomaly fix).
     return _cpu_keys_warp_batch(
         np.ascontiguousarray(rgb_source[None]),
         acoeffs,
@@ -4515,7 +4521,7 @@ def _warp_tile_rgb_keys(
         y_start=y_start,
         off_x=off_x,
         off_y=off_y,
-        clamp_bounds=None,
+        clamp_bounds=clamp_bounds,
     )[0]
 
 
@@ -4864,6 +4870,16 @@ def _prepare_aligned_tile(
                 # device NVRTC kernel when eligible, else cv2 INTER_CUBIC
                 # (the same Keys kernel).  The former CudaBackend.remap_rgb
                 # B-spline route is retired (digest 34 contract C4).
+                _dither_clamp = (
+                    (
+                        np.float32(-source_x_start),
+                        np.float32(width - 1 - source_x_start),
+                        np.float32(-source_y_start),
+                        np.float32(height - 1 - source_y_start),
+                    )
+                    if frame_dither is not None
+                    else None
+                )
                 aligned = _warp_tile_rgb_keys(
                     backend,
                     rgb_source,
@@ -4874,6 +4890,8 @@ def _prepare_aligned_tile(
                     y_start=y_start,
                     off_x=source_x_start,
                     off_y=source_y_start,
+                    frame_dither=frame_dither,
+                    clamp_bounds=_dither_clamp,
                 )
             source_global_x = map_x + source_x_start
             source_global_y = map_y + source_y_start
@@ -8333,6 +8351,39 @@ def stack_fits(
                             )
                 except (BackendError, RuntimeError):
                     warp_tile_active = False
+            elif warp_tile_active and combine == "sigma-clip":
+                try:
+                    # Card 165 Tap 3 / Card 167: cap the device warp buffer to
+                    # <= 768 MiB and chunk_rows <= 512 (keeping total peak
+                    # CuPy pool <= 2 GiB on 8 GB GPUs) instead of overflowing
+                    # on a full band and falling back to host D2H + accumulate.
+                    _sigma_vram_budget = min(
+                        768 * 1024 * 1024,
+                        int(0.55 * backend.available_memory()),
+                    )
+                    _bytes_per_row = 4 * 3 * len(paths) * (x_end - x_start)
+                    _max_rows = _sigma_vram_budget // max(1, _bytes_per_row)
+                    if _max_rows >= 1:
+                        chunk_rows = min(chunk_rows, _max_rows, 512)
+                    else:
+                        warp_tile_active = False
+                        warp_latched_off = True
+                        _telemetry(
+                            {
+                                "event": "gpu_warp_kernel",
+                                "mode": "cpu_cv2_fallback",
+                                "reason": "warp_device_buffer_overflow",
+                                "batch": 0,
+                                "frames": 0,
+                                "identity_frames": 0,
+                                "compile_ms": None,
+                                "launches": 0,
+                                "warp_contract": WARP_CONTRACT,
+                            },
+                            output_path,
+                        )
+                except (BackendError, RuntimeError):
+                    warp_tile_active = False
 
             def aligned_frame_tiles() -> Iterable[np.ndarray]:
                 # Per-frame deterministic sub-pixel dither (indexed by unique
@@ -8429,25 +8480,20 @@ def stack_fits(
                                     lambda job: _read_tile(
                                         job[0], source_y_start, source_y_end,
                                         source_x_start, source_x_end,
+                                        preserve_uint16=True,
                                     ),
                                     batch_jobs,
                                 )
                             )
                         _HOT["read"] += time.perf_counter() - _t_read
-                        if equalize_cfa:
-                            # Siril -equalize_cfa parity: per-frame class
-                            # gains on the host, BEFORE the fused
-                            # calibrate+cosmetic+debayer batch.  R50
-                            # (research 47 §2.3): the gains are the
-                            # WHOLE-FRAME per-frame estimates (never
-                            # re-measured from this batch's tiles), applied
-                            # in place on the freshly read tiles.
-                            for _b, (_jp, _je, _jpat) in enumerate(batch_jobs):
-                                _apply_cfa_gains_inplace(
-                                    raw_frames[_b],
-                                    _jpat,
-                                    _frame_cfa_gains(_jp, _jpat),
-                                )
+                        _batch_cfa_gains = (
+                            [
+                                _frame_cfa_gains(_jp, _jpat)
+                                for _jp, _je, _jpat in batch_jobs
+                            ]
+                            if equalize_cfa
+                            else None
+                        )
                         a_batch = acoeffs[
                             batch_start:batch_start + len(batch_jobs)
                         ]
@@ -8484,6 +8530,7 @@ def stack_fits(
                                 _frame_cosmetic_class_mads(_jp)
                                 for _jp, _je, _jt in batch_jobs
                             ]),
+                            cfa_gains=_batch_cfa_gains,
                         )
                         # PR1b cosmetic-stage telemetry for the device prep,
                         # same caller-owns-transport split as the semi-fused
@@ -8617,7 +8664,6 @@ def stack_fits(
                     and not cfa_split
                 ):
                     raw_frames = []
-                    _t_bias = time.perf_counter()
                     bias_tile = None
                     dark_tile = None
                     flat_tile = None
@@ -8638,7 +8684,8 @@ def stack_fits(
                                     batch_jobs,
                                 )
                             )
-                        _HOT["read"] += time.perf_counter() - _t_bias
+                        _HOT["read"] += time.perf_counter() - _t_read
+                        _t_calib_read = time.perf_counter()
                         if masters["bias"] is not None:
                             bias_tile = _read_tile(
                                 masters["bias"], y_start, y_end, x_start, x_end
@@ -8651,6 +8698,7 @@ def stack_fits(
                             flat_tile = _read_tile(
                                 masters["flat"], y_start, y_end, x_start, x_end
                             )
+                        _HOT["read"] += time.perf_counter() - _t_calib_read
                         calibrated = backend.calibrate_batch(
                             np.stack(raw_frames, axis=0),
                             bias=bias_tile,
@@ -8964,15 +9012,12 @@ def stack_fits(
                     )
                     filled = 0
                 elif combine == "sigma-clip":
-                    if (
-                        3
-                        * 4
-                        * 3
-                        * len(jobs)
-                        * out_h
-                        * out_w
-                        > int(0.8 * backend.available_memory())
-                    ):
+                    _sigma_buf_bytes = 4 * 3 * len(jobs) * out_h * out_w
+                    _sigma_vram_limit = min(
+                        768 * 1024 * 1024,
+                        int(0.75 * backend.available_memory()),
+                    )
+                    if _sigma_buf_bytes > _sigma_vram_limit:
                         raise BackendError("warp_device_buffer_overflow")
                     warp_buffer = cp.empty(
                         (len(jobs), out_h, out_w, 3), dtype=cp.float32
@@ -8984,6 +9029,7 @@ def stack_fits(
                     acc = backend.create_accumulator((out_h, out_w, 3))
                 else:
                     acc = None
+                _t_calib_read = time.perf_counter()
                 bias_tile = (
                     None
                     if masters["bias"] is None
@@ -9008,9 +9054,11 @@ def stack_fits(
                         source_x_start, source_x_end,
                     )
                 )
+                _HOT["read"] += time.perf_counter() - _t_calib_read
                 launches = 0
                 for batch_start in range(0, len(jobs), batch_size):
                     batch_jobs = jobs[batch_start:batch_start + batch_size]
+                    _t_read = time.perf_counter()
                     with ThreadPoolExecutor(
                         max_workers=min(registration_workers, len(batch_jobs), _OPEN_FITS_LIMIT.capacity)
                     ) as executor:
@@ -9019,23 +9067,20 @@ def stack_fits(
                                 lambda job: _read_tile(
                                     job[0], source_y_start, source_y_end,
                                     source_x_start, source_x_end,
+                                    preserve_uint16=True,
                                 ),
                                 batch_jobs,
                             )
                         )
-                    if equalize_cfa:
-                        # R50 (research 47 §2.3): WHOLE-FRAME per-frame
-                        # gains (never re-measured from this batch's
-                        # tiles), applied in place on the freshly read
-                        # tiles.
-                        for _b, (job_path, _je, job_pattern) in enumerate(
-                            batch_jobs
-                        ):
-                            _apply_cfa_gains_inplace(
-                                raw_frames[_b],
-                                job_pattern,
-                                _frame_cfa_gains(job_path, job_pattern),
-                            )
+                    _HOT["read"] += time.perf_counter() - _t_read
+                    _batch_cfa_gains = (
+                        [
+                            _frame_cfa_gains(job_path, job_pattern)
+                            for job_path, _je, job_pattern in batch_jobs
+                        ]
+                        if equalize_cfa
+                        else None
+                    )
                     _t_bp = time.perf_counter()
                     rgb_dev = backend.fused_grbg_prep_batch(
                         np.stack(raw_frames, axis=0),
@@ -9052,6 +9097,7 @@ def stack_fits(
                             _frame_cosmetic_class_mads(_jp)
                             for _jp, _je, _jt in batch_jobs
                         ]),
+                        cfa_gains=_batch_cfa_gains,
                     )
                     # PR1b (card 42): cosmetic-stage telemetry for the device
                     # prep (payload computed by the backend; this caller owns
@@ -9085,28 +9131,34 @@ def stack_fits(
                         clamp_bounds=clamp_bounds,
                     )
                     launches += 1
+                    _HOT["warp_dev"] += time.perf_counter() - _t_bw
+                    _t_bc = time.perf_counter()
+                    if norm_s is not None:
+                        _i0 = batch_start
+                        _i1 = _i0 + warped.shape[0]
+                        _s = cp.asarray(norm_s[_i0:_i1], dtype=cp.float32)
+                        _tv = cp.asarray(norm_t[_i0:_i1], dtype=cp.float32)
+                        if _s.ndim == 1:
+                            _s = _s[:, None, None, None]
+                            _tv = _tv[:, None, None, None]
+                        else:
+                            _s = _s[:, None, None, :]
+                            _tv = _tv[:, None, None, :]
+                        warped = warped * _s + _tv
                     if warp_buffer is not None:
                         n1 = filled + warped.shape[0]
                         warp_buffer[filled:n1] = warped
                         filled = n1
                         del warped
                     else:
-                        _HOT["warp_dev"] += time.perf_counter() - _t_bw
-                        _t_bc = time.perf_counter()
-                        if norm_s is not None:
-                            _i0 = batch_start
-                            _s = cp.asarray(norm_s[_i0:_i0 + warped.shape[0]],
-                                            dtype=cp.float32)
-                            _tv = cp.asarray(norm_t[_i0:_i0 + warped.shape[0]],
-                                             dtype=cp.float32)
-                            warped = warped * _s + _tv
                         backend.add_frame_batch_device(acc, warped)
-                        _HOT["combine"] += time.perf_counter() - _t_bc
                         del warped
+                    _HOT["combine"] += time.perf_counter() - _t_bc
                 del rgb_dev
                 if combine == "mean":
                     stacked = backend.finish(acc)
                 elif combine == "sigma-clip":
+                    _t_sc = time.perf_counter()
                     center: np.ndarray | None = None
                     spread: np.ndarray | None = None
                     final: np.ndarray | None = None
@@ -9126,6 +9178,8 @@ def stack_fits(
                         center, spread = backend.finish_moments(acc)
                         final = center
                         del acc
+                    del warp_buffer
+                    _HOT["combine"] += time.perf_counter() - _t_sc
                     stacked = final
                 else:
                     combined_dev, rej, tot = backend.opt_wmean_combine_device(

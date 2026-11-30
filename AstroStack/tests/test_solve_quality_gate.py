@@ -147,3 +147,46 @@ def test_pre_screen_scores_a_consistent_field_through_a_similarity():
         score = _field_screen_score(
             img, cat_true, tol=FIELD_SCREEN_TOL, eps=FIELD_SCREEN_EPS)
         assert score >= FIELD_SCREEN_MIN_HITS, (angle, scale, score)
+
+
+def test_solve_stack_wcs_hint_radec_prioritizes_near_and_falls_back(tmp_path, monkeypatch):
+    """Hint RA/DEC tries near catalogs first and falls back 100% if none solve."""
+    from types import SimpleNamespace
+    import astrostack.finish_guided as fg
+    import astrostack.registration.star_alignment as sa
+    import astrostack.celestial.plate_solving as ps
+
+    near = tmp_path / "gaia_337.7700_-20.7000_0.900_18.0.csv"
+    far = tmp_path / "gaia_56.7500_24.1100_0.900_18.0.csv"
+    rows = "ra,dec,phot_g_mean_mag\n" + "\n".join(
+        f"{10.0 + i * 0.01},{10.0 + i * 0.01},12.0" for i in range(15)
+    )
+    near.write_text(rows, encoding="utf-8")
+    far.write_text(rows, encoding="utf-8")
+
+    monkeypatch.setattr(
+        sa, "detect_stars",
+        lambda *a, **kw: [SimpleNamespace(x=10.0 + i, y=10.0 + i, intensity=100.0 - i) for i in range(5)],
+    )
+    tried: list[str] = []
+
+    def fake_solve(img, cat, **kw):
+        tried.append("called")
+        # Succeed only on the second file when testing fallback, else on first
+        if len(tried) == 1 and fail_first[0]:
+            return None
+        return SimpleNamespace(wcs="WCS_OK", rms_arcsec=0.5, matches=[1] * 20)
+
+    monkeypatch.setattr(ps, "solve_plate", fake_solve)
+
+    # Case 1: hint near 'near' -> solves on near without touching far
+    fail_first = [False]
+    tried.clear()
+    res = fg.solve_stack_wcs(np.zeros((32, 32), dtype=np.float32), cache_dir=tmp_path, hint_radec=(337.77, -20.71))
+    assert res is not None and res[2] == near and len(tried) == 1
+
+    # Case 2: hint near 'near' but near fails -> 100% fallback to 'far'
+    fail_first = [True]
+    tried.clear()
+    res2 = fg.solve_stack_wcs(np.zeros((32, 32), dtype=np.float32), cache_dir=tmp_path, hint_radec=(337.77, -20.71))
+    assert res2 is not None and res2[2] == far and len(tried) == 2

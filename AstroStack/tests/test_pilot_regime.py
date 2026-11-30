@@ -175,3 +175,201 @@ def test_run_writes_regime_and_outcome_into_the_audit(tmp_path: Path):
     assert set(audit["regime"]) == set(reg)
     assert set(audit["outcome"]) == set(out)
     assert "plan" in audit
+
+
+def test_m2_regime_policies_and_merge_order():
+    """AP-20 M2: verify each regime + deterministic merge order + EQMODE case."""
+    from astrostack.pilot.regime import (
+        CROWDING_MIN_DENSITY,
+        is_alt_az,
+        resolve_regime_policy,
+    )
+
+    assert is_alt_az(0) is True
+    assert is_alt_az("AltAz") is True
+    assert is_alt_az("ALTAZ") is True
+    assert is_alt_az("alt-az") is True
+    assert is_alt_az(1) is False
+    assert is_alt_az("EQ") is False
+    assert is_alt_az(None) is False
+
+    # broadband_lp
+    lp = resolve_regime_policy(infer_regime(HELIX_LP_HEADER, HELIX_LP_ANALYSIS))
+    assert "broadband_lp" in lp.active_tags
+    assert lp.service_overrides["finish_scnr"] == 0.6
+
+    # narrowband on OSC
+    nb_r = infer_regime(
+        dict(HELIX_LP_HEADER, FILTER="Ha"),
+        dict(HELIX_LP_ANALYSIS, files=[{"filter": "Ha"}]),
+    )
+    nb = resolve_regime_policy(nb_r)
+    assert nb.plan_overrides["cfa_split"] is True
+    assert nb.plan_overrides["equalize_cfa"] is False
+    assert nb.plan_overrides["quality_threshold_max"] == 0.0
+    assert nb.service_overrides["finish_scnr"] == 0.0
+
+    # dual_band + crowding + alt_az merged deterministically
+    db_r = infer_regime(
+        dict(HELIX_LP_HEADER, FILTER="L-eXtreme", EQMODE="AltAz"),
+        dict(
+            HELIX_LP_ANALYSIS,
+            files=[{"filter": "L-eXtreme"}],
+            mean_star_count=int(CROWDING_MIN_DENSITY * 10),
+        ),
+    )
+    db = resolve_regime_policy(db_r)
+    assert db.active_tags == ("dual_band", "crowding", "alt_az")
+    assert db.plan_overrides["cfa_split"] is False
+    assert db.plan_overrides["registration"] == "star"
+    assert db.plan_overrides["deconv"] is None
+    assert db.service_overrides["finish_scnr"] == 0.0
+    assert db.service_overrides["crop_edges"] is True
+
+    # unknown / mixed fallback
+    unk = resolve_regime_policy({"sensor": "osc_cfa", "band": "unknown"})
+    assert unk.active_tags == ("fallback:unknown",)
+    assert unk.plan_overrides == {}
+    mix = resolve_regime_policy({"sensor": "osc_cfa", "band": "mixed"})
+    assert mix.active_tags == ("fallback:mixed",)
+    assert mix.plan_overrides == {}
+
+
+def test_m2_plan_for_respects_user_pins_and_records_regime_provenance():
+    """AP-20 M2: user pin always wins; unpinned overrides record regime:<key>."""
+    from astrostack.ai.agent import recommend_config
+    from astrostack.pilot.run import plan_for
+
+    nb_an = dict(
+        HELIX_LP_ANALYSIS,
+        n_lights=12,
+        files=[{"filter": "Ha"}] * 12,
+    )
+    nb_reg = infer_regime(dict(HELIX_LP_HEADER, FILTER="Ha"), nb_an)
+    rec = dict(recommend_config(nb_an))
+    rec["registration"] = "translation"
+    rec["quality_threshold"] = 50.0
+    rec["cfa_split"] = False
+    rec["equalize_cfa"] = True
+    p_free = plan_for(nb_an, recommendation=rec, regime=nb_reg)
+    assert p_free.cfa_split.value is True
+    assert p_free.cfa_split.source == f"regime:{regime_key(nb_reg)}"
+    assert p_free.equalize_cfa.value is False
+    assert p_free.quality_threshold.value == 0.0
+
+    # Pinned cfa_split and quality_threshold must NOT be overridden by regime
+    p_pin = plan_for(
+        nb_an,
+        recommendation=rec,
+        regime=nb_reg,
+        pinned={"cfa_split", "quality_threshold"},
+    )
+    assert p_pin.cfa_split.value is False
+    assert p_pin.cfa_split.source == "user pin"
+    assert p_pin.quality_threshold.value == 50.0
+    assert p_pin.quality_threshold.source == "user pin"
+
+
+def test_m3_verify_regime_outcome():
+    """AP-20 M3: pure verification against regime acceptance bands."""
+    from astrostack.pilot.regime import verify_regime_outcome
+
+    reg = infer_regime(HELIX_LP_HEADER, HELIX_LP_ANALYSIS)
+    ok_v = verify_regime_outcome(
+        reg,
+        None,
+        {
+            "ok": True,
+            "measured": {
+                "nan_fraction": 0.0,
+                "peak_sky_ratio": 10.0,
+                "delta_e_sky": 0.2,
+                "n_stars": 50,
+            },
+        },
+    )
+    assert ok_v.ok is True and ok_v.failed_axes == ()
+
+    bad_v = verify_regime_outcome(
+        reg,
+        None,
+        {
+            "ok": True,
+            "measured": {
+                "nan_fraction": 0.0,
+                "peak_sky_ratio": 1.1,
+                "delta_e_sky": 3.5,
+                "n_stars": 2,
+            },
+        },
+    )
+    assert bad_v.ok is False
+    assert set(bad_v.failed_axes) == {"low_peak_sky", "delta_e_sky_high", "low_n_stars"}
+
+
+def test_m4_bounded_auto_retry_respects_cap_and_pins(tmp_path, monkeypatch):
+    """AP-20 M4: bounded retry runs at most max_retries, stops on pin, never loops."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_pilot_run import _grbg_session, _analysis, _rec_no_quality_gate
+    from astrostack.pilot.run import run
+    from astrostack.pilot.regime import VerifyVerdict
+
+    frames = _grbg_session(tmp_path, n=4)
+    an = _analysis(frames)
+    rec = _rec_no_quality_gate(frames)
+    rec["registration"] = "translation"
+
+    # Case 1: M3 fails once then passes after M4 switches registration_model -> star
+    calls = [0]
+
+    def fake_verify_pass_on_second(regime, outcome, sc):
+        calls[0] += 1
+        if calls[0] == 1:
+            return VerifyVerdict(False, ("low_peak_sky",), ("peak_sky_ratio=1.1",))
+        return VerifyVerdict(True, (), ())
+
+    monkeypatch.setattr("astrostack.pilot.regime.verify_regime_outcome", fake_verify_pass_on_second)
+    res = run(
+        frames,
+        tmp_path / "m4_ok.fits",
+        analysis=an,
+        recommendation=rec,
+        overwrite=True,
+        on_self_check="record",
+        max_retries=1,
+    )
+    hist = res.engine_facts.get("retry_history", [])
+    assert len(hist) == 1
+    assert hist[0]["action"] == "switch_reg_star"
+
+    # Case 2: blocked by user pin -> 0 retries, retry_stopped_reason == retry_blocked_by_pin
+    monkeypatch.setattr(
+        "astrostack.pilot.regime.verify_regime_outcome",
+        lambda r, o, s: VerifyVerdict(False, ("low_peak_sky",), ("peak_sky_ratio=1.1",)),
+    )
+    res_pin = run(
+        frames,
+        tmp_path / "m4_pin.fits",
+        analysis=an,
+        recommendation=rec,
+        pinned={"registration_model"},
+        overwrite=True,
+        on_self_check="record",
+        max_retries=1,
+    )
+    assert res_pin.engine_facts.get("retry_history") is None
+    assert res_pin.engine_facts.get("retry_stopped_reason") == "retry_blocked_by_pin"
+
+    # Case 3: always fails -> stops at max_retries_reached (cap=1), never infinite
+    res_cap = run(
+        frames,
+        tmp_path / "m4_cap.fits",
+        analysis=an,
+        recommendation=rec,
+        overwrite=True,
+        on_self_check="record",
+        max_retries=1,
+    )
+    assert len(res_cap.engine_facts.get("retry_history", [])) == 1
+    assert res_cap.engine_facts.get("retry_stopped_reason") == "max_retries_reached"

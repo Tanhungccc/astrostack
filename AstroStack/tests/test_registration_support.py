@@ -765,3 +765,72 @@ def test_as_host_refuses_to_let_numpy_touch_a_device_array() -> None:
     with pytest.raises(TypeError, match="refusing to hand a device array"):
         _as_host(np, OpaqueDeviceArray())
 
+
+def test_star_phase_fallback_is_gated_and_culled(tmp_path, monkeypatch) -> None:
+    """When model='star' falls back to PHASE_FALLBACK, the fallback MUST go
+    through _support_gate_translation + _cull_unsupported_frames — otherwise
+    spurious (0,0) or huge off-target shifts (+443,-659) leak into the stack."""
+    from astropy.io import fits
+
+    import astrostack.cfa as cfa_mod
+    import astrostack.fits_stack as fs_mod
+    import astrostack.registration.pipeline as reg_pipe
+
+    ref, mov_good = _planes(*COLLAPSE_TRUTH, pattern=_fpn())
+    # Frame 1: real stars at (dy=12, dx=16) on an FPN where phase collapses to (0,0),
+    # OR let phase return a bogus far shift; gate must override back to ~(16, 12).
+    # Frame 2: shuffled noise / shifted beyond any recovery -> must be culled.
+    rng = np.random.default_rng(7)
+    mov_bad = np.full_like(ref, 100.0)
+    # Give mov_bad >=6 centroids at unrelated coordinates so gate marks it unreliable.
+    for sy, sx in ((25, 25), (25, 105), (50, 70), (75, 30), (95, 95), (105, 55), (110, 15)):
+        ys = np.arange(max(0, sy - 3), min(ref.shape[0], sy + 4))[:, None]
+        xs = np.arange(max(0, sx - 3), min(ref.shape[1], sx + 4))[None, :]
+        mov_bad[ys, xs] += 8000.0 * np.exp(-((ys - sy) ** 2 + (xs - sx) ** 2) / 3.0)
+    mov_bad += rng.normal(0.0, 2.0, size=mov_bad.shape).astype(np.float32)
+
+    # Expand 2D superpixels back into GRBG Bayer mosaics cleanly (2x2 green sites).
+    def _to_cfa(plane):
+        out = np.broadcast_to(plane[:, None, :, None],
+                              (plane.shape[0], 2, plane.shape[1], 2))
+        return out.reshape(plane.shape[0] * 2, plane.shape[1] * 2).astype(np.float32)
+
+    paths = []
+    for i, p in enumerate((ref, mov_good, mov_bad)):
+        fp = tmp_path / f"f{i}.fit"
+        hdu = fits.PrimaryHDU(_to_cfa(p))
+        hdu.header["BAYERPAT"] = "GRBG"
+        hdu.writeto(fp, overwrite=True)
+        paths.append(fp)
+
+    # Force model='star' to fail and drop to PHASE_FALLBACK with bogus shift (44, -66).
+    monkeypatch.setattr(
+        reg_pipe, "register_images",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("synthetic star failure")),
+    )
+    monkeypatch.setattr(
+        cfa_mod, "estimate_translation_hierarchical",
+        lambda r, m: fs_mod.RegistrationEstimate(
+            source_map=((1.0, 0.0, 88.0), (0.0, 1.0, -132.0)),
+            response=150.0, method="PHASE_HIER", dx=44.0, dy=-66.0,
+        ),
+    )
+
+    cfa_patterns = {p: "GRBG" for p in paths}
+    telemetry = []
+    estimates = fs_mod._estimate_registrations(
+        paths, paths and (ref.shape[0] * 2, ref.shape[1] * 2),
+        rgb_input=False, model="star",
+        saturation_limits={}, cfa_patterns=cfa_patterns,
+        workers=1, use_gpu=False, on_telemetry=telemetry.append,
+    )
+    # mov_bad must be culled cleanly (only ref + mov_good remain); mov_good must be overridden near truth.
+    # COLLAPSE_TRUTH is in full-res mosaic px (dy, dx); estimates[1].dx/dy are in superpixel (1/2) units.
+    assert len(paths) == 2 and paths[1].name == "f1.fit"
+    assert len(estimates) == 2
+    assert estimates[1].reg_state == "override"
+    assert abs(estimates[1].dx - COLLAPSE_TRUTH[1] / 2.0) <= 1.0
+    assert abs(estimates[1].dy - COLLAPSE_TRUTH[0] / 2.0) <= 1.0
+    assert telemetry and telemetry[-1]["unreliable"] == 1 and telemetry[-1]["culled"] == 1
+
+

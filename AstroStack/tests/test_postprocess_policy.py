@@ -23,13 +23,14 @@ from astrostack.pilot.plan import (
 # ------------------------------------------------------------------ pure
 
 
-def test_colour_choice_and_reason_follow_the_star_count():
+def test_colour_choice_and_reason_defaults_off_standalone():
+    """Standalone color_calibrate is OFF by default (WB runs inside auto_finish)."""
     on = recommend_postprocess({"mean_star_count": STAR_WB_MIN_STARS + 5})
-    assert on["colour"][0] == "star_wb"
-    assert "star white balance" in on["colour"][1]
+    assert on["colour"][0] == "none"
+    assert "auto_finish" in on["colour"][1]
     off = recommend_postprocess({"mean_star_count": STAR_WB_MIN_STARS - 1})
     assert off["colour"][0] == "none"
-    assert "too few stars" in off["colour"][1]
+    assert "auto_finish" in off["colour"][1]
 
 
 def test_rl_follows_the_brains_measured_fwhm_rule():

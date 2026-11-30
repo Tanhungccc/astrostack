@@ -209,16 +209,34 @@ def _field_screen_score(img_xy: np.ndarray, cat_xy: np.ndarray,
         return 10**6
     dist_all = np.abs(
         cat_sig[None, :, :] - img_sig[:, None, :]).max(axis=2)
-    near_all = np.argsort(dist_all, axis=1, kind="stable")[:, :5]
+    n_cat = int(dist_all.shape[1])
+    k_near = min(5, n_cat)
+    row_has = (dist_all <= tol).any(axis=1)
     seed_rows: list[int] = []
     tri_rows: list[int] = []
-    for srow in range(int(img_sig.shape[0])):
-        dist = dist_all[srow]
-        near = near_all[srow]
-        for r in near:
-            if dist[r] <= tol:
-                seed_rows.append(srow)
-                tri_rows.append(int(r))
+    if row_has.any():
+        if n_cat > k_near:
+            # O(N) argpartition per hitting row, tie-broken stably on the top-k.
+            part = np.argpartition(dist_all[row_has], kth=k_near - 1, axis=1)[:, :k_near]
+            hit_rows = np.nonzero(row_has)[0]
+            for pos, srow in enumerate(hit_rows):
+                cols = part[pos]
+                vals = dist_all[srow, cols]
+                order = np.lexsort((cols, vals))
+                for r in cols[order]:
+                    if vals[order[0]] > tol:
+                        break
+                    if dist_all[srow, r] <= tol:
+                        seed_rows.append(int(srow))
+                        tri_rows.append(int(r))
+        else:
+            near_all = np.argsort(dist_all, axis=1, kind="stable")[:, :k_near]
+            for srow in np.nonzero(row_has)[0]:
+                dist = dist_all[srow]
+                for r in near_all[srow]:
+                    if dist[r] <= tol:
+                        seed_rows.append(int(srow))
+                        tri_rows.append(int(r))
     counts = _identity_hit_counts(
         img_xy, cat_xy,
         img_idx[np.asarray(seed_rows, dtype=np.int64)] if seed_rows
@@ -236,7 +254,57 @@ def _field_screen_score(img_xy: np.ndarray, cat_xy: np.ndarray,
     return best
 
 
-def solve_stack_wcs(lum: np.ndarray, cache_dir: Path | None = None):
+def _parse_gaia_cache_radec(path: Path) -> tuple[float, float, float] | None:
+    """Parse ``(ra_deg, dec_deg, radius_deg)`` from ``gaia_<ra>_<dec>_<rad>_<mag>.csv``."""
+    parts = path.stem.split("_")
+    if len(parts) < 5 or parts[0] != "gaia":
+        return None
+    try:
+        ra = float(parts[1])
+        dec = float(parts[2])
+        rad = float(parts[3])
+    except ValueError:
+        return None
+    if not (0.0 <= ra <= 360.0 and -90.0 <= dec <= 90.0 and rad >= 0.0):
+        return None
+    return ra, dec, rad
+
+
+def _angular_sep_deg(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
+    """Great-circle angular separation in degrees (haversine)."""
+    r1, d1, r2, d2 = np.deg2rad([ra1, dec1, ra2, dec2])
+    dr = r2 - r1
+    dd = d2 - d1
+    a = np.sin(dd * 0.5) ** 2 + np.cos(d1) * np.cos(d2) * np.sin(dr * 0.5) ** 2
+    return float(np.rad2deg(2.0 * np.arcsin(min(1.0, np.sqrt(max(0.0, a))))))
+
+
+_SOLVE_DETECT_CACHE: dict[tuple, list] = {}
+
+
+def detect_solve_stars_cached(img: np.ndarray, *, threshold_factor: float = 3.0, max_stars: int = 60):
+    """Single-entry memoized star detector for solve_stack_wcs -> fallback reuse (Đ4)."""
+    import hashlib
+    from astrostack.registration.star_alignment import detect_stars
+
+    arr = np.nan_to_num(np.asarray(img, dtype=np.float32))
+    step = max(1, min(arr.shape) // 32)
+    sig = hashlib.sha1(arr[::step, ::step].tobytes()).hexdigest()
+    key = (arr.shape, float(threshold_factor), int(max_stars), sig)
+    if key in _SOLVE_DETECT_CACHE:
+        return _SOLVE_DETECT_CACHE[key]
+    det = detect_stars(arr, threshold_factor=threshold_factor, max_stars=max_stars)
+    _SOLVE_DETECT_CACHE.clear()
+    _SOLVE_DETECT_CACHE[key] = det
+    return det
+
+
+def solve_stack_wcs(
+    lum: np.ndarray,
+    cache_dir: Path | None = None,
+    *,
+    hint_radec: tuple[float, float] | None = None,
+):
     """Offline plate solve against the Gaia cache (bright subset).
 
     Returns (wcs, rms_arcsec, cache_path) or None when no cache solves.
@@ -244,106 +312,152 @@ def solve_stack_wcs(lum: np.ndarray, cache_dir: Path | None = None):
     the match count, not the rms — spurious fits on the wrong field
     measure BETTER rms (0.04-0.11") than the true field (2-6") because
     their few inliers are fit exactly.
+
+    When ``hint_radec=(ra_deg, dec_deg)`` is provided, cache files whose
+    filename coordinates lie within ``max(5.0, radius + 3.0)`` deg are
+    attempted first; if none solve, all remaining cache files are tried
+    as a 100 % fallback.
     """
+    import math
+
     import pandas as pd
 
     from astrostack.celestial.plate_solving import solve_plate
 
     img = np.nan_to_num(np.asarray(lum, dtype=np.float32))
-    # Detect the image stars ONCE (card 73 increment 2, the D4 law at the
-    # image level): every cache-file attempt used to re-detect the same
-    # stars (measured 31 s per attempt — the 502 s tail on helix_825).
-    # The detections are passed to solve_plate unchanged, so the matchers
-    # see identical input and the solutions stay bit-exact.
-    from astrostack.registration.star_alignment import detect_stars
-
-    detected = detect_stars(img, threshold_factor=3.0, max_stars=60)
+    detected = detect_solve_stars_cached(img, threshold_factor=3.0, max_stars=60)
     if len(detected) < 3:
         return None
     pixels = np.array([(s.x, s.y) for s in detected[:60]], dtype=float)
     intensities = np.array([s.intensity for s in detected[:60]], dtype=float)
     order = np.argsort(-intensities, kind="stable")
     img_top = pixels[order[:12]]
-    # Card 101 §3: score EVERY cache field once with the cheap asterism
-    # screen, then attempt the real match STRONGEST-FIRST (the highest
-    # non-seed hit count is the field whose stars actually coincide with
-    # the image's).  Fields below FIELD_SCREEN_MIN_HITS are attempted in
-    # a second, unfiltered pass — a false reject can therefore only cost
-    # wall time, never a solution.  SOLVE_MIN_INLIERS is the correctness
-    # boundary.
-    scored = []
-    for cf in _gaia_cache_files(cache_dir):
-        try:
-            df = pd.read_csv(cf)
-            # card 152: ONE depth contract (mag < 18, the same limit
-            # project_catalog uses).  The solve loop used to cut mag < 12
-            # HERE -- which silently amputated the deep catalog (16469 rows
-            # -> ~500) and made every field look shallow, so the depth-first
-            # order had nothing to sort by and the 516-star field won the
-            # runs.  The matcher takes the brightest 600 anyway.
-            df = df[df["phot_g_mean_mag"] < 18.0]
-            if len(df) < 10:
+
+    def _score_cat_subset(sub_radec: np.ndarray) -> int:
+        cat = sub_radec[:30]
+        if cat.shape[0] < 3:
+            return 10**6
+        dec0 = np.deg2rad(float(np.median(cat[:, 1])))
+        cat_xy = np.column_stack(
+            [np.deg2rad(cat[:, 0]) * np.cos(dec0),
+             np.deg2rad(cat[:, 1])]
+        ) * (180.0 / np.pi)
+        return _field_screen_score(
+            img_top, cat_xy,
+            tol=FIELD_SCREEN_TOL, eps=FIELD_SCREEN_EPS,
+        )
+
+    def _screen_for(
+        cf: Path,
+        df: pd.DataFrame,
+        *,
+        local_hint: tuple[float, float] | None = None,
+    ) -> int:
+        radec = df[["ra", "dec"]].to_numpy(dtype=float)
+        best = _score_cat_subset(radec)
+        if best >= FIELD_SCREEN_MIN_HITS:
+            return best
+        parsed = _parse_gaia_cache_radec(cf)
+        if parsed is None or parsed[2] <= 1.2 or radec.shape[0] <= 30:
+            return best
+        # Wide-cone caches (>1.2 deg, e.g. 1.8 deg NGC 7023) pack 4x area, so
+        # only ~3 of top-30 catalog stars fall inside a Seestar FOV.  Probe
+        # 0.95-deg sub-cones (hint-centered first, then 8 overlapping offsets)
+        # so true wide fields clear FIELD_SCREEN_MIN_HITS without relaxing it.
+        c_ra, c_dec, c_rad = parsed
+        ra_col, dec_col = radec[:, 0], radec[:, 1]
+        r2_lim = 0.95 * 0.95
+        centers: list[tuple[float, float]] = []
+        if local_hint is not None:
+            centers.append(local_hint)
+        cos_d = max(math.cos(math.radians(c_dec)), 0.1)
+        step = 0.55 * c_rad
+        for dra, ddec in (
+            (step / cos_d, 0.0), (-step / cos_d, 0.0),
+            (0.0, step), (0.0, -step),
+            (0.7 * step / cos_d, 0.7 * step), (-0.7 * step / cos_d, 0.7 * step),
+            (0.7 * step / cos_d, -0.7 * step), (-0.7 * step / cos_d, -0.7 * step),
+        ):
+            centers.append(((c_ra + dra) % 360.0, max(-89.9, min(89.9, c_dec + ddec))))
+        for t_ra, t_dec in centers:
+            dx = ((ra_col - t_ra + 180.0) % 360.0 - 180.0) * math.cos(math.radians(t_dec))
+            dy = dec_col - t_dec
+            sub = radec[(dx * dx + dy * dy) <= r2_lim]
+            if sub.shape[0] < 3:
                 continue
-            df = df.sort_values("phot_g_mean_mag", kind="stable")
-            # card 152: the screen must see the BRIGHTEST 30, not the first
-            # 30 CSV rows (an arbitrary spatial slice -- the same disease as
-            # the matcher's 600-row cap; it made the deep field score like
-            # garbage and lose every run to the 516-star field)
-            _df = df
-            if "phot_g_mean_mag" in df.columns:
-                _df = df.sort_values("phot_g_mean_mag", kind="stable")
-            cat = _df[["ra", "dec"]].to_numpy(dtype=float)[:30]
-            if cat.shape[0] >= 3:
-                dec0 = np.deg2rad(float(np.median(cat[:, 1])))
-                cat_xy = np.column_stack(
-                    [np.deg2rad(cat[:, 0]) * np.cos(dec0),
-                     np.deg2rad(cat[:, 1])]
-                ) * (180.0 / np.pi)
-                score = _field_screen_score(
-                    img_top, cat_xy,
-                    tol=FIELD_SCREEN_TOL, eps=FIELD_SCREEN_EPS,
+            sc = _score_cat_subset(sub)
+            if sc > best:
+                best = sc
+            if best >= FIELD_SCREEN_MIN_HITS:
+                return best
+        return best
+
+    def _solve_from_files(
+        files: list[Path],
+        *,
+        local_hint: tuple[float, float] | None = None,
+        allow_below_gate_if_small: bool = False,
+    ):
+        scored: list[tuple[int, int, Path, pd.DataFrame]] = []
+        for cf in files:
+            try:
+                df = pd.read_csv(cf)
+                df = df[df["phot_g_mean_mag"] < 18.0]
+                if len(df) < 10:
+                    continue
+                if "phot_g_mean_mag" in df.columns:
+                    df = df.sort_values("phot_g_mean_mag", kind="stable")
+                sc = _screen_for(cf, df, local_hint=local_hint)
+                scored.append((sc, len(df), cf, df))
+            except Exception:
+                continue
+
+        # Sort by screen hits descending, then catalog depth descending (card 101).
+        scored.sort(key=lambda c: (-c[0], -c[1], str(c[2])))
+        # `_field_screen_score` excludes the 3 seed stars from `img_top[:7]`, so
+        # the hit ceiling is `min(7, len(img_top)) - 3` (4 for >=7 stars, smaller
+        # only for tiny <7-star inputs).
+        min_hits = min(FIELD_SCREEN_MIN_HITS, max(1, min(7, int(img_top.shape[0])) - 3))
+        gated = [item for item in scored if item[0] >= min_hits]
+        candidates = gated
+        if not candidates and allow_below_gate_if_small and len(scored) <= 4:
+            candidates = scored
+
+        for _score, _depth, cf, cat_df in candidates:
+            try:
+                sol = solve_plate(
+                    img, cat_df[["ra", "dec"]].to_numpy(), max_stars=60,
+                    image_pixels=pixels,
                 )
-            else:
-                score = 10**6
-            scored.append((score, cf, df))
-        except Exception:
-            continue
-    # Card 152 (user: lock the cache choice deterministically): the attempt
-    # order used to be the screen score alone, which depends on the DETECTED
-    # top stars and flips between runs (measured: the same session solved
-    # against gaia_..._2.146_18.0.csv (11138 stars) in one run and
-    # gaia_..._2.240_12.0.csv (284 stars) in the next -> WBSTARS 234 vs 58).
-    # Order: catalog DEPTH first (the deeper catalog is a superset and gives
-    # the better astrometry), then the screen score, then the name -- fully
-    # deterministic.  The screen still filters implausible fields in pass 0.
-    ordered = sorted(scored, key=lambda c: (-len(c[2]), -c[0], str(c[1])))
-    # card 152: ONE deterministic pass, deepest catalog first.  The old
-    # two-pass structure gated on the screen score -- which depends on the
-    # top-12-brightest DETECTIONS and flips between runs (the deep 16469-star
-    # field scored below the gate while the 516-star field cleared it, so the
-    # deep field was only attempted in the fallback pass and lost every run).
-    # The correctness gate is SOLVE_MIN_INLIERS (card 101: the match count,
-    # not the rms), not the screen.
-    for score, cf, df in ordered:
-        try:
-            # the matcher hashes the FIRST 600 catalog rows (solve_plate's
-            # internal cap) -- in CSV order that is an arbitrary spatial
-            # slice, so the deep field matched 18 where the shallow 516-star
-            # field matched 32.  Brightest-first gives the cap the stars
-            # actually in the image.
-            cat_df = df
-            if "phot_g_mean_mag" in df.columns:
-                cat_df = df.sort_values("phot_g_mean_mag", kind="stable")
-            sol = solve_plate(
-                img, cat_df[["ra", "dec"]].to_numpy(), max_stars=60,
-                image_pixels=pixels,
-            )
-            if sol is None or len(sol.matches) < SOLVE_MIN_INLIERS:
+                if sol is None or len(sol.matches) < SOLVE_MIN_INLIERS:
+                    continue
+                return sol.wcs, float(sol.rms_arcsec), cf
+            except Exception:
                 continue
-            return sol.wcs, float(sol.rms_arcsec), cf
-        except Exception:
-            continue
-    return None
+        return None
+
+    all_files = list(_gaia_cache_files(cache_dir))
+    if hint_radec is not None:
+        h_ra, h_dec = float(hint_radec[0]), float(hint_radec[1])
+        if np.isfinite(h_ra) and np.isfinite(h_dec) and -90.0 <= h_dec <= 90.0:
+            near_files: list[Path] = []
+            far_files: list[Path] = []
+            for cf in all_files:
+                parsed = _parse_gaia_cache_radec(cf)
+                if parsed is not None:
+                    c_ra, c_dec, c_rad = parsed
+                    if _angular_sep_deg(h_ra, h_dec, c_ra, c_dec) <= max(5.0, c_rad + 3.0):
+                        near_files.append(cf)
+                        continue
+                far_files.append(cf)
+            if near_files:
+                sol = _solve_from_files(
+                    near_files, local_hint=(h_ra, h_dec), allow_below_gate_if_small=True,
+                )
+                if sol is not None:
+                    return sol
+            return _solve_from_files(far_files) if far_files else None
+    return _solve_from_files(all_files)
 
 
 def project_catalog(wcs, shape, cache_path, mag_limit: float = 18.0):
@@ -443,21 +557,72 @@ def build_star_mask(shape, xs, ys, mags) -> np.ndarray:
     return np.clip(mask * 1.5, 0, 1)
 
 
+def _gauss_2d(arr: np.ndarray, sigma: float) -> np.ndarray:
+    """Fast 2D Gaussian smoothing (OpenCV when available, else SciPy)."""
+    try:
+        import cv2 as _cv2
+
+        return _cv2.GaussianBlur(
+            arr.astype(np.float32, copy=False),
+            (0, 0),
+            float(sigma),
+            borderType=_cv2.BORDER_REFLECT101,
+        )
+    except Exception:
+        from scipy.ndimage import gaussian_filter
+
+        return gaussian_filter(arr, float(sigma), mode="nearest")
+
+
+def _atrous_smooth_1d(arr: np.ndarray, step: int) -> np.ndarray:
+    """Separable 1D à-trous B3-spline [1, 4, 6, 4, 1]/16 with step dilation."""
+    h, w = arr.shape
+    py = 2 * step
+    p = np.pad(arr, ((py, py), (0, 0)), mode="edge")
+    y = (
+        0.0625 * (p[:h] + p[4 * step : 4 * step + h])
+        + 0.25 * (p[step : step + h] + p[3 * step : 3 * step + h])
+        + 0.375 * p[2 * step : 2 * step + h]
+    )
+    p2 = np.pad(y, ((0, 0), (py, py)), mode="edge")
+    return (
+        0.0625 * (p2[:, :w] + p2[:, 4 * step : 4 * step + w])
+        + 0.25 * (p2[:, step : step + w] + p2[:, 3 * step : 3 * step + w])
+        + 0.375 * p2[:, 2 * step : 2 * step + w]
+    )
+
+
 def recurrence_map(lum: np.ndarray) -> tuple[np.ndarray, float]:
     """Photon-recurrence detection: pixels persistently above the LOCAL
     background by 2.8 sigma (stacking depth makes this the photon-hit
     frequency test — no catalog needed)."""
-    from scipy.ndimage import gaussian_filter, uniform_filter
-
     L = np.asarray(lum, dtype=np.float32)
-    Ls = gaussian_filter(L, 1.0, mode="nearest")
-    bg_local = uniform_filter(L, 51, mode="nearest")
+    Ls = _gauss_2d(L, 1.0)
+    try:
+        import cv2 as _cv2
+
+        bg_local = _cv2.boxFilter(L, -1, (51, 51), borderType=_cv2.BORDER_REPLICATE)
+    except Exception:
+        from scipy.ndimage import uniform_filter
+
+        bg_local = uniform_filter(L, 51, mode="nearest")
     dev = Ls - bg_local
-    dev_in = dev[(dev > -1) & (dev < 1)]
-    noise = 1.4826 * float(np.median(np.abs(dev_in))) if dev_in.size else 1.0
-    det = (dev > 2.8 * max(noise, 1e-3)).astype(np.float32)
-    det = gaussian_filter(det, 2.0, mode="nearest")
-    return np.clip(det * 3.0, 0, 1), noise
+    fin = np.isfinite(dev)
+    vals = dev[fin]
+    if vals.size:
+        med_d = float(np.median(vals))
+        mad_d = 1.4826 * float(np.median(np.abs(vals - med_d)))
+        inliers = vals[np.abs(vals - med_d) <= 2.5 * max(mad_d, 1e-6)]
+        noise = (
+            1.4826 * float(np.median(np.abs(inliers - float(np.median(inliers)))))
+            if inliers.size
+            else max(mad_d, 1e-6)
+        )
+    else:
+        noise = 1.0
+    det = (dev > 2.8 * max(noise, 1e-6)).astype(np.float32)
+    det = _gauss_2d(det, 2.0)
+    return np.clip(det * 3.0, 0, 1).astype(np.float32), float(noise)
 
 
 def build_protect_mask(lum: np.ndarray, wcs=None, cache_path=None) -> tuple[np.ndarray, dict]:
@@ -500,6 +665,8 @@ def white_balance_from_catalog(rgb: np.ndarray, wcs, cache_path,
     # finite-safe: NaN edges must not poison the sky estimate (card 67)
     bgG = float(np.nanmedian(G)) if np.isfinite(G).any() else 0.0
     samples = []
+    img_max = float(np.nanmax(rgb)) if np.isfinite(rgb).any() else 0.0
+    sat_cut = 48000.0 if img_max > 50000.0 else float("inf")
     for x, y, c in zip(xs, ys, bprp):
         if not np.isfinite(c) or not (0.5 <= c <= 0.9):
             continue
@@ -521,24 +688,33 @@ def white_balance_from_catalog(rgb: np.ndarray, wcs, cache_path,
         aperture = rr <= 2.5
         if int(annulus.sum()) < 20 or int(aperture.sum()) < 5:
             continue
+        if float(np.max(big[aperture])) >= sat_cut:
+            continue  # skip saturated/clipped cores (e.g. HD 200775 in NGC 7023)
         sky_c = [float(np.median(big[..., ch][annulus])) for ch in range(3)]
         sig = [float(np.median(big[..., ch][aperture])) - sky_c[ch]
                for ch in range(3)]
-        if not np.isfinite(sig).all() or sig[1] <= 0:
-            continue                       # no real G signal here
-        samples.append(sig)
+        if not np.isfinite(sig).all() or min(sig) <= 0:
+            continue                       # no real signal across all 3 channels
+        samples.append((float(c), sig))
     if len(samples) < 3:
         return rgb, (1.0, 1.0, 1.0), len(samples)
-    med = np.nanmedian(np.asarray(samples), axis=0)
-    gains = med[1] / np.maximum(med, 1e-6)  # G -> 1
+    # Prefer tighter solar-white stars (0.50..0.80) when >= 5 exist to reduce
+    # interstellar dust reddening bias (E(B-V) in dusty fields like NGC 7023).
+    core_samples = [s for c_val, s in samples if c_val <= 0.80]
+    used = core_samples if len(core_samples) >= 5 else [s for _, s in samples]
+    arr_s = np.asarray(used, dtype=np.float64)
+    # Per-star normalized G/R and G/B ratios, bounded against dust reddening
+    gr = float(np.clip(np.nanmedian(arr_s[:, 1] / np.maximum(arr_s[:, 0], 1e-6)), 0.75, 1.20))
+    gb = float(np.clip(np.nanmedian(arr_s[:, 1] / np.maximum(arr_s[:, 2], 1e-6)), 0.75, 1.20))
+    gains = (gr, 1.0, gb)
     out = rgb.copy()
     for c, g in ((0, gains[0]), (2, gains[2])):
         out[..., c] = rgb[..., c] * g
-    return out, (float(gains[0]), 1.0, float(gains[2])), len(samples)
+    return out, (float(gains[0]), 1.0, float(gains[2])), len(used)
 
 
 def guided_finish_pass(rgb: np.ndarray, protect: np.ndarray) -> np.ndarray:
-    """Luminance wavelet shrink + chroma smoothing OUTSIDE the protect mask.
+    """3-scale Starlet luminance shrink + chroma smoothing OUTSIDE protect mask.
 
     NaN-is-a-state handling (the star_integrity lesson, 2026-11-16): a real
     stacked master carries NaN where no input frame covered the pixel, and
@@ -549,8 +725,6 @@ def guided_finish_pass(rgb: np.ndarray, protect: np.ndarray) -> np.ndarray:
     channel's finite median for the math and restored to NaN at the end —
     the state is preserved, the statistics are finite-safe.
     """
-    from scipy.ndimage import convolve, gaussian_filter
-
     rgb = np.asarray(rgb, dtype=np.float32)
     bad = ~np.isfinite(rgb).all(axis=2)
     if bad.any():
@@ -560,35 +734,30 @@ def guided_finish_pass(rgb: np.ndarray, protect: np.ndarray) -> np.ndarray:
             vals = ch[np.isfinite(ch)]
             fill = float(np.median(vals)) if vals.size else 0.0
             ch[bad] = fill
-    L = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
-    k = np.array([1.0, 4.0, 6.0, 4.0, 1.0]) / 16.0
-    kern = np.outer(k, k)
-
-    def smooth(x, step):
-        # à-trous: the FULL B3-spline kernel placed with holes in a
-        # (4*step+1)² grid — the kernel itself must never be subsampled
-        # (subsampled, it sums to 0.25 and the "residual" carries 75% of
-        # the image intensity instead of the detail layer).
-        kk = np.zeros((4 * step + 1, 4 * step + 1), dtype=np.float64)
-        kk[::step, ::step] = kern
-        return convolve(x, kk, mode="nearest")
-
-    Lf = L.astype(np.float64)
-    d1 = Lf - smooth(Lf, 2)
+    L = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]).astype(np.float32)
     inv = protect < 0.3
-    if inv.sum() > 100:
-        sig = 1.4826 * float(np.median(np.abs(d1[inv] - np.median(d1[inv]))))
-        shrink = np.sign(d1) * np.maximum(np.abs(d1) - 2.5 * sig, 0.0)
-        delta = (shrink - d1).astype(np.float32)
-    else:
-        delta = np.zeros_like(L, dtype=np.float32)
+    c_cur = L
+    delta = np.zeros_like(L, dtype=np.float32)
+    # 2-scale Starlet wavelet shrink (step 1 & step 2) outside `protect`:
+    # cleans 1-2 px salt/pepper and 2-4 px Bayer grain without widening FWHM.
+    if int(inv.sum()) > 100:
+        for step, k_thr, amount in ((1, 3.0, 0.70), (2, 2.3, 1.0)):
+            c_next = _atrous_smooth_1d(c_cur, step)
+            w = c_cur - c_next
+            wi = w[inv]
+            med_w = float(np.median(wi))
+            sig = 1.4826 * float(np.median(np.abs(wi - med_w)))
+            shrink = np.sign(w) * np.maximum(np.abs(w) - k_thr * sig, 0.0)
+            delta += np.float32(amount) * (shrink - w)
+            c_cur = c_next
     out = rgb.copy()
+    mask_sky = (1.0 - protect).astype(np.float32)
     for c in range(3):
-        out[..., c] += delta * (1 - protect)
+        out[..., c] += delta * mask_sky
     for c in (0, 2):
         ch = out[..., c] - out[..., 1]
-        sm = gaussian_filter(ch, 3.0, mode="nearest")
-        out[..., c] = out[..., 1] + protect * ch + (1 - protect) * sm
+        sm = _gauss_2d(ch, 3.0)
+        out[..., c] = out[..., 1] + protect * ch + mask_sky * sm
     if bad.any():
         out[bad] = np.nan  # restore the state; the caller decides the fill
     return out

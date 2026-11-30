@@ -30,6 +30,16 @@ nguon: [AGENTS.md, docs/README.md, docs/10_ARCHITECTURE_TREE.md, docs/11_PIPELIN
 4. Muốn sửa bug? → [[Coding doctrine]] → [[Bài học điều tra]]
 5. Muốn biết đang thiếu gì / làm gì tiếp? → **[[Roadmap — Autopilot tới ảnh đẹp hơn Siril]]** (`AP##`) → [[Nợ kỹ thuật và rủi ro]] (`S##`) → [[Kiểm kê thuật toán và kế hoạch vượt Siril]]
 
+## Cấu trúc workspace (`d:\tapcode\`, dọn 2026-11-26)
+
+| Thư mục | Nội dung |
+|---|---|
+| `d:\tapcode\AstroStack\` | Codebase chính (`src/astrostack/`, `tests/`, `docs/astrostackflow/`, `scripts/`, `reports/`) |
+| `d:\tapcode\astro_models\` | Model ONNX/checkpoints (giữ ở root vì test `test_alcyone_p0_regression.py` trỏ trực tiếp) |
+| `d:\tapcode\datasets\` | Dữ liệu frame FITS & cặp benchmark (`NGC7293_benchmark20`, `frames50`, `frames200`, `frames_ngc7023_20s`, `data_pairs*`, `data_sources`, `astro_drive_data`, `astro_masters`) |
+| `d:\tapcode\tools\` | Công cụ đối chứng ngoài (`siril145\siril\bin\siril-cli.exe`) |
+| `d:\tapcode\archive_lab\` | Lab/đối chứng cũ (`alcyone_lab`, `ASTERIS_THU`, `research`, `astro_masters_exp`, `astro_masters_eagle_lattice`, `astro_models_probe`, `astro_models_smoke`, `_ai_models_probe`, `fits_root_02_11`, `legacy_test`) |
+
 ## Bước kế tiếp khả thi (2026-11-17)
 
 > [!todo] **Điểm resume cho phiên sau (viết 2026-11-17, sau phiên 19 = C1b)**

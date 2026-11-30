@@ -221,11 +221,15 @@ def assess_images_gpu(
         # definition (the CPU path runs the same two calls) — identical
         # values, so the fwhm gap is closed by construction (card 111).
         normed = image_normalized(image_norm)
+        total_out: list[int] = []
         stars = detect_and_refine_stars(
             normed, 2.0, 3.0, 10, max_stars=num_stars, refine=True, xp=cp,
+            count_out=total_out,
         )
         refined = [(s.x, s.y, s.brightness, s.snr or 0.0) for s in stars]
         q = _score_from_stars(normed, refined)
+        if total_out:
+            q["star_count"] = int(total_out[0])
         q["background"] = background
         results.append(q)
     return results

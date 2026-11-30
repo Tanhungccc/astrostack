@@ -138,7 +138,8 @@ def test_the_brain_no_longer_ships_a_constant_for_registration():
     plan = build_plan(rec)
     assert plan.registration_model.value == "star"
     assert "card 52" in plan.registration_model.reason
-    assert "3.778" in plan.registration_model.reason   # the evidence, in the reason
+    assert "bound 0.4 px" in plan.registration_model.reason
+    assert "UNVERIFIED" in plan.registration_model.reason
     assert "hardcoded" not in plan.registration_model.reason
     # the blocker is still named, so the cost of the decision stays visible
     assert plan.drizzle_engine.value == "legacy"
@@ -517,3 +518,44 @@ def test_default_enginechoice_source_is_rule():
     from astrostack.pilot.plan import EngineChoice
 
     assert EngineChoice("x", "why").source == "rule"
+
+
+def test_pilot_run_refuses_infeasible_fused_request(tmp_path, monkeypatch):
+    """Explicit engine='fused' with device='cpu' must raise StackError loudly."""
+    from dataclasses import replace
+
+    from astropy.io import fits
+    import numpy as np
+
+    import astrostack.pilot.plan as plan_mod
+    from astrostack.errors import StackError
+    from astrostack.pilot import run as run_mod
+    from astrostack.pilot.plan import RECOMMENDATION_KEYS
+
+    frames = []
+    for i in range(2):
+        p = tmp_path / f"f{i}.fit"
+        hdu = fits.PrimaryHDU(np.full((64, 64), 1000, np.uint16))
+        hdu.header["BAYERPAT"] = "GRBG"
+        hdu.writeto(p, overwrite=True)
+        frames.append(p)
+    rec = {k: "auto" for k in RECOMMENDATION_KEYS}
+    rec.update({"stacking": "sigma_clip", "registration": "translation",
+                "quality_threshold": 0.0, "equalize_cfa": False,
+                "drizzle": False, "cfa_split": False,
+                "mean_star_count": 20, "median_fwhm": 3.0,
+                "warm_fraction": 0.0, "tile_mb": 64, "device": "cpu",
+                "mode": "lights", "palette": "auto", "reasons": [],
+                "quality_mask": False, "catalog_assisted_registration": False})
+
+    orig_bp = run_mod.build_plan
+
+    def _force_fused(*a, **kw):
+        pl = orig_bp(*a, **kw)
+        return replace(pl, engine=plan_mod.EngineChoice("fused", "test", "test", "user pin"))
+
+    monkeypatch.setattr(run_mod, "build_plan", _force_fused)
+    with pytest.raises(StackError, match="engine='fused' requested but ineligible"):
+        run_mod.run(frames, tmp_path / "out.fits",
+                    recommendation=rec, overwrite=True)
+

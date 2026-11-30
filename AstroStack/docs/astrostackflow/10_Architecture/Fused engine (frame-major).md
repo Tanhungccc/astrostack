@@ -34,7 +34,7 @@ from astrostack.stacking.fused_gpu import fused_stack_to_disk
 | `combine` đã verify/parity rộng | mean, median, sigma, wmean... | mean/median/sigma/winsorized... | mean, sigma, winsorized mean, winsorized-sigma, kappa-sigma (theo các mốc parity); kiểm tra code/test cho combo cụ thể |
 | N7 filters/quality weights | core/tiled paths | có | parity path có (`--fused-engine`, F40) — verify trước khi dùng combo mới |
 
-Xem thêm [[Hai chế độ stacking]].
+Xem thêm [[Hai layout ảnh]].
 
 ## CLI wiring
 
@@ -70,9 +70,9 @@ Trên 4 tile 128×128, 20 frame synthetic, `kappa=3`, `winsor=3`: fused và tile
 
 ## Liên kết
 
-- [[Hai chế độ stacking]] · [[Stacking]] · [[Winsorized sigma clip]] · [[CLI stack]] · [[Canon — Đã chốt]]
+- [[Hai layout ảnh]] · [[TileStacker]] · [[Sigma clipping và rejection]] · [[Lệnh chạy thường dùng]] · [[Canon — Đã chốt]]
 - Kế hoạch/kiểm kê: [[Kiểm kê thuật toán và kế hoạch vượt Siril]]
-- [[Nợ kỹ thuật và rủi ro]] · [[Các lệnh thường dùng]]
+- [[Nợ kỹ thuật và rủi ro]] · [[Lệnh chạy thường dùng]]
 
 > [!question]- Tự kiểm tra
 > 1. Vì sao `combine="sigma"` cần 2 pass trong fused và accumulator/state nào phải giữ?

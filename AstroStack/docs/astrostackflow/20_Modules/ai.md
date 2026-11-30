@@ -1,7 +1,7 @@
 ---
 tags: [module, ai]
 aliases: [ai, Alcyone, ONNX]
-cap-nhat: 2026-11-11
+cap-nhat: 2026-11-16
 nguon: [src/astrostack/ai/, docs/09_HANDOFF.md]
 ---
 
@@ -35,6 +35,13 @@ ImageAnalyzer.analyze_dataset(dir)
 | `real_holdout.py` | 4 hợp đồng trên field thật (M87) |
 
 Triết lý: **không train trên ảnh thật rồi tự khen**. Train trên synthetic khớp thống kê noise, verify trên holdout thật với gate định lượng.
+
+> [!note] Trạng thái train (kiểm kê 11-16 → A1–A6 11-17, `reports/research_20261109/PLAN_ALCYONE_FIRST.md` §14–§14.9)
+> **Chưa có model đạt D1–D9. Model tốt nhất = `run_v4_s12`** (battery 5/9 · D9 faint **1,033** · master star 1,009 / faint 1,038 · M87 holdout flux +2,9 %, noise ×0,175, phantom 0). Cấu hình σ4,0/corr0,72 thắng σ2,8 ⇒ spec §12.4 phục hồi, drift v5 bị bác.
+> ⚠️ **Chẩn đoán 2026-11-17 (card 58–59) — Alcyone KHÔNG ăn tín hiệu, nó dọn quá YẾU:** `removed/signal` theo band = +0,064 / −0,067 / −0,079 / −0,030 (âm = cộng thêm) ⇒ không có shrinkage bias trên M42; nhưng **noise chỉ 0,75–1,04** (M45 và Eagle **không dọn gì**), và đổi σ 4,0→5,46→10,9 **không sửa được** ⇒ bảo thủ nằm trong **training** (L2 shrink + hai số hạng loss phạt trừ flux + chỉ 2 field×1 mức σ), không phải ở contract σ. **Starlet cổ điển dọn mạnh 7× (0,109) nhưng hỏng theo field** (M45 faint **+65 %**, Eagle star **−59 %**) ⇒ "dọn mạnh" và "bảo toàn" không cùng tối ưu bằng một ngưỡng toàn cục. **Whitening bị bác**: ρ1 master thật **0,80–0,94** (không phải 0,7) ⇒ faint −96 / star 3,30. **ZWO**: 0,777 faint / 0,305 star (card 57).
+> 🔎 **Khoảng trống đột phá**: chưa phương pháp nào (kể cả ZWO thương mại) đạt noise ≤0,35 + faint/star ±2–5 % trên ≥3 field. Đường đi: **AQC** (confidence học theo pixel×scale, PoC ADRC đã đưa M45 1,654→1,151) · **N2N miền frame** (chưa thử, khác bản chất cặp half-stack đã bị bác) · **σ̂ uncertainty map** · **benchmark đối ngoại**. Card 58–59 + plan §14.14.
+> **Nhánh N2N (train trên cặp half-stack) đã bị bác bằng đo (plan §14.7–14.9)**: `v6_s11` **ăn 28 % bụi tinh vân** (D9 faint 0,724, P8 faint 0,54–0,60) trong khi sao thật vẫn nguyên (P6 0,999) ⇒ gate **G5+P8+D9 chặn đúng lúc**; sweep cường độ 1e-4→5e-6 cho thấy arm nhẹ chỉ **tiến về INIT** và đổi lại fwhm 1,447 (PSF nở 45 %). Cơ chế: **PSF cặp (8,3–10,0 px) ≠ PSF triển khai (7,7 px)**.
+> Còn mở: **G2 null**, **G3 whiteness** (ρ1 −0,60), **P5 chroma 7,81e-3** (tol 1e-3 — nguồn lo của AP-22). Root-cause s12 chết: nvlddmkm Event 153 (driver GPU). Mọi thứ train ở `alcyone_lab/` (snapshot chỉ-đọc ghim commit, TEMP ép về D: vì ổ C 94 %) — **không đụng `src/` đang xây dở (AP-4)**; file kho `alcyone.onnx` là bản v1 canary@16 âm, **không dùng**.
 
 ## 3. ONNX / N2V
 

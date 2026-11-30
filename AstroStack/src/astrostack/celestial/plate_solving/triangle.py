@@ -199,94 +199,97 @@ def _grid_hash_candidates(
 ) -> list[tuple[float, np.ndarray, tuple[int, int, int], tuple[int, int, int]]]:
     """Grid-hash signature matching, returning the top-200 candidates.
 
-    Bins catalog signatures at the tolerance scale and probes the 3x3
-    neighbouring bins per image triangle.  Accepted matches are collected
-    as FLAT ARRAYS and the top-200 is selected with one lexsort instead
-    of materialising millions of Python candidate tuples (card 91,
-    measured at the real default ``triangle_tolerance=0.04``: ~3.9 M
-    candidate tuples ≈ 3 s of the 5.2 s solve).  The selection is exactly
-    the old ``candidates.sort(key=error)`` stable sort's first 200: same
-    errors (same fp64 ops on the same values), same insertion order (the
-    flatten preserves ii-major, bin-probe order), ties broken by
-    insertion order in both constructions — pinned by
-    ``tests/test_plate_matcher_selection.py``.
+    Vectorized NumPy grid lookup over packed 2D bin keys, preserving the exact
+    top-200 selection order (error, ii-major, 3x3 bin-probe offset, catalog index)
+    pinned by ``tests/test_plate_matcher_selection.py``.
     """
-    from collections import defaultdict
-
-    candidates: list[
-        tuple[float, np.ndarray, tuple[int, int, int], tuple[int, int, int]]
-    ] = []
     if not image_triangles or not catalog_triangles:
-        return candidates
+        return []
     bin_size = max(triangle_tolerance, 1e-3)
-    cat_hash: dict[tuple[int, int], list[int]] = defaultdict(list)
-    for ci, (_, cat_sig) in enumerate(catalog_triangles):
-        cat_hash[
-            (int(cat_sig[0] / bin_size), int(cat_sig[1] / bin_size))
-        ].append(ci)
-    cat_sig_arr = np.asarray(
-        [sig for _, sig in catalog_triangles], dtype=np.float64)
-    img_sig_arr = np.asarray(
-        [sig for _, sig in image_triangles], dtype=np.float64)
-    # Card 100: gather the (image, catalog) candidate pairs in the legacy
-    # order (ii-major, then the 3x3 bin-probe extend order) and compute
-    # the errors in ONE vectorised pass instead of ~6 tiny numpy calls per
-    # image triangle (measured ~49 % of the solve: the per-triangle numpy
-    # call overhead over ~3.9 M pairs).  The expression is the same fp64
-    # ops on the same values — elementwise, so batching is bit-identical —
-    # and the pair order matches the old per-triangle
-    # ``acc_err.append(errors[keep])`` concatenation exactly, so the
-    # top-200 tie-breaking is unchanged (the card-91 pin covers it).
-    pair_ii: list[np.ndarray] = []
-    pair_ci: list[np.ndarray] = []
-    for ii, (_, img_sig) in enumerate(image_triangles):
-        bx = int(img_sig[0] / bin_size)
-        by = int(img_sig[1] / bin_size)
-        idxs: list[int] = []
-        for dbx in (-1, 0, 1):
-            for dby in (-1, 0, 1):
-                idxs.extend(cat_hash.get((bx + dbx, by + dby), ()))
-        if not idxs:
-            continue
-        pair_ii.append(np.full(len(idxs), ii, dtype=np.int64))
-        pair_ci.append(np.asarray(idxs, dtype=np.int64))
-    acc_err: list[np.ndarray] = []
-    acc_ii: list[np.ndarray] = []
-    acc_ci: list[np.ndarray] = []
-    if pair_ii:
-        ii_arr = np.concatenate(pair_ii)
-        ci_arr = np.concatenate(pair_ci)
-        cat_sigs = cat_sig_arr[ci_arr]
-        denom = np.maximum(
-            np.maximum(np.abs(cat_sigs[:, 0]), np.abs(cat_sigs[:, 1])),
-            1e-9,
-        )
-        errors = np.max(
-            np.abs(img_sig_arr[ii_arr] - cat_sigs) / denom[:, None],
-            axis=1,
-        )
-        keep = errors <= triangle_tolerance
-        if keep.any():
-            acc_err.append(errors[keep])
-            acc_ii.append(ii_arr[keep])
-            acc_ci.append(ci_arr[keep])
-    if acc_err:
-        all_err = np.concatenate(acc_err)
-        all_ii = np.concatenate(acc_ii)
-        all_ci = np.concatenate(acc_ci)
-        order = np.lexsort((np.arange(all_err.size), all_err))[:200]
-        for pos in order:
-            ii = int(all_ii[pos])
-            ci = int(all_ci[pos])
-            candidates.append(
-                (
-                    float(all_err[pos]),
-                    image_triangles[ii][1],
-                    image_triangles[ii][0],
-                    catalog_triangles[ci][0],
-                )
+    cat_sigs = np.asarray([c[1] for c in catalog_triangles], dtype=np.float64)
+    img_sigs = np.asarray([im[1] for im in image_triangles], dtype=np.float64)
+    cat_ids = [c[0] for c in catalog_triangles]
+
+    cbx = np.trunc(cat_sigs[:, 0] / bin_size).astype(np.int64)
+    cby = np.trunc(cat_sigs[:, 1] / bin_size).astype(np.int64)
+    ibx = np.trunc(img_sigs[:, 0] / bin_size).astype(np.int64)
+    iby = np.trunc(img_sigs[:, 1] / bin_size).astype(np.int64)
+    y_min = min(int(cby.min()), int(iby.min()) - 2)
+    y_max = max(int(cby.max()), int(iby.max()) + 2)
+    stride = max(y_max - y_min + 4, 1)
+
+    cat_keys = cbx * stride + (cby - y_min)
+    order = np.argsort(cat_keys, kind="stable")
+    sorted_keys = cat_keys[order]
+    uniq_keys, starts, counts = np.unique(
+        sorted_keys, return_index=True, return_counts=True,
+    )
+    denom_all = np.maximum(
+        np.maximum(np.abs(cat_sigs[:, 0]), np.abs(cat_sigs[:, 1])),
+        1e-9,
+    )
+
+    all_ii: list[np.ndarray] = []
+    all_off: list[np.ndarray] = []
+    all_ord: list[np.ndarray] = []
+    all_ci: list[np.ndarray] = []
+    all_err: list[np.ndarray] = []
+    off_idx = 0
+    for dbx in (-1, 0, 1):
+        for dby in (-1, 0, 1):
+            qkeys = (ibx + dbx) * stride + (iby + dby - y_min)
+            pos = np.searchsorted(uniq_keys, qkeys)
+            valid = (
+                (pos < len(uniq_keys))
+                & (uniq_keys[np.minimum(pos, len(uniq_keys) - 1)] == qkeys)
             )
-    return candidates
+            v_ii = np.flatnonzero(valid)
+            if v_ii.size > 0:
+                v_pos = pos[v_ii]
+                v_cnt = counts[v_pos]
+                v_st = starts[v_pos]
+                tot = int(v_cnt.sum())
+                rep_ii = np.repeat(v_ii, v_cnt)
+                grp_starts = np.repeat(np.cumsum(v_cnt) - v_cnt, v_cnt)
+                ord_pos = np.repeat(v_st, v_cnt) + (
+                    np.arange(tot, dtype=np.int64) - grp_starts
+                )
+                ci = order[ord_pos]
+                diffs = np.abs(img_sigs[rep_ii] - cat_sigs[ci]) / denom_all[ci, None]
+                errs = np.maximum(diffs[:, 0], diffs[:, 1])
+                keep = errs <= triangle_tolerance
+                if keep.any():
+                    all_ii.append(rep_ii[keep])
+                    all_off.append(np.full(int(keep.sum()), off_idx, dtype=np.int64))
+                    all_ci.append(ci[keep])
+                    all_ord.append(ord_pos[keep])
+                    all_err.append(errs[keep])
+            off_idx += 1
+
+    if not all_err:
+        return []
+    errs = np.concatenate(all_err)
+    iis = np.concatenate(all_ii)
+    offs = np.concatenate(all_off)
+    cis = np.concatenate(all_ci)
+    ords = np.concatenate(all_ord)
+    k = min(200, len(errs))
+    if len(errs) > k:
+        kth = np.partition(errs, k - 1)[k - 1]
+        cand = errs <= kth
+        errs, iis, offs, cis, ords = (
+            errs[cand], iis[cand], offs[cand], cis[cand], ords[cand],
+        )
+    top = np.lexsort((ords, offs, iis, errs))[:k]
+    return [
+        (
+            float(errs[idx]),
+            image_triangles[int(iis[idx])][1],
+            image_triangles[int(iis[idx])][0],
+            cat_ids[int(cis[idx])],
+        )
+        for idx in top
+    ]
 
 
 def solve_plate(

@@ -455,3 +455,24 @@ def test_explicit_denoiser_bypasses_the_skip_gate(tmp_path, monkeypatch):
     except RuntimeError:
         pass  # explicit "onnx" fails loud - documented contract
     assert calls, "explicit 'onnx' must bypass the local_bayes skip gate"
+
+
+def test_apply_services_exports_finished_preview_not_raw_ampglow(tmp_path):
+    """When auto_finish produces stacked_finish.fits, master.with_suffix('.jpg')
+    must be exported from the finished image rather than raw linear amp-glow."""
+    from PIL import Image
+
+    hwc = _sky_master(size=128)
+    # Paint massive un-finished purple border ramp onto raw linear master
+    hwc[:16, :, 0] += 80.0
+    hwc[:16, :, 2] += 80.0
+    master = _write_master(tmp_path, hwc)
+    res = apply_services(
+        master, ServiceOptions(auto_finish=True, export_format="jpg"),
+    )
+    assert res.finish_path is not None and res.finish_path.is_file()
+    assert res.export_paths == (master.with_suffix(".jpg"),)
+    jpg_arr = np.asarray(Image.open(res.export_paths[0]), dtype=np.float32)
+    # Finished background extraction removes the purple border ramp cleanly
+    assert abs(float(jpg_arr[:, :, 0].mean()) - float(jpg_arr[:, :, 1].mean())) < 30.0
+

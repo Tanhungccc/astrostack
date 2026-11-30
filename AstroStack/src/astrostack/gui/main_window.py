@@ -96,6 +96,7 @@ from astrostack.preview import _fits_to_display_array, _load_fits_preview  # noq
 
 def _array_to_qimage(array: np.ndarray) -> QImage:
     """Convert uint8 array to QImage."""
+    array = np.ascontiguousarray(array)
     if array.ndim == 2:
         h, w = array.shape
         img = QImage(array.data, w, h, w, QImage.Format.Format_Grayscale8)
@@ -361,7 +362,7 @@ class ProcessWorker(QThread):
             from astrostack.pilot.plan import PANEL_PINS, route_user_choices
             from astrostack.pilot.run import (
                 analyze as pilot_analyze,
-                calibration_master,
+                resolve_calibration_groups,
                 run as pilot_run,
             )
 
@@ -400,12 +401,21 @@ class ProcessWorker(QThread):
                 )
                 logger.info(f"Calibration frames found — {summary}")
                 self.progress.emit(f"Calibration: {summary}", 0.01)
-                calib = {
-                    f"{kind}_path": calibration_master(
-                        kind, paths, Path(self._output).parent
-                    )
-                    for kind, paths in calibration.items()
-                }
+                calib, calib_skipped = resolve_calibration_groups(
+                    calibration, Path(self._output).parent
+                )
+                if calib_skipped:
+                    calib = dict(calib)
+                    calib["calib_skipped"] = calib_skipped
+                    for _sk in calib_skipped:
+                        if _sk.get("kind") == "dark":
+                            logger.warning(
+                                "Raw dark group has %s (< 3 minimum) — proceeding stack-without-dark",
+                                _sk.get("path"),
+                            )
+                            self.progress.emit(
+                                "Dark group < 3 frames — stack-without-dark", 0.01
+                            )
             else:
                 logger.info(
                     "No bias/dark/flat frames found — stacking WITHOUT "
@@ -466,6 +476,9 @@ class ProcessWorker(QThread):
                    if result.quality_gate else 0),
                 processing_time=result.seconds,
                 warnings=[],
+                run_result=result,
+                plan_path=result.audit,
+                summary=result.summary(),
             ))
         except Exception as e:
             logger.exception("Pipeline failed")
@@ -964,20 +977,66 @@ class ProcessingPanel(QWidget):
     stop_requested = Signal()
     autocfg_requested = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, session_doc=None, parent=None):
         super().__init__(parent)
+        from astrostack.gui.session_state import (
+            DEFAULT_PANEL_CHOICES,
+            SessionDocument,
+        )
+
+        self.session_doc = (
+            session_doc if session_doc is not None else SessionDocument()
+        )
+        self._syncing_from_doc = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
 
         guide = QLabel(
-            "<b>Quy trình (như Siril):</b> "
-            "① Mở thư mục → ② Assess quality → ③ <b>Process</b> (calibrate + "
-            "register + stack) → ④ Post-process → ⑤ Xuất ảnh. "
-            "Chỉ cần bấm nút in đậm ở mỗi bước."
+            "<b>Easy Mode:</b> ① Mở thư mục FITS → ② Bấm "
+            "<b>✨ AI Auto Process</b> (mọi tham số tự động tối ưu). "
+            "Mở <i>Advanced / Expert</i> bên dưới nếu muốn chỉnh tay."
         )
         guide.setWordWrap(True)
         guide.setStyleSheet("color: #a0a0a0; margin-bottom: 4px;")
         layout.addWidget(guide)
+
+        easy_btn_row = QHBoxLayout()
+        self.auto_process_btn = QPushButton("✨ AI Auto Process")
+        self.auto_process_btn.setToolTip(
+            "Một nút: AI phân tích dataset, chọn cấu hình tương thích, "
+            "chạy pipeline và hiển thị kết quả."
+        )
+        self.auto_process_btn.setStyleSheet("font-weight: bold;")
+        self.auto_process_btn.clicked.connect(self.auto_process_requested)
+        easy_btn_row.addWidget(self.auto_process_btn, stretch=1)
+        self.stop_btn = QPushButton("■  Stop")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.stop_requested)
+        easy_btn_row.addWidget(self.stop_btn)
+        layout.addLayout(easy_btn_row)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        layout.addWidget(self.progress_bar)
+        self.stage_label = QLabel("Idle")
+        layout.addWidget(self.stage_label)
+
+        self.workflow_text = QTextEdit()
+        self.workflow_text.setReadOnly(True)
+        self.workflow_text.setPlaceholderText("Suggested workflow & summary appear here…")
+        self.workflow_text.setMaximumHeight(160)
+        layout.addWidget(self.workflow_text)
+
+        self.expert_toggle_btn = QPushButton("▶ Advanced / Expert")
+        self.expert_toggle_btn.setCheckable(True)
+        self.expert_toggle_btn.setChecked(self.session_doc.view_mode == "expert")
+        self.expert_toggle_btn.setStyleSheet("text-align: left; padding: 4px 6px;")
+        self.expert_toggle_btn.toggled.connect(self._on_expert_toggled)
+        layout.addWidget(self.expert_toggle_btn)
+
+        self.advanced_box = QWidget()
+        adv_layout = QVBoxLayout(self.advanced_box)
+        adv_layout.setContentsMargins(4, 4, 4, 4)
 
         form = QFormLayout()
 
@@ -991,10 +1050,9 @@ class ProcessingPanel(QWidget):
 
         self.reg_combo = QComboBox()
         # DFT/phase registration was removed from the backend; only auto and
-        # star-based (RANSAC) are offered (selecting a disabled method used
-        # to stack misaligned while reporting success).
+        # star-based (RANSAC) are offered. Default is "auto" (AP-6/autopilot).
         self.reg_combo.addItems(["auto", "star"])
-        self.reg_combo.setCurrentText("star")
+        self.reg_combo.setCurrentText(str(DEFAULT_PANEL_CHOICES["registration"]))
         form.addRow("Registration:", self.reg_combo)
 
         self.cfa_combo = QComboBox()
@@ -1007,26 +1065,24 @@ class ProcessingPanel(QWidget):
 
         self.qthresh_spin = QDoubleSpinBox()
         self.qthresh_spin.setRange(0.0, 100.0)
-        self.qthresh_spin.setValue(0.0)
+        self.qthresh_spin.setValue(float(DEFAULT_PANEL_CHOICES["quality_threshold"]))
         self.qthresh_spin.setSingleStep(5.0)
         form.addRow("Quality ≥:", self.qthresh_spin)
 
         self.warm_spin = QDoubleSpinBox()
         self.warm_spin.setRange(0.0, 1.0)
-        self.warm_spin.setValue(0.4)
+        self.warm_spin.setValue(float(DEFAULT_PANEL_CHOICES["warm_fraction"]))
         self.warm_spin.setSingleStep(0.05)
         self.warm_spin.setToolTip(
-            "Repair hot/warm pixels BEFORE debayer (0 = off). 0.3-0.5 for "
-            "typical deep-sky frames — removes the bright speckles in the "
-            "dark sky."
+            "Repair hot/warm pixels BEFORE debayer (0 = off, AP-23 default)."
         )
         form.addRow("Warm repair:", self.warm_spin)
 
-        layout.addLayout(form)
+        adv_layout.addLayout(form)
 
         self.gpu_check = QCheckBox("Use NVIDIA GPU (CUDA)")
         self.gpu_check.setChecked(True)
-        layout.addWidget(self.gpu_check)
+        adv_layout.addWidget(self.gpu_check)
 
         self.cfa_split_check = QCheckBox("CFA split (narrowband, half-res)")
         self.cfa_split_check.setToolTip(
@@ -1034,7 +1090,7 @@ class ProcessingPanel(QWidget):
             "a hot pixel can never smear into the other two colours. Half "
             "resolution output."
         )
-        layout.addWidget(self.cfa_split_check)
+        adv_layout.addWidget(self.cfa_split_check)
 
         self.catalog_registration_check = QCheckBox(
             "Use Gaia catalog to refine registration"
@@ -1043,7 +1099,7 @@ class ProcessingPanel(QWidget):
             "Chỉ dùng Gaia khi có WCS/cache và đủ sao khớp; nếu không đủ tin cậy "
             "AstroStack tự động quay về star registration trên ảnh."
         )
-        layout.addWidget(self.catalog_registration_check)
+        adv_layout.addWidget(self.catalog_registration_check)
 
         self.autofinish_check = QCheckBox("✨ Auto-finish (BE + SCNR + denoise)")
         self.autofinish_check.setChecked(True)
@@ -1052,7 +1108,7 @@ class ProcessingPanel(QWidget):
             "nền + SCNR + khử nhiễu, ghi ra <tên>_finish.fits (file gốc giữ "
             "nguyên). Bỏ chọn nếu muốn xử lý tay."
         )
-        layout.addWidget(self.autofinish_check)
+        adv_layout.addWidget(self.autofinish_check)
 
         self.denoiser_combo = QComboBox()
         self.denoiser_combo.addItems(["Auto (N2V)", "NL-means"])
@@ -1073,58 +1129,36 @@ class ProcessingPanel(QWidget):
         form.addRow("Palette:", self.palette_combo)
 
         self.drizzle_check = QCheckBox("Optional 2x Drizzle")
-        layout.addWidget(self.drizzle_check)
+        adv_layout.addWidget(self.drizzle_check)
 
         self.ai_check = QCheckBox("AI workflow suggestion")
         self.ai_check.setToolTip(
             "Before Process: run the local AI agent and show the suggested workflow."
         )
-        layout.addWidget(self.ai_check)
+        adv_layout.addWidget(self.ai_check)
 
+        exp_btn_row = QHBoxLayout()
         self.autocfg_btn = QPushButton("⚡ AI Auto-config")
         self.autocfg_btn.setToolTip(
             "Phân tích dataset (frame types, SNR, số sao, filter narrowband) "
-            "và TỰ ĐIỀN toàn bộ giá trị ở panel này — như Siril nhưng tự động."
+            "và điền tham số gợi ý vào panel."
         )
         self.autocfg_btn.clicked.connect(self.autocfg_requested)
-        layout.addWidget(self.autocfg_btn)
+        exp_btn_row.addWidget(self.autocfg_btn)
 
-        self.auto_process_btn = QPushButton("✨ AI Auto Process")
-        self.auto_process_btn.setToolTip(
-            "Một nút: AI phân tích dataset, chọn cấu hình tương thích, "
-            "chạy pipeline và hiển thị kết quả."
-        )
-        self.auto_process_btn.setStyleSheet("font-weight: bold;")
-        self.auto_process_btn.clicked.connect(self.auto_process_requested)
-        layout.addWidget(self.auto_process_btn)
-
-        self.workflow_text = QTextEdit()
-        self.workflow_text.setReadOnly(True)
-        self.workflow_text.setPlaceholderText("Suggested workflow appears here…")
-        self.workflow_text.setMaximumHeight(160)
-        layout.addWidget(self.workflow_text)
-
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        layout.addWidget(self.progress_bar)
-        self.stage_label = QLabel("Idle")
-        layout.addWidget(self.stage_label)
-
-        btn_row = QHBoxLayout()
-        self.run_btn = QPushButton("▶  Process")
+        self.run_btn = QPushButton("▶  Process (Expert)")
         self.run_btn.setStyleSheet("font-weight: bold")
         self.run_btn.clicked.connect(self._emit_run)
-        btn_row.addWidget(self.run_btn)
-        self.stop_btn = QPushButton("■  Stop")
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self.stop_requested)
-        btn_row.addWidget(self.stop_btn)
-        layout.addLayout(btn_row)
+        exp_btn_row.addWidget(self.run_btn)
+        adv_layout.addLayout(exp_btn_row)
+
+        self.advanced_box.setVisible(self.session_doc.view_mode == "expert")
+        layout.addWidget(self.advanced_box)
         layout.addStretch()
 
-        # Baseline for dirty-tracking: controls still at these values when
-        # Process is clicked may be auto-configured by the AI agent.
-        self._panel_defaults = self._collect()
+        self._panel_defaults = dict(DEFAULT_PANEL_CHOICES)
+        self._apply_session_doc()
+        self._wire_session_doc_signals()
 
     def _collect(self) -> dict:
         """Current processing-panel values."""
@@ -1153,18 +1187,118 @@ class ProcessingPanel(QWidget):
             "use_gpu": self.gpu_check.isChecked(),
         }
 
+    def _on_expert_toggled(self, checked: bool):
+        mode = "expert" if checked else "easy"
+        self.session_doc.set_view_mode(mode)
+        self.advanced_box.setVisible(checked)
+        self.expert_toggle_btn.setText(
+            "▼ Advanced / Expert (hide)" if checked else "▶ Advanced / Expert"
+        )
+
+    def set_view_mode(self, mode: str):
+        self.session_doc.set_view_mode(mode)
+        is_expert = mode == "expert"
+        with _signals_blocked(self.expert_toggle_btn):
+            self.expert_toggle_btn.setChecked(is_expert)
+        self.advanced_box.setVisible(is_expert)
+        self.expert_toggle_btn.setText(
+            "▼ Advanced / Expert (hide)" if is_expert else "▶ Advanced / Expert"
+        )
+
+    def _apply_session_doc(self):
+        c = self.session_doc.choices
+        self._syncing_from_doc = True
+        try:
+            self.mode_combo.setCurrentText(str(c["mode"]))
+            self.stack_combo.setCurrentText(str(c["stacking"]))
+            self.reg_combo.setCurrentText(str(c["registration"]))
+            self.cfa_combo.setCurrentText(
+                "auto" if c["cfa_pattern"] is None else str(c["cfa_pattern"])
+            )
+            self.export_combo.setCurrentText(str(c["export"]))
+            self.qthresh_spin.setValue(float(c["quality_threshold"]))
+            self.warm_spin.setValue(float(c["warm_fraction"]))
+            self.gpu_check.setChecked(bool(c["use_gpu"]))
+            self.cfa_split_check.setChecked(bool(c["cfa_split"]))
+            self.catalog_registration_check.setChecked(
+                bool(c["catalog_assisted_registration"])
+            )
+            self.autofinish_check.setChecked(bool(c["auto_finish"]))
+            self.denoiser_combo.setCurrentText(
+                "Auto (N2V)" if c["finish_denoiser"] == "auto" else "NL-means"
+            )
+            self.palette_combo.setCurrentText(str(c["palette"]))
+            self.drizzle_check.setChecked(bool(c["drizzle"]))
+        finally:
+            self._syncing_from_doc = False
+
+    def _on_control_changed(self, key: str, value):
+        if self._syncing_from_doc:
+            return
+        from astrostack.gui.session_state import DEFAULT_PANEL_CHOICES
+
+        is_pin = value != DEFAULT_PANEL_CHOICES.get(key)
+        self.session_doc.set_choice(key, value, pin=is_pin)
+
+    def _wire_session_doc_signals(self):
+        self.mode_combo.currentTextChanged.connect(
+            lambda v: self._on_control_changed("mode", v)
+        )
+        self.stack_combo.currentTextChanged.connect(
+            lambda v: self._on_control_changed("stacking", v)
+        )
+        self.reg_combo.currentTextChanged.connect(
+            lambda v: self._on_control_changed("registration", v)
+        )
+        self.cfa_combo.currentTextChanged.connect(
+            lambda v: self._on_control_changed(
+                "cfa_pattern", None if v == "auto" else v
+            )
+        )
+        self.export_combo.currentTextChanged.connect(
+            lambda v: self._on_control_changed("export", v)
+        )
+        self.qthresh_spin.valueChanged.connect(
+            lambda v: self._on_control_changed("quality_threshold", float(v))
+        )
+        self.warm_spin.valueChanged.connect(
+            lambda v: self._on_control_changed("warm_fraction", float(v))
+        )
+        self.gpu_check.toggled.connect(
+            lambda v: self._on_control_changed("use_gpu", bool(v))
+        )
+        self.cfa_split_check.toggled.connect(
+            lambda v: self._on_control_changed("cfa_split", bool(v))
+        )
+        self.catalog_registration_check.toggled.connect(
+            lambda v: self._on_control_changed(
+                "catalog_assisted_registration", bool(v)
+            )
+        )
+        self.autofinish_check.toggled.connect(
+            lambda v: self._on_control_changed("auto_finish", bool(v))
+        )
+        self.denoiser_combo.currentTextChanged.connect(
+            lambda v: self._on_control_changed(
+                "finish_denoiser", "auto" if v.startswith("Auto") else "nlmeans"
+            )
+        )
+        self.palette_combo.currentTextChanged.connect(
+            lambda v: self._on_control_changed("palette", v)
+        )
+        self.drizzle_check.toggled.connect(
+            lambda v: self._on_control_changed("drizzle", bool(v))
+        )
+
     def _emit_run(self):
-        # Controls the user changed from their defaults are pinned: the AI
-        # agent's pre-stack auto-config will never override them.
+        # Controls the user changed from their defaults are pinned in
+        # SessionDocument: the AI agent will never override them.
         current = self._collect()
-        pinned = {
-            key for key, value in self._panel_defaults.items()
-            if current.get(key) != value
-        }
+        self.session_doc.sync_choices(current, baseline=self._panel_defaults)
         self.process_requested.emit({
             **current,
             "use_ai": self.ai_check.isChecked(),
-            "pinned": sorted(pinned),
+            "pinned": sorted(self.session_doc.pinned),
         })
 
     def set_running(self, running: bool):
@@ -1223,8 +1357,11 @@ class PreviewPanel(QWidget):
             DEFAULT_STRETCH,
         )
 
-        self.stretch_combo.addItems(["auto", "native", "manual", "linear", "ghs"])
+        self.stretch_combo.addItems(["auto", "auto_ghs", "native", "manual", "linear", "ghs"])
         self.stretch_combo.setCurrentText(DEFAULT_STRETCH)
+        self.stretch_combo.setToolTip(
+            "auto: ASIFitsView quick stretch; auto_ghs: AutoGHS3 (matches exported JPG/PNG 1:1)"
+        )
         self.stretch_combo.currentTextChanged.connect(self._stretch_changed)
         controls.addWidget(self.stretch_combo)
         self.mono_check = QCheckBox("Mono")
@@ -1414,8 +1551,25 @@ class PreviewPanel(QWidget):
         self._current_path: Optional[Path] = None
         self._current_array: Optional[np.ndarray] = None
 
+    @staticmethod
+    def _is_master_fits(path: Path) -> bool:
+        """True for stacked/finished masters so GUI matches JPG/PNG via AutoGHS3."""
+        name = Path(path).name.lower()
+        if any(tag in name for tag in ("_finish", "_post", "_denoise", "_ai")) or name == "stack.fits":
+            return True
+        try:
+            with fits.open(Path(path), mode="readonly", memmap=False) as hdus:
+                hdr = hdus[0].header
+                return any(k in hdr for k in ("FINCHAIN", "PREFLAT", "WBMETH", "STACKED", "NFRAMES", "STACKCNT", "DRZSC"))
+        except Exception:
+            return False
+
     def show_fits(self, path: Path):
+        prev = self._current_path
         self._current_path = path
+        if prev != path and self.stretch_combo.currentText() in {"auto", "ghs"} and self._is_master_fits(path):
+            with _signals_blocked(self.stretch_combo):
+                self.stretch_combo.setCurrentText("auto_ghs")
         self._load_linear_meta()
         self._render()
 
@@ -1653,7 +1807,8 @@ class PreviewPanel(QWidget):
             else:
                 self.chan_label.setText("mono")
                 self.chan_label.setStyleSheet("color: #7dd3a8; padding-left: 8px;")
-            self.histogram.set_stats(getattr(self, "_linear_stats", None))
+            if hasattr(self, "histogram"):
+                self.histogram.set_stats(getattr(self, "_linear_stats", None))
         except Exception as exc:
             logger.error(f"Preview failed: {exc}", exc_info=True)
             self._current_array = None
@@ -2207,6 +2362,9 @@ class AstroStackMainWindow(QMainWindow):
         self._quality_worker: Optional[QualityWorker] = None
         self._process_worker: Optional[ProcessWorker] = None
         self._output_path: Optional[Path] = None
+        from astrostack.gui.session_state import SessionDocument
+
+        self.session_doc = SessionDocument()
         # Last auto_optimize kwargs used by the AI Auto-Enhance run (empty =
         # module defaults); pre-fills the Manual Tweaks dialog.
         self._ai_last_params: dict = {}
@@ -2241,15 +2399,19 @@ class AstroStackMainWindow(QMainWindow):
         left_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable | QDockWidget.DockWidgetFeature.DockWidgetFloatable | QDockWidget.DockWidgetFeature.DockWidgetClosable)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, left_dock)
 
-        self.processing = ProcessingPanel()
+        from astrostack.gui.rules_panel import RulesPanel
+
+        self.processing = ProcessingPanel(session_doc=self.session_doc)
         self.post_panel = PostProcessPanel()
         self.optics_panel = OpticsQAPanel()
+        self.rules_panel = RulesPanel(session_doc=self.session_doc)
         tools_tabs = QTabWidget()
         tools_tabs.setDocumentMode(True)
         for tab_label, panel in (
             ("Processing", self.processing),
             ("Post-process", self.post_panel),
             ("Optics QA", self.optics_panel),
+            ("Rules & Provenance", self.rules_panel),
         ):
             scroll = QScrollArea()
             scroll.setWidget(panel)
@@ -2444,18 +2606,51 @@ class AstroStackMainWindow(QMainWindow):
                 self.processing.auto_process_btn.setEnabled(True)
             return
         p = self.processing
-        p.mode_combo.setCurrentText(str(rec["mode"]))
-        p.stack_combo.setCurrentText(str(rec["stacking"]))
-        p.reg_combo.setCurrentText(str(rec["registration"]))
-        p.qthresh_spin.setValue(float(rec["quality_threshold"]))
-        p.warm_spin.setValue(float(rec["warm_fraction"]))
-        p.cfa_split_check.setChecked(bool(rec["cfa_split"]))
-        palette = str(rec.get("palette", "RGB")).upper()
-        # combo choices: auto/SHO/HOO/FORAXX/none — RGB → auto (agent decides)
-        p.palette_combo.setCurrentText(
-            palette if palette in ("SHO", "HOO", "FORAXX") else "auto"
-        )
-        p.drizzle_check.setChecked(bool(rec["drizzle"]))
+        pins = self.session_doc.pinned
+        ai_updates: dict[str, object] = {}
+        with _signals_blocked(
+            p.mode_combo, p.stack_combo, p.reg_combo, p.qthresh_spin,
+            p.warm_spin, p.cfa_split_check, p.palette_combo, p.drizzle_check,
+        ):
+            if "mode" not in pins:
+                val = str(rec["mode"])
+                p.mode_combo.setCurrentText(val)
+                ai_updates["mode"] = val
+            if "stacking" not in pins:
+                val = str(rec["stacking"])
+                p.stack_combo.setCurrentText(val)
+                ai_updates["stacking"] = val
+            if "registration" not in pins:
+                val = str(rec["registration"])
+                p.reg_combo.setCurrentText(val)
+                ai_updates["registration"] = val
+            if "quality_threshold" not in pins:
+                val = float(rec["quality_threshold"])
+                p.qthresh_spin.setValue(val)
+                ai_updates["quality_threshold"] = val
+            if "warm_fraction" not in pins:
+                val = float(rec["warm_fraction"])
+                p.warm_spin.setValue(val)
+                ai_updates["warm_fraction"] = val
+            if "cfa_split" not in pins:
+                val = bool(rec["cfa_split"])
+                p.cfa_split_check.setChecked(val)
+                ai_updates["cfa_split"] = val
+            palette = str(rec.get("palette", "RGB")).upper()
+            # combo choices: auto/SHO/HOO/FORAXX/none — RGB → auto (agent decides)
+            if "palette" not in pins:
+                val = palette if palette in ("SHO", "HOO", "FORAXX") else "auto"
+                p.palette_combo.setCurrentText(val)
+                ai_updates["palette"] = val
+            if "drizzle" not in pins:
+                val = bool(rec["drizzle"])
+                p.drizzle_check.setChecked(val)
+                ai_updates["drizzle"] = val
+        # Record AI-suggested values in both SessionDocument (unpinned) and the
+        # panel's baseline so _emit_run() never promotes them to "user pin".
+        for key, val in ai_updates.items():
+            p._panel_defaults[key] = val
+            self.session_doc.set_choice(key, val, pin=False)
         a = rec.get("analysis", {})
         header = (
             f"⚡ AI Auto-config — {a.get('n_files', '?')} file "
@@ -2842,15 +3037,26 @@ class AstroStackMainWindow(QMainWindow):
 
     @Slot(object)
     def _on_process_done(self, result):
+        if hasattr(self, "session_doc") and getattr(result, "run_result", None) is not None:
+            self.session_doc.record_run(result.run_result)
+        if hasattr(self, "rules_panel"):
+            self.rules_panel.refresh()
         self.processing.set_running(False)
         self.processing.set_progress("Done", 1.0)
+        services = getattr(getattr(result, "run_result", None), "services", None)
+        finish_path = getattr(services, "finish_path", None) if services is not None else None
+        display_path = self._output_path
+        if finish_path is not None and Path(finish_path).exists():
+            display_path = Path(finish_path)
         self.log.append(
             f"Stack complete: {result.processed_count} used, "
             f"{result.rejected_count} rejected, "
             f"{result.processing_time:.1f}s → {self._output_path}"
+            + (f" (preview: {display_path.name})"
+               if display_path and display_path != self._output_path else "")
         )
-        if self._output_path and self._output_path.exists():
-            self.preview.show_fits(self._output_path)
+        if display_path and display_path.exists():
+            self.preview.show_fits(display_path)
             QApplication.processEvents()
             array = self.preview.get_linear_array()
             if array is not None:

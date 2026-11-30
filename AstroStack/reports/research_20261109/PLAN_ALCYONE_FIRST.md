@@ -20,6 +20,7 @@ Model chỉ được coi là "mạnh" khi **tất cả** điều sau đúng, đo
 | D6 | PSF | `fwhm_ratio ∈ [0.9, 1.1]` (không làm mượt quá) |
 | D7 | Field diffuse (tinh vân lớn, ít sao điểm) | giữ **cấu trúc mở rộng**: `corr(master, 1 frame ở σ=40 px) ≥ 0,6` **và** `contrast(master/ref) ≥ 1,5×`; gate sao (D2) **không áp dụng** cho field này |
 | D8 | Registration có kiểm chứng | mỗi frame: sai số shift ≤ 0,2 px so với centroid sao độc lập; frame lệch > 3×MAD bị loại; > 10% bị loại ⇒ **hard error**, không được stack âm thầm |
+| **D9** | **Giữ tín hiệu yếu nhất của tinh vân** (user 2026-11-17; phản ví dụ: Seestar S30 Pro xử lý kèm stack ăn mất bụi/cấu trúc diffuse) | trên master thật giàu nebula (M42/M45 v3), `alcyone_lab/bench_faint_diffuse.py`: **corr40 ≥ 0,90** · **faint_ratio ∈ [0,95; 1,05]** (band 1,5–5σ trên σ=40 px, mask sao >8σ dilate 6 px) · **sky_noise ≤ 0,85** · 0 NaN. Control identity phải = 1,0000 cả 4 (tự kiểm chứng thước đo, không phải ứng viên) |
 
 Hiện trạng (2026-11-10 07:45 — xem §11): **D1 PASS** (bias −0,125 ADU, nhiễu ×0,972, seam 0,012), **D2 đạt ở M45/M42/M87, fail ở Eagle/NGC7293/MilkyWay**, **D3/D4 chưa đo lại trên model v3**, **D5/D6 PASS** (run_v3_s11: 6/6 gate, fwhm 0,919), **D7 mới định nghĩa** (Helix đã đo: corr 0,72 · contrast 3,4× ⇒ PASS D7, fail D2), **D8 code xong, chưa bật guard**.
 
@@ -509,3 +510,838 @@ Hạn chế đã biết: σ của nửa (20 frame) là 9–20 ADU, cao hơn vùn
 2. **Sinh cặp N2N với 80 frame/nửa** (σ ~5 ADU) rồi **100 frame/nửa** cho M42/M87/Eagle.
 3. **Thêm stage train trên cặp thật** vào `train_alcyone.py` (`--n2n-pairs DIR`), không cần teacher; loss L2 + flux, chuẩn hoá theo σ của từng cặp.
 4. Chỉ sau (1)–(3) mới bàn lại teacher-KD.
+
+---
+
+## 14. Kiểm kê 2026-11-16 + plan train ĐỘC LẬP (AP-25)
+
+> Bối cảnh (chủ dự án, 2026-11-16): AstroStack đang xây dở (AP-4 M3b, working tree 82 file dirty), **chưa gắn model mới được**. Alcyone train **riêng, độc lập**, không đụng `src/astrostack`. Roadmap: việc nằm ở **AP-25**; AP-22 (nối Chronos) vẫn 🔒.
+
+### 14.1 Trạng thái đo được (mọi số lấy trực tiếp từ file `battery.json`/`status.json`/log, không suy đoán)
+
+| run | seed | σ / corr | iters | onnx | battery (verdict) | ghi chú |
+|---|---|---|---|---|---|---|
+| `run_v5_s11` | 11 | 2,8 / 0,0 | 30k | ✅ | **FAIL G1 (fpr 0,0158) / G2 (null) / G6 (fwhm 0,846)**; G3/G4/G5 pass (flux 1,012, ρ1 0,052); **thiếu G8** — battery chạy trước bản thêm G8 | **tốt nhất hiện có** |
+| `run_v5_s12` | 12 | 2,8 / 0,0 | 8,5 % (2550/30k) | ❌ | — | chết 17:50 11-11, rc=0 nhưng không onnx ⇒ script tự dừng; **chưa root-cause** |
+| `run_v4_s11` | 11 | 4,0 / 0,72 | 30k | ✅ | FAIL G1/G2/G3/G6 (flux 1,045, fwhm 1,334, ρ1 0,597) | đúng spec §12.4, nhưng fwhm tệ hơn v5 |
+| `run_v4_s12` | 12 | 4,0 / 0,72 | 30k | ✅ | FAIL G3/G6 (fpr 0,0133 pass, ρ1 0,512) | ρ1 cao bất thường cho corr 0,72 |
+| `run_v3b_s21` | 21 | 2,4 / ? | 30k | ✅ | FAIL G1/G2/G6 (fwhm 0,833) | |
+| **kho** `astro_models/alcyone.onnx` | — | — | 20k pretrain, real 0, KD w_kd 1,0 teacher=null | ✅ | canary@16 = **−2,81** (âm) | bản v1 cũ — **không đại diện** cho run nào sau 11-11; AP-22 khi mở **không được gắn file này** |
+
+Trên master thật (M42 v3, 12 crop — §13.2): `run_v5_s11` noise ×**0,620** / flux **1,023** / phantom **0,027** / hfr 1,034; `run_v3_s11` noise 0,647 / flux 1,021 / phantom 0,020. ⇒ Model **có khử nhiễu thật −35…38 %**, nhưng flux +2,3 % và phantom 2,0–2,7 % ⇒ **D3 (±2 %) và D4 (<1 %) vẫn trượt** — trùng kết luận §13.3: ρ1≈0,7 trùng dải PSF, giới hạn thông tin của denoiser 2D.
+
+### 14.2 Ba phát hiện của lần kiểm kê này
+1. **Plan–execution drift**: spec §12.4 chốt σ4,0/corr0,72 (v4 chạy đúng), rồi `_v5_train.sh` đổi sang σ2,8/corr**0,0** mà không có card lý do — header script còn tự ghi "measured lag-1 correlation 0.72" ngay trên dòng `CORR=0.0`. Hai cấu hình **chưa từng A/B trên cùng metric thật**.
+2. **Battery v5 thiếu G8** ⇒ verdict G1–G7 của mọi run trước 2026-11-11 vẫn còn lỗ hổng "identity PASS 6/6" (§13.1). Xếp hạng model phải chạy lại battery **G1–G8**.
+3. **File kho `alcyone.onnx` là bản v1 (20k, KD)** — canary@16 âm ⇒ khi AP-22 mở phải chọn model **từ run đạt D1–D8**, không gắn file kho.
+
+### 14.3 Plan train độc lập (AP-25)
+
+**Nguyên tắc cô lập** (không ảnh hưởng AstroStack):
+- Lab tại `D:/tapcode/alcyone_lab/`:
+  - `snapshot/` = **worktree ghim commit `88d6337`** của AstroStack (chỉ-đọc; working tree 82 file dirty KHÔNG được dùng). Trainer import `astrostack.ai.alcyone` / `synth_noise` / `train_guard` qua `PYTHONPATH=snapshot/src` — chỉ đọc, không ghi vào `src/`.
+  - `train_alcyone_lab.py` = bản sao `scripts/train_alcyone.py` **sửa trong lab** (thêm `--n2n-pairs` ở A6). Mỗi đổi là 1 patch trong `alcyone_lab/patches/`; upstream về AstroStack là bước riêng, làm khi AstroStack hết đóng băng.
+  - Output: `astro_models/run_v6_s*/` (không ghi đè run cũ) + `lab_state.json` ghi commit snapshot / σ / corr / seeds.
+- GPU: 1 process train, **không chạy stack song song** (bài học §11.5 + T7: stack CPU-backend vẫn cấp ~4,4 GB VRAM).
+
+**Chuỗi việc (không nhảy cóc):**
+
+| # | Việc | XONG khi |
+|---|---|---|
+| A1 | Dựng lab + snapshot ghim `88d6337`; chạy `scripts/verify_alcyone.py` P1–P7 trên `run_v5_s11` **từ snapshot** | 8/8 pass với đúng số cũ (P1 1,55e-6, P6 0,996) ⇒ snapshot bảo toàn hành vi |
+| A2 | Battery lại **G1–G8** cho v5_s11, v4_s11, v4_s12, v3b_s21 (seeds 0 1 2, `--holdout-sigma sidecar`) | bảng xếp hạng có G8; hết nguy cơ identity-pass |
+| A3 | A/B σ/corr trên **metric thật** (M42 v3, 12 crop: noise_ratio/flux/phantom): v5 (2,8/0,0) vs v4 (4,0/0,72) | 1 cấu hình thắng bằng số → cập nhật spec §12.4, hết drift |
+| A4 | Root-cause `run_v5_s12` chết rc=0 ở 8,5 % (status.jsonl + `_supervise.sh`/watchdog log) | có nguyên nhân + guard, hoặc tái lập được điều kiện chết |
+| A5 | Sinh cặp N2N **≥80 frame/nửa** cho M42/M87/Eagle (σ mục tiêu ~5 ADU, gần vùng triển khai 1,2–2,7) | ≥12 cặp/field, FWHM ratio input↔target 0,9–1,1 |
+| A6 | Stage `--n2n-pairs` trong lab trainer; train ≥2 seed trên cặp thật | battery G1–G8 + holdout M87 nhánh `holdout_real` (đừng tin `G7_holdout_ok` — §6a) |
+| A7 | Chốt: ≥2 seed có CI (median + spread), bảng D1–D8 | ≥2 seed đạt D1–D8 ⇒ mới được gọi là "Alcyone mạnh" theo §0 |
+
+Không ship model nào chưa qua A2/A7. Nếu A3 cho σ2,8 thắng rõ thì M1 noise-adaptive (T8) vẫn là đích dài hạn nhưng không chặn A5–A7.
+
+### 14.4 Lệnh tái lập
+
+```bash
+# A1 — dựng lab (chỉ đọc AstroStack)
+git -C D:/tapcode/AstroStack worktree add D:/tapcode/alcyone_lab/snapshot 88d6337
+PYTHONPATH=D:/tapcode/alcyone_lab/snapshot/src py -3.13 scripts/verify_alcyone.py \
+  --model D:/tapcode/astro_models/run_v5_s11/alcyone.onnx \
+  --ckpt   D:/tapcode/astro_models/run_v5_s11/ckpt.pt \
+  --master D:/tapcode/astro_masters/M42_master_v3.fits
+
+# A2 — battery G1–G8 cho model hiện tại
+PYTHONPATH=D:/tapcode/alcyone_lab/snapshot/src py -3.13 scripts/bench_denoise_battery.py \
+  --model D:/tapcode/astro_models/run_v5_s11/alcyone.onnx \
+  --sidecar D:/tapcode/astro_models/run_v5_s11/alcyone.json \
+  --sigma 2.8 --noise-corr 0.0 --seeds 0 1 2 \
+  --out D:/tapcode/astro_models/run_v5_s11/battery_g8.json
+
+# A6 — train N2N trong lab (detached, xem bẫy MKL ở [[ai]])
+PYTHONUTF8=1 PYTHONPATH=D:/tapcode/alcyone_lab/snapshot/src py -3.13 alcyone_lab/train_alcyone_lab.py \
+  --n2n-pairs D:/tapcode/data_pairs --real-iters 0 --pretrain-iters 30000 \
+  --batch 16 --crop 128 --seed <S> --out-dir D:/tapcode/astro_models/run_v6_s<S> \
+  --ckpt-every 2500 --status-every 50
+```
+
+> [!note] Trạng thái AP-25
+> A1–A4 **đã thực thi 2026-11-17** (kết quả ở §14.5); A5 đang chạy; A6–A7 mở. Trạng thái công việc ghi ở [[Roadmap — Autopilot tới ảnh đẹp hơn Siril]] AP-25; trang này là plan kỹ thuật, không giữ backlog.
+
+### 14.5 Thực thi A1–A4 (2026-11-17, phiên 16) — số đo từ lab, snapshot ghim `88d6337`
+
+**Vận hành lab:** mọi job đặt `TMPDIR/TEMP/TMP` về `D:/tapcode/alcyone_lab/tmp` — ổ C chỉ còn ~21 GB (94 %), không cho job dài ghi cache lên C. Log: `alcyone_lab/a{2,2b,3,5}_*.log`.
+
+**A1 — verify từ snapshot: PASS mục đích cô lập, +1 phát hiện model.**
+`verify_alcyone.py` trên `run_v5_s11` × M42 v3 chạy hai lần (PYTHONPATH snapshot vs working tree): **giống hệt từng chữ số** ⇒ snapshot bảo toàn hành vi. Kết quả: **9/10 PASS** (P1 2,15e-6 · P2 bias +0,032 · noise ×0,794 · P3 0 NaN · P4 0,033 · P6 1,000 · P7 dev 5 ADU · P8 @16 = 1,042, @32 = 1,011) — **P5 chroma FAIL: max|chroma diff| = 7,81e-3 (tol 1e-3, 7,8×)**. Số cũ §8 (3,7e-4) là của run_s1 × NGC7293 v2; v5_s11 lệch chroma là **tính chất model mới phát hiện** — nhất quán với cảnh báo ΔE ở AP-22; phải vào gate khi A6/A7.
+
+**A2 — battery G1–G8 (seeds 0 1 2, `--holdout-sigma sidecar`), protocol uniform corr=0,0:**
+
+| run | điểm | gate FAIL | flux | fwhm | fpr | ρ1 | G8 (noise synth) |
+|---|---|---|---|---|---|---|---|
+| `run_v5_s11` | 4/9 | G1, G2, G6 | 1,012 | 0,846 | 0,0158 | +0,052 | **0,061** |
+| `run_v4_s11` | 4/9 | G2, G3, G6 | 1,004 | 0,765 | 0,0150 | −0,571 | 0,452 |
+| **`run_v4_s12`** | **5/9 (best)** | G2, G3 | 1,034 | 0,919 | 0,0092 | −0,601 | 0,448 |
+| `run_v3b_s21` | 4/9 | G1, G2, G6 | 1,010 | 0,833 | 0,0158 | +0,077 | 0,059 |
+
+A2b — chạy lại v4 theo protocol riêng (corr=0,72 như khi train): `run_v4_s12` **5/9 giữ nguyên** (fails G3, G6; fwhm 0,887); `run_v4_s11` tụt 3/9 (fwhm 1,334). Verdict v4_s12 ổn định theo protocol; G2/G3 fail là của chung (null + whiteness trên synth). Không model nào pass; identity-control của §13.1 đã chứng minh G8 là gate phân biệt — **tất cả 4 model đều PASS G8** ⇒ không còn model "không làm gì" trong bảng.
+
+**A3 — A/B σ/corr trên holdout thật M87 v3 (cả hai model cùng train M45+M42 v3, M87 unseen; 24 crop, sidecar σ):**
+
+| cấu hình | flux_ratio | noise_ratio | phantom |
+|---|---|---|---|
+| v5: σ2,8 / corr 0,0 | 1,077 (**+7,7 %**) | ×0,434 | 4,25 % |
+| **v4: σ4,0 / corr 0,72** | **1,027 / 1,029 (s11/s12, +2,7…2,9 %)** | **×0,175** | **0,00 %** |
+
+⇒ **Verdict bằng số: cấu hình v4 (σ4,0, corr 0,72) thắng rõ trên field thật** — flux gần contract hơn (2,7–2,9 % vs 7,7 %), khử nhiễu mạnh hơn 2,5×, phantom = 0. **Drift của `_v5_train.sh` (σ2,8/corr0,0) bị bác; spec §12.4 được phục hồi.** Ghi chú: `G7_holdout_ok` = null vì M87 crops chỉ có median 2 sao (< min 10 sao của gate sao) — số flux/noise/phantom vẫn hợp lệ như phép đo; `G7_holdout_ok` không được tin (§6a).
+
+**A4 — root-cause `run_v5_s12` chết rc=0: GPU driver, không phải bug code.** Windows System log có **`nvlddmkm` Event 153 lúc 17:50:46** — đúng cửa sổ chết (status cuối 17:50:41, log "onnx=no" 17:50:47). Vòng lặp train không có try/except nuốt exception ⇒ crash thuần phải ra rc≠0; chết không có traceback + rc=0 = tiến trình bị giết ngoài (driver event). **Patch lab L1** (`alcyone_lab/patches/L1_death_reason.md`, áp vào `train_alcyone_lab.py`): bọc stage pretrain, ghi `death_reason.json` (exc_type/message/cuda_related), `SystemExit(1)`; call-side hợp đồng `(rc==0 AND không onnx) = DEAD(no-reason)`. Kill cứng (TerminateProcess) vẫn vượt handler — nên guard thật sự là queue script phải dán nhãn đúng.
+
+**A5 — đang chạy** (`a5_pairs.log`, bắt đầu 02:43:56): `make_n2n_pairs --field M42 M87 Eagle --pairs 6 --frames-per-half 80 --out D:/tapcode/data_pairs_80` (frame đủ: 378/427/475; pair được phép tái dùng frame across pairs — chỉ rời nhau trong pair). Dự kiến σ_pair ~4,7–10 ADU (mục tiêu ~5). A6 (stage `--n2n-pairs` trong lab trainer = patch L2) chỉ bắt đầu sau khi A5 có ≥12 cặp ok/field.
+
+### 14.6 D9 — gate "giữ tín hiệu tinh vân yếu nhất" (user 2026-11-17) + baseline đầu tiên
+
+A5 **xong hoàn hảo 18/18 cặp ok** (02:59:14): M42 σ 5,1 · Eagle σ 5,5–5,9 (đúng mục tiêu ~5 ADU), M87 σ 8,5–9,5. Patch **L2** smoke pass (19 cặp legacy, pretrain 2 + n2n 5 steps, export ONNX GPU).
+
+**Gate D9** thêm vào DoD (§0): `alcyone_lab/bench_faint_diffuse.py` — identity control trả **đúng 1,0000 cả 4 chỉ số** trên M42 v3 (thước đo tự kiểm chứng sạch, band 920 027 px). Baseline:
+
+| run | corr40 | faint_ratio | core_ratio | sky_noise | D9 |
+|---|---|---|---|---|---|
+| identity (control) | 1,0000 | 1,0000 | 1,0000 | 1,0000 | (không denoise — chỉ kiểm thước) |
+| `run_v4_s12` | 0,9992 | **1,0330** | 1,0150 | 0,8271 | **PASS** (faint +3,3 % — sát trần +5 %, đúng hành vi "cộng flux faint" đã biết của D3) |
+| `run_v5_s11` | 1,0000 | 1,0189 | 1,0038 | 0,7981 | PASS |
+
+⇒ Chưa model nào **ăn** bụi trên M42 (Seestar-style thất bại chưa tái hiện); rủi ro thật là **cộng** flux faint. v6 sẽ đo lại khi xong; D9 vào **A7** làm gate bắt buộc cạnh battery G1–G8.
+
+---
+
+## 14.7 A6 = ĐỎ — stage N2N ăn tín hiệu yếu; gate bắt được (2026-11-17, phiên 17)
+
+**Việc đã làm**: patch L2 (`--n2n-pairs/--n2n-iters/--n2n-exclude-fields`) smoke pass ⇒ queue v6 chạy
+`run_v6_s11` **xong trọn vẹn** (pretrain 30k σ4,0/corr0,72 + N2N 15k trên M42+Eagle, M87 giữ holdout) rồi
+dừng theo yêu cầu user khi `run_v6_s12` đang pretrain step 11500/30000 (ckpt 12500, `--resume` tiếp được;
+kill chủ động nên không có `death_reason.json` — đúng hợp đồng L1).
+
+**Số đo (đo lại được; file: `run_v6_s11/battery_g8_v6.json`, `alcyone_lab/d9_run_v6_s11_M42.json`,
+`alcyone_lab/tmp/diag_v6s11_s*.json`)**:
+
+| phép đo | v4_s12 (không N2N) | **v6_s11 (có N2N)** |
+|---|---|---|
+| battery flux_ratio | **1,034** | **0,281** (σ4,0 sidecar/corr0,72) · 0,431/0,514/0,540 @ σ4/7/9,5 |
+| battery fwhm | 0,919 | 0,894 |
+| verify P6 **sao thật** | — | **0,999 PASS** |
+| verify **P8 faint @16/@32 ADU** | — | **0,602 / 0,542 FAIL** |
+| verify P4 seam | 0,033 | **1,065 ADU FAIL** |
+| verify P5 chroma | — | 7,81e-3 FAIL (từ pretrain, như v5) |
+| **D9 faint band (M42)** | **1,033** | **0,724 FAIL** (corr40 0,949) |
+
+**Đọc trung thực**: sao sáng **không** bị ăn (P6 0,999); **tín hiệu yếu bị ăn nặng** — nguồn faint tổng hợp
+mất 40–46 %, bụi tinh vân mất **28 %**. Đây **chính xác** là kiểu thất bại Seestar mà user cấm ở D9. Điều
+đáng mừng duy nhất: **G5 + P8 + D9 chặn nó trước khi kịp nối vào AstroStack** — đúng lý do gate tồn tại.
+
+**Nguyên nhân cô lập được bằng đo (không suy đoán)** — cặp N2N sai domain triển khai:
+
+| đại lượng | cặp `data_pairs_80` | master triển khai |
+|---|---|---|
+| độ phân giải | **1920×1080** (superpixel green) | **3840×2160** (full-res RGB) |
+| FWHM sao (moment, cùng estimator) | 4,07 spx ⇒ **≈8,1 px sensor** | **5,04 px** |
+| σ | 5,1 | 8,1 |
+| kênh | luma đơn lặp 3× (chroma ≡ 0) | RGB thật |
+
+⇒ N2N dạy net "sao rộng ~1,6× và chroma bằng 0" rồi triển khai lên ảnh nét hơn ⇒ residual quá tay ở
+vùng faint. σ-pin (4,0 vs 5,1–9,5) **không phải** nguyên nhân chính: tăng σ của battery chỉ đưa flux từ
+0,43 lên 0,54.
+
+**Sửa theo thứ tự ưu tiên (mỗi bước có gate riêng, chưa chạy)**
+- **F1** `--n2n-scale2`: upscale cặp ×2 để khớp thang triển khai (A/B rẻ, kiểm tra thẳng giả thuyết scale).
+- **F2** `--n2n-ratio` + early-stop theo **P8/D9 trong vòng train** (chặn từ trong, không chỉ hậu kiểm).
+- **F3** builder cặp **full-res** (debayer per-frame → mean từng nửa) nếu F1 chưa đủ.
+- **F4** chroma: hoặc sinh cặp RGB thật, hoặc siết contract `mode="luma"` (dừng hứa giữ màu bằng luma-only).
+- A7 (CI ≥2 seed) **hoãn** cho tới khi F1–F2 xanh — chạy 2 seed trên pipeline sai domain chỉ tốn GPU.
+
+---
+
+## 14.8 A/B domain (armA vs armB) — giả thuyết ĐÚNG nhưng CHƯA ĐỦ (2026-11-17, phiên 17)
+
+Thiết kế (một biến duy nhất): **cùng init** `run_v4_s12/ckpt.pt`, **cùng ngân sách**
+5000 step N2N, **cùng lr 1e-4 cosine dựng lại**, batch 16 crop 128 σ4,0 — chỉ đổi **domain của cặp**.
+`armA = data_pairs_80` (half-res superpixel luma, σ 5,1, PSF tương đương 19,9 px),
+`armB = data_pairs_full` (full-res RGB, σ 8,6–9,7, PSF 8,3–10,0 px ≈ master 7,7 px).
+Script: `alcyone_lab/_ab_n2n.sh`, log `ab_n2n.log`, bảng tổng hợp tự in cuối log.
+
+| arm | gates | battery flux | battery fwhm | D9 faint | D9 noise | master star | master faint |
+|---|---|---|---|---|---|---|---|
+| `v4_s12` INIT (không N2N) | 5/9 | **1,034** | 0,919 | **1,033** | 0,827 | **1,009** | **1,038** |
+| `v6_s11` old pairs 15k | 4/13 | **0,281** | 0,894 | 0,724 | 0,796 | 0,742 | 0,735 |
+| **armA** old pairs 5k | 4/9 | **0,280** | 0,750 | 1,134 | 0,774 | 0,825 | 0,833 |
+| **armB** full-res pairs 5k | 4/9 | **0,820** | 0,987 | 0,936 | **0,659** | 0,804 | **0,678** |
+
+Đọc trung thực, hai kết luận trái nhau một phần:
+1. **Giả thuyết domain ĐƯỢC xác nhận trên battery**: 5000 step trên cặp half-res tái hiện gần đúng
+   thảm hoạ 15k step của v6 (`0,280` ↔ `0,281`) ⇒ đủ 5k step để repro, và cặp full-res nâng battery
+   flux từ **0,280 → 0,820** (2,9×), fwhm 0,750 → 0,987, D9 faint 1,134 → 0,936.
+2. **NHƯNG sửa domain là CHƯA ĐỦ**: trên master (đúng nơi cần đạt), armB vẫn **mfaint 0,678 / mstar 0,804**,
+   trong khi INIT (chưa hề fine-tune) là **1,038 / 1.009**. Tức stage N2N — dù đúng domain — vẫn ăn tín hiệu
+   yếu ở deployment. Phải nói thẳng: **armB không phải model để ship**; nó chứng minh hướng đi, không chứng minh đích đến.
+
+Cơ chế thứ hai còn nghi (chưa cô lập, sẽ đo bằng sweep cường độ):
+- **target N2N chính là ảnh nhiễu** (σ 8,6 ≈ đúng mức triển khai): N2N chỉ hội tụ về conditional mean cho
+  **thuần L2**; loss của ta còn `w_mf 1.0` (matched-filter) + `w_flux 0.5` tính trên **target nhiễu** ⇒ có thể
+  đang dạy net "dọn cả cấu trúc" khi cấu trúc trong target cũng bị nhiễu làm hỏng.
+- **quên miền (catastrophic forgetting)**: lr 1e-4 × 5000 step trên net 1,08 M tham số là mức fine-tune mạnh;
+  D9 noise của armB rơi 0,827 → 0,659 (dọn mạnh hẳn) đi kèm mfaint giảm — dấu điển hình của over-training.
+- σ contract (pin 4,0 vs cặp 8,6–9,7) còn là biến chưa siết (đã thấy flux đổi theo σ ở §14.7).
+
+**Sweep đang chạy** (`_ab_n2n_strength.sh`, domain cố định = full-res, chỉ đổi cường độ):
+armC lr 2e-5 / 2000 step, armD lr 5e-6 / 1500 step. Tiêu chí DỪNG sweep: tìm cấu hình
+`mfaint ≥ 0,98` **và** `mstar ≥ 0,98` **và** `D9 noise ≤ 0,85`; nếu không tồn tại ở bất kỳ cường độ nào ⇒
+kết luận N2N-on-master-target là cụt và quay lại hướng "denoise ở miền frame, trước stack" (§13.3).
+
+---
+
+## 14.9 Sweep cường độ = ÂM — hướng "N2N trên cặp half-stack" bị bác bằng đo (2026-11-17, phiên 18)
+
+Thiết kế (§14.8 đã ghi trước stop rule): domain **cố định** = cặp full-res, chỉ đổi cường độ fine-tune.
+Script `alcyone_lab/_ab_n2n_strength.sh`, log `ab_strength.log`.
+**ACCEPT = mstar ≥ 0,98 ∧ mfaint ≥ 0,98 ∧ D9 noise ≤ 0,85.**
+
+| arm (lr/step) | battery flux | battery fwhm | D9 faint | D9 noise | master star | master faint | ACCEPT |
+|---|---|---|---|---|---|---|---|
+| **INIT v4_s12 (không N2N)** | 1,034 (§14.5) | 0,919 | **1,033** | 0,827 | **1,009** | **1,038** | tham chiếu |
+| armB 1e-4 / 5000 | 0,820 | 0,987 | 0,936 | **0,659** | 0,804 | 0,678 | no |
+| armC 2e-5 / 2000 | 0,467 | 1,471 | 0,717 | 0,768 | 0,875 | 0,875 | no |
+| armD 5e-6 / 1500 | 0,790 | **1,447** | 0,950 | 0,776 | **0,970** | **0,986** | no (trượt mstar 0,010) |
+
+**Đọc được gì (đây là kết luận, không phải mô-men thất vọng):**
+1. Xu hướng **đơn điệu theo cường độ**: master faint 0,678 → 0,875 → 0,986 và master star 0,804 → 0,875 → 0,970 khi lr/step giảm. Nghĩa là **arm nhẹ nhất chỉ đang tiến về INIT** — lợi ích N2N biến mất nhanh hơn cả phần hại. Lợi còn lại duy nhất ở armD là D9 noise 0,827 → 0,776 (dọn thêm ~6 %), đổi lấy **battery fwhm 1,447** (PSF *rộng hơn* 45 %, G6 fail nặng) và mstar −3 %. **Không arm nào đạt gate ⇒ stop rule kích hoạt.**
+2. **Cơ chế đã cô lập được** (số đo §14.5/§14.7 + sweep): cặp N2N có **PSF bản thân nó rộng hơn** deployed scene — fwhm cặp full-res 8,3–10,0 px (80 frame/nửa, residual đăng ký + dither) vs master 7,7 px vs battery synth (Moffat ~2,5 px ở thang triển khai). Net học "cấu trúc rộng hơn cỡ PSF-cặp mới là tín hiệu" ⇒ trên synth nó **làm mượt** (fwhm ratio 1,45), trên master nó **ăn faint**. Đúng cảnh báo ghi ngay trong docstring của `make_n2n_pairs.py`: *"a target with a different PSF than the input teaches blur"* — lần này chính target/input cùng PSF-cặp nhưng khác PSF-triển-khai.
+3. Vì cơ chế nằm ở **thống kê của target**, không phải lr/step hay độ phân giải, nên F1→F2→F3 đã đi hết và **hướng "N2N trên cặp half-stack" bị bác có bằng chứng**. Không đổ thêm GPU vào nó.
+
+**Model tốt nhất hiện tại vẫn là `run_v4_s12`** (battery 5/9, D9 faint 1,033, master star 1,009 / faint 1,038) — không có model N2N nào vượt được nó.
+
+**Hai đường kế tiếp (cần chủ dự án chọn — hai phương án bên dưới):**
+- **(a) Denoise ở miền FRAME trước stack** — cặp = hai frame đơn độc lập đã đăng ký (σ target ≈ σ frame ~70 ADU, PSF = PSF frame, khớp bản chất), chính là chỗ Seestar làm (`raw_denoise`/`wide_denoise` trong `zwoair_imager`, card 54). Giá thật: đổi vị trí denoise trong pipeline ⇒ gate phải là **end-to-end trên stack của frame đã denoise** (D9 + fwhm + photometry), không còn là denoise master. Rủi ro đã biết từ §13.3: ρ1 của nhiễu frame ≈ 0,7 trùng dải PSF.
+- **(b) Bỏ nhánh N2N, sửa 3 defect còn lại của mô hình synthetic** — G2 null, G3 whiteness (ρ1 −0,60 ở protocol corr 0,72) và **P5 chroma 7,8e-3 (tol 1e-3)** — bằng cách đổi loss/data synthetic, không đụng pipeline, giữ nguyên D9 1,03. Rẻ và đi thẳng vào "không phá màu" mà user lo.
+
+---
+
+## 14.10 Hướng (b) — ba defect còn lại, hai cái là THƯỚC SAI, một cái là KIẾN TRÚC (2026-11-17, phiên 19)
+
+User chốt: làm theo khuyến nghị (b). Chi tiết công cụ + số đo đầy đủ: `alcyone_lab/patches/L4_arch_v2_upsample.md`.
+
+**1. G3 whiteness (ρ1 −0,601) KHÔNG phải tính chất nhiễu — là lattice chu kỳ 2 của `ConvTranspose2d`.**
+Đo trên đúng scene của battery (`_scene`, crop 128, σ4,0, sky patch 48×48, model `run_v4_s12`):
+
+| protocol | input lag-1 (dọc) | output lag-1 | output lag-2 | output lag-1 (ngang) |
+|---|---|---|---|---|
+| corr **0,0** (trắng) | **+0,003** | **−0,599** | **+0,196** | −0,582 |
+| corr 0,72 | +0,738 | +0,541 | +0,281 | +0,578 |
+
+Nhiễu trắng vào, đầu ra có lag-1 âm + lag-2 dương = chữ ký kinh điển của transposed-conv stride 2
+(`AlcyoneUNet.u1/u2/u3`). Ở protocol corr 0,72 nhiễu thật che đi ⇒ **G3 chỉ có nghĩa trên scene trắng**
+(ghi vào doc của gate khi upstream). fixing: **arch v2** — `_Up2 = interpolate(bilinear ×2) + Conv3×3`,
+mọi thứ khác giữ nguyên (kể cả **seed 12** ⇒ cùng thứ tự dữ liệu), tham số 1,08 M → 1,20 M.
+
+**2. P5 chroma "FAIL 7,8e-3" là lỗi thước.** `verify_alcyone.py` đòi `max|Δchroma| < 1e-3` **ADU** trên
+master **chưa trừ bệ 1155 ADU**. Cùng nội dung, chỉ đổi bệ: cd 1,953e-3 (bệ đủ) → 9,766e-4 (trừ sky) →
+**1,431e-6** (×1e-3), với **sai số tương đối không đổi ≈ 3e-7** = float32 cancellation trong
+`out − luma(out)`. Đường cộng `d = dl + chroma` rồi feather-mean là đúng (chroma giống nhau mọi tile).
+⇒ Tol phải là **tương đối** (đề xuất 1e-5) và ghi kèm pedestal. Chưa sửa file production (đang đóng băng);
+lab dùng `verify_alcyone_lab.py`.
+
+**3. G2 null bias +4,59 ADU** (trần 0,1·σ_null = 1,79) — defect thật còn lại, **chưa cô lập**. Ghi chú
+từ chính docstring `AlcyoneUNet`: residual_scale 1,0 để sàn +4–6 ADU, 3,0 đã chọn mà vẫn còn ⇒ khả nghi
+kế tiếp là số hạng flux trong loss (w_flux 0,5) hoặc sky per-crop. Để riêng một thì nghiệm sau khi v2 có số.
+
+**Bug công cụ bắt được nhờ v2** (sẽ xảy ra với mọi arch dùng interpolate): torch 2.11 +
+`use_deterministic_algorithms(True)` + export ONNX từ model trên CUDA chết ở
+`_decompositions.py:4067 (x+1).clamp(max=inp_size-1)` — "max is on cpu". Sửa: trace export từ CPU.
+Bằng chứng export trung thực: **P1 trên model v2 = 4,77e-07** (tol 1e-4).
+
+**Run đang chạy**: `run_v7_s12_v2up` (`_v7_upinterp.sh`, detached, ETA ~3h, 2,84 step/s vs 4,0 của v1
+⇒ interpolate+3×3 đắt hơn ~1,4×). Loss đi đúng đường cong reference (22,6→19,4→16,9 ↔ v4: 22,5→16,8).
+Tự đánh giá: battery **cả hai protocol** + verify_lab P1–P8 + D9 M42 + flux_probe master.
+**Tiên đoán có thể sai được** (ghi trước để sau khỏi biện hộ): v2 ⇒ `|ρ1| → ≤0,10` (G3 xanh),
+fwhm/flux không lùi; nếu G2 vẫn +4,5 ADU thì chứng tỏ G2 không phải hệ quả của checkerboard.
+
+---
+
+## 14.11 Tốc độ train: lever thật là kernel, không phải Python (2026-11-17, phiên 20)
+
+Bằng chứng đầy đủ + parity test 3 tầng: `alcyone_lab/patches/L5_gradnorm_and_speed_levers.md`,
+`alcyone_lab/bench_step.py`, `alcyone_lab/tmp/bench_lever2.py`.
+
+**Giả thuyết sai, đo ra sai**: 36 lần `.item()`/step (grad-norm loop, 36 = số tensor tham số) chỉ chiếm
+**1,01×** khi bỏ. L5 vẫn giữ làm mặc định vì parity chứng minh **weights bitwise equal** (và rel_diff
+gn 4,48e-08 trên cùng grads) — miễn phí, không đổi trajectory.
+
+Phân rã step (arch v2, batch 16, crop 128, **đang tranh GPU với run_v7** ⇒ tin tỷ lệ, không tin tuyệt đối):
+
+| phần | ms/step | tỷ lệ so với hiện tại |
+|---|---|---|
+| data prep numpy→GPU | 55,1 | — |
+| forward fp32 | 38,0 | — |
+| alcyone_loss (mf+flux) | 45,6 | — |
+| **full step fp32 + deterministic ON (hiện trạng)** | **556,6** | 1,00× |
+| full step fp32 + deterministic OFF | 388,3 | **1,43×** |
+| full step **bf16 autocast** + deterministic ON | 272,9 | **2,04×** |
+| full step **bf16 autocast** + deterministic OFF | **97,6** | **5,71×** |
+| batch 32 (fp32 det ON) | 1224,6 | 1,19× throughput |
+| channels_last / cudnn.benchmark | ~711 | 1,02× = trong nhiễu |
+
+Kết luận: chi phí nằm ở **conv backward fp32 trong chế độ deterministic**. Kèm hai sự thật phụ:
+arch v2 chậm hơn v1 **1,47×** (352 vs 240 ms/step) — trả giá cho việc sửa checkerboard; và bài học
+phương pháp: lần chạy parity đầu báo lệch 1,7 % chỉ vì **test quên bật deterministic** như trainer —
+test phải cùng chế độ determinism với đối tượng.
+
+**Ba lựa chọn tăng tốc (theo mức rủi ro hợp đồng)**
+1. **bf16 autocast, vẫn deterministic** — 2,04×, ONNX xuất vẫn fp32 (autocast chỉ đổi compute khi train),
+   hợp đồng tái lập giữ nguyên. Điều kiện: chạy lại battery G1–G8 + verify P1–P8 + D9 (chất lượng quyết
+   định, không phải tốc độ).
+2. **tắt deterministic** — thêm 1,43× (tổng ~2,9×) nhưng **đổi hợp đồng tái lập** (plan §13.5 ghi
+   determinism là hợp đồng) ⇒ nếu bật thì ghi cờ vào `lab_state.json` + sidecar và bỏ mọi so bit-for-bit.
+3. **arch v3 = PixelShuffle** (1×1 conv + depth-to-space thay interpolate+3×3): mục tiêu sửa lattice
+   mà lấy lại tốc độ v1 — chưa đo, là ứng viên rẻ nhất về lâu dài.
+Không làm: batch 32 (1,19×), channels_last/benchmark (nhiễu), tối ưu data prep (55 ms chỉ đáng khi
+step xuống ~100 ms).
+
+---
+
+## 14.12 Quyết định: **chưa dùng model AI bên ngoài để train Alcyone** — và bằng chứng (2026-11-17, phiên 21)
+
+Câu hỏi của chủ dự án: "có dùng mấy model AI kia (Seestar đã giải mã, SwinIR, ZWO onnx) để huấn luyện model mình chưa, hay chưa tới lượt?"
+
+### Trạng thái thật: CHƯA dùng, và đường vào KD hiện rất hẹp
+- **16/16 run** trong `astro_models/run*/alcyone.json`: `teacher = None` (dù `w_kd = 1,0` ghi trong sidecar — số này
+  vô hiệu khi teacher rỗng). Alcyone tới nay chỉ học từ **synthetic + master M45/M42 v3**.
+- `_load_teacher` (`train_alcyone_lab.py:125`) chỉ nhận **safetensors** có shape khớp `AlcyoneUNet` — nên ZWO ncnn
+  (`SSM1`/ncnn binary), ZWO RKNN, SwinIR `.pth` **không thể** nạp vào làm teacher nếu không viết adapter. Tức "bật cờ"
+  là không có; phải làm đường dẫn teacher riêng.
+
+### Bốn model ngoài, đo/đọc từng cái (không suy đoán)
+| model | là gì (bằng chứng) | dùng được để train? |
+|---|---|---|
+| ZWO app-side `ai_denoise` (ncnn, U-Net 4 tầng, ~3,9 M tham số, contract u8 0–255) | đã giải mã + **chạy được** bằng pyncnn (card 54 §1–§2) | ❌ chính là dòng model mà user mô tả "ăn mất bụi"; và contract đầu vào của app (**pre-stretch, R1**) chưa tái lập ⇒ chưa đo công bằng được |
+| ZWO on-device `dnoise_1*.rknn` (INT16 DFP, mạng gốc **Caffe**, `target_platform RV1126`) | card 54 §3 | ❌ không chạy trên PC (cần NPU + rknn-toolkit Linux); đây là engine **trên scope**, tức nguồn của hành vi cần tránh |
+| `best_unet256_fp16.onnx` (scope, 8,3 MB fp16, Tanh-bounded) | **vừa đo tại phiên này** | ❌ **không phải denoiser ảnh→ảnh**: với 5 contract khác nhau (z-score, linear 0–1, u8-scale, asinh, ADU thô) output **không tương quan** với input (corr −0,062 … +0,256) và nằm trong (−1, 1). Nhiều khả năng là **segmentation/mask** (khớp `skyseg_int8_rknn2.rknn` trong cùng thư mục) |
+| SwinIR `005_colorDN…noise50` (`Downloads/model/`) | model khôi phục ảnh **thường**, noise level 50/255 | ❌ domain sai (không astro, không tuyến tính ADU, không PSF undersampled 2 px) |
+
+⇒ **Không có model ngoài nào hiện tốt hơn `run_v4_s12` của ta trên thước của ta.** Dùng chúng làm teacher lúc này =
+distill đúng cái **phản ví dụ** mà D9 được dựng ra để chặn. Đây là lý do kỹ thuật để trả lời "chưa tới lượt", không phải
+do thiếu thời gian.
+
+### Cái ĐÁNG dùng ngay (rẻ, không tốn GPU)
+1. **Đối chứng/baseline kém**: chạy ZWO `ai_denoise` qua đúng bench D9/G của ta (sau khi xong R1 pre-stretch) để có câu
+   "model thương mại của ZWO trên chính master của ta cho faint_ratio = X" — tư liệu cho AP-22 và cho D9.
+2. **Tài liệu thiết kế pipeline** (đã dùng): dual-stack comet+star rồi blend, `remove_stars` per-frame, `raw_dnoise`
+   trước debayer, `wide_denoise`, `drizzle2x` (card 54 §3) — đây là thứ đáng bắt chước về **vị trí**, không phải trọng số.
+3. **Teacher hợp lệ duy nhất hiện có** = **chính model đạt gate của ta** (self-distillation cho seed khác), vì cùng
+   kiến trúc nên `--teacher` dùng được ngay. Chỉ làm **sau** khi có ≥1 model đạt D1–D9 — nếu không sẽ distill cả lỗi.
+
+### Thứ tự ưu tiên giảm rủi ro (thay cho việc mượn model)
+| # | Rủi ro | Mức | Việc |
+|---|---|---|---|
+| R1 | **G2 null bias +4,59 ADU** chưa rõ nguyên nhân | **cao** — cộng sáng nền ở ảnh yếu, hỏng photometry/ΔE | tắt từng số hạng loss (w_flux, w_mf), sky per-crop vs toàn ảnh: 2–3 thí nghiệm × ~15 phút |
+| R2 | σ contract cố định 4,0 vs master thật 1,4–10 ADU (tiền lệ drift v5) | **cao** — chặn mục tiêu "một lệnh, không núm" | **M1 noise-adaptive** (kênh σ̂ conditioning) |
+| R3 | trần thông tin của denoiser 2D (nhiễu ρ1≈0,7 trùng dải PSF) | **cao, bản chất** — train thêm không phá được | đổi **vị trí** denoise (miền frame trước stack) = việc của AP-4/AP-21, không phải của lab |
+| R4 | capacity 1,08 M | trung bình | ZWO dùng 3,9 M mà vẫn ăn bụi ⇒ capacity **không** phải nút thắt; đừng phình mạng trước khi G2 xong |
+| R5 | determinism vs tốc độ | thấp | lever bf16 đã đo (2,04×, §14.11) |
+| R6 | "decided ≠ done" (S31) | thấp nhưng tuyệt đối | model chưa đạt gate thì **không** vào sản phẩm; gate đã chặn đúng 2 lần (v6 ăn 28 % bụi) |
+
+---
+
+## 14.13 Research: baseline ZWO đo xong — verdict "không dùng làm teacher" (card 57, 2026-11-17)
+
+Câu hỏi: có nên dùng model AI của ZWO/SwinIR để train Alcyone? Trả lời bằng đo (`research_20261117/57_...md`).
+
+**Contract của ZWO `ai_denoise` tìm được** (scan 17 tổ hợp): **float32 / CHW / z-score theo σ ảnh** — không phải u8
+(u8 ⇒ corr −0,080 = rác). Affine fit: a ≈ 6,2 (≈σ), b ≈ 1160 (≈sky) ⇒ phải hiệu chỉnh affine trước mọi metric.
+
+**Head-to-head, cùng crop 1024² M42 v3, cùng mask (band 116 385 px, σ ảnh 5,46):**
+
+| model | corr40 | faint_raw | noise | flux sao r5 | flux sao r10 |
+|---|---|---|---|---|---|
+| **Alcyone v4_s12 (σ 5,46)** | **0,9981** | **1,0597** | 0,752 | **1,001** | **1,001** |
+| **ZWO ai_denoise** | 0,9579 | **0,7768** | **0,156** | **0,270** | **0,305** |
+
+⇒ ZWO **ăn 22,3 % tín hiệu mờ** và **xoá 70 % photon sao** (r=10 vẫn 0,305 ⇒ không phải hiệu ứng khẩu độ), bù lại dọn
+nhiễu mạnh hơn 4,8×. Cơ chế: nó là denoiser cho **lớp starless** (`remove_stars` per-frame rồi blend trong
+`finish_dual_stack`) ⇒ "coi sao là nhiễu" là **đúng thiết kế**, không phải lỗi. Distill nó = dạy Alcyone đúng hai thứ
+D9 + P6 chặn. **Verdict: không dùng.** `best_unet256_fp16.onnx` loại (không tương quan input ở 5 contract ⇒ segmentation);
+SwinIR sai domain.
+
+**Tự sửa một kết luận sai của chính mình**: bước đo trước tôi báo "Alcyone star_flux 0,410" và suýt kết luận mất flux sao.
+Đo lại với mẫu sạch (82 sao > sky+20σ) và hai khẩu độ: **1,001 ở cả r=5 và r=10**, FWHM 4,45→4,49 ⇒ giữ photon tuyệt đối.
+Số 0,410 là **artifact của aperture r=5 trên mẫu 377 điểm lẫn nebula** — trùng bài học "Đo flux sao" trong vault.
+
+**σ contract (R2) giờ có số**: σ 4,0 / **5,46** / 7,0 / 9,5 ⇒ flux sao 0,410 / **0,642** / 0,333 / 0,183 (không đơn điệu),
+faint 1,037–1,060 (ổn định). Nghĩa là σ sai làm hỏng hành vi trên sao mà **không thể bù bằng cách chọn σ lớn** ⇒
+**M1 noise-adaptive là bắt buộc**, và "chuẩn hoá z-score theo σ ảnh" của ZWO xác nhận đây là hướng đúng của ngành.
+
+---
+
+## 14.14 Frontier đo được + đường "đột phá" (card 58–59, 2026-11-17)
+
+Research trả lời "Alcyone phải giữ tín hiệu yếu, không nhầm với noise" **và** "làm sao thành đột phá". Hai card:
+`research_20261117/58_research_card_signal_preserving_evolution.md`, `.../59_research_card_breakthrough_path.md`.
+Công cụ: `alcyone_lab/tmp/{shrink_probe,generalize_probe,starlet_probe,starlet_verify,e6_guard_probe,e1_sigma_probe,frontier_probe,whiten_probe,adrc_probe}.py`.
+
+**Bảng frontier (crop 1024² × 3 field, gate = noise ≤0,35 · faint ∈[0,98;1,05] · star ∈[0,98;1,02]):**
+
+| phương pháp | M42 | M45 | Eagle | gate |
+|---|---|---|---|---|
+| Alcyone `run_v4_s12` | 1,043 / **0,753** / 1,000 | 1,009 / **1,001** / 1,000 | 1,063 / **1,036** / 0,994 | ❌ noise |
+| starlet k=1 + bảo vệ sao | 1,064 / **0,109** / 0,977 ✅ | **1,654** / 0,188 / 1,069 ❌ | 1,038 / **0,142** / **0,411** ❌ | 1/3 |
+| ZWO `ai_denoise` | **0,777** / 0,156 / **0,305** | — | — | ❌ |
+| whiten→starlet→unwhiten | **−95,96** / 0,847 / 3,296 | −143,4 / 1,150 / 3,308 | 1,049 / 0,484 / 0,650 | ❌ sụp |
+| ADRC heuristic k=1 | 1,058 / 0,124 / 0,966 | 1,151 / 0,530 / 1,011 | 1,040 / 0,146 / 0,460 | ❌ chưa đủ |
+
+**Chẩn đoán (đo, không suy đoán):**
+1. **Alcyone không ăn tín hiệu — nó dọn quá yếu và không ổn định.** `removed/signal` theo band = +0,064 / −0,067 / −0,079 / −0,030 /
+   −0,035 (âm = cộng thêm). Đổi σ 4,0→5,46→10,9 **không** sửa noise (0,74–1,00); guard residual theo σ̂ cục bộ k=1…6 **không cắt gì**
+   (residual net đã nằm trong ±1σ) ⇒ hành vi bảo thủ nằm **trong training**, không phải ở contract σ.
+   Cơ chế: L2 shrink + **hai số hạng loss (matched-filter, flux) phạt việc trừ flux** + chỉ 2 field × 1 mức σ.
+2. **Starlet dọn mạnh 7× nhưng hỏng theo field**: M45 faint **+65 %** (threshold bias ở field sao dày),
+   Eagle star **−59 %** (PSF 3,8 px ⇒ sao yếu không được star-mask che). "Dọn mạnh" và "bảo toàn" **không** cùng tối ưu
+   bằng một ngưỡng toàn cục.
+3. **Giả thuyết "nhiễu màu, cần whitening" bị BÁC**: ρ1 master thật = **0,80–0,94** (không phải 0,7 của frame) ⇒ `1/(1−ρL)`
+   mất ổn định, faint −96 / star 3,30. Ghi để không ai thử lại.
+
+**⇒ Khoảng trống thật: chưa phương pháp nào (kể cả cổ điển mạnh nhất, kể cả AI thương mại) đạt 3 trục trên 3 field.**
+Định nghĩa "đột phá" bằng số (card 59 §2): **P1** = noise ≤0,20 + faint/star trong ±2–5 % trên ≥3 field ·
+**P2** = P1 + noise ≤0,12 hoặc 5 field × 3 regime σ · **P3** = P2 + tương đương thời gian tích phân (denoise 20 frame ≈ stack 35–40 frame)
+hoặc thắng head-to-head Siril/starlet/ZWO trên ≥3 field kèm ảnh.
+
+**Đường đi (xếp theo kỳ vọng/công sức):**
+- **A. AQC — context-selective shrinkage học được** (khuyến nghị #1): `out = x − Σ_s c_s(p)·r_s(p)`, `c_s` là confidence
+  học từ (local SNR, PSF width, khoảng cách star-mask, scale); + guard `|out−x| ≤ 3σ̂_local`. PoC heuristic (ADRC) đã đưa M45
+  từ 1,654/0,188/1,069 về 1,151/0,530/1,011 ⇒ cùng hướng, thiếu đúng phần "học khi nào tin nhánh nào".
+- **B. N2N miền frame** (chưa thử — khác bản chất với cặp half-stack đã bị bác): target chứa tín hiệu ⇒ L2 không shrink;
+  con số ấn tượng = "20 frame ≈ 35–40 frame". Thuộc AP-4/AP-21 vì đổi vị trí denoise.
+- **C. σ̂ uncertainty map** — "chỗ nào model không dám sửa"; gần miễn phí nếu làm A.
+- **D. Benchmark đối ngoại** (4 field × 3 regime × 5 phương pháp, công bố cả ô thua) — điều kiện để "thành tích" tin được.
+
+Lộ trình B1–B5 ở card 59 §5 (B1 baseline 0,5 ngày → B3 3/3 field ≈ 1 tuần → B5 N2N 1–2 tuần).
+
+---
+
+## 14.15 v7 BÁC giả thuyết checkerboard; nguyên nhân under-denoise là LOSS (2026-11-17, phiên 23)
+
+**v7 (`run_v7_s12_v2up`, arch v2 = interpolate+3×3 thay ConvTranspose2d) — train xong 30k, kết quả BÁC giả thuyết:**
+
+| | v4_s12 (deconv) | v7_s12 (interp) |
+|---|---|---|
+| ρ1 trên noise trắng (G3) | −0,601 | **−0,576** (gần như không đổi) |
+| null bias (G2) | +4,59 | **−13,88** (tệ hơn 3×) |
+| fwhm (white) | 0,919 | **1,250** (G6 fail) |
+| D9 faint / noise | 1,033 / 0,827 | 1,008 / 0,621 |
+| master star / faint | 1,009 / 1,038 | 1,024 / **0,985** |
+| gates (white) | 5/9 | 4/9 |
+
+⇒ **Lattice chu kỳ 2 KHÔNG đến từ `ConvTranspose2d`** (ρ1 đổi 0,025 khi thay hoàn toàn decoder upsample). Vậy nó hoặc
+đến từ bộ sinh scene của battery, hoặc từ bản chất "model trừ nhiễu theo kiểu phản tương quan ở Nyquist". Dù nguyên nhân nào,
+**arch v2 bị loại** vì nó làm mọi thứ khác tệ hơn (fwhm +25 %, null bias −13,9 ADU, mfaint < 1) — không được đổi kiến trúc
+để đổi lấy một gate vẫn đỏ. Chi tiết/parity: `alcyone_lab/patches/L4_arch_v2_upsample.md`.
+
+**Nguyên nhân under-denoise tìm được bằng đo (1 batch, σ4,0, corr 0,72, batch 16):**
+
+| thành phần loss | giá trị | % tổng |
+|---|---|---|
+| L2 | 4,41 | 12,6 % |
+| `w_mf · matched_filter` | **30,66** | **87,4 %** |
+| tổng | 35,07 | 100 % |
+
+Matched-filter đo "lỗi có hình dạng PSF"; **mọi cấu trúc** (sao, knot, filament) đều chiếu lên cơ sở PSF ⇒ cách rẻ nhất để
+giảm MF là **ngừng trừ ở mọi nơi có cấu trúc** ⇒ net bảo thủ toàn cục, khớp chính xác số đo noise 0,75–1,04 và
+`removed/signal ≈ 0,06` (plan §14.14). Đây là **nguyên nhân gốc cơ học**, không phải L2 shrink, không phải σ, không phải mask
+(mask chỉ tắt 1,3 % pixel).
+
+**v8 = sửa loss (đang chạy):** `--loss v2` = L2 + **multi-scale structure term** (avgpool 2/4/8 px) + `w_mf 0,1`, `--bf16`
+(tăng tốc; ONNX vẫn fp32), arch **v1**, mọi thứ khác y hệt `run_v4_s12` (seed 12, σ4,0, corr 0,72, batch 16, crop 128).
+Evaluator mới `alcyone_lab/eval_frontier.py` chấm **thẳng gate card 58** (noise ≤0,35 · faint ∈[0,98;1,05] · star ∈[0,98;1,02])
+trên 3 field — đây là bảng quyết định, không phải battery.
+
+---
+
+## 14.16 v8 (loss fix) KHÔNG sửa được; NGUYÊN NHÂN GỐC = sai **MÔ HÌNH NHIỄU**. Dừng train theo yêu cầu (2026-11-17, phiên 24)
+
+### (a) v8 = `run_v8_s12_lossss` (loss v2: L2 + structure 2/4/8 px + w_mf 0,1, bf16, arch v1, seed 12, 30k)
+
+| metric | v4_s12 (ref) | v8_s12 |
+|---|---|---|
+| battery white | 5/9 (fails G2,G3) | 4/9 (fails **G1,G2,G3**) |
+| flux / fwhm (white) | 1,034 / 0,919 | **0,994 / 1,008** |
+| noise_synth (white) | 0,448 | **0,336** |
+| battery corr072 | 5/9 (G2,G3) | 4/9 (G2,G3,**G6**) |
+| D9 (M42) faint / noise | 1,033 / 0,827 | 1,021 / 0,838 (PASS) |
+| master-domain star / faint | 1,009 / 1,038 | 1,023 / 1,039 |
+| **frontier 3 field (faint/noise/star)** | M42 1,043/**0,753**/1,000 · M45 1,009/**1,001**/1,000 · Eagle 1,063/**1,036**/0,994 | M42 1,047/**0,802**/1,002 · M45 1,007/**1,000**/1,000 · Eagle 1,039/**0,949**/1,015 |
+| verify P1–P8 | 6/10 | 6/10 (P2 bias −0,617 · P4 seam 0,114 · P5 chroma · **P8@16 = 0,316**) |
+
+⇒ Loss không phải nút thắt: dọn **synthetic** tốt lên (0,448 → **0,336**), fwhm đẹp hơn (0,919 → **1,008**), nhưng
+**noise trên master gần như không đổi** (0,80 / 1,00 / 0,95). Kết luận: **không thể sửa một mô hình nhiễu sai bằng loss.**
+
+### (b) Nguyên nhân gốc — đo thống kê nhiễu (nhiễu train vs nhiễu master)
+
+| | ρ1 (lag-1) | σ_hp | kurtosis |
+|---|---|---|---|
+| nhiễu **train** (`SynthParams(master_gaussian, corr 0,72)`) | **0,718** | 3,98 | **3,05** (Gaussian) |
+| master M42 v3 | **0,943** | 3,12 | **34 625** |
+| master M45 v3 | **0,919** | 5,43 | 9 197 |
+| master Eagle v3 | **0,868** | 3,35 | 9 258 |
+
+Model học loại nhiễu **Gaussian, tương quan yếu**; nhiễu master **rất mượt (ρ1 0,86–0,94) và đuôi cực nặng** ⇒ net
+coi nhiễu thật là **cấu trúc** nên không dọn. Số này khớp 100 % mọi quan sát trước đó (dọn giỏi trên synthetic, không dọn
+trên master; đổi σ vô ích; guard không cắt gì; MF không phải nguyên nhân chính).
+
+### (c) Fix đã dựng sẵn (chưa train xong — DỪNG theo yêu cầu user)
+- `alcyone_lab/lab_noise.py` — **real-noise bank**: cắt 180 patch sky 128² từ 3 master (lọc phẳng + không sao, trừ median
+  từng patch, clip 6σ), mỗi patch mang **đúng ρ1/kurtosis/phổ của master**; sampler rescale về σ đích.
+  Bank v1: `alcyone_lab/tmp/noise_bank_v1.npz` (ρ1 0,86–0,94, σ 5,04).
+- Trainer patch **L6**: `--noise-bank PATH --bank-sigma S` (thay noise model, giữ nguyên stars/nebula/anomaly/mask/order).
+  Smoke pass: log `noise bank … 180 patches, bank sigma 7.31 -> target 4.00`.
+- `run_v9_s12_noisebank` = **một biến so với v8** (chỉ đổi noise model); `_v9_bank.sh` tự chờ v8 xong rồi chạy, tự chấm
+  frontier/battery/D9/probe. **Dừng ở step 350/30000 (1,2 %), không có checkpoint** ⇒ resume = chạy lại từ đầu (rẻ).
+
+### (d) Trạng thái dừng (yêu cầu user "tạm dừng ko train nữa")
+- GPU **0 % / 90 MiB**, không còn tiến trình train. Kill chủ động ⇒ không `death_reason.json` (đúng hợp đồng L1).
+- Lệnh resume: `cd D:/tapcode/alcyone_lab && py -3.13 _launch.py _v9_bank.sh v9_run` (~2h10).
+- Ưu tiên kế tiếp không đổi: (1) v9 noise bank → chấm frontier 3 field; (2) nếu noise vẫn >0,35, làm **AQC**
+  (confidence học được, card 59 §4A) + **σ̂ head**; (3) P8@16 = 0,316 của v8 cần một thí nghiệm riêng (nghi σ sai như §14.13).
+
+---
+
+## 14.17 HAI "núm vặn" KHÔNG tồn tại — chứng minh bằng sweep (2026-11-17, phiên 24)
+
+Câu hỏi: under-denoise (noise master 0,80/1,00/0,95 ở v8) có phải chỉ do **thiếu strength** hoặc **σ truyền vào sai** không?
+Chạy trực tiếp trên `run_v8_s12_lossss/alcyone.onnx`, crop 1024² tại (H/3,W/3), 3 field, không train.
+
+### (a) Sweep output strength: `out = x − α·(x − y)`, α ∈ [1 … 4]
+
+| field | α=1 | 1,5 | 2 | 3 | 4 |
+|---|---|---|---|---|---|
+| M42 noise | 0,802 | **1,187** | 1,673 | 2,724 | 3,808 |
+| M45 noise | 1,000 | 1,001 | 1,002 | 1,004 | 1,006 |
+| Eagle noise | 0,949 | **1,336** | 1,807 | 2,831 | 3,896 |
+
+**Noise TĂNG khi tăng strength** ⇒ không tồn tại "núm dọn mạnh hơn". Residual `x − y` của net **cùng dấu với nhiễu**
+(khuếch đại nó lên), nghĩa là net **không hề mã hoá hướng dọn nhiễu** trên phân bố nhiễu thật. (α cũng làm `faint`
+trôi lên 1,05→1,19 và `star` nổ 1,59–5,78 — mất ổn định, không phải cách dùng.)
+
+### (b) Sweep σ truyền vào (z-score), σ_in ∈ {2 … 9}
+
+| field | σ=2 | 3 | 4 | 5,5 | 7 | 9 |
+|---|---|---|---|---|---|---|
+| M42 noise | 0,736 | 0,771 | 0,802 | 0,830 | 0,851 | 0,873 |
+| M45 noise | 1,000 | 1,000 | 1,000 | 1,016 | 1,021 | 1,028 |
+| Eagle noise | 0,845 | 0,902 | 0,949 | 0,996 | 1,045 | 1,111 |
+
+σ_in chỉ đổi noise **≤0,14** trên toàn dải 2→9 ⇒ **σ sai KHÔNG phải thủ phạm** (giả thuyết §14.13 loại bỏ).
+Đáng chú ý: M45 noise = **1,000 chính xác** ở mọi σ ≤ 4 ⇒ trên nền M45 net **trả lại input nguyên vẹn**: nó đọc tinh vân
+phản xạ mờ phủ kín field là "cấu trúc cần giữ", không phải nhiễu.
+
+### (c) Kết luận đo được
+1. Net hành xử như **bộ lọc bảo toàn cấu trúc**: chỉ bỏ ~20 % năng lượng high-pass ở field nhiều trời (M42 0,80 / Eagle 0,95),
+   **0 %** ở field đầy tín hiệu mờ (M45 1,00). Không núm nào biến nó thành denoiser.
+2. Vì vậy under-denoise **không phải vấn đề strength, không phải vấn đề σ, không phải vấn đề loss** — nó là **mô hình nhiễu**
+   (§14.16) + **khả năng phân biệt nhiễu/tín hiệu mờ** (§14.18 dưới).
+3. Gate `noise ≤ 0,35` **không thể đạt bằng bất kỳ tham số suy luận nào** trên model hiện có: phải đổi dữ liệu train (v9)
+   hoặc đổi cách quyết định (AQC / mặt nạ ngữ cảnh).
+
+### (d) Nghịch lý cần nhớ: power đã tồn tại, selectivity thì chưa
+Starlet đạt **noise 0,109** trên M42 (card 58/59) ⇒ **dọn 89 % nhiễu là khả thi**; nhưng nó hỏng per-field
+(M45 faint **+65 %**, Eagle star **−59 %**). Vậy bài toán không phải "dọn mạnh hơn" mà là **"quyết định dọn ở đâu"**.
+Nhiễu master (ρ1 0,86–0,94) và tinh vân mờ **chia sẻ cùng phổ không gian** ⇒ từ **một** ảnh, ở biên độ 1,5–5 σ, không có
+đủ thông tin để phân biệt. Cần thêm nguồn tin: (i) mô hình nhiễu đo tại chỗ (noise bank), (ii) mặt nạ ngữ cảnh (AQC/sky-seg),
+(iii) **nhiều frame** (real pairs — ngoài lab).
+
+
+---
+
+## 14.18 ĐỘT PHÁ: denoise là quyết định KHÔNG GIAN, không phải phổ (card 61, 2026-11-17/18)
+
+### (a) Đo trần lý thuyết bằng cặp stack song sinh
+Chia 120 frame M45 thành 2 stack 60 frame xen kẽ (A,B) bằng engine snapshot ⇒ `(A−B)/√2` là một hiện thực nhiễu
+**chính xác**. Kết quả: σ(nhiễu thuần) = **5,75 ADU**; ρ1 = **0,687 ngang / 0,882 dọc** (dị hướng);
+S/N(PSD) của tín hiệu/nhiễu = **6494 ở 2–3 px … 5,3 ở 160–400 px** ⇒ **hệ số Wiener tối ưu 0,842–1,000**.
+**Định lý**: bộ ước lượng tuyến tính tối ưu cho ảnh thiên văn gần như là **identity** ⇒ (i) không tồn tại "núm dọn
+mạnh hơn" (khớp α-sweep: noise 0,802→3,808), (ii) mọi shrink **toàn cục** (net, starlet ngưỡng chung) buộc hy sinh
+một phía, (iii) **không sửa được bằng hyperparameter**. Denoise phải là quyết định **cục bộ theo không gian**.
+
+### (b) Estimator suy ra: `alcyone_lab/lab_local_bayes.py`
+starlet a-trous (B3) + **BayesShrink cục bộ** `T_j(p)=gain·σ_j²/σ_x,j(p)` (Chang 2000) + **bảo toàn trung bình**
+(ngưỡng thích nghi biên độ không không-lệch trên vùng lệch: đo được faint M45 +10 % nếu bỏ) +
+**mặt nạ footprint nguồn** (matched-filter 5σ, r=8 px — không có mặt nạ thì mất 31–46 % flux aperture vì **cánh sao**)
++ guard |Δ|≤3σ̂. Không train, không dataset, deterministic.
+
+### (c) Kết quả — lần đầu qua CẢ 3 trục (gate giữ nguyên)
+| field | faint | noise | star | n_star | FWHM |
+|---|---|---|---|---|---|
+| M42 | 1,0026 | **0,099** | 0,9991 | 80→160 | 7,22→7,22 |
+| M45 | 1,0048 | **0,146** | 1,0001 | 246→341 | 5,14→5,14 |
+| Eagle | 1,0046 | **0,123** | 1,0007 | 82→185 | 6,47→6,41 |
+| M87 (holdout) | 1,0010 | **0,127** | 1,0020 | 110→135 | 5,28→5,28 |
+ΔE_sky 0,30–0,36, R/G và B/G đổi ≤1e-4; 3,9–4,5 s/1024² RGB (~35 s/4K).
+So: v4 1,043/0,753/1,000 · starlet 1,064/0,109/0,977 · ZWO 0,777/0,156/0,305.
+
+### (d) Kiểm chứng độc lập + lỗi dụng cụ
+Dự đoán stack **B độc lập**: identity 1,000× → card 61 **0,824×** (trần 0,707×; phần dư là sai khác A↔B).
+**Phát hiện lỗi đo**: `phot` ghép sao **theo index**; khi denoise làm lộ thêm peak (Eagle 85→168) thì star = 0,552
+(ghép index) vs **0,9989** (ghép theo vị trí). Đã sửa `eval_frontier.py` (`phot_at`, +`n_star_out`).
+⇒ Mọi số `star` của phương pháp **làm đổi tập phát hiện** trước đây không hợp lệ; card 57 (ZWO ăn sao) vẫn đúng.
+
+### (e) Điều CHƯA làm (không tô hồng)
+Chưa vào pipeline sản phẩm; chưa so Siril head-to-head; `gain=1.5` chọn trên chính 3 field (M87 là holdout thật);
+vùng ổn định hyperparameter chưa quét; field không sao (NGC7293 card 47) chưa kết luận; artefact starlet chưa audit;
+tốc độ 4K ~35 s CPU. Net v9 **không còn là critical path** — vai trò mới: hybrid/residual hoặc nhánh so sánh.
+
+
+---
+
+## 14.19 Vùng ổn định, field mù, audit artefact (2026-11-18)
+
+- **Plateau thật**: 45 cấu hình (gain 1,0–2,5 × win 9/15/31 × radius 0/8/12) × 5 field ⇒ **41/45 qua cả 5**;
+  4 ca trượt = `win=31`+gain thấp. Cấu hình chuẩn = giữa plateau `gain=2,0 win=15 radius=8`:
+  M42 1,0031/**0,067**/0,9986 · M45 1,0056/**0,099**/1,0001 · Eagle 1,0056/**0,079**/1,0008 · M87 1,0011/**0,080**/1,0020 ·
+  MilkyWay 1,0015/0,130/1,0000. (`sweep_local_bayes.py`, `astro_models/sweep_local_bayes.json`.)
+- **Field MÙ** (NGC 7023 dựng mới 20 frame, σ 28,8 — Siril từ chối): identity 1,000/1,000 · **v8 net ONNX 1,0032/1,000
+  (=không dọn gì)** · starlet toàn cục 1,0248/0,219 · **card 61 0,9930/0,055** (n 36→118). ⇒ net phụ thuộc phân bố nhiễu
+  đã học; estimator giải tích chuyển được sang field lạ mà không cần làm gì.
+- **Audit artefact** (twin M45 vs nghiệm đúng (A+B)/2): bias phần bỏ **+0,16 ADU**; sd(removed) dải mờ/trời **1,00**;
+  halo sao r≥10 px out/in **0,939**; FWHM 1,000; **đồng thuận cấu trúc bằng hệt input** (corr 0,9963–1,0000 ở 2–64 px);
+  RMSE thô 32/64 px ours 0,88/0,41 vs input 0,86/0,38 vs starlet toàn cục 1,35/1,03 (méo). Blockiness tăng 15 % nhưng
+  **làm mượt T không đổi gì** ⇒ texture là tinh vân thật, không phải bone/ringing.
+- **Chưa**: head-to-head Siril (`siril-cli` không có trên máy), tích hợp `pilot/services` (ngoài lab), vector hoá/GPU.
+
+
+---
+
+## 14.20 Head-to-head Siril 1.2.6 + gate thiếu trục FWHM (2026-11-18)
+
+- `siril-cli` **có** trên máy (`C:/Program Files/Siril/bin/siril-cli.exe`, 1.2.6) — mục "chưa so được Siril" ở §14.19 nay đã chạy.
+- Cùng 20 frame M45, cùng vùng trời sau khi canh phase-correlation (shift −32,−60 px, corr 0,91), debayer bằng cùng thuật toán,
+  đo bằng cùng `beauty_metrics` (cửa sổ tâm 1024²): **fwhm 3,22 vs 3,25 · n* 121 vs 109 · grad% 0,18 vs 0,42 ·**
+  **ΔE 1,923 vs 0,204 · SNR/√s 14,28 vs 17,68**. Sau khi dọn (card 61): noise 0,081 vs 0,120, star 1,0002 vs 1,0000,
+  SNR 8,58 vs 8,16 ⇒ **denoise ngang nhau, không phá sao trên cả hai nguồn master**.
+- **ΔE 1,92 vs 0,20 là lỗi MASTER, không phải denoiser**: master dựng bằng snapshot pinned `88d6337` **không có equalize_cfa**
+  (header chỉ `REGGATE=PROBE`) ⇒ đúng cơ chế card 54. Kiểm ở góc canvas cho kết quả y hệt (1,812 vs 0,146) ⇒ không phải AP-18b.
+  ⇒ **điều kiện tích hợp**: bật `equalize_cfa` trước khi so màu với Siril.
+- **ĐÍNH CHÍNH (cùng ngày): "+11 % PSF" là LỖI DỤNG CỤ ĐO, không phải chi phí phương pháp.** Đo bằng chính
+  `beauty_metrics` nhưng **ghim 129 vị trí sao của ảnh vào**: 3,228 → **3,147** (ratio **0,975**, paired 0,995), trong khi
+  `measure_master` (tự chọn lại tập sao 129→76) cho 1,106. Moment 17×17 ghim vị trí trên 597 sao: 1,000/1,001/0,992.
+  ⇒ PSF **không** bị mềm. Đây là lỗi họ "mẫu tự chọn" — instance thứ ba sau ghép-index và A/B-khác-canvas; lesson **S35**.
+- **Trục 4 `fwhm_ratio` đã nằm trong `eval_frontier.metrics`** (hàm `fwhm_pinned`), đo ghim vị trí:
+  M42 4,380→4,429 (**1,006**) · M45 3,237→3,169 (**0,995**) · Eagle 4,016→3,937 (**0,992**) · M87 3,351→3,224 (**0,985**) ·
+  stack 20-frame nhiễu 3,228→3,147 (**0,975**) ⇒ giữ PSF ở mọi field, kể cả field nhiễu. Không có thuế PSF.
+
+
+---
+
+## 14.21 "Không có flat thì sao?" — Siril không dùng flat, nó cân bằng CFA class (18-11)
+
+User challenge: các source trên máy **không có flat**, Siril vẫn đạt ΔE 0,20 ⇒ phải tìm cái Siril làm, đừng đổ cho thiếu flat.
+
+**Đo trực tiếp (20 frame M45, cùng debayer, cùng `beauty_metrics`, cùng vùng trời):**
+
+| nguồn | R/G | B/G | ΔE_sky |
+|---|---|---|---|
+| frame gốc, 4 lớp Bayer | 0,9890 | 0,9890 | — |
+| master ta `default` | 1,0080 | 1,0147 | **1,859** |
+| master ta **`--equalize-cfa`** | **1,0000** | **1,0017** | **0,204** |
+| master Siril 1.2.6 | 0,9986 | 0,9993 | **0,196** |
+
+Tái lập field 2 (M42, 12 frame): raw 1,0039 → default 0,9941 (ΔE 0,691) → `--equalize-cfa` 1,0006 (ΔE 0,207).
+
+⇒ **Không cần flat.** Siril neutral hoá vì nó cân bằng 4 lớp CFA; engine ta có đúng cơ chế đó (`_equalize_cfa_gains`, R50,
+parity Siril) và **bật lên là hoà Siril**. AP-18b (vignetting màu vùng rìa) ở mức 0,2 ΔE — **không phải** nguồn của ΔE 1,9.
+
+**Bug lead (cho owner của `fits_stack`, KHÔNG sửa từ lab):** đường **default** áp một cơ chế gain lớp CFA *always-on* và
+**sửa quá tay ~1 pp theo cả hai chiều**: M45 0,9890→1,0086 (đúng ra 1,0000), M42 1,0039→0,9941. Không phải `--normalize`
+(`--normalize none` = 1,0086 ≈ `addscale` 1,0083). Nghi `_estimate_frame_cfa_gains` (1/4-downsampled whole-frame medians)
+vs `_equalize_cfa_gains` (full-res medians). Tác động người dùng: mọi `astrostack stack` mặc định ra màu lệch ~1 %
+⇒ ΔE 0,69–1,86 so với 0,20. Reproduce: stack 20 frame M45 `--register-grbg` (không cờ) vs `--equalize-cfa`, đo R/G trên sky mask.
+
+
+---
+
+## 14.22 P8-injection: mặt nạ 3σ, và P8@16 là giới hạn identifiability (18-11)
+
+- Injection đúng quy ước P8 (Moffat **đỉnh**=amp, ap r=7), paired A/B, 30 nguồn: `k_sigma` 5→3 giữ flux nguồn mờ
+  **gần gấp đôi** với chi phí gần 0: Eagle@16 ADU 0,364→**0,865**, M42@32 0,583→**0,866**, M45@32 0,463→0,777;
+  noise 0,067→0,067 / 0,079→0,088. **Chuẩn đổi: `k_sigma=3,0`** (xác nhận 5 field PASS: noise 0,067–0,130, faint 1,003–1,008).
+- **P8@16 vẫn 0,335 (M42) / 0,520 (M45)**: đỉnh 16 ADU = **2,9σ** trên field σ 5,5, sau matched-filter còn ~1,5σ ⇒ không phân biệt
+  được với nhiễu. **v8 cũng đúng 0,316** ⇒ hai phương pháp độc lập dừng ở cùng bức tường. Cần quyết định: định nghĩa lại P8 ở ≥4σ
+  (Eagle 4,2σ = 0,865, khả thi) hoặc chấp nhận như giới hạn vật lý.
+- Danh sách việc còn lại đầy đủ: card 61 §12(b) — P0 (CFA gain, metric harness), P1 (P8 định nghĩa, tốc độ, tích hợp),
+  P2 (độ phủ: Siril 1 field, dữ liệu 1 pipeline, field ít sao, faint proxy, chroma), P3 (AP-19/AP-18b/Chronos Đ4).
+
+
+---
+
+## 14.23 Theo đề xuất: đường bao P8, Siril 2 field, tốc độ 2,35× (18-11)
+
+- **Đường bao P8** (`p8_envelope.py`): phục hồi ±15 % chỉ đạt từ **M42 ≥32 ADU (5,9σ)**, **M45 ≥64 ADU (9,1σ)**,
+  **Eagle ≥48 ADU (12,7σ)**; dưới đó là giới hạn identifiability (v8 net 0,316 ở 2,9σ). P8@16 không phải bug.
+- **Siril H2H 2 field** (`h2h_siril.py`, `astro_models/h2h_{m45,helix}.json`): M45 — ta hơn noise (0,088 vs 0,130),
+  hơn n* (+14 %), hoà ΔE (0,211 vs 0,195 sau `--equalize-cfa`); Helix — ta thắng ΔE 3,7× (0,093 vs 0,340), hơn gradient,
+  thua n* (33 vs 40). **Siril không đăng ký được M42** (40/41 fail) ⇒ field đó bất khả so.
+- **Tốc độ**: `denoise_rgb_fast` = thread/kênh + Gauss truncate 2,5 ⇒ **2048² 17,4→7,8 s; 4K 32,5→13,8 s (2,35×)**,
+  parity noise ≤1,6 %, faint/star ≤1e-3; `tests_local_bayes.py` 9 test pass. Bản reference giữ nguyên (doctrine #10).
+  Bị loại: box filter (support lệch ⇒ noise 68–101 %), truncate 2,0 (+8 %).
+- **Lỗi quy trình**: `h2h_siril` dùng mặc định `mean_preserve=False` ⇒ faint 1,107 (giả). Đã chốt `lb.CANONICAL` + test ghim default.
+
+
+---
+
+## 14.24 Độ bền vs Siril + GPU twin (18-11)
+
+- **Siril 1.2.6 xử lý được 2/5 field**: M45 ✅, Helix ✅, **Eagle ❌** (3 sao; hạ ngưỡng → 8 sao nhưng transform identity),
+  **M42 ❌** (`iter_trans` fail 40/41), NGC 7023 ❌ (<6 sao). Engine ta **5/5**; Eagle 20 frame: ΔE 0,186 · fwhm 3,75 ·
+  n★ 156 · grad 0,31; +card 61 noise 0,102 · star 0,995 · fwhm_r 0,983.
+- Kỹ thuật bắt buộc khi chạy Siril (đã đóng gói trong `h2h_siril.py`): prefix input khác + 4 chữ số; **strip `BAYERPAT`
+  trên bản copy** (không thì abort CFA hoặc demosaic sai pattern ⇒ ΔE 2,24); `-out=` không nháy; stack trên `r_` sequence.
+- **GPU twin** `lab_local_bayes_gpu.py`: parity noise +0,0/+2,3/+3,2 %, faint/star ≤1,3e-3; tốc độ **2048² 8,5→0,37 s (23×)**,
+  **4K 15,7→0,63 s (25×)** ⇒ thoả doctrine #10 (gate ≥2×, CPU reference vẫn là định nghĩa, không fallback im lặng).
+  `tests_local_bayes.py` **10 pass** (thêm test GPU, tự skip khi không có CUDA).
+
+
+---
+
+## 14.25 QUYẾT ĐỊNH: P8 theo σ (≥4σ), xoá 16 ADU — và lỗi mask mà nó phát hiện (18-11)
+
+- **Quyết định của user (dứt khoát):** cổng P8 đo theo **σ của ảnh**, `≥4σ`; **loại bỏ hoàn toàn 16 ADU**. Lý do:
+  (i) 16 ADU là magic number, nền trời đổi theo nhiệt độ cảm biến/phơi sáng/thiên thể ⇒ đo thời tiết chứ không đo tín hiệu;
+  (ii) ≥4σ là ngưỡng thích ứng SNR, tự hạ khi trời trong ⇒ giữ chi tiết mờ mà 16 ADU chém mất (đo được: ở 2,9σ ba phương
+  pháp độc lập cùng nghẽn ~0,32 ⇒ cổng cũ bất khả); (iii) đúng "measure before modify" — đo σ rồi nhân 4, 5/5 field.
+  Biên bản đầy đủ: **card 61 §15**.
+- **Đã thực thi**: `scripts/verify_alcyone.py` P8 = 4σ (tol ±15 %) và 8σ (±10 %), `amp = k·σ + 1`, ADU constants xoá;
+  `p8_envelope.py --sigma-gates`. Net v8 trên harness mới: **0,403 @4σ FAIL**, 1,008 @8σ PASS.
+- **Cổng mới lộ 2 lỗi mask của estimator, đã sửa**: (1) σ của mặt phẳng matched bị tinh vân thổi phồng ⇒ mask không phát
+  hiện gì trên field nhiều tinh vân (M42 0,477 bất kể radius) ⇒ nay đo σ nhiễu trên **high-pass** (`matched_noise_sigma`,
+  hiệu chuẩn probe 512²); (2) feather = radius/2 bảo vệ cánh sao chỉ ~50 % ⇒ nay **radius 10, feather 2,5**.
+  Kết quả 4σ: **M42 0,930 · M45 0,968 · Eagle 0,948 · M87 0,926** (trước 0,48–0,83); noise 0,080–0,219; gate 4 trục 5/5 PASS.
+- `tests_local_bayes.py` **11 pass** (thêm `test_faint_source_gate_at_4sigma`). GPU parity giữ, 4K 14,2 s → 1,16 s (**12,2×**).
+
+
+---
+
+## 14.26 Gia cố sau 4σ: cửa sổ, plateau thật, audit, chroma (18-11)
+
+- **Worst case 3×3 cửa sổ/field** (`run_local_bayes.py --windows 3`): PASS 5/5 nhưng **MilkyWay noise 0,307** sát ngưỡng
+  0,35 ⇒ điểm yếu là field **ít sao** (mask phủ ít). Các field còn lại: noise 0,109–0,154, faint 1,002–1,016, star ≥0,9945.
+- **Plateau đo lại trên chính estimator** (công cụ cũ tự cài công thức khác — drift): **18/18 cấu hình qua 5 field**
+  (gain 1,5–2,5 × radius 8–12 × feather 2,0–2,5); chuẩn (2,0/10/2,5) nằm trong plateau.
+- **Audit sau đổi mask** (twin M45): bias dải mờ **+0,16 → −0,10 ADU**; sd(removed) band/sky **1,00 → 0,86** (chọn lọc hơn);
+  halo **0,939 → 1,001**; cấu trúc khớp nghiệm đúng không đổi; giá phải trả noise 0,081→0,111.
+- **Chroma**: ΔE_sky 0,067–0,353; R/G, B/G đổi ≤4e-4 trên 5 field ⇒ **không cần tách luma/chroma** — đóng mục này.
+- Việc tiếp: luật thích ứng field ít sao · đa dạng dữ liệu (khác pipeline Seestar 10 s LP) · spec tích hợp · đưa gate vào repo.
+
+
+---
+
+## 14.27 Thi hành chỉ đạo 18-11: v9 một lần, A.1/A.2/A.4, archive net
+
+- **A.1 (field ít sao)** — chẩn đoán ban đầu SAI: MilkyWay có mask coverage **47,7 %** (bảo vệ quá nhiều), không phải
+  quá ít. Với σ nhiễu đo đúng, **radius 6 px là đủ**: worst-case noise **0,332 → 0,240**, P8@4σ không đổi (0,925–0,931).
+  Chuẩn: `radius=6, feather=1.5, k_sigma=4.0`. ⇒ **không cần luật riêng cho field ít sao**; cần mask đúng kích thước.
+- **A.2 (đa dạng dữ liệu)**: master M33 mới (20 frame **30 s**, thiên hà) chấm **mù**: noise 0,082 · faint 1,0061 ·
+  star 1,0033 · fwhm 0,998 · **P8@4σ 0,954** ⇒ 6/6 field, **2 pipeline khác nhau**.
+- **A.4 (port gate)**: `scripts/verify_local_bayes.py` — 4 trục + P8@4σ, self-contained, exit≠0 khi trượt, `--report` JSON;
+  `star`/`fwhm` ghim vị trí (S35), NaN không fail. Chạy thử PASS 4 field + M33.
+- **v9**: chạy đúng một lần (detached), tự chấm vào `run_v9_s12_noisebank/`; nhánh net **đóng băng** bất kể kết quả
+  (`alcyone_lab/ARCHIVE_neural_branch.md`), giữ ONNX làm baseline.
+- **3 lỗi drift đã sửa** (GPU defaults, footprint thoi-vs-đĩa, float64-vs-float32 starlet) ⇒ 11 test pass.
+
+
+---
+
+## 14.28 Bảo vệ tuyên bố sau khi đổi chuẩn + spec tích hợp (18-11)
+
+- **Worst case 3×3 cửa sổ, 6 field** với chuẩn mới (rad 6/fw 1,5/k 4): PASS 6/6; noise 0,088–0,277
+  (**MilkyWay 0,277** vẫn là điểm yếu nhất, đã giảm từ 0,332), faint ≤1,0139, star ≥0,9941, M33 0,138.
+- **Plateau quét lại bao gồm radius 6**: **24/24 cấu hình qua cả 6 field** (gain 1,5–2,5 × radius 4–10 × feather 1,0–1,5)
+  ⇒ chuẩn nằm giữa vùng ổn định, không phải điểm nhọn.
+- **Audit artefact lại** (twin M45): cấu trúc khớp nghiệm đúng y hệt input (corr 0,9944–1,0000); bias dải mờ **−0,11 ADU**;
+  sd(removed) band/sky **0,91**; halo **1,001**; gate trên twin noise 0,097 / faint 1,0104 / star 1,0016.
+- **Spec tích hợp** `pilot/services` đã viết (card 61 §18): interface + audit dict + stamps `BAYESY/BAYESN/BAYESD`,
+  điều kiện tiên quyết (bắt buộc equalize_cfa, từ chối master không có sao/đã stretch), chi phí, tiêu chí nghiệm thu,
+  rollback. **Chưa ráp** — chờ user duyệt.
+
+
+---
+
+## 14.29 σ cục bộ cho mask: KẾT QUẢ ÂM (18-11)
+
+Nối `matched_noise_sigma_map` (RMS high-pass chuẩn hoá MAD) vào `source_mask` ⇒ mask phình và denoise sụp:
+M42 coverage 18,8→**64,2 %** / noise 0,072→**0,529**; M45 12,6→45,6 % / 0,106→0,562; M87 15,9→59,0 %; M33 10,8→58,0 %;
+MilkyWay 36,8→40,5 % / 0,192→0,221. Cơ chế: ngưỡng cục bộ trên nhiễu cục bộ luôn "tìm thấy nguồn" ⇒ mask phình.
+⇒ mask cần σ **bảo thủ toàn ảnh**; chỉ ngưỡng shrink mới có thể dùng σ cục bộ (thí nghiệm khác, chưa chạy).
+Đã gỡ khỏi đường chạy, giữ hàm + bảng số làm bằng chứng; 11 test pass; M42 0,085 · MilkyWay 0,223 · M33 0,138.
+Điểm yếu MilkyWay (worst 3×3 = 0,277 so ngưỡng 0,35) **không còn cách cải thiện trong một ảnh** đã tìm ra.
+
+
+---
+
+## 14.30 v9 (real-noise bank) — KẾT QUẢ DỨT ĐIỂM (2026-11-18 19:48)
+
+- Chạy đủ 30 000 step (resume 2 lần: **mất điện 14:37** từ ckpt 17 500; **CUDA OOM 19:06** từ ckpt 27 500 — OOM do GPU
+  dùng chung với test cupy, `death_reason.json` ghi đúng cả hai).
+- **Frontier**: M42 **faint 0,930 · noise 0,200 · star 0,995** (v8: 1,047 / 0,802 / 1,002) · M45 1,077 / 1,020 / 0,990 ·
+  Eagle **0,670** / 0,317 / 0,946. **D9 pass = False** (faint_ratio 0,820). Master-domain: noise 0,156 / faint 0,984.
+- **Kết luận**: noise bank **đã cứu khả năng dọn** (M42 0,802→**0,200**, Eagle 0,949→0,317) ⇒ chẩn đoán §14.16 đúng.
+  Nhưng net **không chọn lọc được**: trả giá bằng faint (0,670–1,077; D9 0,820). Đúng định lý §3 (mô hình toàn cục buộc
+  đánh đổi tuyến tính).
+- **Estimator**: noise 0,067–0,146 · faint 1,000–1,014 · P8@4σ 0,930–0,968 · **6/6 field**. Nhánh net đóng với dữ liệu
+  đầy đủ; mở lại cần **cặp dữ liệu thật** (học selectivity), không phải thêm step.
+
+
+---
+
+## 14.31 Tích hợp production + ĐÍNH CHÍNH bug CFA (18-11)
+
+- **ĐÍNH CHÍNH**: không có over-correction CFA. Repro cũ đọc sai `BAYERPAT` — FITS 'GRBG' là **(0,0)=G, (0,1)=R,
+  (1,0)=B, (1,1)=G** (kiểm bằng mosaic tổng hợp). Default stack **trung thực với cảm biến** (R/G 1,0079 vs raw 1,0080).
+  Lỗ hổng thật là **policy**: equalise chưa bật mặc định.
+- **Sửa**: `--equalize-cfa` **tri-state (None=auto)** + `--no-equalize-cfa`; guard auto OFF khi có flat, `--cfa-split`,
+  hoặc `--normalize *-rgb`; yêu cầu tường minh vẫn được tôn trọng. Kết quả: default **R/G 0,9997 · ΔE 0,220** (=Siril 0,196).
+- **Local Bayes vào production**: `astrostack/ai/local_bayes{,_gpu}.py`; `ServiceOptions.local_bayes(+device)`;
+  `denoise_local_bayes()` chạy đầu chain, stamp `BAYESY/BAYESN/BAYESD`, audit trong `ServiceResult`; refuse (raise) khi
+  master không RGB / thiếu `EQCFA` / không có tín hiệu sao. Gate trên module cài: **PASS 5/5** (P8@4σ 0,870–0,954).
+- **qc ghim mẫu (S35)**: `star_positions_of()` + `measure_master(star_positions=)`; notes `stars=auto|pinned(n)`.
+- **Test**: +9/+7/+3 test mới. Suite: **1929 passed, 5 failed** — 3 lỗi normalize_rgb đã chữa bằng guard `*-rgb`;
+  2 lỗi còn lại **có sẵn** (triangle-matcher perf 3,9–4,3 s vs budget 2 s; wall-clock dưới tải), không chạm code liên quan.
+
+- **Autopilot door**: `ai/agent.py` bật `local_bayes=True` với `strict=False` (advisory): thiếu điều kiện ⇒ `BAYESK=skipped`
+  + warning + audit, master không ghi lại; yêu cầu tường minh thì raise. Stamp `BAYESN` NaN-safe (FITS cấm NaN).
+- **Suite cuối**: **1942 passed · 24 skipped · 1 failed** — lỗi duy nhất `test_perf_60x60_under_budget` (3,9–4,3 s vs
+  budget 2 s) **có sẵn**, trong `registration/` không được chạm.
+
+
+---
+
+## 14.32 E2E field 2 (M33) + full suite sau tích hợp (18-11)
+
+- **E2E M33** (16 frame 30 s, thiên hà — pipeline khác M45): `astrostack process` **3m44s**, Self-check OK,
+  `EQCFA=True` · `BAYESY` (rad6/fw1.5/k4/gain2) · **`BAYESN` 0,185** (giảm 81,5 % nhiễu) · **`BAYESF` 0,9968** ·
+  `BAYESD=gpu` · ΔE 0,188 · fwhm 4,29 · n★ 91 · grad 0,21. Support-gate làm đúng việc: báo "phase translation looks
+  degenerate" cho 3 frame rồi xác nhận bằng star affine (77–78 sao).
+- **Full suite sau 4 bản vá cuối**: **1950 passed · 24 skipped · 1 failed** (13,5 phút). Lỗi duy nhất vẫn là
+  `test_perf_60x60_under_budget` ⇒ **S36** (có sẵn, WATCH, owner registration).
+- ⇒ Điều kiện tiên quyết trước khi mở GUI (AP-14) coi như **đạt**: 2 field E2E thật + suite xanh (trừ S36).

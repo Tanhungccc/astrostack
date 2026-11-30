@@ -65,3 +65,24 @@ def test_run_auto_finish_writes_a_usable_artifact_not_zeros(tmp_path, monkeypatc
     assert float(np.nanmax(fin)) > 0.0, (
         "the finish chain wrote an all-zero artifact from a NaN-edged master")
     assert float(np.mean(np.isfinite(fin))) > 0.9
+
+
+def test_run_auto_finish_cleans_tmp_dir_on_error(tmp_path, monkeypatch):
+    """AP-30: run_auto_finish must clean astrostack-finish-* temp dir on error."""
+    import tempfile
+    import pytest
+    from astropy.io import fits
+    import astrostack.integration.services as services
+
+    master = tmp_path / "m.fits"
+    fits.PrimaryHDU(np.ones((3, 16, 16), dtype=np.float32)).writeto(master)
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp_root))
+    monkeypatch.setattr(
+        "astrostack.postprocess.process_background_and_noise",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        services.run_auto_finish(master, (3, 16, 16), crop_edges=False)
+    assert list(temp_root.glob("astrostack-finish-*")) == []

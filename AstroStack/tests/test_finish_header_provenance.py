@@ -243,3 +243,69 @@ def test_scnrnpro_is_stamped_on_the_written_artifact(tmp_path):
     for key in ("SCNRGPRO", "SCNRGSKY"):
         if h.get(key) is not None:
             assert "ADU" in str(_fits.getheader(finish_path).comments[key])
+
+
+def test_finish_neutralizes_before_wb_and_sets_uniform_positive_finped(
+    tmp_path, monkeypatch
+):
+    """2026-11-27 quality fix: WB runs on sky-subtracted signal (not on the
+    ~1200 ADU pedestal), and the output finish image carries a uniform positive
+    FINPED across all 3 channels (no negative sky median, low delta_e_sky)."""
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    import astrostack.finish_guided as fg
+    import astrostack.integration.services as services
+    from astrostack.integration.services import run_auto_finish
+
+    rng = np.random.default_rng(42)
+    data = (
+        np.full((3, 96, 96), 1200.0, dtype=np.float32)
+        + rng.normal(0.0, 4.0, size=(3, 96, 96)).astype(np.float32)
+    )
+    master = tmp_path / "master.fits"
+    fits.PrimaryHDU(data).writeto(master)
+
+    w = WCS(naxis=2)
+    w.wcs.crpix = [48.0, 48.0]
+    w.wcs.cdelt = [-0.001, 0.001]
+    w.wcs.crval = [180.0, 0.0]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+
+    wb_input_medians = []
+
+    def _spy_wb(rgb, wcs, cache_path):
+        wb_input_medians.append([float(np.median(rgb[..., c])) for c in range(3)])
+        out = rgb.copy()
+        out[..., 0] *= 0.78
+        out[..., 2] *= 1.25
+        return out, (0.78, 1.0, 1.25), 15
+
+    monkeypatch.setattr(
+        fg, "solve_stack_wcs", lambda lum, cache_dir=None: (w, 1.2, tmp_path / "c.csv")
+    )
+    monkeypatch.setattr(
+        fg,
+        "build_protect_mask",
+        lambda lum, wcs=None, cache_path=None: (
+            np.zeros(lum.shape, dtype=np.float32),
+            {"catalog_snapped": 5, "catalog_dropped": 0},
+        ),
+    )
+    monkeypatch.setattr(fg, "guided_finish_pass", lambda rgb, protect: rgb)
+    monkeypatch.setattr(fg, "white_balance_from_catalog", _spy_wb)
+    monkeypatch.setattr(services, "solve_stack_wcs", fg.solve_stack_wcs, raising=False)
+
+    out_path = run_auto_finish(master, data.shape)
+    assert wb_input_medians, "WB must have executed"
+    # Pedestal (~1200) was already subtracted before WB ran
+    assert all(abs(m) < 20.0 for m in wb_input_medians[0]), wb_input_medians[0]
+
+    with fits.open(out_path) as hdul:
+        fin = hdul[0].data.astype(np.float32)
+        hdr = hdul[0].header
+    assert "FINPED" in hdr and float(hdr["FINPED"]) > 10.0
+    meds = [float(np.median(fin[c])) for c in range(3)]
+    assert all(m > 10.0 for m in meds), meds
+    assert max(meds) - min(meds) < 1.0, meds
+

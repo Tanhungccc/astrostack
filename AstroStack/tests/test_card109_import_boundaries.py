@@ -68,19 +68,27 @@ def test_gpu_available_answers_without_importing_cupy():
     ) == []
 
 
-def test_basic_flow_without_the_wcs_check_stays_clean():
+def test_basic_flow_without_the_wcs_check_stays_clean(tmp_path):
     """resolve_frames + plan_for (no WCS trust check) must not touch the
     celestial-coordinates machinery (gate 3).  scipy/cv2 are the brain's
     own detector stack and legitimately load here — this gate is about
     astropy.coordinates only, which entered through quality.analyzer's
     module-level ``from astropy.wcs`` before the card."""
+    import numpy as np
+    from astropy.io import fits
+
+    frame_dir = tmp_path / "p"
+    frame_dir.mkdir()
+    fits.PrimaryHDU(np.zeros((16, 16), dtype=np.uint16)).writeto(
+        frame_dir / "f0.fit", overwrite=True
+    )
     out = _loaded(
         "import sys\n"
         "from pathlib import Path\n"
         "import astrostack.pilot.run as pr\n"
         "frames = pr.resolve_frames(Path(r'%s'))\n"
         "pr.plan_for({'files': [], 'dithered': False})\n"
-        % (Path(__file__).resolve().parents[1] / ".zzscratch" / "ap9_accept" / "p20")
+        % frame_dir
     )
     assert "astropy.coordinates" not in out, out
 

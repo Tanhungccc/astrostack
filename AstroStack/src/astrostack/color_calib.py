@@ -415,18 +415,14 @@ def flatten_chromatic_sky(
     BASIS_T = np.stack([np.ones_like(TX), TX, TY, TX * TX, TY * TY, TX * TY],
                        axis=-1)  # (tiles, tiles, 6)
 
-    # per-pixel basis (the field is evaluated analytically — no tile
-    # interpolation artefacts; vignetting is smooth by physics)
-    py = ((np.arange(height) + 0.5) / height) * 2.0 - 1.0
-    px = ((np.arange(width) + 0.5) / width) * 2.0 - 1.0
-    PY, PX = np.meshgrid(py, px, indexing="ij")
-    BASIS_P = np.stack([np.ones_like(PX), PX, PY, PX * PX, PY * PY, PX * PY],
-                       axis=-1)  # (H, W, 6)
+    # Separable 1D pixel axes (avoids allocating (H, W, 6) float64 meshgrid)
+    py = (((np.arange(height, dtype=np.float64) + 0.5) / height) * 2.0 - 1.0)[:, None]
+    px = (((np.arange(width, dtype=np.float64) + 0.5) / width) * 2.0 - 1.0)[None, :]
 
     def _field(ratio: np.ndarray):
         valid = usable & np.isfinite(ratio) & (ratio > 0)
         if valid.sum() < 6:
-            return np.ones((height, width)), float("nan"), 0
+            return np.ones((height, width), dtype=np.float32), float("nan"), 0
         A = BASIS_T[valid]
         yv = ratio[valid]
         # Tukey-bisquare IRLS over the quadratic basis: extended nebulosity
@@ -456,7 +452,14 @@ def flatten_chromatic_sky(
             coef, *_ = np.linalg.lstsq(A * sw[:, None], yv * sw, rcond=None)
         kept = w > 0
         target = float(np.median(yv[kept])) if kept.any() else float("nan")
-        field = BASIS_P @ coef
+        field = (
+            coef[0]
+            + coef[1] * px
+            + coef[2] * py
+            + coef[3] * (px * px)
+            + coef[4] * (py * py)
+            + coef[5] * (px * py)
+        )
         gain = np.clip(target / np.maximum(field, 1e-6), 1.0 / max_gain, max_gain)
         return gain.astype(np.float32), target, int(kept.sum())
 
@@ -466,19 +469,6 @@ def flatten_chromatic_sky(
     out = img.copy()
     out[..., 0] = img[..., 0] * gain_r
     out[..., 2] = img[..., 2] * gain_b
-
-    # the AP-18b metric itself: tile-ratio scatter before / after
-    def _sd_after() -> float:
-        rr = np.full((tiles, tiles), np.nan)
-        for i in range(tiles):
-            for j in range(tiles):
-                block = out[ys[i]:ys[i + 1], xs[j]:xs[j + 1]].reshape(-1, 3)
-                finite = np.isfinite(block).all(axis=1) & (block > 0).all(axis=1)
-                if finite.sum() >= 32:
-                    med = np.median(block[finite], axis=0)
-                    rr[i, j] = med[2] / med[1] if med[1] > 0 else np.nan
-        v = rr[np.isfinite(rr)]
-        return float(np.std(v)) if v.size else float("nan")
 
     info.update(
         status="applied",

@@ -152,19 +152,19 @@ def resolve_frames(inputs: Any) -> list[Path]:
 
 
 def _first_header(frames: Sequence[Path]) -> dict:
-    """One representative frame's header (the FIRST) as a plain dict.
+    """One representative frame's header (first readable) as a plain dict.
 
     A session has one camera and one filter, so one header answers the
     regime questions; a header read is not a pixel read (Chronos Đ4).
     """
     from astropy.io import fits as _fits
 
-    if not frames:
-        return {}
-    try:
-        return {k: v for k, v in _fits.getheader(frames[0]).items()}
-    except Exception:
-        return {}
+    for p in frames[:10]:
+        try:
+            return {k: v for k, v in _fits.getheader(p).items()}
+        except Exception:
+            continue
+    return {}
 
 
 def _session_pixels(frames: Sequence[Path]) -> tuple[int, int]:
@@ -178,14 +178,15 @@ def _session_pixels(frames: Sequence[Path]) -> tuple[int, int]:
     """
     from astropy.io import fits as _fits
 
-    if not frames:
-        return 0, 0
-    try:
-        hdr = _fits.getheader(frames[0])
-        px = int(hdr.get("NAXIS1", 0)) * int(hdr.get("NAXIS2", 0))
-    except Exception:
-        return 0, 0
-    return px, px
+    for p in frames[:10]:
+        try:
+            hdr = _fits.getheader(p)
+            px = int(hdr.get("NAXIS1", 0)) * int(hdr.get("NAXIS2", 0))
+            if px > 0:
+                return px, px
+        except Exception:
+            continue
+    return 0, 0
 
 
 def analyze(frames: Sequence[Path], *, max_quality_files: int = 10) -> dict:
@@ -202,13 +203,20 @@ def analyze(frames: Sequence[Path], *, max_quality_files: int = 10) -> dict:
 
 def plan_for(analysis: Mapping[str, Any], *, pinned: Any = (),
              recommendation: Mapping[str, Any] | None = None,
-             rotation_decision: Any = None) -> Plan:
+             rotation_decision: Any = None,
+             regime: Mapping[str, Any] | None = None) -> Plan:
     """recommend_config -> build_plan, with the pin set carried through (F48)."""
     from astrostack.ai.agent import recommend_config
 
     rec = dict(recommendation) if recommendation is not None else dict(
         recommend_config(dict(analysis)))
-    return build_plan(rec, pinned=pinned, rotation_decision=rotation_decision)
+    return build_plan(
+        rec,
+        pinned=pinned,
+        rotation_decision=rotation_decision,
+        regime=regime,
+        analysis=analysis,
+    )
 
 
 def audit_path_for(output: Path) -> Path:
@@ -233,7 +241,9 @@ def calibration_master(kind: str, frames: Sequence[Path], out_dir: Path) -> Path
         raise StackError(f"calibration_master: no frames for kind {kind!r}")
     if len(frames) == 1:
         return frames[0]
-    out = Path(out_dir) / f"master_{kind}.fits"
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"master_{kind}.fits"
     data = np.median(
         np.stack([
             np.asarray(fits.getdata(f), dtype=np.float32) for f in frames
@@ -249,6 +259,62 @@ def calibration_master(kind: str, frames: Sequence[Path], out_dir: Path) -> Path
     hdu.writeto(tmp, overwrite=True)
     os.replace(tmp, out)
     return out
+
+
+MIN_DARK_FRAMES = 3
+
+
+def resolve_calibration_groups(
+    groups: Mapping[str, Sequence[Path]],
+    out_dir: Path,
+    *,
+    min_dark_frames: int = MIN_DARK_FRAMES,
+    on_insufficient_dark=None,
+) -> tuple[dict[str, Path], list[dict[str, Any]]]:
+    """Build usable calibration masters cleanly, guarding small raw dark groups.
+
+    AP-30 contract: a session without flat/bias, or with a raw dark group of
+    fewer than ``min_dark_frames`` (default 3) frames, must NOT crash and must
+    never silently abort the whole session or inject a noisy single-frame dark.
+    Instead it either confirms with ``on_insufficient_dark(n, min_dark_frames)``
+    or logs a loud named notice and returns ``stack-without-dark`` provenance.
+    """
+    import sys as _sys
+
+    out_dir = Path(out_dir)
+    calib: dict[str, Path] = {}
+    skipped: list[dict[str, Any]] = []
+    for kind in ("bias", "dark", "flat"):
+        paths = [Path(p) for p in (groups.get(kind) or ()) if Path(p).is_file()]
+        if not paths:
+            continue
+        if kind == "dark" and len(paths) < int(min_dark_frames):
+            proceed = True
+            if on_insufficient_dark is not None:
+                proceed = bool(on_insufficient_dark(len(paths), int(min_dark_frames)))
+            if not proceed:
+                raise StackError(
+                    f"pilot.run: raw dark group has {len(paths)} frame(s) "
+                    f"(< {min_dark_frames} minimum) and stack-without-dark was declined"
+                )
+            reason = f"fewer_than_{int(min_dark_frames)}_darks"
+            print(
+                f"astrostack: notice: raw dark group has {len(paths)} frame(s) "
+                f"(< {min_dark_frames} minimum) — proceeding stack-without-dark "
+                f"(AP-30, {reason})",
+                file=_sys.stderr,
+                flush=True,
+            )
+            skipped.append({
+                "kind": "dark",
+                "path": f"{len(paths)} raw frame(s)",
+                "reason": reason,
+                "policy": "stack-without-dark",
+                "n_frames": len(paths),
+            })
+            continue
+        calib[f"{kind}_path"] = calibration_master(kind, paths, out_dir)
+    return calib, skipped
 
 
 def _engine_facts(master: Path) -> dict[str, Any]:
@@ -376,9 +442,11 @@ class RunResult:
         colour calibration, ``finish`` by ``<stem>_finish.fits``.
         """
         base = [label for label in DECISION_FIELDS if label not in _APPLIED_LABELS]
-        if self.services is None:
-            return base
         covered: set = set()
+        if self.route == "fused_gpu":
+            covered.add("engine")
+        if self.services is None:
+            return [label for label in base if label not in covered]
         if self.services.palette or self.services.color_cal is not None:
             covered.add("colour")
         if self.services.finish_path is not None:
@@ -448,7 +516,13 @@ def format_audit(plan: Plan) -> str:
     return "\n".join(lines)
 
 
-def quality_gate_scores(frames, analysis, out_cache: dict | None = None) -> list:
+def quality_gate_scores(
+    frames,
+    analysis,
+    out_cache: dict | None = None,
+    *,
+    warm_needed: bool = False,
+) -> list:
     """The quality gate's per-frame scores (card 106).
 
     The brain's analysis already scored its sample with THIS SAME scorer
@@ -472,7 +546,31 @@ def quality_gate_scores(frames, analysis, out_cache: dict | None = None) -> list
 
     from astropy.io import fits as _fits
 
+    import inspect as _inspect
+
     from astrostack.integration.pipeline import assess_image_quality
+
+    _assess_kwargs = (
+        {"compute_background": False}
+        if "compute_background" in _inspect.signature(assess_image_quality).parameters
+        else {}
+    )
+
+    screening_stats_from_data = None
+    _stat_policy = None
+    detect_cfa_pattern = None
+    if out_cache is not None:
+        from astrostack.fits_stack import screening_stats_from_data
+        from astrostack.quality.auto_exclusion import ExclusionPolicy
+        from astrostack.fits_io import detect_cfa_pattern
+
+        _stat_policy = ExclusionPolicy()
+        if not warm_needed:
+            try:
+                from astrostack.cosmetic import class_mads_device_module
+                class_mads_device_module()
+            except Exception:
+                pass
 
     pre_scores = {
         Path(e["path"]).name: e.get("quality")
@@ -485,38 +583,25 @@ def quality_gate_scores(frames, analysis, out_cache: dict | None = None) -> list
     ]
     results: dict[int, float | None] = {}
 
-    _warm_needed = False
-    try:
-        _wf = float((config or {}).get("warm_fraction") or 0.0)
-        _warm_needed = _wf > 0.0
-    except Exception:
-        _warm_needed = False
-
-    def _screening_stats(f, data, raw=None) -> None:
+    def _screening_stats(f: Path, data, raw=None, hdr=None) -> None:
         # card 161 (user): the screening statistics ride THIS read (the same
         # float32 full-frame bytes the engine's ramp gate would re-read) --
         # identical values, one pass instead of two.
-        if out_cache is None:
+        if out_cache is None or screening_stats_from_data is None:
             return
         try:
-            from astrostack.fits_stack import screening_stats_from_data
-            from astrostack.quality.auto_exclusion import ExclusionPolicy
-
-            _hdr = _fits.getheader(f)
-            _pat = None
+            _hdr = hdr if hdr is not None else _fits.getheader(f)
             try:
-                from astrostack.fits_io import detect_cfa_pattern
-
-                _pat = detect_cfa_pattern(_hdr)
+                _pat = detect_cfa_pattern(_hdr) if detect_cfa_pattern is not None else None
             except Exception:
                 _pat = None
-            out_cache[f] = screening_stats_from_data(
+            out_cache[Path(f)] = screening_stats_from_data(
                 data, f, (data.shape[0], data.shape[1]),
-                stat_policy=ExclusionPolicy(),
+                stat_policy=_stat_policy,
                 cfa_pattern=_pat,
                 want_medians=True,
-                want_warm=_warm_needed,
-                want_class_mads=not _warm_needed,
+                want_warm=bool(warm_needed),
+                want_class_mads=not bool(warm_needed),
                 raw=raw,
             )
         except Exception:
@@ -525,10 +610,21 @@ def quality_gate_scores(frames, analysis, out_cache: dict | None = None) -> list
     def _score_one(item) -> None:
         index, f = item
         try:
-            data = np.asarray(_fits.getdata(f, memmap=False), dtype=np.float32)
+            if out_cache is not None:
+                with _fits.open(f, memmap=False) as _hdul:
+                    _raw = _hdul[0].data
+                    _hdr = _hdul[0].header
+            else:
+                _raw = _fits.getdata(f, memmap=False)
+                _hdr = None
+            data = np.asarray(_raw, dtype=np.float32)
             results[index] = (
-                float(assess_image_quality(data)["score"]) if data.size else None
+                float(assess_image_quality(data, **_assess_kwargs)["score"])
+                if data.size
+                else None
             )
+            if out_cache is not None and data.size:
+                _screening_stats(Path(f), data, raw=_raw, hdr=_hdr)
         except Exception:
             results[index] = None
 
@@ -537,7 +633,7 @@ def quality_gate_scores(frames, analysis, out_cache: dict | None = None) -> list
         import os as _os
         from concurrent.futures import ThreadPoolExecutor
 
-        workers = max(1, min(len(missing),
+        workers = max(1, min(8, len(missing),
                              math.ceil((_os.cpu_count() or 2) * 0.5)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(_score_one, missing))
@@ -566,7 +662,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         stage_trace=None,
         on_self_check: str = "raise",
         warm_site_map: Any = None,
-        dry_run: bool = False) -> RunResult:
+        dry_run: bool = False,
+        max_retries: int = 1) -> RunResult:
     """Execute the session through ``stack_fits`` — the only engine here.
 
     Parameters
@@ -617,6 +714,35 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         _warm_needed = False
     frames = resolve_frames(inputs)
     out = Path(output)
+    from astrostack.fits_io import unpack_compressed_fits_to_cache as _unpack_fits
+
+    frames, unpack_info = _unpack_fits(
+        frames, out.parent / f".{out.stem}_unpack_cache"
+    )
+    pre_calib_skipped: list[dict[str, Any]] = []
+    if calib:
+        calib_work = dict(calib)
+        existing_skipped = calib_work.pop("calib_skipped", None)
+        if existing_skipped:
+            pre_calib_skipped.extend(dict(item) for item in existing_skipped)
+        on_insuff_dark = calib_work.pop("on_insufficient_dark", None)
+        raw_groups: dict[str, Sequence[Path]] = {}
+        for g_kind in ("bias", "dark", "flat"):
+            g_key = f"{g_kind}_frames"
+            if g_key in calib_work:
+                g_vals = calib_work.pop(g_key)
+                if g_vals:
+                    raw_groups[g_kind] = g_vals
+        if raw_groups:
+            built_calib, grp_skipped = resolve_calibration_groups(
+                raw_groups,
+                out.parent,
+                on_insufficient_dark=on_insuff_dark,
+            )
+            for k, v in built_calib.items():
+                calib_work.setdefault(k, v)
+            pre_calib_skipped.extend(grp_skipped)
+        calib = calib_work or None
     if services is not None:
         from astrostack.integration.services import ServiceOptions
 
@@ -651,25 +777,37 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     # AP-20 M1 / card 141: the regime measurement layer — what is this
     # session, as data.  Classifies only where a named rule exists; every
     # unmeasured axis stays "unknown" (never a borrowed threshold).
+    an = dict(analysis) if analysis is not None else None
+    if plan is None:
+        _report(progress_callback, "Analyzing dataset", 0.02)
+        _t_an = time.perf_counter()
+        if an is None:
+            an = analyze(frames)
+        _phases["pre_analyze_s"] = round(time.perf_counter() - _t_an, 3)
+
     regime_info: Any = None
     try:
         from astrostack.pilot.regime import infer_regime
 
-        regime_info = infer_regime(_first_header(frames), analysis or {})
+        regime_info = infer_regime(_first_header(frames), an or {})
     except Exception as exc:
         regime_info = {"error": f"{type(exc).__name__}: {exc}"}
 
     if plan is None:
-        _report(progress_callback, "Analyzing dataset", 0.02)
-        an = dict(analysis) if analysis is not None else analyze(frames)
         _report(progress_callback, "Planning decisions", 0.05)
+        _t_pl = time.perf_counter()
         plan = plan_for(an, pinned=pinned, recommendation=recommendation,
-                        rotation_decision=rotation_decision)
+                        rotation_decision=rotation_decision,
+                        regime=regime_info if isinstance(regime_info, dict) and "error" not in regime_info else None)
+        _phases["pre_plan_s"] = round(time.perf_counter() - _t_pl, 3)
 
     kwargs = to_stack_kwargs(plan)
     if tile_mb is not None:
         kwargs["tile_mb"] = int(tile_mb)
+    calib_skipped: list[dict[str, str]] = []
     if calib:
+        import sys as _sys_cal
+
         allowed = {"bias_path", "dark_path", "flat_path", "dark_optim",
                    "dark_bias_subtracted"}
         unknown = set(calib) - allowed
@@ -677,8 +815,30 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             raise StackError(
                 f"pilot.run: calibration keys the engine does not take: "
                 f"{sorted(unknown)} — fix the caller, do not drop them")
-        kwargs.update({k: (Path(v) if v not in (None, False, True) else v)
-                       for k, v in calib.items()})
+        for k, v in calib.items():
+            if k in {"bias_path", "dark_path", "flat_path"} and v is not None:
+                cp = Path(v)
+                try:
+                    ok_cal = cp.is_file() and cp.stat().st_size > 0
+                except OSError:
+                    ok_cal = False
+                if not ok_cal:
+                    kind = k.removesuffix("_path")
+                    calib_skipped.append({
+                        "kind": kind,
+                        "path": str(cp),
+                        "reason": "missing_or_empty_file",
+                    })
+                    print(
+                        f"astrostack: notice: calibration skipped ({kind}: "
+                        f"missing_or_empty_file — {cp}; proceeding without {kind})",
+                        file=_sys_cal.stderr,
+                        flush=True,
+                    )
+                    continue
+                kwargs[k] = cp
+            else:
+                kwargs[k] = v
     if wcs_header:
         kwargs["wcs_header"] = dict(wcs_header)
 
@@ -686,6 +846,22 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         return RunResult(plan=plan, master=out, audit=audit_path_for(out),
                          kwargs=kwargs, n_frames=len(frames), seconds=0.0,
                          engine_facts={"_dry_run": True})
+
+    # AP-30 pre-flight disk check: fail loudly before touching pixels if
+    # output or TEMP lacks space for master + cache + temp intermediates.
+    from astrostack.pilot.estimate import check_disk_space as _check_disk_space
+
+    _est_out_px = (
+        int(_est.out_px)
+        if isinstance(_est, object) and getattr(_est, "out_px", 0)
+        else _session_pixels(frames)[1]
+    )
+    _check_disk_space(
+        out,
+        len(frames),
+        _est_out_px,
+        with_services=services is not None,
+    )
 
     # Card 64 / M4a: the plan's quality_threshold reaches pixels — every
     # frame is scored with the SAME scorer the brain's scale comes from
@@ -695,14 +871,19 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     # per frame: the RAM path paid the same; AP-21's stream pass can fold it
     # into an existing traversal later (Đ4 note, card 64 §3).
     quality_gate_info = None
+    _warm_needed = bool(plan.warm_fraction.value > 0)
     if plan.quality_threshold.value > 0:
         _report(progress_callback, "Quality gate", 0.07)
+        _t_qg = time.perf_counter()
         import numpy as np
         from astropy.io import fits as _fits
 
         from astrostack.integration.pipeline import assess_image_quality
 
-        scored: list = quality_gate_scores(frames, analysis, out_cache=screening_cache)
+        scored: list = quality_gate_scores(
+            frames, an, out_cache=screening_cache, warm_needed=_warm_needed
+        )
+        _phases["pre_quality_gate_s"] = round(time.perf_counter() - _t_qg, 3)
         keep = select_frames_by_quality(
             scored, float(plan.quality_threshold.value)
         )
@@ -729,23 +910,25 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 "lower the threshold — nothing to stack"
             )
 
-    # card 161c: the screening statistics ride the quality gate's own reads.
-    # The warm-flag MASK is computed only when warm_fraction > 0 (at 0.0 it
-    # cannot change a pixel and the audits record warm_sites: null either
-    # way); the class_mads always ride on the DEVICE path (22 ms, GIL-free).
+    # card 161c: only compute screening statistics for frames not already
+    # populated by quality_gate_scores (e.g. the 10-frame analyze sample or
+    # when quality_threshold == 0) — Chronos Đ4: never re-read 100 frames.
     if screening_cache is not None:
-        from concurrent.futures import ThreadPoolExecutor as _ThPool
+        _missing_screen = [str(f) for f in frames if Path(f) not in screening_cache]
+        if _missing_screen:
+            _t_sf = time.perf_counter()
+            from concurrent.futures import ThreadPoolExecutor as _ThPool
+            from functools import partial as _partial
 
-        from astrostack.fits_stack import screening_stats_for_path
+            from astrostack.fits_stack import screening_stats_for_path
 
-        from functools import partial as _partial
-
-        with _ThPool(max_workers=min(10, max(2, len(frames)))) as _pool:
-            for _k, _res in _pool.map(
-                _partial(screening_stats_for_path, want_warm=_warm_needed),
-                [str(f) for f in frames],
-            ):
-                screening_cache[Path(_k)] = _res
+            with _ThPool(max_workers=min(10, max(2, len(_missing_screen)))) as _pool:
+                for _k, _res in _pool.map(
+                    _partial(screening_stats_for_path, want_warm=_warm_needed),
+                    _missing_screen,
+                ):
+                    screening_cache[Path(_k)] = _res
+            _phases["pre_screen_fill_s"] = round(time.perf_counter() - _t_sf, 3)
 
     # Card 70 / AP-24: the session's repeat-site warm/hot map — sites flagged
     # in >= 75 % of the frames at the same detector coordinate are thermal
@@ -800,21 +983,72 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                   file=_sys.stderr, flush=True)
             warm_map, warm_map_info = None, {"error": str(exc)}
     route = stack_route(plan)
+    fused_eligible = False
+    fused_blockers: list[str] = []
+    engine_choice = str(plan.engine.value)
+    if route == "stack_fits" and engine_choice in ("auto", "fused"):
+        if bool(plan.drizzle.value):
+            fused_blockers.append("drizzle=True")
+        if bool(plan.cfa_split.value):
+            fused_blockers.append("cfa_split=True")
+        if str(plan.device.value) == "cpu":
+            fused_blockers.append("device=cpu")
+        if str(plan.registration_model.value) != "translation":
+            fused_blockers.append(
+                f"registration_model={plan.registration_model.value}"
+            )
+        if str(plan.combine.value) not in ("mean", "sigma-clip", "hybrid"):
+            fused_blockers.append(f"combine={plan.combine.value}")
+        if resume:
+            fused_blockers.append("resume=True")
+        if warm_map_info and int(warm_map_info.get("n_sites", 0) or 0) > 0:
+            fused_blockers.append("AP-24 warm_site_map has repeat sites")
+        if len(frames) < 2:
+            fused_blockers.append("n_frames < 2")
+        if not fused_blockers:
+            from astropy.io import fits as _fits
+            from astrostack import device as _device
+            from astrostack.fits_io import detect_cfa_pattern as _detect_cfa
+
+            hdr0 = _fits.getheader(frames[0])
+            shape0 = (int(hdr0.get("NAXIS2", 0)), int(hdr0.get("NAXIS1", 0)))
+            if _detect_cfa(hdr0, None, shape0) is None:
+                fused_blockers.append("mono/non-Bayer input")
+            elif engine_choice == "auto" and shape0[0] * shape0[1] < 2_000_000:
+                fused_blockers.append("frame < 2 Mpx (tiled cost lower)")
+            elif not _device.gpu_available():
+                fused_blockers.append("CUDA unavailable")
+        if not fused_blockers:
+            fused_eligible = True
+            route = "fused_gpu"
+        elif engine_choice == "fused":
+            raise StackError(
+                "pilot.run: engine='fused' requested but ineligible: "
+                + "; ".join(fused_blockers)
+            )
+        else:
+            print(
+                "astrostack: notice: pilot engine=auto using tiled ("
+                + "; ".join(fused_blockers) + ")",
+                file=_sys.stderr, flush=True,
+            )
+
     _report(progress_callback, f"Stacking {len(frames)} frames "
                               f"({plan.combine.value if hasattr(plan.combine, 'value') else plan.combine})",
             0.10)
     t0 = time.perf_counter()
     if warm_map is not None and warm_map_info is not None:
-        warm_map_info["applied"] = (route != "drizzle_v2")
+        warm_map_info["applied"] = (route == "stack_fits")
         if route == "drizzle_v2":
             warm_map_info["why_not"] = (
                 "stack_drizzle_v2 has no site-repair input yet (card 70)")
+        elif route == "fused_gpu":
+            warm_map_info["why_not"] = (
+                "fused engine has 0 AP-24 repeat sites needed here")
     if route == "drizzle_v2":
         # Card 64 / M4b: the plan's drizzle_engine decision DISPATCHES — the
-        # same v2 engine the CLI honours.  scale/pixfrac have no plan fields
-        # yet (the --sigma class of gap, card 57 §3): the CLI's defaults are
-        # the contract.  output_mode="rgb" matches the pilot's master layout
-        # (3,H,W), debayered exactly once from the raw-CFA drizzle.
+        # same v2 engine the CLI honours.  output_mode="rgb" matches the
+        # pilot's master layout (3,H,W) and requires scale=1.0 (drizzle_rgb.py).
         from astrostack.stacking.drizzle_v2_stack import stack_drizzle_v2
 
         if resume:
@@ -823,7 +1057,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 "route; run without resume")
         stack_drizzle_v2(
             [str(f) for f in frames], out,
-            scale=2.0, pixfrac=0.9,
+            scale=1.0, pixfrac=0.9,
             normalize=str(plan.normalize.value),
             bias_path=(calib or {}).get("bias_path"),
             dark_path=(calib or {}).get("dark_path"),
@@ -835,8 +1069,55 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             device=str(plan.device.value),
             overwrite=overwrite,
         )
+    elif route == "fused_gpu":
+        from astrostack.stacking.fused_gpu import stack_fused_gpu
+
+        _t_engine_start = time.perf_counter()
+        _phases["pre_analysis_s"] = round(_t_engine_start - _t_run_start, 3)
+        try:
+            from astrostack.fits_io import io_read_stats as _irs
+
+            _io_mark = _irs()
+        except Exception:
+            _io_mark = {"calls": 0, "seconds": 0.0, "bytes": 0}
+        _comb_map = {"mean": "mean", "sigma-clip": "sigma", "hybrid": "hybrid"}
+        stack_fused_gpu(
+            [str(f) for f in frames], out,
+            warm_fraction=float(plan.warm_fraction.value),
+            bias_path=(calib or {}).get("bias_path"),
+            dark_path=(calib or {}).get("dark_path"),
+            flat_path=(calib or {}).get("flat_path"),
+            dark_bias_subtracted=bool((calib or {}).get("dark_bias_subtracted")),
+            combine=_comb_map[str(plan.combine.value)],
+            normalize=str(plan.normalize.value),
+            auto_exclude=bool(plan.auto_exclude.value),
+            registration_model="translation",
+            equalize_cfa=bool(plan.equalize_cfa.value),
+            overwrite=overwrite,
+            resume=resume,
+        )
     else:
         from astrostack.fits_stack import stack_fits
+
+        if (
+            _est is not None
+            and _est.streamed
+            and _est.free_ram_bytes
+            and tile_mb is None
+            and "tile_mb" not in plan.pinned
+        ):
+            from astrostack.pilot.estimate import FREE_RAM_SHARE
+
+            _max_tile_mb = max(
+                16,
+                min(
+                    128,
+                    int((_est.free_ram_bytes * FREE_RAM_SHARE) // (4 * 1024 * 1024)),
+                ),
+            )
+            kwargs["tile_mb"] = min(
+                int(kwargs.get("tile_mb") or _max_tile_mb), _max_tile_mb
+            )
 
         _t_engine_start = time.perf_counter()
         _phases["pre_analysis_s"] = round(_t_engine_start - _t_run_start, 3)
@@ -848,7 +1129,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             _io_mark = {"calls": 0, "seconds": 0.0, "bytes": 0}
         stack_fits(input_paths=[str(f) for f in frames], output_path=str(out),
                    screening_cache=screening_cache,
-                  warm_site_map=warm_map,
+                   warm_site_map=warm_map,
                    overwrite=overwrite, resume=resume, **kwargs)
     seconds = time.perf_counter() - t0
 
@@ -859,6 +1140,26 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             "'two sources of truth')")
 
     facts = _engine_facts(out)
+    all_calib_skipped = list(pre_calib_skipped) + list(calib_skipped)
+    if all_calib_skipped:
+        facts["calib_skipped"] = all_calib_skipped
+        _dark_skip = next((s for s in all_calib_skipped if s.get("kind") == "dark"), None)
+        if _dark_skip is not None:
+            try:
+                from astropy.io import fits as _fits
+
+                _fits.setval(
+                    out,
+                    "DARKSKIP",
+                    value=str(_dark_skip.get("reason", "skipped"))[:68],
+                    comment="AP-30 stack-without-dark provenance",
+                )
+            except Exception:
+                pass
+    if unpack_info.get("compressed"):
+        facts["unpack_cache"] = dict(unpack_info)
+    if _est is not None and _est.streamed:
+        facts["streamed"] = True
     if stage_trace is not None:
         # The stage view (card 136): what the engine master looks like
         # before any service touches it.  A debug surface only — the
@@ -1031,6 +1332,114 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             "warnings": list(verdict.warnings),
             "measured": verdict.measured,
         }
+
+    # AP-20 M3 + M4: post-run verification using the already-computed
+    # self_check_info (zero extra measure_master_evidence calls on happy path),
+    # with bounded retry (MAX_RETRIES=1, cap 2, never overrides user pin).
+    retry_history: list[dict[str, Any]] = []
+    retry_stopped_reason: str | None = None
+    _m4_cap = max(0, min(2, int(max_retries)))
+    _tried_actions: set[str] = set()
+
+    def _pick_remediation(cur_plan: Plan, failed_axes: tuple[str, ...]):
+        candidates: list[tuple[str, str, str, Any, str]] = []
+        axes = set(failed_axes)
+        if axes & {"fwhm_widened", "reg_degraded", "low_peak_sky"}:
+            if cur_plan.registration_model.value != "star":
+                candidates.append((
+                    "switch_reg_star", "registration_model", "registration_model",
+                    "star", "M4 retry: switch registration_model to 'star'",
+                ))
+        if axes & {"excess_drop", "low_n_stars", "low_n_stacked", "self_check"}:
+            if float(cur_plan.quality_threshold.value) > 0.0:
+                candidates.append((
+                    "relax_quality_threshold", "quality_threshold", "quality_threshold",
+                    0.0, "M4 retry: relax quality_threshold to 0.0",
+                ))
+        if "delta_e_sky_high" in axes:
+            if not cur_plan.equalize_cfa.value and not cur_plan.cfa_split.value:
+                candidates.append((
+                    "enable_equalize_cfa", "equalize_cfa", "equalize_cfa",
+                    True, "M4 retry: enable equalize_cfa",
+                ))
+        for cand in candidates:
+            akey, pin_name, _attr, _val, _why = cand
+            if akey in _tried_actions:
+                continue
+            if pin_name in cur_plan.pinned:
+                return None, "retry_blocked_by_pin"
+            return cand, None
+        return None, "no_remediation_available"
+
+    if (
+        self_check_info is not None
+        and _m4_cap > 0
+        and isinstance(regime_info, dict)
+        and "error" not in regime_info
+    ):
+        from astrostack.pilot.regime import verify_regime_outcome
+
+        for _attempt in range(_m4_cap + 1):
+            _m3_v = verify_regime_outcome(regime_info, None, self_check_info)
+            if _m3_v.ok:
+                break
+            if _attempt >= _m4_cap:
+                retry_stopped_reason = "max_retries_reached"
+                break
+            cand, stop_rsn = _pick_remediation(plan, _m3_v.failed_axes)
+            if cand is None:
+                retry_stopped_reason = stop_rsn
+                break
+            akey, _pin, attr, new_val, why = cand
+            _tried_actions.add(akey)
+            from dataclasses import replace as _dc_replace
+            from astrostack.pilot.plan import EngineChoice as _EC
+
+            plan = _dc_replace(
+                plan,
+                **{attr: _EC(new_val, why, "AP-20 M4 bounded retry", "m4_retry")},
+            )
+            kwargs = to_stack_kwargs(plan)
+            if tile_mb is not None:
+                kwargs["tile_mb"] = int(tile_mb)
+            from astrostack.fits_stack import stack_fits as _sf_m4
+
+            _sf_m4(
+                input_paths=[str(f) for f in frames],
+                output_path=str(out),
+                screening_cache=screening_cache,
+                warm_site_map=warm_map,
+                overwrite=True,
+                resume=False,
+                **kwargs,
+            )
+            facts = _engine_facts(out)
+            if all_calib_skipped:
+                facts["calib_skipped"] = all_calib_skipped
+            if unpack_info.get("compressed"):
+                facts["unpack_cache"] = dict(unpack_info)
+            retry_history.append({
+                "attempt": _attempt + 1,
+                "failed_axes": list(_m3_v.failed_axes),
+                "action": akey,
+                "new_value": new_val,
+            })
+            _ev_r = measure_master_evidence(
+                np.asarray(fits.getdata(out), dtype=np.float32),
+                session_fwhm_px=session_fwhm,
+            )
+            _v_r = _run_self_check(_ev_r)
+            self_check_info = {
+                "ok": _v_r.ok,
+                "reasons": list(_v_r.reasons),
+                "warnings": list(_v_r.warnings),
+                "measured": _v_r.measured,
+            }
+
+    if retry_history:
+        facts["retry_history"] = retry_history
+    if retry_stopped_reason is not None:
+        facts["retry_stopped_reason"] = retry_stopped_reason
     # AP-31(a) / card 140: what actually happened is compared against the
     # promise, and the counted sample teaches the NEXT estimate (runs under
     # 5 s / failed never count — card 95 §6.1).  The history write cannot
@@ -1128,6 +1537,11 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     # WB / PCC) and `finish` (the auto-finish chain) used to report
     # applied=false even when both ran.
     plan_audit = _plan_dict(plan)
+    if route == "fused_gpu":
+        plan_audit["engine"]["applied"] = True
+        plan_audit["engine"]["applied_by"] = (
+            "stack_fused_gpu (Pha 2 / card 49 / AP-12)"
+        )
     if services_result is not None:
         ran = set(getattr(services_result, "applied", []) or [])
         if "auto_finish" in ran or getattr(services_result, "finish_path", None):

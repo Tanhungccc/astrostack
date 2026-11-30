@@ -202,23 +202,24 @@ def _corner(dt, rot, *, usable=True, excess=None):
 
 
 def test_rule_refuses_to_choose_translation_without_an_established_bound():
-    """The default answer is ``star``, and the reason carries the A/B numbers.
-
-    Card 52's A/B on the gated tiled route (same 4 frames, same rectangle):
-    translation lost fwhm 3.778 vs 3.427 (-9.3 %), n_stars 132 vs 162, peak/sky
-    10.50 vs 11.17 at a measured corner displacement of only 0.16 px.  That
-    falsifies the 1.5 px bound this rule first used, and no replacement has been
-    measured -- so the honest implementation declines to invent one and says so.
-    """
-    d = choose_registration_model([_corner(1670, 0.05), _corner(3330, 0.04)])
+    """Explicit ``max_corner_px=None`` falls back to ``star`` with the A/B reason."""
+    d = choose_registration_model([_corner(1670, 0.05), _corner(3330, 0.04)],
+                                  max_corner_px=None)
     assert d.value == "star"
     assert d.evidence["limit_established"] is False
     assert "3.778" in d.reason and "AP-7b" in d.reason
 
 
 def test_no_established_bound_is_a_constant_with_a_reason():
-    """If someone sets SAFE_CORNER_PX, they must have measured the curve first."""
-    assert SAFE_CORNER_PX is None
+    """AP-7b established SAFE_CORNER_PX = 0.4 superpixel px across 4 real fields."""
+    assert SAFE_CORNER_PX == pytest.approx(0.4)
+    # 0.02 deg at 1536x1080 -> 0.328 px <= 0.4 px -> translation
+    d_ok = choose_registration_model([_corner(600, 0.02), _corner(1200, 0.015)])
+    assert d_ok.value == "translation"
+    assert d_ok.evidence["limit_established"] is True
+    # 0.05 deg at 1536x1080 -> 0.82 px > 0.4 px -> star
+    d_hi = choose_registration_model([_corner(1670, 0.05), _corner(3330, 0.04)])
+    assert d_hi.value == "star"
 
 
 def test_rule_chooses_translation_only_against_an_established_bound():

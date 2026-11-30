@@ -55,6 +55,7 @@ from typing import Any, Sequence
 __all__ = [
     "Estimate", "RunSample", "RunHistory",
     "estimate_run", "model_wall_s", "need_ram_bytes", "disk_bytes",
+    "check_disk_space",
     "load_history", "save_history", "history_path", "peak_ram_mb",
 ]
 
@@ -108,6 +109,67 @@ def disk_bytes(out_px: int, *, with_services: bool) -> int:
     """Bytes to write: the master alone, or master + the finish chain copy."""
     copies = 2 if with_services else 1
     return int(out_px * MASTER_BYTES_PER_PX * copies) + DISK_PAD_BYTES
+
+
+def _existing_anchor(path: Path) -> Path:
+    cur = path.resolve()
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    return cur
+
+
+def check_disk_space(
+    out_path: Path,
+    n_frames: int,
+    out_px: int,
+    *,
+    with_services: bool,
+    temp_dir: Path | None = None,
+    margin_bytes: int = 128 << 20,
+) -> dict[str, Any]:
+    """AP-30 pre-flight disk check on output and TEMP volumes.
+
+    Raises :class:`astrostack.exceptions.StackError` before any heavy I/O when
+    free space is below the estimated master + cache + temp requirement.
+    """
+    import shutil
+    import tempfile
+
+    from astrostack.errors import StackError
+
+    cache_bytes = max(0, int(n_frames)) * 512
+    out_need = disk_bytes(out_px, with_services=with_services) + cache_bytes + margin_bytes
+    temp_need = (
+        (disk_bytes(out_px, with_services=True) + margin_bytes)
+        if with_services
+        else margin_bytes
+    )
+
+    out_anchor = _existing_anchor(out_path.parent)
+    temp_anchor = _existing_anchor(temp_dir or Path(tempfile.gettempdir()))
+    out_free = shutil.disk_usage(out_anchor).free
+    temp_free = shutil.disk_usage(temp_anchor).free
+
+    if out_free < out_need:
+        raise StackError(
+            f"Insufficient disk space at {out_anchor}: need "
+            f"{out_need / (1024**2):.1f} MB (master/cache + safety margin), "
+            f"available {out_free / (1024**2):.1f} MB."
+        )
+    if temp_free < temp_need:
+        raise StackError(
+            f"Insufficient TEMP disk space at {temp_anchor}: need "
+            f"{temp_need / (1024**2):.1f} MB, available "
+            f"{temp_free / (1024**2):.1f} MB."
+        )
+    return {
+        "out_anchor": str(out_anchor),
+        "out_free_mb": round(out_free / (1024**2), 1),
+        "out_need_mb": round(out_need / (1024**2), 1),
+        "temp_anchor": str(temp_anchor),
+        "temp_free_mb": round(temp_free / (1024**2), 1),
+        "temp_need_mb": round(temp_need / (1024**2), 1),
+    }
 
 
 @dataclass(frozen=True)
