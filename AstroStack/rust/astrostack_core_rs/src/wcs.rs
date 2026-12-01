@@ -1,12 +1,24 @@
-//! Pure-Rust CPU core for AP-32 (`wcs` submodule):
-//! 8-direction Decoy-Poisson WCS verification + effective focal length calculation.
+//! Pure-Rust CPU core for AP-32 & AP-33 (`wcs` submodule):
+//! - AP-32: 8-direction Decoy-Poisson WCS verification + effective focal length
+//! - AP-33: Packed 6-byte star index via `memmap2` singleton + Dominance Distance + hard `deadline_ms`
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
+use memmap2::Mmap;
+#[cfg(feature = "python-module")]
+use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 #[cfg(feature = "python-module")]
 use pyo3::prelude::*;
+#[cfg(feature = "python-module")]
+use pyo3::types::PyDict;
 
 pub const ARCSEC_PER_RAD_MM: f64 = 206.26480624709636;
 
@@ -335,6 +347,823 @@ pub fn effective_focal_length_mm_core(
     Ok(ARCSEC_PER_RAD_MM * pixel_size_um / plate_scale_arcsec_per_px)
 }
 
+// ---------------------------------------------------------------------------
+// AP-33: Memmap 6-byte star index + Dominance Distance + hard deadline_ms
+// ---------------------------------------------------------------------------
+
+const INDEX_MAGIC: &[u8; 8] = b"ASTIDX01";
+const INDEX_HEADER_BYTES: usize = 32;
+const INDEX_RECORD_BYTES: usize = 6;
+const Q20_MAX: f64 = 1_048_575.0; // 2^20 - 1
+
+#[derive(Debug)]
+pub struct MmapStarIndex {
+    mmap: Mmap,
+    pub n_stars: usize,
+    star_offset: usize,
+}
+
+static MMAP_INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<MmapStarIndex>>>> = OnceLock::new();
+
+fn mmap_cache() -> &'static Mutex<HashMap<PathBuf, Arc<MmapStarIndex>>> {
+    MMAP_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[inline]
+fn encode_star_6b(ra_deg: f64, dec_deg: f64, mag: f64) -> ([u8; 6], u32, u32, u8) {
+    let ra_wrap = ra_deg.rem_euclid(360.0);
+    let dec_clamp = dec_deg.clamp(-90.0, 90.0);
+    let ra_q = ((ra_wrap / 360.0) * Q20_MAX).round().clamp(0.0, Q20_MAX) as u32;
+    let dec_q = (((dec_clamp + 90.0) / 180.0) * Q20_MAX)
+        .round()
+        .clamp(0.0, Q20_MAX) as u32;
+    let mag_q = (((mag + 2.0) * 10.0).round().clamp(0.0, 255.0)) as u8;
+    let word: u64 = (ra_q as u64) | ((dec_q as u64) << 20) | ((mag_q as u64) << 40);
+    let le = word.to_le_bytes();
+    (
+        [le[0], le[1], le[2], le[3], le[4], le[5]],
+        dec_q,
+        ra_q,
+        mag_q,
+    )
+}
+
+#[inline]
+fn decode_star_6b(rec: &[u8]) -> (f64, f64, f64, u32) {
+    let word = u64::from_le_bytes([rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], 0, 0]);
+    let ra_q = (word & 0xF_FFFF) as u32;
+    let dec_q = ((word >> 20) & 0xF_FFFF) as u32;
+    let mag_q = ((word >> 40) & 0xFF) as u8;
+    let ra_deg = (ra_q as f64 / Q20_MAX) * 360.0;
+    let dec_deg = (dec_q as f64 / Q20_MAX) * 180.0 - 90.0;
+    let mag = (mag_q as f64 / 10.0) - 2.0;
+    (ra_deg, dec_deg, mag, dec_q)
+}
+
+pub fn build_star_index_file_core(
+    path: &Path,
+    ra_deg: &[f64],
+    dec_deg: &[f64],
+    mag: &[f64],
+) -> Result<usize, String> {
+    if ra_deg.len() != dec_deg.len() || ra_deg.len() != mag.len() {
+        return Err("ra_deg, dec_deg, mag length mismatch".to_string());
+    }
+    let mut records: Vec<(u32, u32, u8, [u8; 6])> = Vec::with_capacity(ra_deg.len());
+    for i in 0..ra_deg.len() {
+        let (ra, dec, m) = (ra_deg[i], dec_deg[i], mag[i]);
+        if ra.is_finite() && dec.is_finite() && m.is_finite() {
+            let (bytes, dec_q, ra_q, mag_q) = encode_star_6b(ra, dec, m);
+            records.push((dec_q, ra_q, mag_q, bytes));
+        }
+    }
+    records.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let n_stars = records.len();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    }
+
+    let tmp_path = path.with_extension("astidx.tmp");
+    {
+        let mut f =
+            File::create(&tmp_path).map_err(|e| format!("create temp index failed: {e}"))?;
+        let mut hdr = [0_u8; INDEX_HEADER_BYTES];
+        hdr[0..8].copy_from_slice(INDEX_MAGIC);
+        hdr[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(n_stars as u32).to_le_bytes());
+        hdr[16..24].copy_from_slice(&(INDEX_HEADER_BYTES as u64).to_le_bytes());
+        hdr[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        f.write_all(&hdr)
+            .map_err(|e| format!("write header failed: {e}"))?;
+        let mut buf = Vec::with_capacity(n_stars * INDEX_RECORD_BYTES);
+        for (_, _, _, bytes) in &records {
+            buf.extend_from_slice(bytes);
+        }
+        f.write_all(&buf)
+            .map_err(|e| format!("write records failed: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("sync index failed: {e}"))?;
+    }
+    fs::rename(&tmp_path, path).map_err(|e| format!("atomic rename failed: {e}"))?;
+    // Invalidate any stale singleton entry for the same path
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut guard) = mmap_cache().lock() {
+        guard.remove(&key);
+        guard.remove(path);
+    }
+    Ok(n_stars)
+}
+
+pub fn open_or_get_mmap_index(path: &Path) -> Result<(Arc<MmapStarIndex>, bool, f64), String> {
+    let t0 = Instant::now();
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    {
+        let guard = mmap_cache()
+            .lock()
+            .map_err(|_| "mmap singleton cache lock poisoned".to_string())?;
+        if let Some(existing) = guard.get(&key) {
+            return Ok((
+                Arc::clone(existing),
+                true,
+                t0.elapsed().as_secs_f64() * 1000.0,
+            ));
+        }
+    }
+
+    let file = File::open(&key).map_err(|e| format!("open star index failed: {e}"))?;
+    // SAFETY: `.astidx` files are written atomically and opened read-only for immutable memory mapping.
+    // The header magic, offsets, and total file size are verified immediately before any slice access.
+    #[allow(unsafe_code)]
+    let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("memmap2::Mmap::map failed: {e}"))? };
+
+    if mmap.len() < INDEX_HEADER_BYTES || &mmap[0..8] != INDEX_MAGIC {
+        return Err("Invalid .astidx header magic".to_string());
+    }
+    let version = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
+    if version != 1 {
+        return Err(format!("Unsupported .astidx version: {version}"));
+    }
+    let n_stars = u32::from_le_bytes(mmap[12..16].try_into().unwrap()) as usize;
+    let star_offset = u64::from_le_bytes(mmap[16..24].try_into().unwrap()) as usize;
+    let needed = star_offset
+        .checked_add(n_stars * INDEX_RECORD_BYTES)
+        .ok_or_else(|| "star index size overflow".to_string())?;
+    if mmap.len() < needed {
+        return Err(format!(
+            "Truncated .astidx file: len {} < required {}",
+            mmap.len(),
+            needed
+        ));
+    }
+
+    let entry = Arc::new(MmapStarIndex {
+        mmap,
+        n_stars,
+        star_offset,
+    });
+    let mut guard = mmap_cache()
+        .lock()
+        .map_err(|_| "mmap singleton cache lock poisoned".to_string())?;
+    guard.insert(key, Arc::clone(&entry));
+    Ok((entry, false, t0.elapsed().as_secs_f64() * 1000.0))
+}
+
+#[inline]
+fn radec_to_vec3(ra_deg: f64, dec_deg: f64) -> [f64; 3] {
+    let ra = ra_deg.to_radians();
+    let dec = dec_deg.to_radians();
+    let cd = dec.cos();
+    [cd * ra.cos(), cd * ra.sin(), dec.sin()]
+}
+
+impl MmapStarIndex {
+    fn dec_q_at(&self, idx: usize) -> u32 {
+        let off = self.star_offset + idx * INDEX_RECORD_BYTES;
+        let b = &self.mmap[off..off + INDEX_RECORD_BYTES];
+        let word = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0]);
+        ((word >> 20) & 0xF_FFFF) as u32
+    }
+
+    fn lower_bound_dec_q(&self, target: u32) -> usize {
+        let mut lo = 0_usize;
+        let mut hi = self.n_stars;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.dec_q_at(mid) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    pub fn query_cone(
+        &self,
+        ra_deg: f64,
+        dec_deg: f64,
+        radius_deg: f64,
+        max_stars: usize,
+    ) -> Vec<(f64, f64, f64)> {
+        if self.n_stars == 0 || radius_deg <= 0.0 {
+            return Vec::new();
+        }
+        let dec_lo = (dec_deg - radius_deg).clamp(-90.0, 90.0);
+        let dec_hi = (dec_deg + radius_deg).clamp(-90.0, 90.0);
+        let dq_lo = (((dec_lo + 90.0) / 180.0) * Q20_MAX)
+            .floor()
+            .clamp(0.0, Q20_MAX) as u32;
+        let dq_hi = (((dec_hi + 90.0) / 180.0) * Q20_MAX)
+            .ceil()
+            .clamp(0.0, Q20_MAX) as u32;
+
+        let i_start = self.lower_bound_dec_q(dq_lo);
+        let i_end = self.lower_bound_dec_q(dq_hi.saturating_add(1));
+
+        let center = radec_to_vec3(ra_deg.rem_euclid(360.0), dec_deg.clamp(-90.0, 90.0));
+        let max_chord2 = {
+            let half = (radius_deg.min(180.0).to_radians() * 0.5).sin();
+            4.0 * half * half
+        };
+
+        let mut hits: Vec<(f64, f64, f64)> = Vec::new();
+        for idx in i_start..i_end {
+            let off = self.star_offset + idx * INDEX_RECORD_BYTES;
+            let (s_ra, s_dec, s_mag, _) = decode_star_6b(&self.mmap[off..off + INDEX_RECORD_BYTES]);
+            let p = radec_to_vec3(s_ra, s_dec);
+            let dx = p[0] - center[0];
+            let dy = p[1] - center[1];
+            let dz = p[2] - center[2];
+            if dx * dx + dy * dy + dz * dz <= max_chord2 {
+                hits.push((s_ra, s_dec, s_mag));
+            }
+        }
+        hits.sort_unstable_by(|a, b| a.2.total_cmp(&b.2));
+        if max_stars > 0 && hits.len() > max_stars {
+            hits.truncate(max_stars);
+        }
+        hits
+    }
+}
+
+/// Dominance Distance star selection (clean-room skyshot-solver Apache-2.0 pattern).
+///
+/// For each star `i`, `d_i = min_{j : flux[j] > flux[i]} hypot(x_i - x_j, y_i - y_j)`.
+/// The globally brightest star receives the bounding-box diagonal. Ranking is
+/// invariant under any strictly monotone brightness transformation (exposure/gain).
+pub fn select_dominance_stars_core(
+    xy: &[(f64, f64)],
+    flux: &[f64],
+    max_stars: usize,
+) -> Result<(Vec<usize>, Vec<f64>), String> {
+    if xy.len() != flux.len() {
+        return Err("xy and flux length mismatch".to_string());
+    }
+    let n = xy.len();
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    for (i, (&(x, y), &f)) in xy.iter().zip(flux.iter()).enumerate() {
+        if x.is_finite() && y.is_finite() && f.is_finite() {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            order.push(i);
+        }
+    }
+    if order.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2))
+        .sqrt()
+        .max(1.0);
+    // Descending by flux; ties broken deterministically by original index
+    order.sort_unstable_by(|&a, &b| flux[b].total_cmp(&flux[a]).then(a.cmp(&b)));
+
+    let m = order.len();
+    let mut dom = vec![diag; m];
+    for rank in 1..m {
+        let i = order[rank];
+        let (xi, yi) = xy[i];
+        let fi = flux[i];
+        let mut best_d2 = f64::INFINITY;
+        for &j in &order[0..rank] {
+            if flux[j] > fi {
+                let dx = xi - xy[j].0;
+                let dy = yi - xy[j].1;
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                }
+            }
+        }
+        dom[rank] = if best_d2.is_finite() {
+            best_d2.sqrt()
+        } else {
+            diag
+        };
+    }
+
+    let mut paired: Vec<(usize, f64, f64)> = order
+        .into_iter()
+        .zip(dom)
+        .map(|(idx, d)| (idx, d, flux[idx]))
+        .collect();
+    paired.sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then(b.2.total_cmp(&a.2))
+            .then(a.0.cmp(&b.0))
+    });
+
+    let keep = if max_stars > 0 {
+        paired.len().min(max_stars)
+    } else {
+        paired.len()
+    };
+    let out_idx = paired[..keep].iter().map(|p| p.0).collect();
+    let out_dom = paired[..keep].iter().map(|p| p.1).collect();
+    Ok((out_idx, out_dom))
+}
+
+#[derive(Clone, Copy)]
+struct Quad4 {
+    idx: [usize; 4],
+    feats: [f64; 4], // (rx, ry, sx, sy) normalized to longest diagonal AB=(-0.5,0)..(+0.5,0)
+}
+
+fn push_canonical_quad(pts: &[(f64, f64)], ids: [usize; 4], quads: &mut Vec<Quad4>) {
+    let mut best_d2 = -1.0_f64;
+    let mut a_pos = 0_usize;
+    let mut b_pos = 1_usize;
+    for p in 0..4 {
+        for q in (p + 1)..4 {
+            let dx = pts[ids[q]].0 - pts[ids[p]].0;
+            let dy = pts[ids[q]].1 - pts[ids[p]].1;
+            let d2 = dx * dx + dy * dy;
+            if d2 > best_d2 {
+                best_d2 = d2;
+                a_pos = p;
+                b_pos = q;
+            }
+        }
+    }
+    let len = best_d2.sqrt();
+    if len < 1e-6 {
+        return;
+    }
+    let ax = pts[ids[a_pos]].0;
+    let ay = pts[ids[a_pos]].1;
+    let bx = pts[ids[b_pos]].0;
+    let by = pts[ids[b_pos]].1;
+    let ux = (bx - ax) / len;
+    let uy = (by - ay) / len;
+    let vx = -uy;
+    let vy = ux;
+    let mx = 0.5 * (ax + bx);
+    let my = 0.5 * (ay + by);
+
+    let mut rem = [0_usize; 2];
+    let mut rc = 0_usize;
+    for (p, &id_val) in ids.iter().enumerate() {
+        if p != a_pos && p != b_pos {
+            rem[rc] = id_val;
+            rc += 1;
+        }
+    }
+    let proj = |pt: (f64, f64)| -> (f64, f64) {
+        let dx = pt.0 - mx;
+        let dy = pt.1 - my;
+        ((dx * ux + dy * uy) / len, (dx * vx + dy * vy) / len)
+    };
+    let mut p1 = proj(pts[rem[0]]);
+    let mut p2 = proj(pts[rem[1]]);
+    let (mut ia, mut ib, mut ic, mut id) = (ids[a_pos], ids[b_pos], rem[0], rem[1]);
+    if (p1.0, p1.1) > (p2.0, p2.1) {
+        std::mem::swap(&mut p1, &mut p2);
+        std::mem::swap(&mut ic, &mut id);
+    }
+    if p1.0 + p2.0 < 0.0 {
+        std::mem::swap(&mut ia, &mut ib);
+        p1 = (-p1.0, -p1.1);
+        p2 = (-p2.0, -p2.1);
+        std::mem::swap(&mut p1, &mut p2);
+        std::mem::swap(&mut ic, &mut id);
+    }
+    quads.push(Quad4 {
+        idx: [ia, ib, ic, id],
+        feats: [p1.0, p1.1, p2.0, p2.1],
+    });
+}
+
+fn build_norm_quads(pts: &[(f64, f64)], k_nbrs: usize, max_quads: usize) -> Vec<Quad4> {
+    let n = pts.len().min(180);
+    if n < 4 {
+        return Vec::new();
+    }
+    let k_eff = k_nbrs.max(4).min(n - 1);
+    let mut seen: std::collections::HashSet<[usize; 4]> = std::collections::HashSet::new();
+    let mut quads = Vec::new();
+    let mut dists: Vec<(f64, usize)> = Vec::with_capacity(n);
+
+    'outer: for i in 0..n {
+        dists.clear();
+        let (xi, yi) = pts[i];
+        for (j, &(xj, yj)) in pts[..n].iter().enumerate() {
+            if i != j {
+                let dx = xj - xi;
+                let dy = yj - yi;
+                dists.push((dx * dx + dy * dy, j));
+            }
+        }
+        dists.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let nbrs: Vec<usize> = dists[..k_eff].iter().map(|d| d.1).collect();
+        for a in 0..nbrs.len() {
+            for b in (a + 1)..nbrs.len() {
+                for c in (b + 1)..nbrs.len() {
+                    let mut key = [i, nbrs[a], nbrs[b], nbrs[c]];
+                    key.sort_unstable();
+                    if seen.insert(key) {
+                        push_canonical_quad(pts, key, &mut quads);
+                        if quads.len() >= max_quads {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    quads
+}
+
+#[inline]
+fn radec_to_tangent_arcsec(
+    ra_deg: f64,
+    dec_deg: f64,
+    ra0_deg: f64,
+    dec0_deg: f64,
+) -> Option<(f64, f64)> {
+    let ra = ra_deg.to_radians();
+    let dec = dec_deg.to_radians();
+    let ra0 = ra0_deg.to_radians();
+    let dec0 = dec0_deg.to_radians();
+    let cos_dec = dec.cos();
+    let sin_dec = dec.sin();
+    let cos_dec0 = dec0.cos();
+    let sin_dec0 = dec0.sin();
+    let d_ra = ra - ra0;
+    let denom = sin_dec0 * sin_dec + cos_dec0 * cos_dec * d_ra.cos();
+    if denom <= 0.05 {
+        return None;
+    }
+    let rad_to_arcsec = 180.0 * 3600.0 / PI;
+    let xi = (cos_dec * d_ra.sin()) / denom * rad_to_arcsec;
+    let eta = (cos_dec0 * sin_dec - sin_dec0 * cos_dec * d_ra.cos()) / denom * rad_to_arcsec;
+    Some((xi, eta))
+}
+
+#[inline]
+fn tangent_arcsec_to_radec(
+    xi_arcsec: f64,
+    eta_arcsec: f64,
+    ra0_deg: f64,
+    dec0_deg: f64,
+) -> (f64, f64) {
+    let arcsec_to_rad = PI / (180.0 * 3600.0);
+    let x = xi_arcsec * arcsec_to_rad;
+    let y = eta_arcsec * arcsec_to_rad;
+    let ra0 = ra0_deg.to_radians();
+    let dec0 = dec0_deg.to_radians();
+    let rho = (x * x + y * y).sqrt();
+    if rho < 1e-12 {
+        return (ra0_deg.rem_euclid(360.0), dec0_deg);
+    }
+    let c = rho.atan();
+    let (sin_c, cos_c) = (c.sin(), c.cos());
+    let dec = (cos_c * dec0.sin() + (y * sin_c * dec0.cos()) / rho).asin();
+    let ra = ra0 + (x * sin_c).atan2(rho * dec0.cos() * cos_c - y * sin_c * dec0.sin());
+    (ra.to_degrees().rem_euclid(360.0), dec.to_degrees())
+}
+
+/// Fit 2D linear affine `(tx, ty) = M * (ix, iy) + t` (2x3 row-major) using ordinary least squares.
+fn fit_affine_2d(src: &[(f64, f64)], dst: &[(f64, f64)]) -> Option<[f64; 6]> {
+    if src.len() < 3 || src.len() != dst.len() {
+        return None;
+    }
+    let mut xtx = [[0.0_f64; 3]; 3];
+    let mut xty_x = [0.0_f64; 3];
+    let mut xty_y = [0.0_f64; 3];
+    for (&(x, y), &(u, v)) in src.iter().zip(dst.iter()) {
+        let row = [x, y, 1.0];
+        for r in 0..3 {
+            xty_x[r] += row[r] * u;
+            xty_y[r] += row[r] * v;
+            for c in 0..3 {
+                xtx[r][c] += row[r] * row[c];
+            }
+        }
+    }
+    let solve_3x3 = |mut a: [[f64; 3]; 3], mut b: [f64; 3]| -> Option<[f64; 3]> {
+        for col in 0..3 {
+            let mut piv = col;
+            for r in (col + 1)..3 {
+                if a[r][col].abs() > a[piv][col].abs() {
+                    piv = r;
+                }
+            }
+            if a[piv][col].abs() < 1e-12 {
+                return None;
+            }
+            a.swap(col, piv);
+            b.swap(col, piv);
+            let div = a[col][col];
+            for slot in a[col].iter_mut().skip(col) {
+                *slot /= div;
+            }
+            b[col] /= div;
+            for r in 0..3 {
+                if r != col {
+                    let f = a[r][col];
+                    for k in col..3 {
+                        a[r][k] -= f * a[col][k];
+                    }
+                    b[r] -= f * b[col];
+                }
+            }
+        }
+        Some(b)
+    };
+    let cx = solve_3x3(xtx, xty_x)?;
+    let cy = solve_3x3(xtx, xty_y)?;
+    Some([cx[0], cx[1], cx[2], cy[0], cy[1], cy[2]])
+}
+
+#[derive(Debug, Clone)]
+pub struct MemmapSolveOutcome {
+    pub status: String,
+    pub crval_ra: f64,
+    pub crval_dec: f64,
+    pub crpix_x: f64,
+    pub crpix_y: f64,
+    pub cd: [[f64; 2]; 2],
+    pub scale_arcsec: f64,
+    pub rms_arcsec: f64,
+    pub n_matches: usize,
+    pub decoy_verdict: String,
+    pub decoy_p: f64,
+    pub elapsed_ms: f64,
+    pub index_already_loaded: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_plate_memmap_core(
+    index_path: &Path,
+    img_xy: &[(f64, f64)],
+    img_flux: &[f64],
+    img_height: usize,
+    img_width: usize,
+    seed_ra_deg: f64,
+    seed_dec_deg: f64,
+    pixel_scale_arcsec: Option<f64>,
+    scale_tolerance: f64,
+    search_radius_deg: f64,
+    max_stars: usize,
+    deadline_ms: u64,
+) -> Result<MemmapSolveOutcome, String> {
+    let t0 = Instant::now();
+    let deadline_reached =
+        || -> bool { (t0.elapsed().as_secs_f64() * 1000.0) >= (deadline_ms as f64) };
+    let abort_deadline = |already_loaded: bool| MemmapSolveOutcome {
+        status: "wcs_deadline_exceeded".to_string(),
+        crval_ra: 0.0,
+        crval_dec: 0.0,
+        crpix_x: 0.0,
+        crpix_y: 0.0,
+        cd: [[0.0; 2]; 2],
+        scale_arcsec: 0.0,
+        rms_arcsec: 0.0,
+        n_matches: 0,
+        decoy_verdict: "unknown".to_string(),
+        decoy_p: 1.0,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        index_already_loaded: already_loaded,
+    };
+
+    if deadline_ms == 0 {
+        return Ok(abort_deadline(false));
+    }
+
+    let (idx, already_loaded, _) = open_or_get_mmap_index(index_path)?;
+    if deadline_reached() {
+        return Ok(abort_deadline(already_loaded));
+    }
+    if img_xy.len() < 4 || img_xy.len() != img_flux.len() {
+        return Err("wcs_few_stars: need at least 4 detected stars".to_string());
+    }
+
+    let cone = idx.query_cone(seed_ra_deg, seed_dec_deg, search_radius_deg, 500);
+    if cone.len() < 4 {
+        return Err("wcs_no_catalog: fewer than 4 catalog stars in cone".to_string());
+    }
+    if deadline_reached() {
+        return Ok(abort_deadline(already_loaded));
+    }
+
+    // Dominance selection on detections
+    let keep_stars = max_stars.clamp(12, 48);
+    let (det_order, _) = select_dominance_stars_core(img_xy, img_flux, keep_stars)?;
+    let det_pts: Vec<(f64, f64)> = det_order.iter().map(|&i| img_xy[i]).collect();
+
+    // Tangent-plane projection & dominance selection on catalog cone stars
+    let mut cat_tan_all = Vec::with_capacity(cone.len());
+    let mut cat_flux_all = Vec::with_capacity(cone.len());
+    let mut cat_radec_all = Vec::with_capacity(cone.len());
+    for &(ra, dec, mag) in &cone {
+        if let Some(tan) = radec_to_tangent_arcsec(ra, dec, seed_ra_deg, seed_dec_deg) {
+            cat_tan_all.push(tan);
+            cat_flux_all.push(10.0_f64.powf(-0.4 * mag));
+            cat_radec_all.push((ra, dec));
+        }
+    }
+    let (cat_order, _) =
+        select_dominance_stars_core(&cat_tan_all, &cat_flux_all, (keep_stars * 4).clamp(64, 160))?;
+    let cat_pts: Vec<(f64, f64)> = cat_order.iter().map(|&i| cat_tan_all[i]).collect();
+
+    let img_quads = build_norm_quads(&det_pts, 8, 2500);
+    let mut cat_quads = build_norm_quads(&cat_pts, 9, 8000);
+    if img_quads.is_empty() || cat_quads.is_empty() {
+        return Err("wcs_few_quads: insufficient quads for solve".to_string());
+    }
+    cat_quads.sort_unstable_by(|a, b| a.feats[0].total_cmp(&b.feats[0]));
+
+    let mut best_fit: Option<(usize, f64, [f64; 6])> = None;
+    let feat_tol = 0.015_f64;
+    let clip_arcsec = 18.0_f64;
+    let clip_arcsec2 = clip_arcsec * clip_arcsec;
+
+    'search: for iq in &img_quads {
+        if deadline_reached() {
+            return Ok(abort_deadline(already_loaded));
+        }
+        let img4 = [
+            det_pts[iq.idx[0]],
+            det_pts[iq.idx[1]],
+            det_pts[iq.idx[2]],
+            det_pts[iq.idx[3]],
+        ];
+        let lo = cat_quads.partition_point(|c| c.feats[0] < iq.feats[0] - feat_tol);
+        for cq in &cat_quads[lo..] {
+            if cq.feats[0] > iq.feats[0] + feat_tol {
+                break;
+            }
+            if (iq.feats[1] - cq.feats[1]).abs() > feat_tol
+                || (iq.feats[2] - cq.feats[2]).abs() > feat_tol
+                || (iq.feats[3] - cq.feats[3]).abs() > feat_tol
+            {
+                continue;
+            }
+            let cat4 = [
+                cat_pts[cq.idx[0]],
+                cat_pts[cq.idx[1]],
+                cat_pts[cq.idx[2]],
+                cat_pts[cq.idx[3]],
+            ];
+            let Some(m) = fit_affine_2d(&img4, &cat4) else {
+                continue;
+            };
+            // Goniometric scale & orthogonality sanity check
+            let sx = (m[0] * m[0] + m[3] * m[3]).sqrt();
+            let sy = (m[1] * m[1] + m[4] * m[4]).sqrt();
+            if sx < 0.05 || sy < 0.05 || (sx / sy - 1.0).abs() > 0.12 {
+                continue;
+            }
+            let scale_mean = 0.5 * (sx + sy);
+            if let Some(ref_scale) = pixel_scale_arcsec
+                && (scale_mean - ref_scale).abs() > scale_tolerance * ref_scale
+            {
+                continue;
+            }
+
+            let mut matched_src = Vec::new();
+            let mut matched_dst = Vec::new();
+            for &p in &det_pts {
+                let tx = m[0] * p.0 + m[1] * p.1 + m[2];
+                let ty = m[3] * p.0 + m[4] * p.1 + m[5];
+                let mut best_d2 = f64::INFINITY;
+                let mut best_c = (0.0, 0.0);
+                for &cp in &cat_tan_all {
+                    let dx = tx - cp.0;
+                    let dy = ty - cp.1;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_c = cp;
+                    }
+                }
+                if best_d2 <= clip_arcsec2 {
+                    matched_src.push(p);
+                    matched_dst.push(best_c);
+                }
+            }
+            if matched_src.len() < 4 {
+                continue;
+            }
+            let Some(refit) = fit_affine_2d(&matched_src, &matched_dst) else {
+                continue;
+            };
+            let mut sum_d2 = 0.0_f64;
+            for (p, cp) in matched_src.iter().zip(matched_dst.iter()) {
+                let tx = refit[0] * p.0 + refit[1] * p.1 + refit[2];
+                let ty = refit[3] * p.0 + refit[4] * p.1 + refit[5];
+                let dx = tx - cp.0;
+                let dy = ty - cp.1;
+                sum_d2 += dx * dx + dy * dy;
+            }
+            let rms = (sum_d2 / matched_src.len() as f64).sqrt();
+            let replace = match best_fit {
+                None => true,
+                Some((bn, brms, _)) => {
+                    matched_src.len() > bn || (matched_src.len() == bn && rms < brms)
+                }
+            };
+            if replace {
+                best_fit = Some((matched_src.len(), rms, refit));
+            }
+            if matched_src.len() >= det_pts.len().min(12) && rms < 3.0 {
+                break 'search;
+            }
+        }
+    }
+
+    let Some((n_matches, rms_arcsec, sol)) = best_fit else {
+        return Ok(MemmapSolveOutcome {
+            status: "wcs_no_match".to_string(),
+            crval_ra: 0.0,
+            crval_dec: 0.0,
+            crpix_x: 0.0,
+            crpix_y: 0.0,
+            cd: [[0.0; 2]; 2],
+            scale_arcsec: 0.0,
+            rms_arcsec: 0.0,
+            n_matches: 0,
+            decoy_verdict: "unknown".to_string(),
+            decoy_p: 1.0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            index_already_loaded: already_loaded,
+        });
+    };
+
+    let crpix_x = (img_width as f64 + 1.0) * 0.5;
+    let crpix_y = (img_height as f64 + 1.0) * 0.5;
+    let cx0 = crpix_x - 1.0;
+    let cy0 = crpix_y - 1.0;
+    let xi0 = sol[0] * cx0 + sol[1] * cy0 + sol[2];
+    let eta0 = sol[3] * cx0 + sol[4] * cy0 + sol[5];
+    let (crval_ra, crval_dec) = tangent_arcsec_to_radec(xi0, eta0, seed_ra_deg, seed_dec_deg);
+    let cd = [
+        [sol[0] / 3600.0, sol[1] / 3600.0],
+        [sol[3] / 3600.0, sol[4] / 3600.0],
+    ];
+    let scale_x = (sol[0] * sol[0] + sol[3] * sol[3]).sqrt();
+    let scale_y = (sol[1] * sol[1] + sol[4] * sol[4]).sqrt();
+    let scale_arcsec = 0.5 * (scale_x + scale_y);
+
+    // AP-32 Decoy-Poisson validation on solved coordinates
+    let mut sky_ra = Vec::with_capacity(img_xy.len());
+    let mut sky_dec = Vec::with_capacity(img_xy.len());
+    for &(px, py) in img_xy {
+        let xi = sol[0] * px + sol[1] * py + sol[2];
+        let eta = sol[3] * px + sol[4] * py + sol[5];
+        let (ra, dec) = tangent_arcsec_to_radec(xi, eta, seed_ra_deg, seed_dec_deg);
+        sky_ra.push(ra);
+        sky_dec.push(dec);
+    }
+    let cat_ra_vec: Vec<f64> = cat_radec_all.iter().map(|c| c.0).collect();
+    let cat_dec_vec: Vec<f64> = cat_radec_all.iter().map(|c| c.1).collect();
+    let (decoy_verdict, _, _, decoy_p, _, _) = decoy_poisson_wcs_check_core(
+        &sky_ra,
+        &sky_dec,
+        &cat_ra_vec,
+        &cat_dec_vec,
+        (3.0 * scale_arcsec).max(3.0),
+        60.0,
+        0.01,
+        10,
+        4,
+    )?;
+
+    let status = if decoy_verdict == "bad" {
+        "wcs_decoy_rejected".to_string()
+    } else {
+        "ok".to_string()
+    };
+
+    Ok(MemmapSolveOutcome {
+        status,
+        crval_ra,
+        crval_dec,
+        crpix_x,
+        crpix_y,
+        cd,
+        scale_arcsec,
+        rms_arcsec,
+        n_matches,
+        decoy_verdict,
+        decoy_p,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        index_already_loaded: already_loaded,
+    })
+}
+
 #[cfg(feature = "python-module")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -374,10 +1203,185 @@ pub fn effective_focal_length_mm_rs(
 }
 
 #[cfg(feature = "python-module")]
+#[pyfunction]
+pub fn build_star_index_rs<'py>(
+    path: &str,
+    ra_deg: PyReadonlyArray1<'py, f64>,
+    dec_deg: PyReadonlyArray1<'py, f64>,
+    mag: PyReadonlyArray1<'py, f64>,
+) -> PyResult<usize> {
+    let ra_s = ra_deg.as_slice()?;
+    let dec_s = dec_deg.as_slice()?;
+    let mag_s = mag.as_slice()?;
+    build_star_index_file_core(Path::new(path), ra_s, dec_s, mag_s)
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+pub fn open_star_index_mmap_rs<'py>(py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
+    let (idx, already_loaded, init_ms) = open_or_get_mmap_index(Path::new(path))
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let d = PyDict::new(py);
+    d.set_item("path", path)?;
+    d.set_item("n_stars", idx.n_stars)?;
+    d.set_item("already_loaded", already_loaded)?;
+    d.set_item("init_ms", init_ms)?;
+    Ok(d.into_any().unbind())
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+pub fn clear_star_index_mmap_cache_rs() -> usize {
+    if let Ok(mut guard) = mmap_cache().lock() {
+        let count = guard.len();
+        guard.clear();
+        count
+    } else {
+        0
+    }
+}
+
+#[cfg(feature = "python-module")]
+type ConeQueryArrays<'py> = (
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+);
+
+#[cfg(feature = "python-module")]
+type DominanceArrays<'py> = (Bound<'py, PyArray1<usize>>, Bound<'py, PyArray1<f64>>);
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(signature = (path, ra_deg, dec_deg, radius_deg, max_stars=500))]
+pub fn query_star_index_cone_rs<'py>(
+    py: Python<'py>,
+    path: &str,
+    ra_deg: f64,
+    dec_deg: f64,
+    radius_deg: f64,
+    max_stars: usize,
+) -> PyResult<ConeQueryArrays<'py>> {
+    let (idx, _, _) = open_or_get_mmap_index(Path::new(path))
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let hits = idx.query_cone(ra_deg, dec_deg, radius_deg, max_stars);
+    let mut ra_v = Vec::with_capacity(hits.len());
+    let mut dec_v = Vec::with_capacity(hits.len());
+    let mut mag_v = Vec::with_capacity(hits.len());
+    for (r, d, m) in hits {
+        ra_v.push(r);
+        dec_v.push(d);
+        mag_v.push(m);
+    }
+    Ok((
+        ra_v.into_pyarray(py),
+        dec_v.into_pyarray(py),
+        mag_v.into_pyarray(py),
+    ))
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(signature = (xy, flux, max_stars=60))]
+pub fn select_dominance_stars_rs<'py>(
+    py: Python<'py>,
+    xy: PyReadonlyArray2<'py, f64>,
+    flux: PyReadonlyArray1<'py, f64>,
+    max_stars: usize,
+) -> PyResult<DominanceArrays<'py>> {
+    let xy_arr = xy.as_array();
+    let (n, c) = xy_arr.dim();
+    if c != 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "xy must have shape (N, 2)",
+        ));
+    }
+    let pts: Vec<(f64, f64)> = (0..n).map(|i| (xy_arr[[i, 0]], xy_arr[[i, 1]])).collect();
+    let flux_s = flux.as_slice()?;
+    let (order, dom) = select_dominance_stars_core(&pts, flux_s, max_stars)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok((order.into_pyarray(py), dom.into_pyarray(py)))
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (index_path, img_xy, img_flux, img_height, img_width, seed_ra_deg, seed_dec_deg, pixel_scale_arcsec=None, scale_tolerance=0.25, search_radius_deg=3.0, max_stars=36, deadline_ms=1500))]
+pub fn solve_plate_memmap_rs<'py>(
+    py: Python<'py>,
+    index_path: &str,
+    img_xy: PyReadonlyArray2<'py, f64>,
+    img_flux: PyReadonlyArray1<'py, f64>,
+    img_height: usize,
+    img_width: usize,
+    seed_ra_deg: f64,
+    seed_dec_deg: f64,
+    pixel_scale_arcsec: Option<f64>,
+    scale_tolerance: f64,
+    search_radius_deg: f64,
+    max_stars: usize,
+    deadline_ms: u64,
+) -> PyResult<Py<PyAny>> {
+    let xy_arr = img_xy.as_array();
+    let (n, c) = xy_arr.dim();
+    if c != 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "img_xy must have shape (N, 2)",
+        ));
+    }
+    let pts: Vec<(f64, f64)> = (0..n).map(|i| (xy_arr[[i, 0]], xy_arr[[i, 1]])).collect();
+    let flux_v = img_flux.as_slice()?.to_vec();
+    let res = py
+        .detach(|| {
+            solve_plate_memmap_core(
+                Path::new(index_path),
+                &pts,
+                &flux_v,
+                img_height,
+                img_width,
+                seed_ra_deg,
+                seed_dec_deg,
+                pixel_scale_arcsec,
+                scale_tolerance,
+                search_radius_deg,
+                max_stars,
+                deadline_ms,
+            )
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+    let d = PyDict::new(py);
+    d.set_item("status", res.status)?;
+    d.set_item("crval_ra", res.crval_ra)?;
+    d.set_item("crval_dec", res.crval_dec)?;
+    d.set_item("crpix_x", res.crpix_x)?;
+    d.set_item("crpix_y", res.crpix_y)?;
+    d.set_item("cd1_1", res.cd[0][0])?;
+    d.set_item("cd1_2", res.cd[0][1])?;
+    d.set_item("cd2_1", res.cd[1][0])?;
+    d.set_item("cd2_2", res.cd[1][1])?;
+    d.set_item("scale_arcsec", res.scale_arcsec)?;
+    d.set_item("rms_arcsec", res.rms_arcsec)?;
+    d.set_item("n_matches", res.n_matches)?;
+    d.set_item("decoy_verdict", res.decoy_verdict)?;
+    d.set_item("decoy_p", res.decoy_p)?;
+    d.set_item("elapsed_ms", res.elapsed_ms)?;
+    d.set_item("index_already_loaded", res.index_already_loaded)?;
+    Ok(d.into_any().unbind())
+}
+
+#[cfg(feature = "python-module")]
 pub fn register_wcs_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(parent.py(), "wcs")?;
     sub.add_function(wrap_pyfunction!(decoy_poisson_wcs_check_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(effective_focal_length_mm_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(build_star_index_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(open_star_index_mmap_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(clear_star_index_mmap_cache_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(query_star_index_cone_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(select_dominance_stars_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(solve_plate_memmap_rs, &sub)?)?;
     parent.add_submodule(&sub)?;
     Ok(())
 }
@@ -426,5 +1430,109 @@ mod tests {
         assert!(n_cat >= 15);
         assert_eq!(v_bad, "bad");
         assert_eq!(m_bad, 0);
+    }
+
+    #[test]
+    fn test_dominance_distance_exposure_invariance() {
+        let pts = vec![
+            (10.0, 10.0),
+            (14.0, 10.0),
+            (50.0, 80.0),
+            (80.0, 20.0),
+            (95.0, 90.0),
+        ];
+        let flux_a: Vec<f64> = vec![1000.0, 800.0, 750.0, 600.0, 400.0];
+        let flux_b: Vec<f64> = flux_a.iter().map(|&f| (f * 0.25).powf(0.85)).collect();
+        let (ord_a, _) = select_dominance_stars_core(&pts, &flux_a, 5).unwrap();
+        let (ord_b, _) = select_dominance_stars_core(&pts, &flux_b, 5).unwrap();
+        assert_eq!(ord_a, ord_b);
+        assert_eq!(ord_a[0], 0);
+    }
+
+    #[test]
+    fn test_memmap_star_index_and_warm_solve_with_deadline() {
+        let dir = std::env::temp_dir().join("astrostack_wcs_test");
+        let idx_path = dir.join("test_patch.astidx");
+        let seed_ra = 83.82_f64;
+        let seed_dec = -5.39_f64;
+
+        let mut cat_ra = Vec::new();
+        let mut cat_dec = Vec::new();
+        let mut cat_mag = Vec::new();
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        for s in 0..120_usize {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let xi = (((state >> 32) as f64 / u32::MAX as f64) - 0.5) * 3200.0;
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let eta = (((state >> 32) as f64 / u32::MAX as f64) - 0.5) * 3200.0;
+            let (ra, dec) = tangent_arcsec_to_radec(xi, eta, seed_ra, seed_dec);
+            cat_ra.push(ra);
+            cat_dec.push(dec);
+            cat_mag.push(8.0 + (s as f64) * 0.08);
+        }
+        let n = build_star_index_file_core(&idx_path, &cat_ra, &cat_dec, &cat_mag).unwrap();
+        assert_eq!(n, 120);
+
+        let (_, cached0, init_ms) = open_or_get_mmap_index(&idx_path).unwrap();
+        assert!(!cached0);
+        assert!(init_ms < 20.0);
+        let (_, cached1, _) = open_or_get_mmap_index(&idx_path).unwrap();
+        assert!(cached1);
+
+        // Project top 18 catalog stars onto rotated 3.74"/px detector pixels
+        let scale = 3.74_f64;
+        let angle = 0.35_f64;
+        let (ca, sa) = (angle.cos(), angle.sin());
+        let mut img_xy = Vec::new();
+        let mut img_flux = Vec::new();
+        for i in 0..18_usize {
+            let (xi, eta) =
+                radec_to_tangent_arcsec(cat_ra[i], cat_dec[i], seed_ra, seed_dec).unwrap();
+            let u = xi / scale;
+            let v = eta / scale;
+            let px = 540.0 + u * ca + v * sa;
+            let py = 960.0 - u * sa + v * ca;
+            img_xy.push((px, py));
+            img_flux.push(10.0_f64.powf(-0.4 * cat_mag[i]) * 1e6);
+        }
+
+        let sol = solve_plate_memmap_core(
+            &idx_path,
+            &img_xy,
+            &img_flux,
+            1920,
+            1080,
+            seed_ra + 0.05,
+            seed_dec - 0.04,
+            Some(scale),
+            0.25,
+            3.0,
+            24,
+            1500,
+        )
+        .unwrap();
+        assert_eq!(sol.status, "ok", "unexpected solve outcome: {:?}", sol);
+        assert!(sol.n_matches >= 10);
+        assert!((sol.scale_arcsec - scale).abs() < 0.05);
+        assert!(sol.elapsed_ms < 500.0);
+
+        // Hard deadline = 0 triggers immediate typed cancellation
+        let aborted = solve_plate_memmap_core(
+            &idx_path,
+            &img_xy,
+            &img_flux,
+            1920,
+            1080,
+            seed_ra,
+            seed_dec,
+            Some(scale),
+            0.25,
+            3.0,
+            24,
+            0,
+        )
+        .unwrap();
+        assert_eq!(aborted.status, "wcs_deadline_exceeded");
+        let _ = fs::remove_file(&idx_path);
     }
 }

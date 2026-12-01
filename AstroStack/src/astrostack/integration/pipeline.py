@@ -375,6 +375,15 @@ def assess_image_quality(
         new_h = max(1, int(round(image.shape[-2] * scale)))
         image = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
+    # AP-35a (Chronos D4): fast binned Radon satellite trail check on the same in-memory
+    # downsampled luminance array (0 extra disk reads).
+    try:
+        from astrostack.quality.satellite import detect_satellite_trail
+
+        _trail = detect_satellite_trail(image)
+    except Exception:
+        _trail = {"has_satellite_trail": False, "trail_score": 0.0, "angle_deg": 0.0}
+
     finite = image[np.isfinite(image)]
     if finite.size > 0:
         lo, hi = np.percentile(finite, (1.0, 99.7))
@@ -392,6 +401,9 @@ def assess_image_quality(
         "saturation": float(result.metrics.saturation),
         "star_count": int(result.metrics.num_stars),
         "background": background,
+        "has_satellite_trail": bool(_trail.get("has_satellite_trail", False)),
+        "trail_score": float(_trail.get("trail_score", 0.0)),
+        "trail_angle_deg": float(_trail.get("angle_deg", 0.0)),
     }
 
 

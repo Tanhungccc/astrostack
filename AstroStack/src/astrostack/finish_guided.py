@@ -304,6 +304,7 @@ def solve_stack_wcs(
     cache_dir: Path | None = None,
     *,
     hint_radec: tuple[float, float] | None = None,
+    deadline_ms: float = 1500.0,
 ):
     """Offline plate solve against the Gaia cache (bright subset).
 
@@ -454,6 +455,29 @@ def solve_stack_wcs(
         return None
 
     all_files = list(_gaia_cache_files(cache_dir))
+    # AP-33: try pre-built `.astidx` memmap indices first when hint_radec is known
+    if hint_radec is not None:
+        from astrostack.celestial.plate_solving.memmap_index import solve_plate_memmap
+
+        idx_root = cache_dir if cache_dir is not None else _gaia_cache_dir()
+        astidx_files = sorted(Path(idx_root).glob("*.astidx")) if idx_root.is_dir() else []
+        for idxf in astidx_files:
+            try:
+                sol = solve_plate_memmap(
+                    idxf,
+                    pixels,
+                    intensities,
+                    (int(img.shape[0]), int(img.shape[1])),
+                    seed_radec=(float(hint_radec[0]), float(hint_radec[1])),
+                    deadline_ms=float(deadline_ms),
+                )
+                if sol is not None and len(sol.matches) >= SOLVE_MIN_INLIERS:
+                    return sol.wcs, float(sol.rms_arcsec), idxf
+            except Exception as exc:
+                import logging
+
+                logging.getLogger(__name__).debug("solve_stack_wcs memmap %s: %s", idxf.name, exc)
+
     if hint_radec is not None:
         h_ra, h_dec = float(hint_radec[0]), float(hint_radec[1])
         if np.isfinite(h_ra) and np.isfinite(h_dec) and -90.0 <= h_dec <= 90.0:

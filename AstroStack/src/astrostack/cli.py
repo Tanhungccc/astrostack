@@ -774,6 +774,12 @@ def _build_parser() -> argparse.ArgumentParser:
             "any FITS output (no stack, no registration)"
         ),
     )
+    stack_parser.add_argument(
+        "--deadline-ms",
+        type=float,
+        default=1500.0,
+        help="hard offline WCS plate-solve deadline in milliseconds (default: 1500)",
+    )
 
     postprocess_parser = commands.add_parser(
         "postprocess",
@@ -1287,7 +1293,12 @@ def _fused_unsupported(args, *, include_device: bool = True) -> list[str]:
     return unsupported
 
 
-def _wcs_bootstrap_seed(input_paths: list[Path], output_path: Path) -> dict | None:
+def _wcs_bootstrap_seed(
+    input_paths: list[Path],
+    output_path: Path,
+    *,
+    deadline_ms: float = 1500.0,
+) -> dict | None:
     """Bootstrap the stack-header WCS from the FIRST frame (plan item 10).
 
     Optional-feature contract (doctrine 26 rule 5 distinction): a missing
@@ -1358,11 +1369,12 @@ def _wcs_bootstrap_seed(input_paths: list[Path], output_path: Path) -> dict | No
                 output_path,
             )
             return None
-        params = None
-        if pixel_scale is not None:
-            from astrostack.celestial.plate_solving import QuadHashParams
+        from astrostack.celestial.plate_solving import QuadHashParams
 
-            params = QuadHashParams(pixel_scale_arcsec=pixel_scale)
+        params = QuadHashParams(
+            pixel_scale_arcsec=pixel_scale,
+            deadline_ms=float(deadline_ms),
+        )
         bootstrapper = WCSBootstrapper(
             seed=seed,
             catalog=catalog,
@@ -1765,7 +1777,11 @@ def main(argv: list[str] | None = None) -> int:
                 # registration reference.  Un-engaged (no header seed / no
                 # catalog patch) or failed solve leaves the stack WCS-less,
                 # exactly like the tiled route.
-                wcs_header = _wcs_bootstrap_seed(input_paths, Path(args.output))
+                wcs_header = _wcs_bootstrap_seed(
+                    input_paths,
+                    Path(args.output),
+                    deadline_ms=float(getattr(args, "deadline_ms", 1500.0)),
+                )
                 stack_fused_gpu(
                     input_paths,
                     Path(args.output),
@@ -1906,7 +1922,11 @@ def main(argv: list[str] | None = None) -> int:
                     "homography registration is only available with "
                     "--drizzle --drizzle-engine v2"
                 )
-            wcs_header = _wcs_bootstrap_seed(input_paths, Path(args.output))
+            wcs_header = _wcs_bootstrap_seed(
+                input_paths,
+                Path(args.output),
+                deadline_ms=float(getattr(args, "deadline_ms", 1500.0)),
+            )
             from astrostack.fits_stack import stack_fits
 
             result = stack_fits(

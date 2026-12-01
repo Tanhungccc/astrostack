@@ -36,6 +36,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import time
 
 import numpy as np
 from astropy.wcs import WCS
@@ -78,6 +79,7 @@ class QuadHashParams:
     pixel_scale_arcsec: float | None = None  # seed scale 3.74 (Seestar); None disables the gate
     scale_tolerance: float = 0.20  # ±20 % (task item 2)
     catalog_max_stars: int = 1000  # skim N brightest from the cone
+    deadline_ms: float | None = 1500.0  # AP-33 hard timeout (ms) before raising wcs_deadline_exceeded
 
 
 def _cone_mask(
@@ -487,7 +489,19 @@ def solve_from_pixels(
 
     best: tuple[int, float, np.ndarray, np.ndarray, np.ndarray, tuple[float, float]] | None = None
     attempts = 0
+    _t_solve_start = time.perf_counter()
+    _dl_ms = params.deadline_ms
+    if _dl_ms is not None and float(_dl_ms) <= 0.0:
+        raise WCSBootstrapError(
+            "wcs_deadline_exceeded",
+            f"quadhash: exceeded deadline_ms={_dl_ms}ms before candidate scan",
+        )
     for anchor in candidates:
+        if _dl_ms is not None and (time.perf_counter() - _t_solve_start) * 1000.0 >= float(_dl_ms):
+            raise WCSBootstrapError(
+                "wcs_deadline_exceeded",
+                f"quadhash: exceeded deadline_ms={_dl_ms}ms after {attempts} candidates",
+            )
         attempts += 1
         cat_xy = _tangent_arcsec(cone_cat[:, 0], cone_cat[:, 1], anchor[0], anchor[1])
         # Per-anchor database size ladder (ASTAP oversize, card §2.5.4): 2x

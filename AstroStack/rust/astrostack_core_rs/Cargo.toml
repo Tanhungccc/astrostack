@@ -10,7 +10,10 @@ description = "Rust port of `src/astrostack/celestial/wcs_check.py`, generated b
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+memmap2 = "0.9"
+numpy = "0.30"
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }
+rayon = "1.12"
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 

@@ -652,6 +652,7 @@ def quality_gate_scores(
     out_cache: dict | None = None,
     *,
     warm_needed: bool = False,
+    out_trails: dict | None = None,
 ) -> list:
     """The quality gate's per-frame scores (card 106).
 
@@ -707,11 +708,20 @@ def quality_gate_scores(
         for e in (analysis or {}).get("files") or []
         if isinstance(e, dict) and e.get("quality") is not None
     }
+    pre_trails = {
+        Path(e["path"]).name: {
+            "has_satellite_trail": bool(e.get("has_satellite_trail", False)),
+            "trail_score": float(e.get("trail_score", 0.0)),
+        }
+        for e in (analysis or {}).get("files") or []
+        if isinstance(e, dict) and "has_satellite_trail" in e
+    }
     missing = [
         (index, f) for index, f in enumerate(frames)
         if pre_scores.get(Path(f).name) is None
     ]
     results: dict[int, float | None] = {}
+    trail_results: dict[int, dict[str, Any]] = {}
 
     def _screening_stats(f: Path, data, raw=None, hdr=None) -> None:
         # card 161 (user): the screening statistics ride THIS read (the same
@@ -748,11 +758,16 @@ def quality_gate_scores(
                 _raw = _fits.getdata(f, memmap=False)
                 _hdr = None
             data = np.asarray(_raw, dtype=np.float32)
-            results[index] = (
-                float(assess_image_quality(data, **_assess_kwargs)["score"])
-                if data.size
-                else None
-            )
+            if data.size:
+                _q = assess_image_quality(data, **_assess_kwargs)
+                results[index] = float(_q["score"])
+                if "has_satellite_trail" in _q:
+                    trail_results[index] = {
+                        "has_satellite_trail": bool(_q["has_satellite_trail"]),
+                        "trail_score": float(_q.get("trail_score", 0.0)),
+                    }
+            else:
+                results[index] = None
             if out_cache is not None and data.size:
                 _screening_stats(Path(f), data, raw=_raw, hdr=_hdr)
         except Exception:
@@ -772,11 +787,16 @@ def quality_gate_scores(
             _score_one(item)
     scored: list = []
     for index, f in enumerate(frames):
-        pre = pre_scores.get(Path(f).name)
+        name = Path(f).name
+        pre = pre_scores.get(name)
         if pre is not None:
             scored.append(float(pre))
+            if out_trails is not None and name in pre_trails:
+                out_trails[index] = pre_trails[name]
         else:
             scored.append(results.get(index))
+            if out_trails is not None and index in trail_results:
+                out_trails[index] = trail_results[index]
     return scored
 
 
@@ -1010,8 +1030,10 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
 
         from astrostack.integration.pipeline import assess_image_quality
 
+        _sat_trails: dict[int, dict[str, Any]] = {}
         scored: list = quality_gate_scores(
-            frames, an, out_cache=screening_cache, warm_needed=_warm_needed
+            frames, an, out_cache=screening_cache, warm_needed=_warm_needed,
+            out_trails=_sat_trails,
         )
         _phases["pre_quality_gate_s"] = round(time.perf_counter() - _t_qg, 3)
         keep = select_frames_by_quality(
@@ -1025,12 +1047,34 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             {"name": frames[i].name, "score": scored[i], "dropper": dropper}
             for i in range(len(frames)) if i not in set(keep)
         ]
+
+        # AP-35a: zero-extra-read satellite trail policy — keep when N >= 12
+        # (sigma-clip removes transient streak), auto-exclude only when N < 6.
+        from astrostack.quality.satellite import apply_satellite_trail_policy
+
+        _sat_policy = apply_satellite_trail_policy(
+            [frames[i].name for i in keep],
+            [bool((_sat_trails.get(i) or {}).get("has_satellite_trail", False)) for i in keep],
+            n_total=len(frames),
+        )
+        if _sat_policy["excluded_indices"]:
+            _exc_pos = set(_sat_policy["excluded_indices"])
+            for pos in sorted(_exc_pos):
+                orig_idx = keep[pos]
+                dropped.append({
+                    "name": frames[orig_idx].name,
+                    "score": scored[orig_idx],
+                    "dropper": "rule:satellite_trail",
+                })
+            keep = [keep[pos] for pos in range(len(keep)) if pos not in _exc_pos]
+
         quality_gate_info = {
             "threshold": float(plan.quality_threshold.value),
             "scored": int(sum(1 for s in scored if s is not None)),
             "kept": len(keep),
             "dropped": dropped,
             "dropper_source": dropper,
+            "satellite_trails": _sat_policy,
         }
         frames = [frames[i] for i in keep]
         if not frames:

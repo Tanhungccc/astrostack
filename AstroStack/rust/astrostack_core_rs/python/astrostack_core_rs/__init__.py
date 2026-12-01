@@ -141,12 +141,15 @@ decoy_poisson_wcs_check = _native.decoy_poisson_wcs_check
 compute_effective_focal_length_mm = _native.compute_effective_focal_length_mm
 wcs = _native.wcs
 fits_meta = _native.fits_meta
+quality = _native.quality
 _sys.modules.setdefault(__name__ + ".wcs", wcs)
 _sys.modules.setdefault(__name__ + ".fits_meta", fits_meta)
+_sys.modules.setdefault(__name__ + ".quality", quality)
 
 __all__ = [
     'decoy_poisson_wcs_check',
     'compute_effective_focal_length_mm',
     'wcs',
     'fits_meta',
+    'quality',
 ]

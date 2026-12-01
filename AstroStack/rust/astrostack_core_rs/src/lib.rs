@@ -1,6 +1,7 @@
 //! Python bindings for `src/astrostack/celestial/wcs_check.py`: generated from the signatures in `port.rs` by rust-anything.
 //! Regenerate with `rust-anything refresh` after changing them.
 
+#![deny(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 // Without the module (a front door links the crate as a plain library) nothing calls these.
 #![cfg_attr(not(feature = "python-module"), allow(dead_code, unused_imports))]
@@ -12,6 +13,7 @@ pub mod js;
 pub mod port;
 pub mod pyconv;
 pub mod pynum;
+pub mod quality;
 pub mod wcs;
 
 #[allow(unused_imports)]
@@ -168,5 +170,6 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_effective_focal_length_mm, m)?)?;
     wcs::register_wcs_submodule(m)?;
     fits_meta::register_fits_meta_submodule(m)?;
+    quality::register_quality_submodule(m)?;
     Ok(())
 }

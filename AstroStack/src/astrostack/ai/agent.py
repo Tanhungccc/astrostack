@@ -353,6 +353,9 @@ class ImageAnalyzer:
                     entry["snr"] = q["snr"]
                     entry["star_count"] = q["star_count"]
                     entry["saturation"] = q["saturation"]
+                    if "has_satellite_trail" in q:
+                        entry["has_satellite_trail"] = bool(q["has_satellite_trail"])
+                        entry["trail_score"] = float(q.get("trail_score", 0.0))
                     quality_scores.append(q["score"])
                     fwhms.append(q["fwhm"])
                     snrs.append(q["snr"])
@@ -373,6 +376,9 @@ class ImageAnalyzer:
 
         n_lights = sum(1 for f in analysis["files"] if f.get("type") == "light")
         analysis["n_lights"] = n_lights
+        analysis["satellite_trail_files"] = [
+            f["name"] for f in analysis["files"] if f.get("has_satellite_trail")
+        ]
         self.logger.info(
             f"Analysis: {analysis['n_files']} files, {n_lights} lights, "
             f"mean quality {analysis['mean_quality']:.1f}"

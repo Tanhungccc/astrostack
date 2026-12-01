@@ -22,22 +22,40 @@ import logging
 
 from astrostack.errors import WCSBootstrapError
 
+from .memmap_index import (
+    DEFAULT_SOLVE_DEADLINE_MS,
+    build_star_index,
+    build_star_index_from_csv,
+    clear_star_index_cache,
+    open_star_index_mmap,
+    query_star_index_cone,
+    select_dominance_stars,
+    solve_plate_memmap,
+)
 from .triangle import PlateMatch, PlateSolution, solve_plate as _solve_plate_triangle
 from .quads import build_quads, hash_match, lsq_fit
 from .solver import QuadHashParams, solve_from_pixels, solve_plate_quadhash
 from .triangle_match import TriangleMatchParams, solve_plate_triangle
 
 __all__ = [
+    "DEFAULT_SOLVE_DEADLINE_MS",
     "PlateMatch",
     "PlateSolution",
     "QuadHashParams",
     "TriangleMatchParams",
     "build_quads",
+    "build_star_index",
+    "build_star_index_from_csv",
+    "clear_star_index_cache",
     "hash_match",
     "lsq_fit",
+    "open_star_index_mmap",
+    "query_star_index_cone",
+    "select_dominance_stars",
     "solve_from_pixels",
     "solve_plate",
     "solve_plate_auto",
+    "solve_plate_memmap",
     "solve_plate_quadhash",
     "solve_plate_triangle",
 ]
