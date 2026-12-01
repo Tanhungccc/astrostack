@@ -1,0 +1,14 @@
+{
+  "unit": "src/astrostack/celestial/wcs_check.py",
+  "files": 1,
+  "fingerprint": "011965e5c7816cd7",
+  "loosened": {
+    "float_tolerance": 1e-9,
+    "ignore_key_order": true
+  },
+  "cases": 187,
+  "cases_hash": "20d287851bf65a66",
+  "generated": 187,
+  "dropped": 0,
+  "inapplicable": 0
+}

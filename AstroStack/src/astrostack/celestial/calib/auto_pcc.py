@@ -122,8 +122,12 @@ def auto_pcc(
     provider=None,
     min_catalog_stars: int = 20,
     min_peak_sky_ratio: float = 2.0,
+    header=None,
+    detected_radec: tuple[np.ndarray, np.ndarray] | None = None,
+    catalog_radec: tuple[np.ndarray, np.ndarray] | None = None,
 ):
-    """Run the AP-5 policy and return a :class:`PhotometricCalibrationResult`.
+    """Run the AP-5 policy (+ AP-32 Decoy-Poisson & focal-length gate) and return
+    a :class:`PhotometricCalibrationResult`.
 
     The returned result's ``fallback_reason`` (and its
     ``provenance.fallback_reason``) is the ``PCCFALLBACK`` stamp: ``None``
@@ -135,6 +139,10 @@ def auto_pcc(
         photometric_color_calibration,
     )
     from astrostack.celestial.calib.star_integrity import measure_star_integrity
+    from astrostack.celestial.wcs_check import (
+        check_focal_length_consistency,
+        decoy_poisson_wcs_check,
+    )
 
     if params is None:
         from astrostack.celestial.calib.pcc_v2 import PCCv2Params
@@ -142,18 +150,43 @@ def auto_pcc(
         params = PCCv2Params()
 
     rgb3 = np.asarray(rgb, dtype=np.float32)
+    fl_note: str | None = None
+    if wcs is not None and header is not None:
+        fl_chk = check_focal_length_consistency(wcs, header)
+        if not fl_chk["ok"]:
+            fl_note = f"FLMISMATCH ({fl_chk['detail']})"
+            logger.warning("Auto-PCC optical gate: %s", fl_note)
+
+    decoy_reason: str | None = None
+    if wcs is not None and detected_radec is not None and catalog_radec is not None:
+        chk = decoy_poisson_wcs_check(
+            detected_radec[0],
+            detected_radec[1],
+            catalog_radec[0],
+            catalog_radec[1],
+        )
+        if chk["verdict"] == "bad":
+            decoy_reason = (
+                f"wcs_decoy_rejected (matched={chk['matched']}, "
+                f"chance={chk['chance']:.2f}, p={chk['p']:.3g})"
+            )
+            logger.warning("Auto-PCC Decoy-Poisson gate rejected WCS: %s", decoy_reason)
+
     integrity = measure_star_integrity(
         rgb3, min_peak_sky_ratio=float(min_peak_sky_ratio)
     )
     readiness, readiness_detail = _field_readiness(
         wcs, rgb3.shape, float(params.mag_limit), provider, min_catalog_stars
     )
-    decision = decide_auto_pcc(
-        integrity_ok=bool(integrity.ok),
-        integrity_detail=str(integrity),
-        readiness=readiness,
-        readiness_detail=readiness_detail,
-    )
+    if decoy_reason is not None:
+        decision = AutoPCCDecision("photometric_spcc_v1", decoy_reason)
+    else:
+        decision = decide_auto_pcc(
+            integrity_ok=bool(integrity.ok),
+            integrity_detail=str(integrity),
+            readiness=readiness,
+            readiness_detail=readiness_detail,
+        )
     logger.info(
         "Auto-PCC: engine=%s reason=%s white_ref=%s",
         decision.engine, decision.reason, params.white_ref,
@@ -167,25 +200,39 @@ def auto_pcc(
             sensor_profile=sensor_profile, filter_curves=filter_curves,
             xp_pack_dir=xp_pack_dir,
         )
-    elif wcs is None:
+    elif wcs is None or decoy_reason is not None:
         res = _fallback_calibration(
             rgb3, fallback_method,
-            reason=f"{decision.reason}: v1 needs WCS; degraded to {fallback_method}",
+            reason=f"{decision.reason}: WCS refused; degraded to {fallback_method}",
         )
     else:
         res = photometric_color_calibration(
             rgb3, wcs, fallback_method=fallback_method
         )
 
-    # Stamp: policy reason (why not v2) + inner reason (why not photometric),
-    # inner kept, never replaced.  `None` only when both are empty (= clean v2).
+    # Stamp: policy reason (why not v2) + optical FLMISMATCH + inner reason,
+    # inner kept, never replaced.  `None` only when all are empty (= clean v2).
     inner = res.fallback_reason
-    final = "; ".join(s for s in (decision.reason, inner) if s) or None
+    parts = []
+    if decision.reason and not (inner and str(inner).startswith(str(decision.reason))):
+        parts.append(decision.reason)
+    if fl_note:
+        parts.append(fl_note)
+    if inner:
+        parts.append(inner)
+    final = "; ".join(parts) or None
     if final != inner:
         prov = res.provenance
-        if prov is not None and prov.fallback_reason != final:
-            prov = dataclasses.replace(prov, fallback_reason=final)
-        res = dataclasses.replace(res, fallback_reason=final, provenance=prov)
+        if prov is not None and getattr(prov, "fallback_reason", None) != final:
+            if dataclasses.is_dataclass(prov):
+                prov = dataclasses.replace(prov, fallback_reason=final)
+            else:
+                setattr(prov, "fallback_reason", final)
+        if dataclasses.is_dataclass(res):
+            res = dataclasses.replace(res, fallback_reason=final, provenance=prov)
+        else:
+            setattr(res, "fallback_reason", final)
+            setattr(res, "provenance", prov)
     return res
 
 

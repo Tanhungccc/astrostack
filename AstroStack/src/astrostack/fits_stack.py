@@ -7448,6 +7448,17 @@ def stack_fits(
     header["NSTACK"] = (len(paths), "Number of input frames")
     header["NFRAMES"] = (len(paths), "Number of input frames")
     header["NCOMBINE"] = (len(paths), "Number of combined frames")
+    try:
+        from astrostack.fits_meta import (
+            stamp_photometric_timing_header,
+            summarize_fits_files_timing,
+        )
+
+        _timing_meta = summarize_fits_files_timing(paths)
+        if _timing_meta is not None:
+            stamp_photometric_timing_header(header, _timing_meta)
+    except Exception:
+        pass
     if ramp_gate_excluded:
         # E25 ramp gate provenance (card 41 §B.3): non-destructive audit —
         # excluded frame names ride wrapped HISTORY lines beside NEXCL/EXCLPOL.

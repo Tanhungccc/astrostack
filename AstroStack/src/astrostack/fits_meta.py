@@ -1,0 +1,387 @@
+"""AP-34: Photometric FITS timing (`DATE-AVG`/`MJD-AVG`), gap-aware session splitting,
+and uninterpolated CFA photometry channel extraction (`CFA_L`/`CFA_G`).
+
+Algorithms (clean-room synthesis anchored to FITS timing conventions):
+  1. Three FITS header timing conventions:
+     - ``DATE-OBS`` + ``DATE-EXP``: ``DATE-OBS`` is exposure start; ``DATE-EXP``
+       is diagnostic (warn if ``|(DATE-EXP - DATE-OBS) - EXPTIME| > max(1.0, 0.01*EXPTIME)``);
+       true end = ``DATE-OBS + EXPTIME``.
+     - ``DATE-OBS`` + ``DATE-END`` (no ``DATE-EXP``): ``DATE-END`` is exposure end.
+     - Legacy ``DATE-OBS`` alone: ``DATE-OBS`` is exposure end; start = ``end - EXPTIME``.
+  2. Exposure-weighted photometric midpoint:
+     ``t_avg = sum_i (t_mid_i * exp_i) / sum_i exp_i``,
+     ``MJD-AVG = t_avg / 86400.0 + 40587.0``, and ``EXPTIME = sum_i exp_i`` (gaps excluded).
+  3. Gap-aware splitting: consecutive frame midpoint intervals
+     ``dt_i > gap_multiplier * median(cadences)`` (default 3.0x) delimit sub-sessions.
+  4. Uninterpolated CFA photometry split (`CFA_L`, `CFA_G`, `CFA_R`, `CFA_B`):
+     replicates each measured Bayer sample / mean onto its 2x2 super-pixel block at
+     native ``(H, W)`` dimensions without bilinear/VNG interpolation.
+
+CPU acceleration: optional PyO3 native extension ``astrostack_core_rs.fits_meta``
+(disabled safely via ``ASTROSTACK_DISABLE_RUST=1`` or automatic Python fallback).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import logging
+import os
+import statistics
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from astrostack.errors import StackError
+
+log = logging.getLogger(__name__)
+
+DEFAULT_EXPTIME_S = 10.0
+TIMING_TOLERANCE_S = 1.0
+GAP_MULTIPLIER_DEFAULT = 3.0
+_UNIX_MJD_OFFSET = 40587.0
+_SECONDS_PER_DAY = 86400.0
+
+_CFA_PATTERNS: dict[str, dict[str, tuple[int, int]]] = {
+    "RGGB": {"R": (0, 0), "G1": (0, 1), "G2": (1, 0), "B": (1, 1)},
+    "GRBG": {"G1": (0, 0), "R": (0, 1), "B": (1, 0), "G2": (1, 1)},
+    "BGGR": {"B": (0, 0), "G1": (0, 1), "G2": (1, 0), "R": (1, 1)},
+    "GBRG": {"G1": (0, 0), "B": (0, 1), "R": (1, 0), "G2": (1, 1)},
+}
+
+
+def _rust_fits_meta():
+    """Return ``astrostack_core_rs.fits_meta`` unless disabled or missing."""
+    if os.environ.get("ASTROSTACK_DISABLE_RUST", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    try:
+        import astrostack_core_rs  # type: ignore
+
+        return getattr(astrostack_core_rs, "fits_meta", None)
+    except Exception:
+        from pathlib import Path
+        import sys
+
+        rs_py = Path(__file__).resolve().parents[2] / "rust" / "astrostack_core_rs" / "python"
+        if rs_py.is_dir() and str(rs_py) not in sys.path:
+            sys.path.insert(0, str(rs_py))
+            try:
+                import astrostack_core_rs  # type: ignore
+
+                return getattr(astrostack_core_rs, "fits_meta", None)
+            except Exception:
+                return None
+        return None
+
+
+@dataclass(frozen=True)
+class FrameTiming:
+    """Resolved UTC exposure timing bounds for one frame."""
+
+    name: str
+    start_unix_s: float
+    end_unix_s: float
+    midpoint_unix_s: float
+    exptime_s: float
+    timing_source: str
+    warning: str | None = None
+
+
+@dataclass(frozen=True)
+class ExposureMetadata:
+    """Session/master exposure timing summary."""
+
+    date_obs: str
+    date_end: str
+    date_avg: str
+    mjd_avg: float
+    total_exptime_s: float
+    n_frames: int
+    segments: tuple[tuple[int, ...], ...] = ()
+    gap_indices: tuple[int, ...] = ()
+    gap_seconds: tuple[float, ...] = ()
+    median_cadence_s: float = 0.0
+    warnings: tuple[str, ...] = ()
+
+
+def parse_iso_utc_timestamp(value: Any) -> float:
+    """Parse FITS ISO-8601 timestamp string into Unix UTC seconds."""
+    if value is None:
+        raise StackError("Missing FITS timestamp")
+    s = str(value).strip()
+    if not s:
+        raise StackError("Empty FITS timestamp")
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError as exc:
+        raise StackError(f"Invalid FITS ISO timestamp {value!r}: {exc}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return float(dt.timestamp())
+
+
+def unix_to_iso_utc(ts_unix_s: float) -> str:
+    """Format Unix UTC timestamp cleanly to ISO-8601 ``YYYY-MM-DDTHH:MM:SS.ffffffZ``."""
+    dt = datetime.fromtimestamp(float(ts_unix_s), tz=timezone.utc)
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def unix_to_mjd(ts_unix_s: float) -> float:
+    """Convert Unix UTC seconds to Modified Julian Date (exact MJD at UTC)."""
+    return float(ts_unix_s) / _SECONDS_PER_DAY + _UNIX_MJD_OFFSET
+
+
+def _parse_positive_exptime(header: Mapping[str, Any], name: str) -> tuple[float, str | None]:
+    raw = header.get("EXPTIME", header.get("EXPOSURE"))
+    try:
+        val = float(raw)
+        if np.isfinite(val) and val > 0.0:
+            return val, None
+    except (TypeError, ValueError):
+        pass
+    return DEFAULT_EXPTIME_S, f"{name}: missing or non-positive EXPTIME; using {DEFAULT_EXPTIME_S:g}s"
+
+
+def resolve_header_timing(header: Mapping[str, Any], name: str = "<frame>") -> FrameTiming:
+    """Resolve exposure start/end/midpoint from a single FITS header."""
+    exp_s, warn = _parse_positive_exptime(header, name)
+    date_obs = header.get("DATE-OBS")
+    if date_obs is None:
+        raise StackError(f"{name}: missing required DATE-OBS")
+
+    start_ts_or_obs = parse_iso_utc_timestamp(date_obs)
+    if "DATE-EXP" in header and header.get("DATE-EXP") is not None:
+        exp_ts = parse_iso_utc_timestamp(header.get("DATE-EXP"))
+        diag_dur = exp_ts - start_ts_or_obs
+        tol = max(TIMING_TOLERANCE_S, 0.01 * exp_s)
+        if diag_dur <= 0.0 or abs(diag_dur - exp_s) > tol:
+            warn_msg = (
+                f"{name}: DATE-EXP interval ({diag_dur:.3f}s) differs from "
+                f"EXPTIME ({exp_s:.3f}s); using DATE-OBS + EXPTIME"
+            )
+            warn = f"{warn}; {warn_msg}" if warn else warn_msg
+        start_s = start_ts_or_obs
+        end_s = start_s + exp_s
+        source = "date_obs_date_exp"
+    elif "DATE-END" in header and header.get("DATE-END") is not None:
+        start_s = start_ts_or_obs
+        end_s = parse_iso_utc_timestamp(header.get("DATE-END"))
+        if end_s < start_s:
+            end_s = start_s + exp_s
+        source = "normalized_date_end"
+    else:
+        end_s = start_ts_or_obs
+        start_s = end_s - exp_s
+        source = "legacy_date_obs_end"
+
+    return FrameTiming(
+        name=name,
+        start_unix_s=start_s,
+        end_unix_s=end_s,
+        midpoint_unix_s=start_s + 0.5 * exp_s,
+        exptime_s=exp_s,
+        timing_source=source,
+        warning=warn,
+    )
+
+
+def _split_sessions_gap_aware_python(
+    midpoints_s: Sequence[float],
+    gap_multiplier: float = GAP_MULTIPLIER_DEFAULT,
+) -> tuple[list[list[int]], list[int], list[float], float, float]:
+    n = len(midpoints_s)
+    if n == 0:
+        return [], [], [], 0.0, 0.0
+    if n == 1:
+        return [[0]], [], [], 0.0, 0.0
+
+    cadences = [float(midpoints_s[i + 1]) - float(midpoints_s[i]) for i in range(n - 1)]
+    pos_cadences = [c for c in cadences if c > 0.0]
+    med_cad = float(statistics.median(pos_cadences if pos_cadences else cadences))
+    threshold = max(0.0, float(gap_multiplier) * med_cad)
+
+    starts = [0]
+    gap_indices: list[int] = []
+    gap_seconds: list[float] = []
+    for idx, dt in enumerate(cadences, start=1):
+        if threshold > 0.0 and dt > threshold:
+            starts.append(idx)
+            gap_indices.append(idx)
+            gap_seconds.append(float(dt))
+    starts.append(n)
+    segments = [list(range(a, b)) for a, b in zip(starts[:-1], starts[1:])]
+    return segments, gap_indices, gap_seconds, med_cad, threshold
+
+
+def split_sessions_gap_aware(
+    midpoints_s: Sequence[float],
+    *,
+    gap_multiplier: float = GAP_MULTIPLIER_DEFAULT,
+) -> dict[str, Any]:
+    """Partition sorted frame timestamps into contiguous sessions on gaps ``> k * median(cadence)``."""
+    if float(gap_multiplier) <= 0.0:
+        raise StackError(f"gap_multiplier must be > 0, got {gap_multiplier}")
+    mids = [float(x) for x in midpoints_s]
+    rs = _rust_fits_meta()
+    if rs is not None and hasattr(rs, "split_sessions_gap_aware_rs"):
+        segments, gap_indices, gap_seconds, med_cad, threshold = rs.split_sessions_gap_aware_rs(
+            mids, float(gap_multiplier)
+        )
+    else:
+        segments, gap_indices, gap_seconds, med_cad, threshold = _split_sessions_gap_aware_python(
+            mids, float(gap_multiplier)
+        )
+    return {
+        "segments": [list(seg) for seg in segments],
+        "gap_indices": list(gap_indices),
+        "gap_seconds": [float(g) for g in gap_seconds],
+        "median_cadence_s": float(med_cad),
+        "threshold_s": float(threshold),
+    }
+
+
+def _weighted_midpoint_python(
+    starts_s: Sequence[float], exptimes_s: Sequence[float]
+) -> tuple[float, float, float, float]:
+    total_exp = sum(float(e) for e in exptimes_s)
+    if total_exp <= 0.0:
+        raise StackError("Non-positive total exposure time")
+    weighted_sum = sum(
+        (float(s) + 0.5 * float(e)) * float(e)
+        for s, e in zip(starts_s, exptimes_s, strict=True)
+    )
+    avg_s = weighted_sum / total_exp
+    t_min = min(float(s) for s in starts_s)
+    t_max = max(float(s) + float(e) for s, e in zip(starts_s, exptimes_s, strict=True))
+    return t_min, t_max, avg_s, total_exp
+
+
+def compute_exposure_metadata(
+    timings: Sequence[FrameTiming],
+    *,
+    gap_multiplier: float = GAP_MULTIPLIER_DEFAULT,
+) -> ExposureMetadata:
+    """Compute exact exposure-weighted midpoint (`DATE-AVG`/`MJD-AVG`), real `EXPTIME`, and gaps."""
+    if not timings:
+        raise StackError("Cannot compute exposure metadata for an empty frame list")
+
+    ordered = sorted(timings, key=lambda t: t.midpoint_unix_s)
+    starts = [t.start_unix_s for t in ordered]
+    exps = [t.exptime_s for t in ordered]
+    mids = [t.midpoint_unix_s for t in ordered]
+
+    rs = _rust_fits_meta()
+    if rs is not None and hasattr(rs, "weighted_exposure_summary_rs"):
+        t_min, t_max, avg_s, total_exp = rs.weighted_exposure_summary_rs(starts, exps)
+    else:
+        t_min, t_max, avg_s, total_exp = _weighted_midpoint_python(starts, exps)
+
+    gap_info = split_sessions_gap_aware(mids, gap_multiplier=gap_multiplier)
+    warnings = tuple(t.warning for t in ordered if t.warning)
+    return ExposureMetadata(
+        date_obs=unix_to_iso_utc(t_min),
+        date_end=unix_to_iso_utc(t_max),
+        date_avg=unix_to_iso_utc(avg_s),
+        mjd_avg=unix_to_mjd(avg_s),
+        total_exptime_s=float(total_exp),
+        n_frames=len(ordered),
+        segments=tuple(tuple(seg) for seg in gap_info["segments"]),
+        gap_indices=tuple(gap_info["gap_indices"]),
+        gap_seconds=tuple(gap_info["gap_seconds"]),
+        median_cadence_s=float(gap_info["median_cadence_s"]),
+        warnings=warnings,
+    )
+
+
+def summarize_fits_files_timing(
+    paths: Sequence[Any],
+    *,
+    gap_multiplier: float = GAP_MULTIPLIER_DEFAULT,
+) -> ExposureMetadata | None:
+    """Inspect FITS headers for ``DATE-OBS`` and return photometric timing summary or None."""
+    from astropy.io import fits
+
+    timings: list[FrameTiming] = []
+    for raw_p in paths:
+        p = str(raw_p)
+        try:
+            hdr = fits.getheader(p)
+        except Exception:
+            continue
+        if "DATE-OBS" not in hdr:
+            continue
+        try:
+            timings.append(resolve_header_timing(hdr, name=os.path.basename(p)))
+        except StackError as exc:
+            log.debug("Skipping malformed FITS timing on %s: %s", p, exc)
+    if not timings:
+        return None
+    return compute_exposure_metadata(timings, gap_multiplier=gap_multiplier)
+
+
+def stamp_photometric_timing_header(header: Any, metadata: ExposureMetadata) -> None:
+    """Stamp ``DATE-OBS``, ``DATE-END``, ``DATE-AVG``, ``MJD-AVG``, and ``EXPTIME``."""
+    header["DATE-OBS"] = (metadata.date_obs, "UTC start of earliest used exposure (AP-34)")
+    header["DATE-END"] = (metadata.date_end, "UTC end of latest used exposure (AP-34)")
+    header["DATE-AVG"] = (metadata.date_avg, "Exposure-weighted UTC midpoint (AP-34)")
+    header["MJD-AVG"] = (float(metadata.mjd_avg), "Exposure-weighted midpoint MJD (AP-34)")
+    header["EXPTIME"] = (float(metadata.total_exptime_s), "Summed exposure excluding gaps, s (AP-34)")
+
+
+def _extract_cfa_python(cfa_f32: np.ndarray, offsets: dict[str, tuple[int, int]], channel: str) -> np.ndarray:
+    h, w = cfa_f32.shape
+    h2, w2 = (h // 2) * 2, (w // 2) * 2
+    if h2 == 0 or w2 == 0:
+        return cfa_f32.copy()
+
+    sub = cfa_f32[:h2, :w2]
+    r0, c0 = offsets["R"]
+    g1r, g1c = offsets["G1"]
+    g2r, g2c = offsets["G2"]
+    b0, bc = offsets["B"]
+
+    if channel == "CFA_L":
+        vals = 0.25 * (sub[r0::2, c0::2] + sub[g1r::2, g1c::2] + sub[g2r::2, g2c::2] + sub[b0::2, bc::2])
+    elif channel == "CFA_G":
+        vals = 0.5 * (sub[g1r::2, g1c::2] + sub[g2r::2, g2c::2])
+    elif channel == "CFA_R":
+        vals = sub[r0::2, c0::2]
+    elif channel == "CFA_B":
+        vals = sub[b0::2, bc::2]
+    else:
+        raise StackError(f"Unsupported CFA channel {channel!r}")
+
+    out = cfa_f32.astype(np.float32, copy=True)
+    block = np.repeat(np.repeat(vals.astype(np.float32, copy=False), 2, axis=0), 2, axis=1)
+    out[:h2, :w2] = block
+    return out
+
+
+def extract_cfa_photometry_channel(
+    cfa_hw: np.ndarray,
+    pattern: str,
+    channel: str = "CFA_L",
+) -> np.ndarray:
+    """Extract uninterpolated Bayer photometry plane (`CFA_L`, `CFA_G`, `CFA_R`, `CFA_B`).
+
+    Each 2x2 Bayer cell maps to the measured mean (`(R+G1+G2+B)/4` for `CFA_L`,
+    `(G1+G2)/2` for `CFA_G`, raw sample for `CFA_R`/`CFA_B`) replicated uniformly across
+    the 2x2 super-pixel block at native `(H, W)` size — zero interpolation smoothing.
+    """
+    arr = np.asarray(cfa_hw, dtype=np.float32)
+    if arr.ndim != 2:
+        raise StackError(f"extract_cfa_photometry_channel requires 2D Bayer plane, got {arr.shape}")
+    pat = str(pattern).strip().upper()
+    if pat not in _CFA_PATTERNS:
+        raise StackError(f"Unknown Bayer pattern {pattern!r}; expected RGGB/GRBG/BGGR/GBRG")
+    ch = str(channel).strip().upper()
+    if ch not in ("CFA_L", "CFA_G", "CFA_R", "CFA_B"):
+        raise StackError(f"Unknown CFA photometry channel {channel!r}")
+
+    # Kept zero-copy NumPy vector path (avoids 2x full-frame PyBytes copy over PyO3 FFI);
+    # `astrostack_core_rs.fits_meta.extract_cfa_channel_rs` remains exported for Rust callers & parity tests.
+    return _extract_cfa_python(arr, _CFA_PATTERNS[pat], ch)

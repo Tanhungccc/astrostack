@@ -206,7 +206,30 @@ def estimate_for_files(
         est = estimate_run(
             len(frame_list), frame_px, out_px, history=hist, with_services=with_services
         )
-        return est, est.as_dict()
+        est_dict = est.as_dict()
+        try:
+            from astrostack.fits_meta import summarize_fits_files_timing
+
+            _tmeta = summarize_fits_files_timing(frame_list)
+            if _tmeta is not None:
+                est_dict["timing"] = {
+                    "date_obs": _tmeta.date_obs,
+                    "date_end": _tmeta.date_end,
+                    "date_avg": _tmeta.date_avg,
+                    "mjd_avg": round(_tmeta.mjd_avg, 7),
+                    "total_exptime_s": round(_tmeta.total_exptime_s, 3),
+                    "n_sessions": len(_tmeta.segments),
+                    "gap_indices": list(_tmeta.gap_indices),
+                    "gap_seconds": [round(g, 1) for g in _tmeta.gap_seconds],
+                }
+                if _tmeta.gap_indices:
+                    est_dict["multi_session_warning"] = (
+                        f"Detected {len(_tmeta.gap_indices)} inter-frame gap(s) > 3x median "
+                        f"cadence ({', '.join(f'{g:.0f}s' for g in _tmeta.gap_seconds)})"
+                    )
+        except Exception:
+            pass
+        return est, est_dict
     except Exception as exc:
         return None, {"error": f"{type(exc).__name__}: {exc}"}
 

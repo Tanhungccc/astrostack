@@ -1,0 +1,121 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "src/astrostack/celestial/wcs_check.py",
+  "language": "python",
+  "kind": "pyo3",
+  "crate_name": "astrostack_core_rs",
+  "exports": [
+    {
+      "name": "decoy_poisson_wcs_check",
+      "file": "src/astrostack/celestial/wcs_check.py",
+      "line": 150,
+      "params": [
+        {
+          "name": "det_ra_deg",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "det_dec_deg",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "cat_ra_deg",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "cat_dec_deg",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "radius_arcsec",
+          "ts_type": "number",
+          "optional": true,
+          "rest": false,
+          "default": "MATCH_RADIUS_ARCSEC",
+          "keyword_only": true
+        },
+        {
+          "name": "offset_arcsec",
+          "ts_type": "number",
+          "optional": true,
+          "rest": false,
+          "default": "DECOY_OFFSET_ARCSEC",
+          "keyword_only": true
+        },
+        {
+          "name": "chance_p",
+          "ts_type": "number",
+          "optional": true,
+          "rest": false,
+          "default": "CHANCE_P",
+          "keyword_only": true
+        },
+        {
+          "name": "min_catalog_stars",
+          "ts_type": "int",
+          "optional": true,
+          "rest": false,
+          "default": "MIN_CATALOG_STARS",
+          "keyword_only": true
+        },
+        {
+          "name": "min_detections",
+          "ts_type": "int",
+          "optional": true,
+          "rest": false,
+          "default": "MIN_DETECTIONS",
+          "keyword_only": true
+        }
+      ],
+      "returns": "Record<string, unknown>",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "compute_effective_focal_length_mm",
+      "file": "src/astrostack/celestial/wcs_check.py",
+      "line": 212,
+      "params": [
+        {
+          "name": "plate_scale_arcsec_per_px",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "pixel_size_um",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "number",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "check_focal_length_consistency",
+      "file": "src/astrostack/celestial/wcs_check.py",
+      "line": 258,
+      "reason": "astropy WCS adapter stays in Python"
+    }
+  ],
+  "float_tolerance": 1e-9,
+  "ignore_key_order": true
+}
