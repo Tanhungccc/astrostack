@@ -426,12 +426,16 @@ def run_auto_finish(
     log: Optional[logging.Logger] = None,
     stage_trace=None,
     crop_edges: bool = True,
+    source_path: Optional[Path] = None,
 ) -> Path:
     """One-button post-stack finish: BE → neutralize → SCNR → denoise.
 
     The main linear FITS is never modified — the finished image is
     written next to it as ``<stem>_finish.fits`` with full provenance
-    header plus AUTOFIN cards.
+    header plus AUTOFIN cards.  ``source_path`` optionally overrides the
+    FITS file read for the finish input (e.g. an unclipped pre-``color_calibrate``
+    snapshot when both services are requested) while still writing the
+    finish artifact next to ``main_stack``.
 
     This is ``IntegratedPipeline._auto_finish`` moved here verbatim (card 57)
     so the pilot door and the RAM pipeline share one implementation; the
@@ -467,6 +471,7 @@ def run_auto_finish(
             log=log,
             stage_trace=stage_trace,
             crop_edges=crop_edges,
+            source_path=source_path,
         )
     finally:
         _shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -648,6 +653,7 @@ def _run_auto_finish_inner(
     log: logging.Logger,
     stage_trace: Any,
     crop_edges: bool,
+    source_path: Optional[Path] = None,
 ) -> Path:
     from astropy.io import fits as _fits
 
@@ -669,10 +675,11 @@ def _run_auto_finish_inner(
     # The exact border comes from the engine's own REG transforms — no
     # guessing and no extra pixel pass.
     crop_info = None
-    be_input = main_stack
+    input_stack = Path(source_path) if source_path is not None else main_stack
+    be_input = input_stack
     if crop_edges:
         try:
-            with open_fits(main_stack, memmap=False) as _hd:
+            with open_fits(input_stack, memmap=False) as _hd:
                 _arr = np.asarray(_hd[0].data, dtype=np.float32)
                 _hdr = _hd[0].header
             _border = coverage_border_from_history(_hdr, _arr.shape[-2:])
@@ -1173,7 +1180,7 @@ def _run_auto_finish_inner(
             from astrostack.stats_memo import StatsMemo
 
             data, chroma_record = flatten_background_chroma(
-                data, memo=StatsMemo()
+                data, order=3, include_edges=True, memo=StatsMemo()
             )
             chain_tag += "+CHROMA"
             if finish_chroma_denoise:
@@ -1341,6 +1348,7 @@ def _run_auto_finish_inner(
         save_jpg_preview(
             np.moveaxis(data, 0, -1) if channels_first else data,
             finish_path.with_suffix(".jpg"),
+            stretch_method="auto_ghs",
             saturation_boost=export_saturation_boost,
         )
     except Exception:
@@ -1597,12 +1605,20 @@ def apply_services(
             applied.append("palette")
             changed = True
 
+    pre_cc_work = None
+    pre_cc_header = None
     if options.color_calibrate:
         if not is_rgb:
             msg = "colour calibration skipped: the master is mono"
             warnings.append(msg)
             print(f"astrostack: notice: {msg}", file=sys.stderr, flush=True)
         else:
+            if options.auto_finish:
+                # Preserve unclipped positive-sky linear master for auto-finish
+                # (guarded_color_calibrate subtracts sky and clips negatives,
+                # which disables _apply_preflat_2d and breaks denoiser tails).
+                pre_cc_work = work.copy()
+                pre_cc_header = header.copy()
             work, color_info = guarded_color_calibrate(work)
             applied.append("color_calibrate")
             changed = True
@@ -1654,20 +1670,51 @@ def apply_services(
                 _ph["local_bayes_s"] = round(
                     _time.perf_counter() - _t_svc_marker, 3)
                 _t_svc_marker = _time.perf_counter()
-                finish_path = run_auto_finish(
-                    master,
-                    data.shape,
-                    finish_scnr=options.finish_scnr,
-                    finish_denoiser=options.finish_denoiser,
-                    finish_denoise_luma=options.finish_denoise_luma,
-                    finish_chroma_flatten=options.finish_chroma_flatten,
-                    finish_chroma_denoise=options.finish_chroma_denoise,
-                    finish_bg_model=options.finish_bg_model,
-                    finish_bg_tile=options.finish_bg_tile,
-                    export_saturation_boost=options.export_saturation_boost,
-                    stage_trace=stage_trace,
-                    crop_edges=options.finish_crop,
-                )
+                if pre_cc_work is not None and pre_cc_header is not None:
+                    import tempfile as _tempfile
+                    from astropy.io import fits as _fits_pre
+
+                    with _tempfile.TemporaryDirectory(prefix="astrostack-precc-") as _cc_td:
+                        _pre_src = Path(_cc_td) / master.name
+                        _pre_arr = (
+                            np.moveaxis(pre_cc_work, -1, 0)
+                            if channels_first
+                            else pre_cc_work
+                        )
+                        _fits_pre.PrimaryHDU(
+                            data=np.asarray(_pre_arr, dtype=np.float32),
+                            header=pre_cc_header,
+                        ).writeto(_pre_src, overwrite=True)
+                        finish_path = run_auto_finish(
+                            master,
+                            data.shape,
+                            finish_scnr=options.finish_scnr,
+                            finish_denoiser=options.finish_denoiser,
+                            finish_denoise_luma=options.finish_denoise_luma,
+                            finish_chroma_flatten=options.finish_chroma_flatten,
+                            finish_chroma_denoise=options.finish_chroma_denoise,
+                            finish_bg_model=options.finish_bg_model,
+                            finish_bg_tile=options.finish_bg_tile,
+                            export_saturation_boost=options.export_saturation_boost,
+                            stage_trace=stage_trace,
+                            crop_edges=options.finish_crop,
+                            source_path=_pre_src,
+                        )
+                else:
+                    finish_path = run_auto_finish(
+                        master,
+                        data.shape,
+                        finish_scnr=options.finish_scnr,
+                        finish_denoiser=options.finish_denoiser,
+                        finish_denoise_luma=options.finish_denoise_luma,
+                        finish_chroma_flatten=options.finish_chroma_flatten,
+                        finish_chroma_denoise=options.finish_chroma_denoise,
+                        finish_bg_model=options.finish_bg_model,
+                        finish_bg_tile=options.finish_bg_tile,
+                        export_saturation_boost=options.export_saturation_boost,
+                        stage_trace=stage_trace,
+                        crop_edges=options.finish_crop,
+                    )
                 applied.append("auto_finish")
             except Exception as exc:
                 # Parity with the RAM door (process() caught _auto_finish
@@ -1693,6 +1740,7 @@ def apply_services(
             path = master.with_suffix(".jpg")
             save_jpg_preview(
                 final, path,
+                stretch_method="auto_ghs",
                 saturation_boost=options.export_saturation_boost,
             )
             export_paths.append(path)

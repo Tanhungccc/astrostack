@@ -832,7 +832,12 @@ def chroma_denoise_mid(
 
 
 def flatten_background_chroma(
-    rgb: np.ndarray, tile: int = 128, order: int = 1, *, memo=None,
+    rgb: np.ndarray,
+    tile: int = 128,
+    order: int = 1,
+    *,
+    include_edges: bool = False,
+    memo=None,
 ) -> tuple[np.ndarray, dict]:
     """Remove the LARGE-SCALE chroma field from the sky background.
 
@@ -880,21 +885,33 @@ def flatten_background_chroma(
     bg_plane = rgb[..., 2] - rgb[..., 1]
 
     xs, ys, samples_rg, samples_bg = [], [], [], []
-    for iy in range(h // tile):
-        for ix in range(w // tile):
-            sl = (slice(iy * tile, (iy + 1) * tile),
-                  slice(ix * tile, (ix + 1) * tile))
+    nty = -(-h // tile) if include_edges else (h // tile)
+    ntx = -(-w // tile) if include_edges else (w // tile)
+    for iy in range(nty):
+        y0 = iy * tile
+        y1 = min(h, (iy + 1) * tile) if include_edges else (iy + 1) * tile
+        for ix in range(ntx):
+            x0 = ix * tile
+            x1 = min(w, (ix + 1) * tile) if include_edges else (ix + 1) * tile
+            if y1 <= y0 or x1 <= x0:
+                continue
+            sl = (slice(y0, y1), slice(x0, x1))
             m = sky[sl]
             if m.mean() < 0.5:
                 continue  # nebula/star-dominated tile — skip, protect colour
             rg = float(np.median(rg_plane[sl][m]))
             bg = float(np.median(bg_plane[sl][m]))
-            xs.append((ix + 0.5) * tile)
-            ys.append((iy + 0.5) * tile)
+            if include_edges:
+                xs.append(0.5 * (x0 + x1))
+                ys.append(0.5 * (y0 + y1))
+            else:
+                xs.append((ix + 0.5) * tile)
+                ys.append((iy + 0.5) * tile)
             samples_rg.append(rg)
             samples_bg.append(bg)
     info = {"tiles": len(xs)}
-    if len(xs) < 6:
+    min_pts = 10 if order >= 3 else 6
+    if len(xs) < min_pts:
         info["status"] = "too few background tiles"
         return rgb, info
 
@@ -905,6 +922,8 @@ def flatten_background_chroma(
     terms = [np.ones_like(nx), nx, ny]
     if order >= 2:
         terms += [nx * nx, nx * ny, ny * ny]
+    if order >= 3:
+        terms += [nx * nx * nx, (nx * nx) * ny, nx * (ny * ny), ny * ny * ny]
     A = np.stack(terms, axis=1)
 
     def robust_fit(resid):
@@ -912,7 +931,7 @@ def flatten_background_chroma(
         fit = A @ coef
         r = resid - fit
         keep = np.abs(r) < 2.5 * (1.4826 * np.median(np.abs(r)) + 1e-6)
-        if keep.all() or keep.sum() < 6:
+        if keep.all() or keep.sum() < min_pts:
             return coef, fit, r
         coef, *_ = np.linalg.lstsq(A[keep], resid[keep], rcond=None)
         return coef, A @ coef, resid - (A @ coef)
@@ -928,6 +947,13 @@ def flatten_background_chroma(
         if order >= 2:
             surface += (coef[3] * nxg * nxg + coef[4] * nxg * nyg
                         + coef[5] * nyg * nyg)
+        if order >= 3:
+            surface += (
+                coef[6] * (nxg * nxg * nxg)
+                + coef[7] * (nxg * nxg) * nyg
+                + coef[8] * nxg * (nyg * nyg)
+                + coef[9] * (nyg * nyg * nyg)
+            )
         out[..., ch] -= surface.astype(np.float32)
     return out, info
 

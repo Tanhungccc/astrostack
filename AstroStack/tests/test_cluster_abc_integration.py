@@ -505,3 +505,65 @@ def test_run_auto_finish_stamps_spcc_v2_and_spcc_neutral(tmp_path, monkeypatch):
         assert abs(float(hd3[0].header["WBGAINR"]) - 0.75) < 1e-3
         assert abs(float(hd3[0].header["WBGAINB"]) - 1.25) < 1e-3
         assert int(hd3[0].header["WBSTARS"]) == 18
+
+
+def test_apply_services_color_calibrate_preserves_preflat_for_auto_finish(tmp_path):
+    """Enabling both ``color_calibrate`` and ``auto_finish`` must keep ``PREFLAT=True``
+    and unclipped sky input for ``run_auto_finish`` (regression for Lỗi A/B)."""
+    rng = np.random.default_rng(101)
+    h, w = 192, 192
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    nx = (xx / (w - 1)) * 2.0 - 1.0
+    ny = (yy / (h - 1)) * 2.0 - 1.0
+    r2 = nx * nx + ny * ny
+
+    base = np.zeros((h, w, 3), dtype=np.float32)
+    base[..., 0] = 1200.0 + 10.0 * r2 + rng.normal(0.0, 2.0, (h, w)).astype(np.float32)
+    base[..., 1] = 1200.0 + 6.0 * r2 + rng.normal(0.0, 2.0, (h, w)).astype(np.float32)
+    base[..., 2] = 1200.0 + 11.0 * r2 + rng.normal(0.0, 2.0, (h, w)).astype(np.float32)
+    for cy, cx in [(40, 40), (50, 150), (140, 60), (150, 145), (96, 96), (70, 120), (120, 75), (30, 100), (160, 100), (100, 30), (100, 160)]:
+        _add_gaussian_star(base, cy, cx, 300.0, sigma=1.8)
+
+    master = _write_rgb_master(tmp_path / "master.fits", base)
+    res = apply_services(
+        master,
+        ServiceOptions(
+            color_calibrate=True,
+            auto_finish=True,
+            finish_denoiser="nlmeans",
+            finish_bg_tile=48,
+            finish_crop=False,
+        ),
+    )
+    assert res.finish_path is not None and res.finish_path.exists()
+    with fits.open(res.finish_path) as hdul:
+        hdr = hdul[0].header
+        fin = np.moveaxis(hdul[0].data.astype(np.float32), 0, -1)
+    assert hdr["PREFLAT"] is True
+    assert "Flat2D+BE(" in hdr["FINCHAIN"]
+    # Quadratic vignetting corners must stay flat and neutral relative to interior
+    mid_med = np.median(fin[50:80, 50:80], axis=(0, 1))
+    tr_med = np.median(fin[8:28, w - 28:w - 8], axis=(0, 1))
+    assert float(np.max(np.abs(tr_med - mid_med))) < 1.5
+    assert float(abs((tr_med[0] - tr_med[2]) - (mid_med[0] - mid_med[2]))) < 0.25
+
+
+def test_extended_object_mask_ignores_steep_corner_vignetting():
+    """Steep radial vignetting (+10 ADU at corners) must not be masked as nebula."""
+    from astrostack.postprocess import extended_object_mask
+
+    rng = np.random.default_rng(202)
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    nx = (xx / (w - 1)) * 2.0 - 1.0
+    ny = (yy / (h - 1)) * 2.0 - 1.0
+    r2 = nx * nx + ny * ny
+    img = (1200.0 + 5.5 * (r2 ** 1.5) + rng.normal(0.0, 2.5, (h, w))).astype(np.float32)
+    neb = ((yy - 128) ** 2 + (xx - 128) ** 2) < 28 ** 2
+    img[neb] += 25.0
+
+    mask = extended_object_mask(img)
+    assert mask[neb].mean() > 0.95
+    assert mask[:32, -32:].mean() < 0.05
+    assert mask[-32:, :32].mean() < 0.05
+

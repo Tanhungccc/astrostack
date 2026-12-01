@@ -1157,24 +1157,49 @@ def extended_object_mask(image: np.ndarray, *, k: float = 2.0,
     sub = level[::sy, ::sx]
     sub_fin = finite[::sy, ::sx]
     resid = level - med
-    if int(sub_fin.sum()) >= 12:
+    if int(sub_fin.sum()) >= 16:
         yy, xx = np.mgrid[0:sub.shape[0], 0:sub.shape[1]]
         yn = (yy * sy) / max(h - 1, 1) * 2.0 - 1.0
         xn = (xx * sx) / max(w - 1, 1) * 2.0 - 1.0
-        m0 = sub_fin & (sub <= float(np.percentile(sub[sub_fin], 75)))
-        if int(m0.sum()) >= 12:
-            A = np.stack(
-                [np.ones(int(m0.sum())), xn[m0], yn[m0], xn[m0] ** 2, yn[m0] ** 2, xn[m0] * yn[m0]],
-                axis=1,
-            )
-            coef, *_ = np.linalg.lstsq(A, sub[m0].astype(np.float64), rcond=None)
-            py = (np.arange(h, dtype=np.float64) / max(h - 1, 1) * 2.0 - 1.0)[:, None]
-            px = (np.arange(w, dtype=np.float64) / max(w - 1, 1) * 2.0 - 1.0)[None, :]
-            base = (
-                coef[0] + coef[1] * px + coef[2] * py
-                + coef[3] * px * px + coef[4] * py * py + coef[5] * px * py
-            ).astype(np.float32)
-            resid = level - base
+        xf = xn[sub_fin].astype(np.float64)
+        yf = yn[sub_fin].astype(np.float64)
+        zv = sub[sub_fin].astype(np.float64)
+        # Cubic Tukey-bisquare IRLS sky surface (seeded at constant median so
+        # extended nebulae are downweighted cleanly instead of pulling the
+        # fit, while smooth radial/corner vignetting stays modeled so corners
+        # are never false-masked as an object).
+        A = np.stack(
+            [
+                np.ones_like(xf), xf, yf, xf * xf, yf * yf, xf * yf,
+                xf ** 3, (xf * xf) * yf, xf * (yf * yf), yf ** 3,
+            ],
+            axis=1,
+        )
+        coef = np.zeros(10, dtype=np.float64)
+        coef[0] = float(np.median(zv))
+        for _ in range(10):
+            r_fit = zv - A @ coef
+            c_med = float(np.median(r_fit))
+            sc = 1.4826 * float(np.median(np.abs(r_fit - c_med)))
+            if not np.isfinite(sc) or sc <= 0:
+                break
+            u = (r_fit - c_med) / (4.685 * sc)
+            wt = np.where(np.abs(u) < 1.0, (1.0 - u * u) ** 2, 0.0)
+            if wt.sum() < 12:
+                break
+            sw = np.sqrt(wt)
+            coef, *_ = np.linalg.lstsq(A * sw[:, None], zv * sw, rcond=None)
+        py = (np.arange(h, dtype=np.float64) / max(h - 1, 1) * 2.0 - 1.0)[:, None]
+        px = (np.arange(w, dtype=np.float64) / max(w - 1, 1) * 2.0 - 1.0)[None, :]
+        base = (
+            coef[0] + coef[1] * px + coef[2] * py
+            + coef[3] * px * px + coef[4] * py * py + coef[5] * px * py
+            + coef[6] * (px ** 3) + coef[7] * (px * px) * py
+            + coef[8] * px * (py * py) + coef[9] * (py ** 3)
+        ).astype(np.float32)
+        resid = level - base
+    else:
+        resid = level - float(k) * 0.0 - med
     rfin = resid[finite]
     rfin_sub = rfin[::4] if rfin.size > 262_144 else rfin
     rmed = float(np.median(rfin_sub))
@@ -1184,10 +1209,7 @@ def extended_object_mask(image: np.ndarray, *, k: float = 2.0,
         if rsky.size
         else 0.0
     )
-    m = (
-        (resid > rmed + max(4.5 * rs_sm, 0.65 * rs_raw))
-        | (level > med + float(k) * rs_raw)
-    ) & finite
+    m = (resid > rmed + max(4.5 * rs_sm, 0.65 * rs_raw)) & finite
     if dilate and dilate > 1:
         m = _ndi.binary_dilation(
             m, structure=np.ones((int(dilate), int(dilate)), bool)

@@ -133,8 +133,54 @@ def tiled_background(image: np.ndarray, tile_size: int = 64,
         grid[iy, ix] = float(np.median(inl)) if inl.size else float(med)
         valid[iy, ix] = True
     # Reject outlier tiles (an extended object the mask missed): >3 robust
-    # sigmas from the tile-value median, then fill from valid neighbours.
-    if valid.sum() >= 3:
+    # sigmas from a smooth robust cubic/quadratic sky trend (or median when
+    # too few tiles exist), so genuine steep corner vignetting (cubic radial
+    # rise at extreme corners) is preserved rather than clipped away as
+    # "object" while isolated nebula tiles still get dropped.
+    if valid.sum() >= 9:
+        ny_g = (ty / max(h - 1, 1)) * 2.0 - 1.0
+        nx_g = (tx / max(w - 1, 1)) * 2.0 - 1.0
+        YY, XX = np.meshgrid(ny_g, nx_g, indexing="ij")
+        use_cubic = int(valid.sum()) >= 16 and nty >= 4 and ntx >= 4
+        terms_t = [np.ones_like(XX), XX, YY, XX * XX, XX * YY, YY * YY]
+        if use_cubic:
+            terms_t += [
+                XX ** 3, (XX * XX) * YY, XX * (YY * YY), YY ** 3,
+            ]
+        A_t = np.stack(terms_t, axis=-1)[valid]
+        yv = grid[valid]
+        coef_t = np.zeros(len(terms_t), dtype=np.float64)
+        coef_t[0] = float(np.median(yv))
+        for _ in range(10):
+            r_t = yv - A_t @ coef_t
+            c_t = float(np.median(r_t))
+            sc_t = 1.4826 * float(np.median(np.abs(r_t - c_t)))
+            if not np.isfinite(sc_t) or sc_t <= 0:
+                break
+            u_t = (r_t - c_t) / (4.685 * sc_t)
+            w_t = np.where(np.abs(u_t) < 1.0, (1.0 - u_t * u_t) ** 2, 0.0)
+            if w_t.sum() < len(terms_t):
+                break
+            sw_t = np.sqrt(w_t)
+            coef_t, *_ = np.linalg.lstsq(
+                A_t * sw_t[:, None], yv * sw_t, rcond=None
+            )
+        resid_t = yv - A_t @ coef_t
+        rmed_t = float(np.median(resid_t))
+        rs_t = float(np.median(np.abs(resid_t - rmed_t))) * 1.4826
+        if rs_t > 0:
+            v_coords = np.argwhere(valid)
+            is_border = (
+                (v_coords[:, 0] == 0)
+                | (v_coords[:, 0] == nty - 1)
+                | (v_coords[:, 1] == 0)
+                | (v_coords[:, 1] == ntx - 1)
+            )
+            thr_t = np.where(is_border, sigma_clip * 1.5, sigma_clip) * rs_t
+            for iy, ix in v_coords[np.abs(resid_t - rmed_t) > thr_t]:
+                valid[iy, ix] = False
+                grid[iy, ix] = np.nan
+    elif valid.sum() >= 3:
         tv = grid[valid]
         med = float(np.median(tv))
         rs = float(np.median(np.abs(tv - med))) * 1.4826
