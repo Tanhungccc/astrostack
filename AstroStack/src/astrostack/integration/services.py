@@ -731,6 +731,107 @@ def _run_auto_finish_inner(
         stage_trace.stage("background_extract", data, note=chain_tag)
     channels_first = data.ndim == 3 and data.shape[0] == 3 and data.shape[-1] != 3
     work = np.moveaxis(data, 0, -1) if channels_first else data
+    rgb_align_info: dict | None = None
+    despiked_px = 0
+    pre_sol = None
+    pre_spcc_gains = None
+    pre_spcc_n = None
+    pre_spcc_neutral = False
+    pre_spcc_attempted = False
+    if work.ndim == 3 and work.shape[2] == 3:
+        # Pha B: clean isolated 1-px spikes and systematic RGB DAR offset BEFORE
+        # Alcyone v10 & WCS/SPCC so star centroids and hues are crisp and aligned.
+        try:
+            from astrostack.color_calib import (
+                align_rgb_channels_subpixel,
+                despike_isolated_impulses,
+            )
+
+            work, despiked_px = despike_isolated_impulses(work, sigma_thr=12.0)
+            if despiked_px > 0:
+                log.info("Auto-finish pre-denoise despike: %d isolated px", despiked_px)
+            work, rgb_align_info = align_rgb_channels_subpixel(work)
+            if rgb_align_info.get("applied"):
+                chain_tag += "+RGBALN"
+                log.info("Auto-finish RGB sub-pixel alignment: %s", rgb_align_info)
+        except Exception as _pre_exc:
+            log.debug("Pre-denoise despike/RGB align skipped (%s)", _pre_exc)
+
+        # Solve WCS & measure photometric SPCC-V2 on the LINEAR pre-Alcyone signal
+        # (Alcyone per-channel normalization shifts faint star B/G toward 1.000
+        # and caused spurious gain_not_significant fallback afterwards).
+        try:
+            from astrostack.finish_guided import solve_stack_wcs
+
+            _lum_pre = (
+                0.299 * work[..., 0] + 0.587 * work[..., 1] + 0.114 * work[..., 2]
+            ).astype(np.float32)
+            _hint_pre = None
+            for _rk, _dk in (("CRVAL1", "CRVAL2"), ("RA", "DEC")):
+                if _rk in header and _dk in header:
+                    try:
+                        _rv, _dv = float(header[_rk]), float(header[_dk])
+                        if (
+                            np.isfinite(_rv) and np.isfinite(_dv)
+                            and 0.0 <= _rv <= 360.0 and -90.0 <= _dv <= 90.0
+                        ):
+                            _hint_pre = (_rv, _dv)
+                            break
+                    except (TypeError, ValueError):
+                        pass
+            pre_sol = (
+                solve_stack_wcs(_lum_pre, hint_radec=_hint_pre)
+                if _hint_pre is not None
+                else solve_stack_wcs(_lum_pre)
+            )
+            if pre_sol is None and _hint_pre is not None:
+                pre_sol = _solve_wcs_offline_fallback(_lum_pre, header, _hint_pre, tmp_dir)
+            if pre_sol is not None:
+                _xp_dir, _sens_p, _fcurves = _spcc_assets_for_header(header)
+                if _xp_dir is not None and _sens_p is not None:
+                    pre_spcc_attempted = True
+                    try:
+                        from astrostack.celestial.calib.pcc_v2 import (
+                            PCCv2Error,
+                            PCCv2Params,
+                            photometric_color_calibration_v2,
+                        )
+
+                        _pcc_pre = photometric_color_calibration_v2(
+                            work,
+                            pre_sol[0],
+                            fallback_method="none",
+                            params=PCCv2Params(white_ref="teff:6500"),
+                            sensor_profile=_sens_p,
+                            filter_curves=_fcurves,
+                            xp_pack_dir=_xp_dir,
+                        )
+                        _fb_pre = str(getattr(_pcc_pre, "fallback_reason", "") or "")
+                        _prov_pre = getattr(_pcc_pre, "provenance", None)
+                        _nu_pre = int(
+                            getattr(_prov_pre, "n_usable", getattr(_pcc_pre, "n_matches", 0)) or 0
+                        )
+                        if getattr(_pcc_pre, "method", "none") != "none" and not _fb_pre:
+                            pre_spcc_gains = _pcc_pre.gains
+                            pre_spcc_n = _nu_pre
+                            log.info(
+                                "Auto-finish linear pre-Alcyone SPCC-V2 gains=%s (n=%d)",
+                                pre_spcc_gains, pre_spcc_n,
+                            )
+                        elif "gain_not_significant" in _fb_pre:
+                            pre_spcc_neutral = True
+                            log.info("Auto-finish linear SPCC-V2 neutral (%s)", _fb_pre)
+                    except PCCv2Error as _pcc_exc:
+                        if "gain_not_significant" in str(_pcc_exc):
+                            pre_spcc_neutral = True
+                    except Exception as _pcc_exc:
+                        if "gain_not_significant" in str(_pcc_exc):
+                            pre_spcc_neutral = True
+                        else:
+                            log.debug("Linear pre-Alcyone SPCC-V2 skipped: %s", _pcc_exc)
+        except Exception as _wcs_pre_exc:
+            log.debug("Pre-Alcyone WCS/SPCC skipped (%s)", _wcs_pre_exc)
+
     denoiser = None
     denoiser_note = None
     _nlm_mask = None
@@ -978,13 +1079,15 @@ def _run_auto_finish_inner(
                         break
                 except (TypeError, ValueError):
                     pass
-        sol = (
-            solve_stack_wcs(_lum, hint_radec=_hint_radec)
-            if _hint_radec is not None
-            else solve_stack_wcs(_lum)
-        )
-        if sol is None and _hint_radec is not None:
-            sol = _solve_wcs_offline_fallback(_lum, header, _hint_radec, tmp_dir)
+        sol = pre_sol
+        if sol is None:
+            sol = (
+                solve_stack_wcs(_lum, hint_radec=_hint_radec)
+                if _hint_radec is not None
+                else solve_stack_wcs(_lum)
+            )
+            if sol is None and _hint_radec is not None:
+                sol = _solve_wcs_offline_fallback(_lum, header, _hint_radec, tmp_dir)
         if sol is not None:
             wcs, rms, cache_path = sol
             # Card 101: the solved FIELD is stamped into the finish header
@@ -996,57 +1099,70 @@ def _run_auto_finish_inner(
                 protect = np.maximum(protect, _nlm_mask)
             protect_info = ginfo
             guided = guided_finish_pass(work_hwc, protect)
-            xp_dir, sensor_prof, filter_curves = _spcc_assets_for_header(header)
             spcc_done = False
-            spcc_neutral = False
-            if xp_dir is not None and sensor_prof is not None:
-                try:
-                    from astrostack.celestial.calib.pcc_v2 import (
-                        PCCv2Error,
-                        PCCv2Params,
-                        photometric_color_calibration_v2,
-                    )
+            spcc_neutral = bool(pre_spcc_neutral)
+            if pre_spcc_gains is not None:
+                # Apply photometric gains measured on linear pre-Alcyone stars
+                # after pedestal subtraction (sky=0), keeping Alcyone noise
+                # conditioning intact and restoring true SPCC-V2 channel balance.
+                guided_cal = guided.copy()
+                guided_cal[..., 0] = guided_cal[..., 0] * np.float32(pre_spcc_gains[0])
+                guided_cal[..., 2] = guided_cal[..., 2] * np.float32(pre_spcc_gains[2])
+                guided = guided_cal
+                wb_gains = pre_spcc_gains
+                n_white = pre_spcc_n
+                wb_method = "SPCC-V2"
+                spcc_done = True
+            elif not pre_spcc_attempted:
+                xp_dir, sensor_prof, filter_curves = _spcc_assets_for_header(header)
+                if xp_dir is not None and sensor_prof is not None:
+                    try:
+                        from astrostack.celestial.calib.pcc_v2 import (
+                            PCCv2Error,
+                            PCCv2Params,
+                            photometric_color_calibration_v2,
+                        )
 
-                    _pcc_res = photometric_color_calibration_v2(
-                        guided,
-                        wcs,
-                        fallback_method="none",
-                        params=PCCv2Params(white_ref="teff:6500"),
-                        sensor_profile=sensor_prof,
-                        filter_curves=filter_curves,
-                        xp_pack_dir=xp_dir,
-                    )
-                    _fb = str(getattr(_pcc_res, "fallback_reason", "") or "")
-                    _prov = getattr(_pcc_res, "provenance", None)
-                    _n_u = int(
-                        getattr(_prov, "n_usable", getattr(_pcc_res, "n_matches", 0)) or 0
-                    )
-                    if getattr(_pcc_res, "method", "none") != "none" and not _fb:
-                        guided = _pcc_res.rgb
-                        wb_gains = _pcc_res.gains
-                        n_white = _n_u
-                        wb_method = "SPCC-V2"
-                        spcc_done = True
-                    elif "gain_not_significant" in _fb:
-                        spcc_neutral = True
-                        log.info(
-                            "Auto-finish SPCC v2 neutral (%s) — trying star WB", _fb
+                        _pcc_res = photometric_color_calibration_v2(
+                            guided,
+                            wcs,
+                            fallback_method="none",
+                            params=PCCv2Params(white_ref="teff:6500"),
+                            sensor_profile=sensor_prof,
+                            filter_curves=filter_curves,
+                            xp_pack_dir=xp_dir,
                         )
-                except PCCv2Error as pcc_exc:
-                    if "gain_not_significant" in str(pcc_exc):
-                        spcc_neutral = True
-                        log.info(
-                            "Auto-finish SPCC v2 neutral (%s) — trying star WB", pcc_exc
+                        _fb = str(getattr(_pcc_res, "fallback_reason", "") or "")
+                        _prov = getattr(_pcc_res, "provenance", None)
+                        _n_u = int(
+                            getattr(_prov, "n_usable", getattr(_pcc_res, "n_matches", 0)) or 0
                         )
-                except Exception as pcc_exc:
-                    if "gain_not_significant" in str(pcc_exc):
-                        spcc_neutral = True
-                        log.info(
-                            "Auto-finish SPCC v2 neutral (%s) — trying star WB",
-                            pcc_exc,
-                        )
-                    else:
-                        log.warning("SPCC v2 unavailable, using Gaia/star WB: %s", pcc_exc)
+                        if getattr(_pcc_res, "method", "none") != "none" and not _fb:
+                            guided = _pcc_res.rgb
+                            wb_gains = _pcc_res.gains
+                            n_white = _n_u
+                            wb_method = "SPCC-V2"
+                            spcc_done = True
+                        elif "gain_not_significant" in _fb:
+                            spcc_neutral = True
+                            log.info(
+                                "Auto-finish SPCC v2 neutral (%s) — trying star WB", _fb
+                            )
+                    except PCCv2Error as pcc_exc:
+                        if "gain_not_significant" in str(pcc_exc):
+                            spcc_neutral = True
+                            log.info(
+                                "Auto-finish SPCC v2 neutral (%s) — trying star WB", pcc_exc
+                            )
+                    except Exception as pcc_exc:
+                        if "gain_not_significant" in str(pcc_exc):
+                            spcc_neutral = True
+                            log.info(
+                                "Auto-finish SPCC v2 neutral (%s) — trying star WB",
+                                pcc_exc,
+                            )
+                        else:
+                            log.warning("SPCC v2 unavailable, using Gaia/star WB: %s", pcc_exc)
             if not spcc_done:
                 def _try_gaia_wb():
                     nonlocal guided, wb_gains, n_white, wb_method
@@ -1255,6 +1371,13 @@ def _run_auto_finish_inner(
         )
     hdu.header["AUTOFIN"] = (True, "Auto-finish chain applied")
     hdu.header["PREFLAT"] = (bool(preflat_applied), "Pre-BE 2-D chromatic sky flat (Cum A)")
+    if isinstance(rgb_align_info, dict):
+        hdu.header["RGBALN"] = (bool(rgb_align_info.get("applied", False)), "Pre-denoise RGB sub-pixel alignment (Pha B)")
+        if "rg_before" in rgb_align_info:
+            _rgb_dx, _rgb_dy = rgb_align_info["rg_before"]
+            hdu.header["RGBSHFTR"] = (f"{_rgb_dx:+.3f},{_rgb_dy:+.3f}", "Measured R-G centroid offset (px)")
+    if despiked_px:
+        hdu.header["DESPIKE"] = (int(despiked_px), "Isolated 1-px spikes repaired pre-denoise")
     if wb_method:
         hdu.header["WBMETH"] = (str(wb_method), "White balance method (SPCC-V2/GAIA-WB/STAR-WB)")
     hdu.header["FINCHAIN"] = (

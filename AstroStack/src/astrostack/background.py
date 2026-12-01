@@ -216,8 +216,80 @@ def tiled_background(image: np.ndarray, tile_size: int = 64,
     if method in ("cubic", "linear") and nty >= 2 and ntx >= 2:
         from scipy.interpolate import RectBivariateSpline
 
-        kx = 3 if (method == "cubic" and nty >= 4) else 1
-        ky = 3 if (method == "cubic" and ntx >= 4) else 1
+        # Boundary strip anchors for large images with coarse tiles (>=128 px):
+        # preserves 256-px interior grid untouched (protects large nebulae like
+        # Helix [O III] core) while anchoring the outer ~48 px rim so steep edge
+        # curvature at TR/BL/BR corners does not overshoot spline extrapolation.
+        if (
+            nty >= 4
+            and ntx >= 4
+            and tile_size >= 128
+            and h >= 4 * tile_size
+            and w >= 4 * tile_size
+        ):
+            band = min(48, tile_size // 4)
+            y_top_c = (band - 1) / 2.0
+            y_bot_c = h - 1 - (band - 1) / 2.0
+            x_lft_c = (band - 1) / 2.0
+            x_rgt_c = w - 1 - (band - 1) / 2.0
+            if y_top_c < ty[0] - 8.0 and y_bot_c > ty[-1] + 8.0 and x_lft_c < tx[0] - 8.0 and x_rgt_c > tx[-1] + 8.0:
+                min_strip = max(32, min_pixels // 6)
+
+                def _strip_med(patch_arr: np.ndarray, m_patch: np.ndarray | None, fallback: float) -> float:
+                    k_s = np.isfinite(patch_arr)
+                    if m_patch is not None:
+                        k_s &= ~m_patch
+                    v_s = patch_arr[k_s]
+                    if v_s.size < min_strip:
+                        return fallback
+                    med_s = float(np.median(v_s))
+                    sd_s = float(np.std(v_s)) + 1e-12
+                    inl_s = v_s[np.abs(v_s - med_s) < sigma_clip * sd_s]
+                    return float(np.median(inl_s)) if inl_s.size else med_s
+
+                g_ext = np.empty((nty + 2, ntx + 2), dtype=np.float64)
+                g_ext[1:-1, 1:-1] = grid
+                for ix in range(ntx):
+                    x0, x1 = ix * tile_size, min(w, (ix + 1) * tile_size)
+                    g_ext[0, ix + 1] = _strip_med(
+                        img[:band, x0:x1],
+                        None if mask_arr is None else mask_arr[:band, x0:x1],
+                        float(grid[0, ix]),
+                    )
+                    g_ext[-1, ix + 1] = _strip_med(
+                        img[h - band :, x0:x1],
+                        None if mask_arr is None else mask_arr[h - band :, x0:x1],
+                        float(grid[-1, ix]),
+                    )
+                for iy in range(nty):
+                    y0, y1 = iy * tile_size, min(h, (iy + 1) * tile_size)
+                    g_ext[iy + 1, 0] = _strip_med(
+                        img[y0:y1, :band],
+                        None if mask_arr is None else mask_arr[y0:y1, :band],
+                        float(grid[iy, 0]),
+                    )
+                    g_ext[iy + 1, -1] = _strip_med(
+                        img[y0:y1, w - band :],
+                        None if mask_arr is None else mask_arr[y0:y1, w - band :],
+                        float(grid[iy, -1]),
+                    )
+                for cy_i, cx_i, y_sl, x_sl, fb_v in (
+                    (0, 0, slice(0, band), slice(0, band), float(0.5 * (g_ext[0, 1] + g_ext[1, 0]))),
+                    (0, -1, slice(0, band), slice(w - band, w), float(0.5 * (g_ext[0, -2] + g_ext[1, -1]))),
+                    (-1, 0, slice(h - band, h), slice(0, band), float(0.5 * (g_ext[-1, 1] + g_ext[-2, 0]))),
+                    (-1, -1, slice(h - band, h), slice(w - band, w), float(0.5 * (g_ext[-1, -2] + g_ext[-2, -1]))),
+                ):
+                    g_ext[cy_i, cx_i] = _strip_med(
+                        img[y_sl, x_sl],
+                        None if mask_arr is None else mask_arr[y_sl, x_sl],
+                        fb_v,
+                    )
+                ty = np.concatenate([[y_top_c], ty, [y_bot_c]])
+                tx = np.concatenate([[x_lft_c], tx, [x_rgt_c]])
+                grid = g_ext
+
+        kx = 3 if (method == "cubic" and len(ty) >= 4) else 1
+        ky = 3 if (method == "cubic" and len(tx) >= 4) else 1
         spline = RectBivariateSpline(ty, tx, grid, kx=kx, ky=ky)
         bg = spline(
             np.arange(h, dtype=np.float64),

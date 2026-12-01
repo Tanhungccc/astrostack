@@ -479,3 +479,207 @@ def flatten_chromatic_sky(
                                np.max(np.abs(gain_b - 1)))),
     )
     return out.astype(np.float32, copy=False), info
+
+
+def despike_isolated_impulses(
+    rgb: np.ndarray,
+    *,
+    sigma_thr: float = 12.0,
+) -> tuple[np.ndarray, int]:
+    """Remove isolated single-pixel hot/cold impulse spikes while preserving stars.
+
+    A pixel is replaced by its 3x3 median only if ALL three hold:
+      1. ``|pixel - median3| > sigma_thr * mad_3x3``,
+      2. At most ONE of its 8 neighbours shares the same-sign excursion above
+         ``0.35 * |pixel - median3|`` (a real star PSF spans >= 2-3 px so its
+         core always has >= 2 bright neighbours; single-pixel cosmic/hot spikes
+         have <= 1),
+      3. The pixel is finite (NaN coverage state is preserved untouched).
+    """
+    import cv2
+
+    arr = np.asarray(rgb, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected RGB (H, W, 3), got {arr.shape}.")
+    out = arr.copy()
+    total_repaired = 0
+    for c in range(3):
+        ch = arr[..., c]
+        fin = np.isfinite(ch)
+        if int(fin.sum()) < 16:
+            continue
+        fill = float(np.median(ch[fin]))
+        safe = np.where(fin, ch, fill).astype(np.float32)
+        med3 = cv2.medianBlur(safe, 3)
+        resid = safe - med3
+        abs_r = np.abs(resid)
+        mad = max(1.4826 * float(np.median(abs_r[fin])), 1e-6)
+        cand = fin & (abs_r > float(sigma_thr) * mad)
+        if not cand.any():
+            continue
+        # Count 8-neighbours supporting the CENTER excursion (same sign & >= 35% of |resid[center]|)
+        pad_r = np.pad(resid, 1, mode="edge")
+        h_c, w_c = resid.shape
+        thr_c = 0.35 * abs_r
+        sup = np.zeros(resid.shape, dtype=np.int32)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                nb = pad_r[1 + dy : 1 + dy + h_c, 1 + dx : 1 + dx + w_c]
+                sup += ((nb * resid >= 0.0) & (np.abs(nb) >= thr_c)).astype(np.int32)
+        isolated = cand & (sup <= 1)
+        if isolated.any():
+            out[..., c] = np.where(isolated, med3, ch)
+            total_repaired += int(isolated.sum())
+    return out, total_repaired
+
+
+def _measure_rgb_channel_centroids(hwc: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
+    """Measure unsaturated field-star centroid offsets (R-G, B-G) in pixels."""
+    import cv2
+
+    h, w, _ = hwc.shape
+    R = hwc[..., 0].astype(np.float64)
+    G = hwc[..., 1].astype(np.float64)
+    B = hwc[..., 2].astype(np.float64)
+    fin_g = np.isfinite(G)
+    if int(fin_g.sum()) < 64:
+        return np.empty((0, 2)), np.empty((0, 2)), 0
+    fill_g = float(np.median(G[fin_g]))
+    g_safe = np.where(fin_g, G, fill_g).astype(np.float32)
+    small = cv2.resize(g_safe, (max(8, w // 4), max(8, h // 4)), interpolation=cv2.INTER_AREA)
+    bg15 = cv2.resize(cv2.medianBlur(small, 3), (w, h), interpolation=cv2.INTER_LINEAR)
+    hp = cv2.GaussianBlur(g_safe - bg15, (0, 0), sigmaX=1.2)
+    step = 2 if max(h, w) >= 1024 else 1
+    hp_sub = hp[::step, ::step]
+    p75 = float(np.percentile(hp_sub, 75.0))
+    sky_hp = hp_sub[hp_sub <= p75]
+    sig = max(1.4826 * float(np.median(np.abs(sky_hp - np.median(sky_hp)))), 0.5)
+    det = (hp > 15.0 * sig).astype(np.uint8)
+    n_l, _, st, cen = cv2.connectedComponentsWithStats(det, 8)
+    g_max = float(np.max(g_safe))
+    sat_cut = 55000.0 if g_max > 20000.0 else float("inf")
+
+    rg_pts: list[tuple[float, float]] = []
+    bg_pts: list[tuple[float, float]] = []
+    for i in range(1, n_l):
+        area = int(st[i, cv2.CC_STAT_AREA])
+        if area < 4 or area > 250:
+            continue
+        xi, yi = int(round(cen[i, 0])), int(round(cen[i, 1]))
+        if xi < 8 or yi < 8 or xi >= w - 8 or yi >= h - 8:
+            continue
+        patch_r = R[yi - 4 : yi + 5, xi - 4 : xi + 5]
+        patch_g = G[yi - 4 : yi + 5, xi - 4 : xi + 5]
+        patch_b = B[yi - 4 : yi + 5, xi - 4 : xi + 5]
+        if not (np.isfinite(patch_r).all() and np.isfinite(patch_g).all() and np.isfinite(patch_b).all()):
+            continue
+        if max(float(patch_r.max()), float(patch_g.max()), float(patch_b.max())) >= sat_cut:
+            continue
+        yy_p, xx_p = np.mgrid[yi - 4 : yi + 5, xi - 4 : xi + 5]
+
+        def _c(sub: np.ndarray) -> tuple[float, float] | None:
+            bg = float(np.percentile(sub, 20.0))
+            wt = np.maximum(sub - bg, 0.0)
+            s = float(wt.sum())
+            if s <= 0.0:
+                return None
+            return (float((wt * xx_p).sum() / s), float((wt * yy_p).sum() / s))
+
+        cg, cr_c, cb_c = _c(patch_g), _c(patch_r), _c(patch_b)
+        if cg is None or cr_c is None or cb_c is None:
+            continue
+        drx, dry = cr_c[0] - cg[0], cr_c[1] - cg[1]
+        dbx, dby = cb_c[0] - cg[0], cb_c[1] - cg[1]
+        if abs(drx) < 3.0 and abs(dry) < 3.0 and abs(dbx) < 3.0 and abs(dby) < 3.0:
+            rg_pts.append((drx, dry))
+            bg_pts.append((dbx, dby))
+    return (
+        np.asarray(rg_pts, dtype=np.float64),
+        np.asarray(bg_pts, dtype=np.float64),
+        len(rg_pts),
+    )
+
+
+def align_rgb_channels_subpixel(
+    rgb: np.ndarray,
+    *,
+    min_shift_px: float = 0.15,
+    max_shift_px: float = 2.5,
+    min_stars: int = 12,
+    max_fwhm_ratio: float = 1.02,
+) -> tuple[np.ndarray, dict]:
+    """Correct systematic RGB sub-pixel chromatic shift (e.g. DAR) relative to G.
+
+    Measures field-wide median centroid shifts ``(dx_rg, dy_rg)`` and
+    ``(dx_bg, dy_bg)`` on unsaturated stars.  When ``n_stars >= min_stars`` and
+    ``min_shift_px <= hypot(dx, dy) <= max_shift_px``, shifts the affected channel
+    using Lanczos-4 affine resampling (preserving NaN borders) and verifies that
+    luminance star FWHM does not widen by more than ``max_fwhm_ratio``.
+    """
+    import math
+    import cv2
+
+    arr = np.asarray(rgb, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected RGB (H, W, 3), got {arr.shape}.")
+    h, w, _ = arr.shape
+    rg_pts, bg_pts, n_stars = _measure_rgb_channel_centroids(arr)
+    info: dict = {"applied": False, "n_stars": int(n_stars)}
+    if n_stars < int(min_stars):
+        info["status"] = "skipped(too_few_stars)"
+        return arr.copy(), info
+
+    rg_med = np.median(rg_pts, axis=0)
+    bg_med = np.median(bg_pts, axis=0)
+    rg_norm = float(math.hypot(rg_med[0], rg_med[1]))
+    bg_norm = float(math.hypot(bg_med[0], bg_med[1]))
+    info["rg_before"] = (float(rg_med[0]), float(rg_med[1]))
+    info["bg_before"] = (float(bg_med[0]), float(bg_med[1]))
+
+    need_r = float(min_shift_px) <= rg_norm <= float(max_shift_px)
+    need_b = float(min_shift_px) <= bg_norm <= float(max_shift_px)
+    if not need_r and not need_b:
+        info["status"] = "skipped(below_threshold_or_out_of_bounds)"
+        return arr.copy(), info
+
+    def _median_star_radius(hwc: np.ndarray) -> float:
+        try:
+            from astrostack.qc.beauty_metrics import measure_master
+            mm = measure_master(np.ascontiguousarray(np.moveaxis(hwc, 2, 0)))
+            return float(mm.fwhm_px) if mm.fwhm_px is not None else float("nan")
+        except Exception:
+            return float("nan")
+
+    fwhm_before = _median_star_radius(arr)
+    out = arr.copy()
+    for do_shift, ch, shift in ((need_r, 0, rg_med), (need_b, 2, bg_med)):
+        if not do_shift:
+            continue
+        plane = arr[..., ch]
+        fin = np.isfinite(plane)
+        fill = float(np.median(plane[fin])) if fin.any() else 0.0
+        safe = np.where(fin, plane, fill).astype(np.float32)
+        M = np.array([[1.0, 0.0, -float(shift[0])], [0.0, 1.0, -float(shift[1])]], dtype=np.float32)
+        warped = cv2.warpAffine(safe, M, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT101)
+        out[..., ch] = np.where(fin, warped, np.nan) if not fin.all() else warped
+
+    fwhm_after = _median_star_radius(out)
+    if np.isfinite(fwhm_before) and np.isfinite(fwhm_after) and fwhm_before > 0.0:
+        ratio = float(fwhm_after / fwhm_before)
+        info["fwhm_ratio"] = ratio
+        if ratio > float(max_fwhm_ratio):
+            info["status"] = "reverted(fwhm_widened)"
+            return arr.copy(), info
+
+    rg_aft, bg_aft, _ = _measure_rgb_channel_centroids(out)
+    if rg_aft.size:
+        rg_m2 = np.median(rg_aft, axis=0)
+        bg_m2 = np.median(bg_aft, axis=0)
+        info["rg_after"] = (float(rg_m2[0]), float(rg_m2[1]))
+        info["bg_after"] = (float(bg_m2[0]), float(bg_m2[1]))
+    info["applied"] = True
+    info["status"] = "applied"
+    info["shifted_channels"] = [c for ok, c in ((need_r, "R"), (need_b, "B")) if ok]
+    return out.astype(np.float32, copy=False), info

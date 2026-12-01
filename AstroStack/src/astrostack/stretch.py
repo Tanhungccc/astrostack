@@ -837,8 +837,12 @@ def denoise_nebula_chroma_fine(
     *,
     sigma_px: float = 3.5,
     strength: float = 0.72,
+    transition_sigma_px: float = 8.5,
+    transition_strength: float = 0.65,
 ) -> np.ndarray:
-    """Suppress mid-fine (4-10 px) chroma speckles inside nebula/signal regions.
+    """Suppress mid-fine (4-10 px) chroma speckles inside nebula/signal regions
+    and bridge the 2-5 sigma transition halo between ``chroma_denoise_mid`` and
+    bright emission cores.
 
     Uses the exact same BT.601 linear opponent split and Y-invariant residual
     push-back as :func:`chroma_denoise_mid` so luminance structure, filaments,
@@ -855,7 +859,9 @@ def denoise_nebula_chroma_fine(
         raise ValueError(f"Expected RGB (H, W, 3), got {img.shape}.")
     if not 0.0 <= strength <= 1.0:
         raise ValueError(f"strength must be in [0, 1], got {strength!r}.")
-    if strength == 0.0 or sigma_px <= 0.0:
+    if not 0.0 <= transition_strength <= 1.0:
+        raise ValueError(f"transition_strength must be in [0, 1], got {transition_strength!r}.")
+    if (strength == 0.0 or sigma_px <= 0.0) and (transition_strength == 0.0 or transition_sigma_px <= 0.0):
         return img.copy()
 
     R, G, B = img[..., 0], img[..., 1], img[..., 2]
@@ -872,7 +878,6 @@ def denoise_nebula_chroma_fine(
         star_a = _np.asarray(star_protect, dtype=_np.float32)
 
     prot_w = _np.where(finite, _np.clip(1.0 - 1.5 * star_a, 0.0, 1.0), 0.0).astype(_np.float32)
-    w = float(strength) * prot_w
 
     def _gauss(arr: np.ndarray, sig: float) -> np.ndarray:
         try:
@@ -882,14 +887,44 @@ def denoise_nebula_chroma_fine(
         except Exception:
             return _ndi.gaussian_filter(arr, float(sig))
 
-    denom = _gauss(prot_w, sigma_px)
-    den_safe = _np.maximum(denom, 1e-6)
-    valid_conv = denom > 1e-6
-    cb_l = _np.where(valid_conv, _gauss(_np.where(finite, Cb, 0.0) * prot_w, sigma_px) / den_safe, _np.where(finite, Cb, 0.0))
-    cr_l = _np.where(valid_conv, _gauss(_np.where(finite, Cr, 0.0) * prot_w, sigma_px) / den_safe, _np.where(finite, Cr, 0.0))
+    cb_in = _np.where(finite, Cb, 0.0).astype(_np.float32)
+    cr_in = _np.where(finite, Cr, 0.0).astype(_np.float32)
+    Cb2, Cr2 = cb_in.copy(), cr_in.copy()
 
-    Cb2 = (Cb * (1.0 - w) + cb_l * w).astype(_np.float32)
-    Cr2 = (Cr * (1.0 - w) + cr_l * w).astype(_np.float32)
+    # Stage 1: bridge the 2-5 sigma transition halo (~8-15 px chroma waves)
+    # where chroma_denoise_mid (snr_k=2.0, feather_px=2.0) ramps down.
+    if transition_strength > 0.0 and transition_sigma_px > 0.0 and finite.any():
+        y_fill = _np.where(finite, Y, 0.0).astype(_np.float32)
+        y_sm = _gauss(y_fill, 2.0)
+        ys = Y[finite]
+        sig_g = 1.4826 * float(_np.median(_np.abs(ys - _np.median(ys))))
+        y_hp = y_fill - _gauss(y_fill, 8.0)
+        y_hp_fin = y_hp[finite]
+        sig_hp = 1.4826 * float(_np.median(_np.abs(y_hp_fin - _np.median(y_hp_fin))))
+        sig_y = min(sig_g, sig_hp) if sig_hp > 0 else sig_g
+        if sig_y > 0.0:
+            snr_map = (y_sm - float(_np.median(ys))) / max(sig_y, 1e-6)
+            trans_w = _np.exp(-0.5 * ((snr_map - 3.2) / 1.8) ** 2).astype(_np.float32) * prot_w
+            w_t = float(transition_strength) * trans_w
+            den_t = _gauss(prot_w, transition_sigma_px)
+            den_t_safe = _np.maximum(den_t, 1e-6)
+            ok_t = den_t > 1e-6
+            cb_t = _np.where(ok_t, _gauss(Cb2 * prot_w, transition_sigma_px) / den_t_safe, Cb2)
+            cr_t = _np.where(ok_t, _gauss(Cr2 * prot_w, transition_sigma_px) / den_t_safe, Cr2)
+            Cb2 = (Cb2 * (1.0 - w_t) + cb_t * w_t).astype(_np.float32)
+            Cr2 = (Cr2 * (1.0 - w_t) + cr_t * w_t).astype(_np.float32)
+
+    # Stage 2: fine interior nebula speckle smooth (~3.5 px)
+    if strength > 0.0 and sigma_px > 0.0:
+        w = float(strength) * prot_w
+        denom = _gauss(prot_w, sigma_px)
+        den_safe = _np.maximum(denom, 1e-6)
+        valid_conv = denom > 1e-6
+        cb_l = _np.where(valid_conv, _gauss(Cb2 * prot_w, sigma_px) / den_safe, Cb2)
+        cr_l = _np.where(valid_conv, _gauss(Cr2 * prot_w, sigma_px) / den_safe, Cr2)
+        Cb2 = (Cb2 * (1.0 - w) + cb_l * w).astype(_np.float32)
+        Cr2 = (Cr2 * (1.0 - w) + cr_l * w).astype(_np.float32)
+
     R2 = Y + 1.402 * Cr2
     B2 = Y + 1.772 * Cb2
     G2 = (Y - 0.299 * R2 - 0.114 * B2) / 0.587
@@ -1288,6 +1323,22 @@ def auto_ghs_stretch(
         rgb_pos * gain[..., None],
         y_lum[..., None],
     ).astype(np.float32)
+
+    # Color-preserving C1 highlight rolloff: compress peak max(R, G, B) > knee
+    # smoothly into [knee, ceiling] using one uniform multiplier across all 3
+    # channels so R/G/B hue ratios stay true (prevents R-channel clipping to
+    # salmon-pink on bright H-alpha shells and keeps OIII arc contrast intact).
+    _knee = 0.82
+    _ceil = 0.975
+    _span_hi = _ceil - _knee
+    _peak = np.max(out_rgb, axis=2)
+    _hi_mask = _peak > _knee
+    if _hi_mask.any():
+        _delta = _peak[_hi_mask] - _knee
+        _mapped = _knee + _span_hi * (_delta / (_delta + _span_hi))
+        _scale_hi = (_mapped / np.maximum(_peak[_hi_mask], 1e-6)).astype(np.float32)
+        out_rgb[_hi_mask] *= _scale_hi[:, None]
+
     over = (out_rgb > 1.0).any(axis=2)
     if over.any():
         rgb_sub = np.clip(rgb_pos[over], 0.0, 1.0).astype(np.float32)
@@ -1302,7 +1353,8 @@ def auto_ghs_stretch(
 
     if abs(sat_boost - 1.0) > 1e-4 and mask is not None:
         y_cur = luminance(out_rgb)[..., None]
-        sat_map = 1.0 + (float(sat_boost) - 1.0) * mask[..., None]
+        _hi_guard = np.clip((_ceil - np.max(out_rgb, axis=2)) / max(_span_hi, 1e-4), 0.0, 1.0)
+        sat_map = 1.0 + (float(sat_boost) - 1.0) * (mask * _hi_guard)[..., None]
         out_rgb = np.clip(y_cur + (out_rgb - y_cur) * sat_map, 0.0, 1.0).astype(np.float32)
 
     out = np.where(valid_all, out_rgb, np.nan).astype(np.float32)
