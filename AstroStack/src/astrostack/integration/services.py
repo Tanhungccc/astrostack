@@ -1186,10 +1186,21 @@ def _run_auto_finish_inner(
             if finish_chroma_denoise:
                 # card 149: the mid-scale chroma denoise (the leopard-spot
                 # sky the coarse grid cannot touch).  Linear opponent split,
-                # luminance invariant, feathered SNR protect ramp.
-                from astrostack.stretch import chroma_denoise_mid
+                # luminance invariant, feathered SNR protect ramp; followed by
+                # fine nebula-interior chroma smoothing (3.5 px, star-protected)
+                # so 4-10 px color blotches inside extended gas clear out.
+                from astrostack.ai.alcyone_v10 import compute_soft_star_protect_mask
+                from astrostack.stretch import chroma_denoise_mid, denoise_nebula_chroma_fine
 
                 data = chroma_denoise_mid(data)
+                try:
+                    _y_chr = (
+                        0.299 * data[..., 0] + 0.587 * data[..., 1] + 0.114 * data[..., 2]
+                    ).astype(np.float32)
+                    _star_prot = compute_soft_star_protect_mask(_y_chr)
+                    data = denoise_nebula_chroma_fine(data, _star_prot)
+                except Exception as _nc_exc:
+                    log.debug("nebula fine chroma denoise skipped (%s)", _nc_exc)
                 chain_tag += "+CHROMADN"
             log.info(
                 "Auto-finish chroma flatten: %s", chroma_record

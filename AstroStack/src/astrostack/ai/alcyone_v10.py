@@ -72,6 +72,7 @@ def compute_soft_star_protect_mask(
     lum_hw: np.ndarray,
     *,
     core_sigma_thr: float = 6.5,
+    local_snr_thr: float = 6.0,
     feather_sigma: float = 2.1,
     dilate_px: int = 1,
     min_area_px: int = 4,
@@ -79,8 +80,10 @@ def compute_soft_star_protect_mask(
     """Build C1-smooth Gaussian-tailed ``alpha in [0, 1]`` star-core protection mask.
 
     Formula: ``hp_psf = G(1.2) * (lum - median15(lum))``; connected detections with
-    ``hp_psf > 6.5 * sigma_psf`` and area >= 4 px are feathered continuously without
-    hard binary max-overrides so neither dark moats nor boundary rings form.
+    ``hp_psf > core_sigma_thr * sigma_psf`` AND ``hp_psf > local_snr_thr * local_sigma_psf``
+    and area >= 4 px are feathered continuously without hard binary max-overrides so
+    neither dark moats nor boundary rings form, while shot-noise peaks riding on
+    bright nebula gas do not leak into the star mask.
     """
     fin = np.isfinite(lum_hw)
     med = float(np.median(lum_hw[fin])) if fin.any() else 0.0
@@ -92,7 +95,21 @@ def compute_soft_star_protect_mask(
     p70 = float(np.percentile(hp_sub, 70.0))
     sig_psf = _robust_mad(hp_sub[hp_sub <= p70])
 
-    raw_det = (hp_psf > core_sigma_thr * sig_psf).astype(np.uint8)
+    if local_snr_thr > 0.0:
+        # Box-31 local MAD estimate blocks bright-nebula shot noise spikes from
+        # leaking into `alpha > 0` while keeping real sharp PSFs intact (~1.25x
+        # matches Gaussian MAD of hp_psf on flat sky).
+        local_sig = np.maximum(
+            cv2.boxFilter(np.abs(hp_psf), -1, (31, 31), borderType=cv2.BORDER_REFLECT)
+            * 1.4826
+            * 1.25,
+            sig_psf,
+        )
+        raw_det = (
+            (hp_psf > core_sigma_thr * sig_psf) & (hp_psf > local_snr_thr * local_sig)
+        ).astype(np.uint8)
+    else:
+        raw_det = (hp_psf > core_sigma_thr * sig_psf).astype(np.uint8)
     if not raw_det.any():
         return np.zeros_like(safe, dtype=np.float32)
 

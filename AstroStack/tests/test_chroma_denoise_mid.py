@@ -286,3 +286,51 @@ def test_chroma_denoise_mid_does_not_bleed_saturated_core_into_halo():
     # Halo G must not be collapsed downward by bleeding core Cb/Cr
     assert g_after >= g_before - 1.5, (g_before, g_after)
 
+
+def test_denoise_nebula_chroma_fine_cleans_interior_blotches_preserving_luma_and_stars():
+    """Fine 3.5-px chroma smooth inside nebula cleans 4-px color speckles
+    while keeping luminance exact, OIII/H-alpha color ratio intact, and star cores isolated.
+    """
+    from astrostack.stretch import denoise_nebula_chroma_fine
+
+    rng = np.random.default_rng(31)
+    H = W = 128
+    yy, xx = np.mgrid[0:H, 0:W]
+    rr = np.hypot(yy - 64.0, xx - 64.0)
+    img = rng.normal(60.0, 0.4, size=(H, W, 3)).astype(np.float32)
+    shell = (rr >= 16.0) & (rr <= 38.0)
+    core = rr < 16.0
+    img[shell, 0] += 18.0
+    img[core, 1] += 8.0
+    img[core, 2] += 10.0
+
+    # Inject 4-px mid-fine chroma noise (purple/yellow speckles) inside nebula ONLY
+    raw_c = rng.normal(0.0, 2.5, size=(H, W)).astype(np.float32)
+    import cv2 as _cv2
+    blotch = _cv2.GaussianBlur(raw_c, (0, 0), 1.6)
+    img[shell | core, 0] += 3.0 * blotch[shell | core]
+    img[shell | core, 2] -= 3.0 * blotch[shell | core]
+    # Re-center Y so luminance stays close while Cb/Cr fluctuates strongly
+    y0 = _luma(img)
+    # Also embed a bright blue star at (64, 64) protected by star_protect
+    star_prot = np.exp(-((yy - 64.0) ** 2 + (xx - 64.0) ** 2) / (2.0 * 2.5 ** 2)).astype(np.float32)
+    img += (400.0 * np.exp(-((yy - 64.0) ** 2 + (xx - 64.0) ** 2) / (2.0 * 1.6 ** 2)))[..., None]
+    img[63:66, 63:66, 2] += 120.0
+
+    out = denoise_nebula_chroma_fine(img, star_prot, sigma_px=3.5, strength=0.72)
+    y1 = _luma(out)
+    assert float(np.max(np.abs(y1 - _luma(img)))) < 1e-3
+
+    # Chroma speckle std (R - B inside H-alpha shell) drops substantially (~40%+ at strength=0.72)
+    ann = shell & (rr >= 20) & (rr <= 34)
+    rb_before = float(np.std((img[..., 0] - img[..., 2])[ann]))
+    rb_after = float(np.std((out[..., 0] - out[..., 2])[ann]))
+    assert rb_after < 0.65 * rb_before, (rb_before, rb_after)
+
+    # Protected blue star center retains its blue excess
+    assert float((out[64, 64, 2] - out[64, 64, 0])) > 80.0
+    # Shell mean color stays within 2%
+    assert abs(float(np.mean(out[..., 0][shell])) / float(np.mean(img[..., 0][shell])) - 1.0) < 0.02
+    _ = y0
+
+

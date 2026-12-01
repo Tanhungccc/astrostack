@@ -131,3 +131,23 @@ def test_services_auto_finish_runs_alcyone_and_honors_double_denoise_gate(tmp_pa
     )
     assert res_lb.finish_path is not None
     assert "DENOISE-SKIPPED(local_bayes)" in str(fits.getheader(res_lb.finish_path).get("FINCHAIN", ""))
+
+
+def test_soft_star_protect_mask_rejects_noisy_nebula_knots_while_keeping_real_stars() -> None:
+    rng = np.random.default_rng(109)
+    h, w = 256, 256
+    yy, xx = np.indices((h, w), dtype=np.float32)
+    # Dark sky sigma=3.0 + bright noisy nebula band sigma=12.0 on center disk
+    img = rng.normal(100.0, 3.0, size=(h, w)).astype(np.float32)
+    neb = ((yy - 128.0) ** 2 + (xx - 128.0) ** 2) < 60.0 ** 2
+    img[neb] += 30.0 + rng.normal(0.0, 10.0, size=int(neb.sum())).astype(np.float32)
+    # Real bright star embedded inside the noisy nebula at (128, 128)
+    img += 600.0 * np.exp(-((yy - 128.0) ** 2 + (xx - 128.0) ** 2) / (2.0 * 1.8 ** 2))
+
+    alpha = compute_soft_star_protect_mask(img)
+    assert float(alpha[128, 128]) > 0.85, "real star inside nebula must remain protected"
+    # Outside the real star core (r > 10 px inside the noisy nebula), leaks must stay near zero
+    rr_star = np.hypot(yy - 128.0, xx - 128.0)
+    neb_only = neb & (rr_star > 10.0)
+    assert float((alpha[neb_only] > 0.15).mean()) < 0.02, "shot-noise peaks on nebula must not leak into alpha"
+

@@ -831,6 +831,76 @@ def chroma_denoise_mid(
     return out
 
 
+def denoise_nebula_chroma_fine(
+    rgb: np.ndarray,
+    star_protect: np.ndarray | None = None,
+    *,
+    sigma_px: float = 3.5,
+    strength: float = 0.72,
+) -> np.ndarray:
+    """Suppress mid-fine (4-10 px) chroma speckles inside nebula/signal regions.
+
+    Uses the exact same BT.601 linear opponent split and Y-invariant residual
+    push-back as :func:`chroma_denoise_mid` so luminance structure, filaments,
+    and stellar FWHM remain untouched.  Normalized convolution over
+    ``1 - clip(1.5 * star_protect, 0, 1)`` keeps star cores and star hues
+    isolated while cleaning localized purple/yellow color blotches inside
+    extended emission (e.g. Helix H-alpha shell and OIII core).
+    """
+    import numpy as _np
+    from scipy import ndimage as _ndi
+
+    img = _np.asarray(rgb, dtype=_np.float32)
+    if img.ndim != 3 or img.shape[-1] != 3:
+        raise ValueError(f"Expected RGB (H, W, 3), got {img.shape}.")
+    if not 0.0 <= strength <= 1.0:
+        raise ValueError(f"strength must be in [0, 1], got {strength!r}.")
+    if strength == 0.0 or sigma_px <= 0.0:
+        return img.copy()
+
+    R, G, B = img[..., 0], img[..., 1], img[..., 2]
+    Y = 0.299 * R + 0.587 * G + 0.114 * B
+    Cb = (B - Y) / 1.772
+    Cr = (R - Y) / 1.402
+    finite = _np.isfinite(Y)
+
+    if star_protect is None:
+        from astrostack.ai.alcyone_v10 import compute_soft_star_protect_mask
+
+        star_a = compute_soft_star_protect_mask(Y)
+    else:
+        star_a = _np.asarray(star_protect, dtype=_np.float32)
+
+    prot_w = _np.where(finite, _np.clip(1.0 - 1.5 * star_a, 0.0, 1.0), 0.0).astype(_np.float32)
+    w = float(strength) * prot_w
+
+    def _gauss(arr: np.ndarray, sig: float) -> np.ndarray:
+        try:
+            import cv2 as _cv2
+
+            return _cv2.GaussianBlur(arr, (0, 0), float(sig), borderType=_cv2.BORDER_REFLECT101)
+        except Exception:
+            return _ndi.gaussian_filter(arr, float(sig))
+
+    denom = _gauss(prot_w, sigma_px)
+    den_safe = _np.maximum(denom, 1e-6)
+    valid_conv = denom > 1e-6
+    cb_l = _np.where(valid_conv, _gauss(_np.where(finite, Cb, 0.0) * prot_w, sigma_px) / den_safe, _np.where(finite, Cb, 0.0))
+    cr_l = _np.where(valid_conv, _gauss(_np.where(finite, Cr, 0.0) * prot_w, sigma_px) / den_safe, _np.where(finite, Cr, 0.0))
+
+    Cb2 = (Cb * (1.0 - w) + cb_l * w).astype(_np.float32)
+    Cr2 = (Cr * (1.0 - w) + cr_l * w).astype(_np.float32)
+    R2 = Y + 1.402 * Cr2
+    B2 = Y + 1.772 * Cb2
+    G2 = (Y - 0.299 * R2 - 0.114 * B2) / 0.587
+    y_back = 0.299 * R2 + 0.587 * G2 + 0.114 * B2
+    G2 = G2 + (Y - y_back) / 0.587
+    out = _np.stack([R2, G2, B2], axis=-1).astype(_np.float32)
+    if not finite.all():
+        out[~finite] = img[~finite]
+    return out
+
+
 def flatten_background_chroma(
     rgb: np.ndarray,
     tile: int = 128,
@@ -985,7 +1055,7 @@ class AutoGHSParams:
 def auto_ghs_params(
     image: np.ndarray,
     *,
-    target_sky: float = 0.038,
+    target_sky: float = 0.032,
     border_frac: float = 0.06,
     b1: float = 2.0,
 ) -> AutoGHSParams:
@@ -1090,7 +1160,7 @@ def auto_ghs_params(
     dr_hi = (hi - sky_med) / eff_sig
     sp_cap = 0.45 * target_sky
     k_ideal = dr_hi * sp_cap / max(1.0 - sp_cap, 1e-9)
-    k_black = float(np.clip(k_ideal, 1.0, 2.8))
+    k_black = float(np.clip(k_ideal, 2.0, 2.8))
     lo = sky_med - k_black * eff_sig
 
     x_sky = float(np.clip((sky_med - lo) / max(hi - lo, 1e-12), 1e-5, 0.95))
@@ -1147,9 +1217,9 @@ def _eval_curve_fast(x: np.ndarray, fn) -> np.ndarray:
 def auto_ghs_stretch(
     image: np.ndarray,
     *,
-    target_sky: float = 0.038,
-    contrast_d: float = 0.65,
-    sat_boost: float = 1.22,
+    target_sky: float = 0.032,
+    contrast_d: float = 0.50,
+    sat_boost: float = 1.15,
     border_frac: float = 0.06,
     params: AutoGHSParams | None = None,
     return_params: bool = False,
