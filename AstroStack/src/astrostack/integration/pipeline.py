@@ -134,8 +134,8 @@ class ProcessingConfig:
     color_calibrate: bool = False
     auto_finish: bool = False
     finish_scnr: float = 0.6
-    # Denoiser for the finish chain: "auto" uses the Noise2Astro N2V ONNX
-    # model when one is installed (~/.astrostack/models), else NL-means.
+    # Denoiser for the RAM legacy finish chain: "auto" keeps N2V / NL-means;
+    # production pilot/agent doors default to ServiceOptions.finish_denoiser="alcyone" (AP-22).
     finish_denoiser: str = "auto"
     # N2V runs luminance-only by default: the MSE net collapses chroma at
     # low SNR (Ha rim red-excess measured 24 -> -2 ADU), luma-only keeps

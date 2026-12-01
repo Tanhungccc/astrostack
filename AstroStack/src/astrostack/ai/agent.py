@@ -748,10 +748,17 @@ def recommend_config(analysis: Dict[str, Any]) -> Dict[str, Any]:
     # Debayer: VNG for Bayer mosaics (Seestar/RGGB), bilinear fallback otherwise.
     debayer_method = "vng" if is_bayer else "bilinear"
 
-    # Denoise: prefer Noise2Astro ONNX if available, else none (opt-in).
+    # Denoise: prefer bundled Alcyone v10.3c ONNX, else Noise2Astro N2V, else none.
     try:
+        from astrostack.ai.alcyone_v10 import resolve_alcyone_v10_model_path
         from astrostack.ai.onnx_denoise import OnnxDenoiser
-        denoise_method = "noise2astro" if OnnxDenoiser.available() else "none"
+
+        if OnnxDenoiser.available() and resolve_alcyone_v10_model_path() is not None:
+            denoise_method = "alcyone_v10"
+        elif OnnxDenoiser.available():
+            denoise_method = "noise2astro"
+        else:
+            denoise_method = "none"
     except Exception:
         denoise_method = "none"
 
@@ -1064,6 +1071,7 @@ class AstroStackAgent:
                 color_calibrate=(post["colour"][0] == "star_wb"),
                 rl_iters=post["rl"][0],
                 auto_finish=(post["finish"][0] == "noise2astro"),
+                finish_denoiser="alcyone",
                 # 2026-11-27 4-arm ablation (NGC7293_benchmark20): keep
                 # local_bayes OFF by default so the linear master is never
                 # overwritten with 6-px un-denoised RGB confetti halos around

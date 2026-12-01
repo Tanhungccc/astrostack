@@ -61,6 +61,8 @@ def normalisation_from_sidecar(model_path) -> tuple[str, float]:
         value = meta.get("sigma_ref", meta.get("sigma"))
     elif norm == "scale":
         value = meta.get("scale")
+    elif norm == "noise_conditioned_v10":
+        value = meta.get("residual_scale", meta.get("scale"))
     else:
         raise StackError(
             f"Denoise sidecar {sidecar} has unknown normalisation {norm!r}."

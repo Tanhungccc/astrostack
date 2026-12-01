@@ -1,0 +1,372 @@
+"""Alcyone v10.3c inference runtime: 6-channel noise-conditioned ONNX denoiser (AP-22).
+
+Replaces NL-means / N2V in the auto-finish chain using the 30/30 gate-verified
+``alcyone_v10.onnx`` bundle (``v10.3c ep09``):
+
+  1. Global per-channel sky medians & high-pass sky MADs (`2x` subsampled for >=1024 px).
+  2. 6-channel input tensor ``(6, H, W)``:
+       - ch 0..2: ``(rgb - med_rgb) / max(sigma_rgb, 1e-3)``
+       - ch 3   : ``log1p(sigma_luma) / 5.0``
+       - ch 4   : spatial local/global noise ratio ``clip(ratio, 0.25, 3.0) / 3.0``
+       - ch 5   : C1-smooth Gaussian-feathered star mask ``alpha in [0, 1]`` (zero cliff)
+  3. Tiled Hann-window inference with 48 px receptive-field halo & 48 px overlap.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+from scipy import ndimage
+
+from astrostack.errors import StackError
+
+try:
+    import onnxruntime as ort  # type: ignore
+
+    _ORT_AVAILABLE = True
+except Exception:  # pragma: no cover - optional runtime dependency
+    ort = None
+    _ORT_AVAILABLE = False
+
+DEFAULT_ALCYONE_V10_FILENAME = "alcyone_v10.onnx"
+
+
+@dataclass(frozen=True)
+class PreprocessStats:
+    """Global sky baseline & high-pass MAD contract for Alcyone v10 normalization."""
+
+    med_rgb: tuple[float, float, float]
+    sigma_rgb: tuple[float, float, float]
+    sigma_luma: float
+
+
+def _robust_mad(arr: np.ndarray) -> float:
+    x = np.asarray(arr, dtype=np.float64).ravel()
+    x = x[np.isfinite(x)]
+    if x.size == 0:
+        return 1.0
+    med = float(np.median(x))
+    return max(float(1.4826 * np.median(np.abs(x - med))), 1e-3)
+
+
+def _fast_median_5(arr: np.ndarray) -> np.ndarray:
+    return cv2.medianBlur(np.ascontiguousarray(arr, dtype=np.float32), 5)
+
+
+def _fast_median_bg15(arr: np.ndarray) -> np.ndarray:
+    h, w = arr.shape[:2]
+    small = cv2.resize(
+        np.ascontiguousarray(arr, dtype=np.float32),
+        (max(8, w // 4), max(8, h // 4)),
+        interpolation=cv2.INTER_AREA,
+    )
+    return cv2.resize(cv2.medianBlur(small, 3), (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def compute_soft_star_protect_mask(
+    lum_hw: np.ndarray,
+    *,
+    core_sigma_thr: float = 6.5,
+    feather_sigma: float = 2.1,
+    dilate_px: int = 1,
+    min_area_px: int = 4,
+) -> np.ndarray:
+    """Build C1-smooth Gaussian-tailed ``alpha in [0, 1]`` star-core protection mask.
+
+    Formula: ``hp_psf = G(1.2) * (lum - median15(lum))``; connected detections with
+    ``hp_psf > 6.5 * sigma_psf`` and area >= 4 px are feathered continuously without
+    hard binary max-overrides so neither dark moats nor boundary rings form.
+    """
+    fin = np.isfinite(lum_hw)
+    med = float(np.median(lum_hw[fin])) if fin.any() else 0.0
+    safe = np.where(fin, lum_hw, med).astype(np.float32)
+
+    hp_psf = cv2.GaussianBlur(safe - _fast_median_bg15(safe), (0, 0), sigmaX=1.2)
+    step = 2 if max(safe.shape) >= 1024 else 1
+    hp_sub = hp_psf[::step, ::step]
+    p70 = float(np.percentile(hp_sub, 70.0))
+    sig_psf = _robust_mad(hp_sub[hp_sub <= p70])
+
+    raw_det = (hp_psf > core_sigma_thr * sig_psf).astype(np.uint8)
+    if not raw_det.any():
+        return np.zeros_like(safe, dtype=np.float32)
+
+    n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(raw_det, connectivity=8)
+    keep = np.zeros(n_lbl, dtype=np.uint8)
+    min_a = max(1, int(min_area_px))
+    for lbl_id in range(1, n_lbl):
+        if int(stats[lbl_id, cv2.CC_STAT_AREA]) >= min_a:
+            keep[lbl_id] = 1
+
+    kept_ids = np.flatnonzero(keep)
+    if kept_ids.size == 0:
+        return np.zeros_like(safe, dtype=np.float32)
+
+    core = keep[labels].astype(np.float32)
+    peaks = np.asarray(
+        ndimage.maximum(hp_psf, labels=labels, index=kept_ids), dtype=np.float32
+    ) / max(sig_psf, 1e-3)
+    if peaks.ndim == 0:
+        peaks = peaks.reshape(1)
+
+    core_d = core
+    if dilate_px > 0:
+        k1 = 2 * dilate_px + 1
+        core_d = cv2.dilate(core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k1, k1)))
+
+    alpha_base = np.clip(
+        cv2.GaussianBlur(core_d, (0, 0), sigmaX=float(feather_sigma)) * 1.32, 0.0, 1.0
+    )
+
+    w_brt_lut = np.zeros(n_lbl, dtype=np.float32)
+    w_brt_lut[kept_ids] = np.clip((peaks - 20.0) / 50.0, 0.0, 0.60)
+    seed_brt = w_brt_lut[labels]
+    if float(seed_brt.max()) > 0.0:
+        g_wide = cv2.GaussianBlur(seed_brt, (0, 0), sigmaX=3.4) * 1.35
+        alpha_blend = 1.0 - (1.0 - alpha_base) * (1.0 - np.clip(g_wide, 0.0, 1.0))
+    else:
+        alpha_blend = alpha_base
+
+    return np.clip(
+        cv2.GaussianBlur(alpha_blend.astype(np.float32), (0, 0), sigmaX=1.35),
+        0.0,
+        1.0,
+    ).astype(np.float32)
+
+
+def estimate_local_noise_ratio(lum_hw: np.ndarray, global_sig: float) -> np.ndarray:
+    """Spatial map of ``sigma_local / sigma_global`` clipped to ``[0.25, 3.0]``."""
+    fin = np.isfinite(lum_hw)
+    med = float(np.median(lum_hw[fin])) if fin.any() else 0.0
+    safe = np.where(fin, lum_hw, med).astype(np.float32)
+    hp = np.abs(safe - _fast_median_5(safe))
+    local_abs = cv2.boxFilter(hp, -1, (31, 31), borderType=cv2.BORDER_REFLECT) * 1.4826 * 1.4
+    return np.clip(local_abs / max(float(global_sig), 1e-3), 0.25, 3.0).astype(np.float32)
+
+
+def build_6ch_input(
+    rgb_hwc: np.ndarray,
+    *,
+    stats: PreprocessStats | None = None,
+    alpha_override: np.ndarray | None = None,
+) -> tuple[np.ndarray, PreprocessStats, np.ndarray]:
+    """Convert linear calibrated ``(H, W, 3)`` float32 to ``(6, H, W)`` v10 tensor."""
+    arr = np.asarray(rgb_hwc, dtype=np.float32)
+    h, w, _ = arr.shape
+    lum = (0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]).astype(np.float32)
+
+    if stats is None:
+        step = 2 if max(h, w) >= 1024 else 1
+        meds: list[float] = []
+        sigs: list[float] = []
+        for c in range(3):
+            ch_sub = arr[::step, ::step, c]
+            fin = np.isfinite(ch_sub)
+            ch_safe = np.where(fin, ch_sub, float(np.median(ch_sub[fin])) if fin.any() else 0.0)
+            vals = ch_safe[fin] if fin.any() else ch_safe.ravel()
+            p60 = float(np.percentile(vals, 60.0)) if vals.size else 0.0
+            sky_vals = vals[vals <= p60]
+            med_c = float(np.median(sky_vals)) if sky_vals.size else float(np.median(vals))
+            hp_c = ch_safe - _fast_median_5(ch_safe)
+            hp_sky = hp_c[fin & (ch_safe <= p60)]
+            meds.append(med_c)
+            sigs.append(_robust_mad(hp_sky if hp_sky.size > 0 else hp_c))
+
+        lum_sub = lum[::step, ::step]
+        fin_l = np.isfinite(lum_sub)
+        lum_safe = np.where(fin_l, lum_sub, float(np.median(lum_sub[fin_l])) if fin_l.any() else 0.0)
+        hp_l = lum_safe - _fast_median_5(lum_safe)
+        p60_l = float(np.percentile(lum_safe[fin_l], 60.0)) if fin_l.any() else 0.0
+        hp_l_sky = hp_l[fin_l & (lum_safe <= p60_l)]
+        sig_l = _robust_mad(hp_l_sky if hp_l_sky.size > 0 else hp_l)
+        stats = PreprocessStats(
+            med_rgb=(meds[0], meds[1], meds[2]),
+            sigma_rgb=(sigs[0], sigs[1], sigs[2]),
+            sigma_luma=sig_l,
+        )
+
+    out = np.empty((6, h, w), dtype=np.float32)
+    for c in range(3):
+        ch = np.where(np.isfinite(arr[..., c]), arr[..., c], stats.med_rgb[c])
+        out[c] = (ch - stats.med_rgb[c]) / max(stats.sigma_rgb[c], 1e-3)
+
+    out[3].fill(float(np.log1p(stats.sigma_luma) / 5.0))
+    if max(h, w) >= 1024:
+        small_l = cv2.resize(lum, (max(8, w // 2), max(8, h // 2)), interpolation=cv2.INTER_AREA)
+        lr_small = estimate_local_noise_ratio(small_l, stats.sigma_luma) / 3.0
+        out[4] = cv2.resize(lr_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        out[4] = estimate_local_noise_ratio(lum, stats.sigma_luma) / 3.0
+    alpha = (
+        np.asarray(alpha_override, dtype=np.float32)
+        if alpha_override is not None
+        else compute_soft_star_protect_mask(lum)
+    )
+    out[5] = np.clip(alpha, 0.0, 1.0)
+    return out, stats, alpha
+
+
+def denormalize_rgb(norm_chw: np.ndarray, stats: PreprocessStats) -> np.ndarray:
+    """Convert normalized ``(3, H, W)`` float32 back to linear ``(H, W, 3)`` ADU."""
+    h, w = norm_chw.shape[1], norm_chw.shape[2]
+    out = np.empty((h, w, 3), dtype=np.float32)
+    for c in range(3):
+        out[..., c] = norm_chw[c] * max(stats.sigma_rgb[c], 1e-3) + stats.med_rgb[c]
+    return out
+
+
+def _hann1d(length: int) -> np.ndarray:
+    """Match ``torch.hann_window(length, periodic=True)`` for exact parity."""
+    if length <= 1:
+        return np.ones(max(1, length), dtype=np.float32)
+    return (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(length, dtype=np.float64) / length)).astype(
+        np.float32
+    )
+
+
+def resolve_alcyone_v10_model_path(model_path: Optional[str | Path] = None) -> Optional[Path]:
+    """Return the Alcyone v10.3c ONNX path (env override or packaged bundle)."""
+    if model_path is not None:
+        p = Path(model_path)
+        return p if p.is_file() else None
+    env_p = os.environ.get("ASTROSTACK_ALCYONE_V10_MODEL")
+    if env_p:
+        p = Path(env_p)
+        if p.is_file():
+            return p
+    bundled = Path(__file__).resolve().parent.parent / "models" / DEFAULT_ALCYONE_V10_FILENAME
+    return bundled if bundled.is_file() else None
+
+
+class AlcyoneV10Denoiser:
+    """ONNX Runtime tiled inference wrapper for Alcyone v10.3c (CUDA/CPU)."""
+
+    def __init__(self, model_path: str | Path, *, use_gpu: bool = True) -> None:
+        if not _ORT_AVAILABLE:
+            raise StackError("onnxruntime is not installed")
+        self.model_path = str(model_path)
+        if not os.path.isfile(self.model_path):
+            raise FileNotFoundError(self.model_path)
+
+        try:
+            import torch as _torch
+
+            tlib = Path(_torch.__file__).parent / "lib"
+            if tlib.exists():
+                os.add_dll_directory(str(tlib))
+                os.environ["PATH"] = str(tlib) + os.pathsep + os.environ.get("PATH", "")
+        except Exception:
+            pass
+
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_gpu else ["CPUExecutionProvider"]
+        self.session = ort.InferenceSession(self.model_path, providers=providers)
+        active = self.session.get_providers()
+        if use_gpu and "CUDAExecutionProvider" not in active:
+            raise StackError(
+                "Alcyone v10 CUDAExecutionProvider unavailable (no silent CPU fallback)"
+            )
+        self.device = "cuda" if "CUDAExecutionProvider" in active else "cpu"
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_name = self.session.get_outputs()[0].name
+
+    def denoise_tiled(
+        self,
+        rgb_hwc: np.ndarray,
+        *,
+        tile: int = 1024,
+        overlap: int = 48,
+        halo: int = 48,
+        batch_size: int = 2,
+        strength: float = 0.85,
+    ) -> np.ndarray:
+        """Run Hann-window tiled Alcyone v10 denoising preserving NaN state and contract."""
+        arr = np.asarray(rgb_hwc, dtype=np.float32)
+        if arr.ndim != 3 or arr.shape[2] != 3:
+            raise StackError(f"Alcyone v10 requires (H, W, 3) RGB input, got {arr.shape}")
+        h, w, _ = arr.shape
+        x6, stats, _ = build_6ch_input(arr)
+
+        halo_r = int(max(0, halo))
+        x6_pad = (
+            np.pad(x6, ((0, 0), (halo_r, halo_r), (halo_r, halo_r)), mode="reflect")
+            if halo_r > 0
+            else x6
+        )
+        out_acc = np.zeros((3, h, w), dtype=np.float32)
+        w_acc = np.zeros((1, h, w), dtype=np.float32)
+
+        wy = np.maximum(_hann1d(tile), 1e-2) if h > tile else np.ones(h, dtype=np.float32)
+        wx = np.maximum(_hann1d(tile), 1e-2) if w > tile else np.ones(w, dtype=np.float32)
+        win_full = np.outer(wy, wx).astype(np.float32)
+
+        stride = max(1, tile - overlap)
+        ys = list(range(0, max(1, h - tile + 1), stride))
+        if ys[-1] + tile < h:
+            ys.append(max(0, h - tile))
+        xs = list(range(0, max(1, w - tile + 1), stride))
+        if xs[-1] + tile < w:
+            xs.append(max(0, w - tile))
+
+        strength_f = float(np.clip(strength, 0.0, 1.0))
+        buckets: dict[tuple[int, int], list[tuple[int, int, int, int, np.ndarray]]] = {}
+        for y0 in ys:
+            y1 = min(h, y0 + tile)
+            for x0 in xs:
+                x1 = min(w, x0 + tile)
+                patch = x6_pad[:, y0 : y1 + 2 * halo_r, x0 : x1 + 2 * halo_r]
+                th, tw = patch.shape[1], patch.shape[2]
+                pad_h = (8 - th % 8) % 8
+                pad_w = (8 - tw % 8) % 8
+                if pad_h or pad_w:
+                    patch = np.pad(patch, ((0, 0), (0, pad_h), (0, pad_w)), mode="reflect")
+                buckets.setdefault((patch.shape[1], patch.shape[2]), []).append((y0, y1, x0, x1, patch))
+
+        for items in buckets.values():
+            step_b = max(1, int(batch_size))
+            for i in range(0, len(items), step_b):
+                chunk = items[i : i + step_b]
+                inp = np.stack([it[4] for it in chunk], axis=0).astype(np.float32, copy=False)
+                pred_b = self.session.run([self.output_name], {self.input_name: inp})[0]
+                for b_idx, (y0, y1, x0, x1, _) in enumerate(chunk):
+                    ph, pw = y1 - y0, x1 - x0
+                    pred_full = pred_b[b_idx, :, halo_r : halo_r + ph, halo_r : halo_r + pw]
+                    x_in = x6[:3, y0:y1, x0:x1]
+                    pred_blend = x_in + strength_f * (pred_full - x_in)
+                    win = win_full[:ph, :pw][None, ...]
+                    out_acc[:, y0:y1, x0:x1] += pred_blend * win
+                    w_acc[:, y0:y1, x0:x1] += win
+
+        out_norm = out_acc / np.maximum(w_acc, 1e-6)
+        res_hwc = denormalize_rgb(out_norm, stats)
+        bad = ~np.isfinite(arr)
+        if bad.any():
+            res_hwc = np.where(bad, np.nan, res_hwc)
+        return res_hwc
+
+
+def try_create_alcyone_v10_denoiser(
+    model_path: Optional[str | Path] = None,
+    *,
+    use_gpu: bool = True,
+) -> Optional[AlcyoneV10Denoiser]:
+    """Create ``AlcyoneV10Denoiser`` when bundle exists; fail loud on broken ORT/sidecar."""
+    from astrostack.ai.onnx_denoise import normalisation_from_sidecar
+
+    resolved = resolve_alcyone_v10_model_path(model_path)
+    if resolved is None:
+        return None
+    if not _ORT_AVAILABLE:
+        raise StackError(
+            f"Alcyone v10 bundle exists ({resolved}) but onnxruntime is not installed"
+        )
+    norm, _ = normalisation_from_sidecar(resolved)
+    if norm != "noise_conditioned_v10":
+        raise StackError(
+            f"Alcyone v10 bundle {resolved} has invalid sidecar normalisation={norm!r}"
+        )
+    return AlcyoneV10Denoiser(resolved, use_gpu=use_gpu)

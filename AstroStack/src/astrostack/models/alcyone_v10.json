@@ -1,0 +1,14 @@
+{
+  "model": "AlcyoneV10Net",
+  "version": "10.3c",
+  "checkpoint": "ep09",
+  "normalisation": "noise_conditioned_v10",
+  "in_channels": 6,
+  "residual_scale": 4.0,
+  "default_strength": 0.85,
+  "tile": 1024,
+  "overlap": 48,
+  "halo": 48,
+  "opset": 17,
+  "gates_passed": "30/30 (NGC7293_holdout_bench20 + M45_holdout_N20)"
+}

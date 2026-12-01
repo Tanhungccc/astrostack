@@ -1,0 +1,133 @@
+"""AP-22: Alcyone v10.3c ONNX denoiser production integration & parity tests."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from astropy.io import fits
+
+from astrostack.ai.alcyone_v10 import (
+    AlcyoneV10Denoiser,
+    build_6ch_input,
+    compute_soft_star_protect_mask,
+    resolve_alcyone_v10_model_path,
+    try_create_alcyone_v10_denoiser,
+)
+from astrostack.ai.onnx_denoise import normalisation_from_sidecar
+from astrostack.errors import StackError
+from astrostack.integration.services import ServiceOptions, apply_services
+
+
+def _synth_master_hwc(
+    h: int = 192,
+    w: int = 192,
+    *,
+    sky: float = 1200.0,
+    noise_sigma: float = 4.0,
+    sat_star: bool = False,
+    seed: int = 22,
+) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    rgb = (sky + rng.normal(0.0, noise_sigma, size=(h, w, 3))).astype(np.float32)
+    yy, xx = np.indices((h, w), dtype=np.float32)
+    for cy, cx, amp in ((48.0, 52.0, 2200.0), (132.0, 140.0, 62000.0 if sat_star else 1600.0)):
+        r2 = (yy - cy) ** 2 + (xx - cx) ** 2
+        rgb += amp * np.exp(-r2 / (2.0 * 1.8**2))[..., None]
+    return rgb.astype(np.float32)
+
+
+def test_alcyone_v10_bundle_present_and_sidecar_valid() -> None:
+    model_path = resolve_alcyone_v10_model_path()
+    assert model_path is not None and model_path.is_file()
+    norm, value = normalisation_from_sidecar(model_path)
+    assert norm == "noise_conditioned_v10"
+    assert value == pytest.approx(4.0)
+
+
+def test_soft_star_protect_mask_smooth_c1_and_no_noise_false_islands() -> None:
+    rng = np.random.default_rng(7)
+    sky = rng.normal(0.0, 5.0, size=(128, 128)).astype(np.float32)
+    assert float(compute_soft_star_protect_mask(sky).max()) == 0.0
+
+    yy, xx = np.indices((128, 128), dtype=np.float32)
+    star = sky + 500.0 * np.exp(-((yy - 64.0) ** 2 + (xx - 64.0) ** 2) / (2.0 * 1.8**2))
+    alpha = compute_soft_star_protect_mask(star)
+    assert float(alpha[64, 64]) > 0.85
+    # Verify smooth radial slope without binary step cliffs
+    radial = alpha[64, 64:77]
+    max_step_drop = float(np.max(radial[:-1] - radial[1:]))
+    assert max_step_drop < 0.25, f"excessive mask drop {max_step_drop:.3f}"
+
+
+def test_alcyone_v10_cpu_contract_bias_saturation_nan_and_seam() -> None:
+    pytest.importorskip("onnxruntime")
+    denoiser = try_create_alcyone_v10_denoiser(use_gpu=False)
+    assert denoiser is not None
+    assert denoiser.device == "cpu"
+
+    img = _synth_master_hwc(256, 256, sat_star=True, seed=2026)
+    img[:4, :4, :] = np.nan
+
+    out = denoiser.denoise_tiled(img, tile=128, overlap=32, halo=48, batch_size=2, strength=0.85)
+    assert np.isnan(out[:4, :4, :]).all(), "NaN state must be preserved"
+    assert np.isfinite(out[4:, 4:, :]).all()
+
+    sky_bias = float(np.nanmedian(out[16:40, 160:220] - img[16:40, 160:220]))
+    assert abs(sky_bias) < 0.5, f"sky bias drifted: {sky_bias:+.3f}"
+    assert float(out[132, 140].mean()) > 55000.0, "saturated star core must pass through"
+
+    # Seam consistency between two tile configurations on an overlap-heavy field
+    clean_patch = _synth_master_hwc(192, 192, sat_star=False, seed=99)
+    a = denoiser.denoise_tiled(clean_patch, tile=128, overlap=48, halo=48, batch_size=2)
+    b = denoiser.denoise_tiled(clean_patch, tile=192, overlap=48, halo=48, batch_size=1)
+    interior_diff = float(np.max(np.abs(a[48:-48, 48:-48] - b[48:-48, 48:-48])))
+    assert interior_diff < 0.1, f"tile seam diff {interior_diff:.4f}"
+
+
+def test_alcyone_v10_cuda_cpu_parity_when_cuda_ep_available() -> None:
+    ort = pytest.importorskip("onnxruntime")
+    if "CUDAExecutionProvider" not in ort.get_available_providers():
+        pytest.skip("CUDAExecutionProvider unavailable on this host")
+    try:
+        gpu = try_create_alcyone_v10_denoiser(use_gpu=True)
+    except StackError as exc:
+        pytest.skip(f"CUDA EP unusable on this host: {exc}")
+    cpu = try_create_alcyone_v10_denoiser(use_gpu=False)
+    assert gpu is not None and cpu is not None
+    assert gpu.device == "cuda"
+
+    img = _synth_master_hwc(192, 192, seed=42)
+    out_gpu = gpu.denoise_tiled(img, tile=128, overlap=32, halo=48)
+    out_cpu = cpu.denoise_tiled(img, tile=128, overlap=32, halo=48)
+    max_diff = float(np.max(np.abs(out_gpu - out_cpu)))
+    assert max_diff < 0.05, f"CUDA vs CPU ONNX parity exceeded: {max_diff:.4e}"
+
+
+def test_services_auto_finish_runs_alcyone_and_honors_double_denoise_gate(tmp_path: Path) -> None:
+    pytest.importorskip("onnxruntime")
+    master = tmp_path / "master.fits"
+    hwc = _synth_master_hwc(192, 192, seed=12)
+    chw = np.moveaxis(hwc, -1, 0)
+    fits.PrimaryHDU(data=chw).writeto(master, overwrite=True)
+
+    res = apply_services(
+        master,
+        ServiceOptions(auto_finish=True, finish_denoiser="alcyone", export_format="none"),
+    )
+    assert res.finish_path is not None and res.finish_path.is_file()
+    hdr = fits.getheader(res.finish_path)
+    assert "ALCYONE-V10" in str(hdr.get("FINCHAIN", ""))
+
+    # Card 81: local_bayes already denoised master -> skip cleanly even with alcyone
+    master_lb = tmp_path / "master_lb.fits"
+    hdu = fits.PrimaryHDU(data=chw)
+    hdu.header["SERVICES"] = "local_bayes"
+    hdu.writeto(master_lb, overwrite=True)
+    res_lb = apply_services(
+        master_lb,
+        ServiceOptions(auto_finish=True, finish_denoiser="alcyone", export_format="none"),
+    )
+    assert res_lb.finish_path is not None
+    assert "DENOISE-SKIPPED(local_bayes)" in str(fits.getheader(res_lb.finish_path).get("FINCHAIN", ""))

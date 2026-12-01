@@ -1121,11 +1121,11 @@ class ProcessingPanel(QWidget):
         adv_layout.addWidget(self.autofinish_check)
 
         self.denoiser_combo = QComboBox()
-        self.denoiser_combo.addItems(["Auto (N2V)", "NL-means"])
+        self.denoiser_combo.addItems(["Alcyone v10", "Auto (N2V)", "NL-means"])
         self.denoiser_combo.setToolTip(
-            "Bộ khử nhiễu của Auto-finish: Auto (N2V) dùng model Noise2Astro "
-            "tự học từ dữ liệu của bạn (nhanh + sạch 5×); NL-means chậm hơn "
-            "nhưng không cần model."
+            "Bộ khử nhiễu của Auto-finish: Alcyone v10 dùng model Alcyone v10.3c "
+            "ONNX (đạt 30/30 gate); Auto (N2V) dùng model Noise2Astro tự học; "
+            "NL-means chậm hơn nhưng không cần model."
         )
         form.addRow("Denoiser:", self.denoiser_combo)
 
@@ -1190,8 +1190,8 @@ class ProcessingPanel(QWidget):
             ),
             "auto_finish": self.autofinish_check.isChecked(),
             "finish_denoiser": (
-                "auto" if self.denoiser_combo.currentText().startswith("Auto")
-                else "nlmeans"
+                "alcyone" if self.denoiser_combo.currentText().startswith("Alcyone")
+                else ("auto" if self.denoiser_combo.currentText().startswith("Auto") else "nlmeans")
             ),
             "palette": self.palette_combo.currentText(),
             "use_gpu": self.gpu_check.isChecked(),
@@ -1235,7 +1235,8 @@ class ProcessingPanel(QWidget):
             )
             self.autofinish_check.setChecked(bool(c["auto_finish"]))
             self.denoiser_combo.setCurrentText(
-                "Auto (N2V)" if c["finish_denoiser"] == "auto" else "NL-means"
+                "Alcyone v10" if c["finish_denoiser"] == "alcyone"
+                else ("Auto (N2V)" if c["finish_denoiser"] == "auto" else "NL-means")
             )
             self.palette_combo.setCurrentText(str(c["palette"]))
             self.drizzle_check.setChecked(bool(c["drizzle"]))
@@ -1290,7 +1291,8 @@ class ProcessingPanel(QWidget):
         )
         self.denoiser_combo.currentTextChanged.connect(
             lambda v: self._on_control_changed(
-                "finish_denoiser", "auto" if v.startswith("Auto") else "nlmeans"
+                "finish_denoiser",
+                "alcyone" if v.startswith("Alcyone") else ("auto" if v.startswith("Auto") else "nlmeans"),
             )
         )
         self.palette_combo.currentTextChanged.connect(

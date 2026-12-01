@@ -72,7 +72,7 @@ class ServiceOptions:
     finish_bg_model: str = "tiled"            # card 151: BE model
     finish_bg_tile: int = 64                  # card 151: accepted A/B point (with the extended-object mask)
     finish_scnr: float = 0.6
-    finish_denoiser: str = "auto"            # "auto" / "onnx" / "nlmeans"
+    finish_denoiser: str = "alcyone"         # "alcyone" / "auto" / "onnx" / "nlmeans"
     finish_denoise_luma: bool = True
     finish_chroma_flatten: bool = True
     export_format: str = "none"              # none / jpg / png / both
@@ -741,7 +741,7 @@ def _run_auto_finish_inner(
     # carries the service's SERVICES stamp and no explicit denoiser is
     # demanded, the whole denoise step is skipped with a NAMED chain tag.
     skip_denoise = False
-    if finish_denoiser == "auto":
+    if finish_denoiser in ("auto", "alcyone"):
         try:
             skip_denoise = "local_bayes" in str(
                 _fits.getheader(main_stack).get("SERVICES", ""))
@@ -752,7 +752,40 @@ def _run_auto_finish_inner(
         log.info(
             "Finish denoise skipped: the master was already denoised by "
             "the local_bayes service (card 81)")
-    if not skip_denoise and finish_denoiser in ("auto", "onnx"):
+
+    alcyone_denoiser = None
+    alcyone_strength = 0.85
+    if not skip_denoise and finish_denoiser in ("alcyone", "alcyone_force"):
+        from astrostack.ai.alcyone_v10 import try_create_alcyone_v10_denoiser
+
+        try:
+            alcyone_denoiser = try_create_alcyone_v10_denoiser(use_gpu=True)
+        except Exception as exc:
+            try:
+                alcyone_denoiser = try_create_alcyone_v10_denoiser(use_gpu=False)
+                denoiser_note = f"Alcyone v10 fell back to CPU: {exc}"
+            except Exception as exc2:
+                alcyone_denoiser = None
+                denoiser_note = (
+                    f"Alcyone v10 unavailable: {exc}; CPU attempt also failed: {exc2}"
+                )
+        if alcyone_denoiser is None and denoiser_note is None:
+            denoiser_note = "Alcyone v10 bundle missing"
+        elif alcyone_denoiser is not None:
+            try:
+                import json as _json
+
+                _side = Path(alcyone_denoiser.model_path).with_suffix(".json")
+                if _side.exists():
+                    alcyone_strength = float(
+                        _json.loads(_side.read_text(encoding="utf-8")).get(
+                            "default_strength", 0.85
+                        )
+                    )
+            except Exception:
+                alcyone_strength = 0.85
+
+    if not skip_denoise and alcyone_denoiser is None and finish_denoiser in ("auto", "onnx"):
         from astrostack.ai.onnx_denoise import (
             resolve_model_path,
             try_create_denoiser,
@@ -823,7 +856,28 @@ def _run_auto_finish_inner(
                     denoiser = None
             except Exception:
                 denoiser = None
-    if not skip_denoise and denoiser is not None:
+    if not skip_denoise and alcyone_denoiser is not None:
+        if work.ndim == 2:
+            work = np.repeat(work[..., None], 3, axis=2)
+        work = alcyone_denoiser.denoise_tiled(
+            work,
+            tile=1024,
+            overlap=48,
+            halo=48,
+            batch_size=2,
+            strength=alcyone_strength,
+        )
+        chain_tag += "+ALCYONE-V10"
+        if denoiser_note:
+            chain_tag += "-CPU"
+            log.warning("Finish denoiser: %s", denoiser_note)
+        log.info(
+            "Finish denoiser: Alcyone v10 (%s, device=%s, strength=%.2f)",
+            alcyone_denoiser.model_path,
+            alcyone_denoiser.device,
+            alcyone_strength,
+        )
+    elif not skip_denoise and denoiser is not None:
         from astrostack.ai.onnx_denoise import normalisation_from_sidecar
 
         _mode = "luma" if finish_denoise_luma else "rgb"

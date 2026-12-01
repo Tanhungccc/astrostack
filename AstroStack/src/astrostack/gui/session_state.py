@@ -27,7 +27,7 @@ DEFAULT_PANEL_CHOICES: dict[str, Any] = {
     "cfa_split": False,
     "catalog_assisted_registration": False,
     "auto_finish": True,
-    "finish_denoiser": "auto",
+    "finish_denoiser": "alcyone",
     "palette": "auto",
     "use_gpu": True,
 }
