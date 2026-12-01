@@ -459,8 +459,12 @@ def solve_stack_wcs(
     if hint_radec is not None:
         from astrostack.celestial.plate_solving.memmap_index import solve_plate_memmap
 
-        idx_root = cache_dir if cache_dir is not None else _gaia_cache_dir()
-        astidx_files = sorted(Path(idx_root).glob("*.astidx")) if idx_root.is_dir() else []
+        idx_root = cache_dir if cache_dir is not None else (all_files[0].parent if all_files else None)
+        astidx_files = (
+            sorted(Path(idx_root).glob("*.astidx"))
+            if (idx_root is not None and Path(idx_root).is_dir())
+            else []
+        )
         for idxf in astidx_files:
             try:
                 sol = solve_plate_memmap(

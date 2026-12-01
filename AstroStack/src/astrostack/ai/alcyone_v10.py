@@ -263,6 +263,15 @@ class AlcyoneV10Denoiser:
         except Exception:
             pass
 
+        if use_gpu:
+            try:
+                import cupy as _cp
+
+                _cp.get_default_memory_pool().free_all_blocks()
+                _cp.get_default_pinned_memory_pool().free_all_blocks()
+            except Exception:
+                pass
+
         providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_gpu else ["CPUExecutionProvider"]
         self.session = ort.InferenceSession(self.model_path, providers=providers)
         active = self.session.get_providers()

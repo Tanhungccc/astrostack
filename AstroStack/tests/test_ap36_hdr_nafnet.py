@@ -20,8 +20,8 @@ def test_ap36a_gamut_ceiling_wavelet_hdr_zero_oob_and_preserves_nan() -> None:
     h, w = 128, 128
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     r2 = (xx - 64.0) ** 2 + (yy - 64.0) ** 2
-    # Bright saturated pink/orange M42-like core + dim background
-    core = 0.94 * np.exp(-r2 / 140.0)
+    # Bright saturated pink/orange M42-like Trapezium core (>=1% core area) + dim background
+    core = 0.96 * np.exp(-r2 / 340.0)
     outer = 0.08 * np.exp(-r2 / 1800.0)
     img = np.zeros((3, h, w), dtype=np.float32)
     img[0] = np.clip(0.03 + core * 1.0 + outer * 0.9 + rng.normal(0.0, 0.003, (h, w)), 0.0, 1.0)
@@ -46,11 +46,18 @@ def test_ap36a_gamut_ceiling_wavelet_hdr_zero_oob_and_preserves_nan() -> None:
     assert float(np.min(res.image[fin])) >= 0.0
     assert float(np.max(res.image[fin])) <= 1.0
 
-    # Flat low-DR frame does not engage when auto_only=True
+    # Flat / dim planetary nebula scene (e.g. NGC 7293 without saturated HDR core) must NOT auto-engage
     flat = np.full((64, 64, 3), 0.12, dtype=np.float32)
     res_skip = gamut_ceiling_wavelet_hdr(flat, auto_only=True)
     assert res_skip.engaged is False
     assert res_skip.reason == "hdr_not_needed"
+
+    neb_dim = np.full((128, 128, 3), 0.04, dtype=np.float32)
+    neb_dim[50:78, 50:78, 0] = 0.45
+    neb_dim[54:74, 54:74, 1] = 0.30
+    neb_dim[0:4, 0:4, :] = 0.90  # tiny bright stars (<0.001 area)
+    res_neb = gamut_ceiling_wavelet_hdr(neb_dim, auto_only=True)
+    assert res_neb.engaged is False
 
 
 def test_ap36b_nafnet_starless_toggle_and_cuda_cpu_onnx_parity(tmp_path: Path) -> None:

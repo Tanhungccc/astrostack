@@ -146,16 +146,30 @@ def compute_gamut_ceiling_L(a: np.ndarray, b: np.ndarray, *, n_bisect: int = 12)
 
 
 def should_engage_wavelet_hdr(rgb_hwc: np.ndarray) -> tuple[bool, float]:
-    """Return ``(engage, core_fraction)`` detecting bright HDR cores over dim sky."""
+    """Return ``(engage, core_fraction)`` strictly for super-saturated HDR cores (M42/M31).
+
+    Requires:
+      - Peak channel near saturation (``p99.9 >= 0.88``)
+      - Significant spatial core area (``mean(peak >= 0.82) >= 0.008``, not isolated stars)
+      - High contrast over sky (``(p99.9 - p50) / sigma_mad >= 35`` and ratio ``>= 6.0``)
+    """
     fin = np.all(np.isfinite(rgb_hwc), axis=-1)
     if not np.any(fin):
         return False, 0.0
     lum = (0.2126 * rgb_hwc[..., 0] + 0.7152 * rgb_hwc[..., 1] + 0.0722 * rgb_hwc[..., 2])[fin]
     peak_ch = np.max(rgb_hwc, axis=-1)[fin]
     p50 = float(np.median(lum))
+    sigma_mad = max(1.4826 * float(np.median(np.abs(lum - p50))), 1e-4)
     p999 = float(np.percentile(peak_ch, 99.9))
-    core_frac = float(np.mean(peak_ch >= 0.78))
-    engage = bool(p999 >= 0.78 and p50 <= 0.35 and (p999 / max(p50, 1e-4)) >= 3.5)
+    core_frac = float(np.mean(peak_ch >= 0.82))
+    snr_peak = (p999 - p50) / sigma_mad
+    engage = bool(
+        p999 >= 0.88
+        and core_frac >= 0.008
+        and snr_peak >= 35.0
+        and p50 <= 0.30
+        and (p999 / max(p50, 1e-4)) >= 6.0
+    )
     return engage, core_frac
 
 
@@ -209,8 +223,8 @@ def gamut_ceiling_wavelet_hdr(
         detail_sum += d_layer * w_scale.astype(np.float32)
     L_boost = np.clip(res_compressed + detail_sum, 0.0, 100.0).astype(np.float32)
 
-    # Gamut-ceiling bisection clamp: L' = L0 + g * (L_boost - L0)
-    L_ceil = compute_gamut_ceiling_L(a, b, n_bisect=12)
+    # Gamut-ceiling bisection clamp: only cap *upward* boost (never crush existing L0)
+    L_ceil = np.maximum(compute_gamut_ceiling_L(a, b, n_bisect=12), L0)
     delta = L_boost - L0
     up = delta > 1e-5
     g = np.ones_like(L0, dtype=np.float32)
@@ -219,11 +233,10 @@ def gamut_ceiling_wavelet_hdr(
 
     lab_out = np.stack([L_prime, a, b], axis=-1)
     rgb_unclipped = lab_to_srgb(lab_out, clip=False)
-    # Exact final pixel-level gamut guard for any residual coarse-grid interpolation overshoot
-    oob_mask = np.any((rgb_unclipped < 0.0) | (rgb_unclipped > 1.0), axis=-1)
+    # Exact final pixel-level gamut guard ONLY on pixels boosted above L0
+    oob_mask = up & np.any((rgb_unclipped < 0.0) | (rgb_unclipped > 1.0), axis=-1)
     if np.any(oob_mask):
-        # Refine L' by 12-step bisection ONLY on the tiny <1% OOB pixels
-        lo_p = np.zeros(int(np.sum(oob_mask)), dtype=np.float32)
+        lo_p = L0[oob_mask]
         hi_p = L_prime[oob_mask]
         a_p = a[oob_mask]
         b_p = b[oob_mask]

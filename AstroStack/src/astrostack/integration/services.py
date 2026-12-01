@@ -70,7 +70,7 @@ class ServiceOptions:
     finish_crop: bool = True                 # card 148: crop the <100%-coverage dither border first
     finish_chroma_denoise: bool = True       # card 149: mid-scale chroma denoise
     finish_bg_model: str = "tiled"            # card 151: BE model
-    finish_bg_tile: int = 64                  # card 151: accepted A/B point (with the extended-object mask)
+    finish_bg_tile: int = 256                # >=256 px preserves extended OIII/nebula cores vs 64px tile
     finish_scnr: float = 0.6
     finish_denoiser: str = "alcyone"         # "alcyone" / "auto" / "onnx" / "nlmeans"
     finish_denoise_luma: bool = True
@@ -421,7 +421,7 @@ def run_auto_finish(
     finish_chroma_flatten: bool = True,
     finish_chroma_denoise: bool = True,
     finish_bg_model: str = "tiled",
-    finish_bg_tile: int = 64,
+    finish_bg_tile: int = 256,
     export_saturation_boost: float = 1.15,
     log: Optional[logging.Logger] = None,
     stage_trace=None,
@@ -678,6 +678,10 @@ def _run_auto_finish_inner(
             _border = coverage_border_from_history(_hdr, _arr.shape[-2:])
             if _border and any(_border):
                 _l, _r, _t, _b = _border
+                # Alt-Az field rotation leaves low-SNR corner wedges right inside the
+                # 100%-coverage bounding box; trim an extra 28 px margin when dither > 32 px.
+                _extra = 28 if max(_l, _r, _t, _b) > 32 else 0
+                _l, _r, _t, _b = _l + _extra, _r + _extra, _t + _extra, _b + _extra
                 if _arr.ndim == 3 and _arr.shape[0] == 3 and _arr.shape[-1] != 3:
                     _cropped = _arr[:, _t:_arr.shape[1] - _b or None,
                                     _l:_arr.shape[2] - _r or None]
@@ -756,6 +760,14 @@ def _run_auto_finish_inner(
     alcyone_denoiser = None
     alcyone_strength = 0.85
     if not skip_denoise and finish_denoiser in ("alcyone", "alcyone_force"):
+        # Free CuPy VRAM pools before ONNX Runtime allocates CUDA workspace (prevents 3x slowdown)
+        try:
+            import cupy as _cp
+
+            _cp.get_default_memory_pool().free_all_blocks()
+            _cp.get_default_pinned_memory_pool().free_all_blocks()
+        except Exception:
+            pass
         from astrostack.ai.alcyone_v10 import try_create_alcyone_v10_denoiser
 
         try:

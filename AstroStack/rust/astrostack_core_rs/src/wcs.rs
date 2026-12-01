@@ -1078,13 +1078,13 @@ pub fn solve_plate_memmap_core(
             if replace {
                 best_fit = Some((matched_src.len(), rms, refit));
             }
-            if matched_src.len() >= det_pts.len().min(12) && rms < 3.0 {
+            if matched_src.len() >= det_pts.len().min(20) && rms < 1.5 {
                 break 'search;
             }
         }
     }
 
-    let Some((n_matches, rms_arcsec, sol)) = best_fit else {
+    let Some((mut n_matches, mut rms_arcsec, mut sol)) = best_fit else {
         return Ok(MemmapSolveOutcome {
             status: "wcs_no_match".to_string(),
             crval_ra: 0.0,
@@ -1108,7 +1108,67 @@ pub fn solve_plate_memmap_core(
     let cy0 = crpix_y - 1.0;
     let xi0 = sol[0] * cx0 + sol[1] * cy0 + sol[2];
     let eta0 = sol[3] * cx0 + sol[4] * cy0 + sol[5];
-    let (crval_ra, crval_dec) = tangent_arcsec_to_radec(xi0, eta0, seed_ra_deg, seed_dec_deg);
+    let (mut crval_ra, mut crval_dec) =
+        tangent_arcsec_to_radec(xi0, eta0, seed_ra_deg, seed_dec_deg);
+
+    // Final full-frame refit across ALL `img_xy` stars in the `(crval_ra, crval_dec)` tangent plane
+    // to eliminate tilt / projection drift across wide Seestar FOVs.
+    let ref_tan: Vec<((f64, f64), (f64, f64))> = cat_radec_all
+        .iter()
+        .filter_map(|&(ra, dec)| {
+            radec_to_tangent_arcsec(ra, dec, crval_ra, crval_dec).map(|t| (t, (ra, dec)))
+        })
+        .collect();
+    let mut all_src = Vec::with_capacity(img_xy.len());
+    let mut all_dst = Vec::with_capacity(img_xy.len());
+    let tight_clip2 = 8.0 * 8.0;
+    for &(px, py) in img_xy {
+        let xi_s = sol[0] * px + sol[1] * py + sol[2];
+        let eta_s = sol[3] * px + sol[4] * py + sol[5];
+        let (ra_p, dec_p) = tangent_arcsec_to_radec(xi_s, eta_s, seed_ra_deg, seed_dec_deg);
+        if let Some((tx, ty)) = radec_to_tangent_arcsec(ra_p, dec_p, crval_ra, crval_dec) {
+            let mut best_d2 = f64::INFINITY;
+            let mut best_c = (0.0, 0.0);
+            for &(ct, _) in &ref_tan {
+                let dx = tx - ct.0;
+                let dy = ty - ct.1;
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_c = ct;
+                }
+            }
+            if best_d2 <= tight_clip2 {
+                all_src.push((px - cx0, py - cy0));
+                all_dst.push(best_c);
+            }
+        }
+    }
+    if all_src.len() >= 6
+        && let Some(full_sol) = fit_affine_2d(&all_src, &all_dst)
+    {
+        let (nc_ra, nc_dec) =
+            tangent_arcsec_to_radec(full_sol[2], full_sol[5], crval_ra, crval_dec);
+        crval_ra = nc_ra;
+        crval_dec = nc_dec;
+        sol = [
+            full_sol[0],
+            full_sol[1],
+            -full_sol[0] * cx0 - full_sol[1] * cy0,
+            full_sol[3],
+            full_sol[4],
+            -full_sol[3] * cx0 - full_sol[4] * cy0,
+        ];
+        n_matches = all_src.len();
+        let mut s2 = 0.0_f64;
+        for (p, cp) in all_src.iter().zip(all_dst.iter()) {
+            let dx = (full_sol[0] * p.0 + full_sol[1] * p.1 + full_sol[2]) - cp.0;
+            let dy = (full_sol[3] * p.0 + full_sol[4] * p.1 + full_sol[5]) - cp.1;
+            s2 += dx * dx + dy * dy;
+        }
+        rms_arcsec = (s2 / all_src.len() as f64).sqrt();
+    }
+
     let cd = [
         [sol[0] / 3600.0, sol[1] / 3600.0],
         [sol[3] / 3600.0, sol[4] / 3600.0],
@@ -1121,9 +1181,9 @@ pub fn solve_plate_memmap_core(
     let mut sky_ra = Vec::with_capacity(img_xy.len());
     let mut sky_dec = Vec::with_capacity(img_xy.len());
     for &(px, py) in img_xy {
-        let xi = sol[0] * px + sol[1] * py + sol[2];
-        let eta = sol[3] * px + sol[4] * py + sol[5];
-        let (ra, dec) = tangent_arcsec_to_radec(xi, eta, seed_ra_deg, seed_dec_deg);
+        let xi = sol[0] * (px - cx0) + sol[1] * (py - cy0);
+        let eta = sol[3] * (px - cx0) + sol[4] * (py - cy0);
+        let (ra, dec) = tangent_arcsec_to_radec(xi, eta, crval_ra, crval_dec);
         sky_ra.push(ra);
         sky_dec.push(dec);
     }
