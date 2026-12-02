@@ -212,3 +212,104 @@ def test_rust_parity_on_real_frames50_and_c34(monkeypatch) -> None:
                 assert abs(rot_rs - rot_py) < 0.05, f"{n}: rot rs={rot_rs} vs py={rot_py}"
                 assert abs(r_rs.transform_matrix[0, 2] - r_py.transform_matrix[0, 2]) < 0.5
                 assert abs(r_rs.transform_matrix[1, 2] - r_py.transform_matrix[1, 2]) < 0.5
+
+
+def test_register_images_warp_false_matches_transform_exactly(monkeypatch) -> None:
+    """Rank 1b: warp=False skips _apply_affine while yielding identical transform & metadata."""
+    import astrostack.registration.pipeline as reg_pl
+
+    img, _ = _synth_bayer_starfield(h=256, w=256, seed=91)
+    ref = img[::2, ::2]
+    # Rotate + translate moving frame
+    import cv2
+
+    h, w = ref.shape
+    M_true = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 15.0, 1.0)
+    M_true[0, 2] += 4.5
+    M_true[1, 2] -= 3.2
+    mov = cv2.warpAffine(ref, M_true, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+    r_warp = reg_pl.register_images(ref, mov, method="star", return_matrix=True, downscale_for_estimation=1, warp=True)
+
+    def forbid_warp(*args, **kwargs):
+        raise AssertionError("_apply_affine must not be called when warp=False")
+
+    monkeypatch.setattr(reg_pl, "_apply_affine", forbid_warp)
+    r_nowarp = reg_pl.register_images(ref, mov, method="star", return_matrix=True, downscale_for_estimation=1, warp=False)
+
+    assert r_warp.registered_image is not None
+    assert r_nowarp.registered_image is None
+    assert r_warp.transform_matrix is not None and r_nowarp.transform_matrix is not None
+    assert float(np.max(np.abs(r_warp.transform_matrix - r_nowarp.transform_matrix))) == 0.0
+    assert r_warp.confidence == r_nowarp.confidence
+    assert r_warp.translation == r_nowarp.translation
+    assert r_warp.metadata["n_inliers"] == r_nowarp.metadata["n_inliers"]
+
+
+def test_rust_detect_and_refine_stars_parity_synthetic_and_real(monkeypatch) -> None:
+    """Rank 1b: detect_and_refine_stars Rust vs ASTROSTACK_DISABLE_RUST=1 parity <= 1e-4 px."""
+    from astrostack.quality.star_detection import detect_and_refine_stars
+
+    q, _ = _require_rust_extensions()
+    assert hasattr(q, "detect_and_refine_stars")
+    assert hasattr(q, "detect_and_refine_stars_f64")
+
+    img, _ = _synth_bayer_starfield(h=256, w=256, seed=77)
+    img_norm = (img.astype(np.float64) - float(img.min())) / max(float(img.max() - img.min()), 1e-6)
+
+    for arr in (img_norm, img.astype(np.float32)):
+        cnt_rs, cands_rs = [], []
+        monkeypatch.delenv("ASTROSTACK_DISABLE_RUST", raising=False)
+        stars_rs = detect_and_refine_stars(
+            arr, sigma=2.0, threshold=3.0, min_separation=10, max_stars=50,
+            refine=True, count_out=cnt_rs, candidates_out=cands_rs,
+        )
+
+        cnt_py, cands_py = [], []
+        monkeypatch.setenv("ASTROSTACK_DISABLE_RUST", "1")
+        stars_py = detect_and_refine_stars(
+            arr, sigma=2.0, threshold=3.0, min_separation=10, max_stars=50,
+            refine=True, count_out=cnt_py, candidates_out=cands_py,
+        )
+
+        assert cnt_rs == cnt_py
+        assert len(stars_rs) == len(stars_py) >= 12
+        assert len(cands_rs) == len(cands_py)
+        for s_r, s_p in zip(stars_rs, stars_py):
+            assert abs(s_r.x - s_p.x) <= 1e-4
+            assert abs(s_r.y - s_p.y) <= 1e-4
+            assert abs(s_r.brightness - s_p.brightness) <= 1e-4
+            assert abs(s_r.background - s_p.background) <= 1e-4
+            assert abs((s_r.snr or 0.0) - (s_p.snr or 0.0)) <= 1e-3
+
+    # Real frame check (frames50 / NGC7293 or C34_sub)
+    real_paths = sorted(glob.glob(r"D:/Users/LENOVO/Downloads/**/Light_*.fit", recursive=True))[:2]
+    if real_paths:
+        raw = np.asarray(fits.getdata(real_paths[0]), dtype=np.float32)
+        pat = str(fits.getheader(real_paths[0]).get("BAYERPAT", "GRBG")).strip() or "GRBG"
+        small = grbg_green_superpixels(convert_pattern_to_grbg(raw, pat))
+
+        monkeypatch.delenv("ASTROSTACK_DISABLE_RUST", raising=False)
+        q_rs = compute_quality_score(small, fullres_image=raw, cfa_pattern=pat)
+        monkeypatch.setenv("ASTROSTACK_DISABLE_RUST", "1")
+        q_py = compute_quality_score(small, fullres_image=raw, cfa_pattern=pat)
+
+        assert abs(q_rs.score - q_py.score) <= 1e-3
+        # Threshold-marginal 3-sigma noise pixels can flip by <= 0.2% (~1 of 4035)
+        # under f64 summation/zoom rounding while top-50 stars & all metrics stay exact.
+        assert abs(q_rs.metrics.num_stars - q_py.metrics.num_stars) <= max(
+            2, int(0.002 * q_py.metrics.num_stars)
+        )
+        for field in ("fwhm_pixels", "snr", "median_ab", "theta_coh", "central_ab", "roundness_score"):
+            assert abs(getattr(q_rs.metrics, field) - getattr(q_py.metrics, field)) <= 1e-4, field
+
+        from astrostack.quality.quality_score import image_normalized
+
+        norm_small = image_normalized(small)
+        monkeypatch.delenv("ASTROSTACK_DISABLE_RUST", raising=False)
+        s_top_rs = detect_and_refine_stars(norm_small, sigma=2.0, threshold=3.0, min_separation=10, max_stars=50, refine=True)
+        monkeypatch.setenv("ASTROSTACK_DISABLE_RUST", "1")
+        s_top_py = detect_and_refine_stars(norm_small, sigma=2.0, threshold=3.0, min_separation=10, max_stars=50, refine=True)
+        assert len(s_top_rs) == len(s_top_py)
+        for sr, sp in zip(s_top_rs, s_top_py):
+            assert abs(sr.x - sp.x) <= 1e-4 and abs(sr.y - sp.y) <= 1e-4

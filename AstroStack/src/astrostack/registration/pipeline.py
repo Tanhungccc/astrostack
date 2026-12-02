@@ -120,7 +120,7 @@ class _ImplausibleStarTransform(ValueError):
 class RegistrationResult:
     """Result of image registration."""
 
-    registered_image: np.ndarray
+    registered_image: Optional[np.ndarray]
     translation: Tuple[float, float]
     transform_matrix: Optional[np.ndarray] = None
     correlation_peak: float = 1.0
@@ -144,6 +144,7 @@ def register_images(
     use_gpu: bool = False,
     catalog_pixels: np.ndarray | None = None,
     wcs_bootstrapper: Optional[WCSBootstrapper] = None,
+    warp: bool = True,
 ) -> RegistrationResult:
     """Register a moving image onto a reference image.
 
@@ -206,7 +207,7 @@ def register_images(
     if method == RegistrationMethod.DFT:
         # Rung 4 forced: PC only, no star attempt (card 41 A.5.1).
         return _register_phase(
-            ref, mov, DEFAULT_PC_PARAMS, reason="forced", use_gpu=use_gpu
+            ref, mov, DEFAULT_PC_PARAMS, reason="forced", use_gpu=use_gpu, warp=warp
         )
 
     if method in (RegistrationMethod.AUTO, RegistrationMethod.HYBRID):
@@ -221,6 +222,7 @@ def register_images(
             result = _register_stars(
                 ref, mov, downscale_for_estimation, True, use_gpu,
                 catalog_pixels=catalog_pixels,
+                warp=warp,
             )
         except _ImplausibleStarTransform as exc:
             if wcs_bootstrapper is not None:
@@ -233,7 +235,7 @@ def register_images(
                 raise
             return _register_phase(
                 ref, mov, DEFAULT_PC_PARAMS, reason="plausibility_failed",
-                use_gpu=use_gpu,
+                use_gpu=use_gpu, warp=warp,
             )
         except ValueError:
             if wcs_bootstrapper is not None:
@@ -244,7 +246,7 @@ def register_images(
                     return wcs_result
             return _register_phase(
                 ref, mov, DEFAULT_PC_PARAMS, reason="star_match_failed",
-                use_gpu=use_gpu,
+                use_gpu=use_gpu, warp=warp,
             )
         if wcs_bootstrapper is not None and result.transform_matrix is not None:
             # Per-frame relative WCS via the existing affine (task item 2).
@@ -263,6 +265,7 @@ def register_images(
         return _register_stars(
             ref, mov, downscale_for_estimation, return_matrix, use_gpu,
             catalog_pixels=catalog_pixels,
+            warp=warp,
         )
 
     raise ValueError(f"Unknown registration method: {method}")
@@ -508,6 +511,7 @@ def _register_stars(
     return_matrix: bool = False,
     use_gpu: bool = False,
     catalog_pixels: np.ndarray | None = None,
+    warp: bool = True,
 ) -> RegistrationResult:
     """Register using star detection and triangle matching.
 
@@ -717,8 +721,8 @@ def _register_stars(
                 matrix = candidate
                 catalog_info = info
 
-    # Apply transformation to full-resolution image
-    registered = _apply_affine(mov, matrix)
+    # Apply transformation to full-resolution image unless matrix-only caller opts out
+    registered = _apply_affine(mov, matrix) if warp else None
 
     # Consensus stats for downstream plausibility gates: a REAL transform
     # (even with strong field rotation) is confirmed by many matched star
@@ -758,6 +762,7 @@ def _register_phase(
     *,
     reason: str,
     use_gpu: bool = False,
+    warp: bool = True,
 ) -> RegistrationResult:
     """Ladder rung 4: hierarchical phase correlation, translation-only.
 
@@ -828,7 +833,7 @@ def _register_phase(
     # negated exactly once here; _apply_affine's warp then moves the content
     # by -d, landing mov back on ref (card 28 §7.9, golden vector 10).
     matrix = np.array([[1.0, 0.0, -float(dx)], [0.0, 1.0, -float(dy)]])
-    registered = _apply_affine(mov, matrix)
+    registered = _apply_affine(mov, matrix) if warp else None
 
     # Undersampling-bias telemetry (card 41 A.10.3): the accumulated table
     # is the Q9 debias evidence from real runs.

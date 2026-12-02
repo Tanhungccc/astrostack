@@ -15,6 +15,7 @@ pub mod pyconv;
 pub mod pynum;
 pub mod quality;
 pub mod registration;
+pub mod star_detect;
 pub mod wcs;
 
 #[allow(unused_imports)]

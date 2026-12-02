@@ -1158,6 +1158,8 @@ pub fn register_quality_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> 
     sub.add_function(wrap_pyfunction!(detect_satellite_trail_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(measure_star_shapes_and_fwhm_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(median_fwhm_from_positions_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(crate::star_detect::detect_and_refine_stars_f32_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(crate::star_detect::detect_and_refine_stars_f64_rs, &sub)?)?;
     parent.add_submodule(&sub)?;
     Ok(())
 }

@@ -4059,6 +4059,7 @@ def _estimate_registrations(
                     method="star",
                     return_matrix=True,
                     downscale_for_estimation=1,
+                    warp=False,
                 )
                 matrix = result.transform_matrix
                 confidence = result.confidence

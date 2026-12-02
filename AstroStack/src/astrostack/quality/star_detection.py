@@ -6,11 +6,40 @@ Reference: Siril quality.c - blob detection algorithms
 """
 
 import os
+from pathlib import Path
 import threading
 import numpy as np
 from scipy.ndimage import laplace, gaussian_filter, median_filter, zoom
 from typing import List, Tuple, Optional
 import warnings
+
+
+def _rust_star_detect():
+    """Return ``astrostack_core_rs.quality`` with ``detect_and_refine_stars`` unless disabled."""
+    if os.environ.get("ASTROSTACK_DISABLE_RUST", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    try:
+        import astrostack_core_rs  # type: ignore
+
+        mod = getattr(astrostack_core_rs, "quality", None)
+        if mod is not None and hasattr(mod, "detect_and_refine_stars"):
+            return mod
+    except Exception:
+        pass
+    import sys as _sys
+
+    rs_py = Path(__file__).resolve().parents[3] / "rust" / "astrostack_core_rs" / "python"
+    if rs_py.is_dir() and str(rs_py) not in _sys.path:
+        _sys.path.append(str(rs_py))
+        try:
+            import astrostack_core_rs  # type: ignore
+
+            mod = getattr(astrostack_core_rs, "quality", None)
+            if mod is not None and hasattr(mod, "detect_and_refine_stars"):
+                return mod
+        except Exception:
+            return None
+    return None
 
 _GPU_MEDIAN_LOCK = threading.Lock()
 
@@ -524,6 +553,46 @@ def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,
     image for both paths, so the star lists (and therefore the fwhm the
     shared estimator reads from them) are identical by construction.
     """
+    rs_q = _rust_star_detect()
+    if rs_q is not None and method == "log" and xp is None and not fast_bg:
+        arr = np.asarray(image)
+        if arr.ndim == 2 and np.isfinite(arr).all():
+            coarse = os.environ.get("ASTROSTACK_BG_COARSE", "1").strip() not in {
+                "0", "off", "false",
+            }
+            if arr.dtype == np.float32:
+                res = rs_q.detect_and_refine_stars(
+                    arr,
+                    sigma=float(sigma),
+                    threshold=float(threshold),
+                    min_separation=max(0, int(min_separation)),
+                    max_stars=None if max_stars is None else int(max_stars),
+                    refine=bool(refine),
+                    coarse=bool(coarse),
+                )
+            else:
+                arr64 = arr if arr.dtype == np.float64 else np.asarray(arr, dtype=np.float64)
+                res = rs_q.detect_and_refine_stars_f64(
+                    arr64,
+                    sigma=float(sigma),
+                    threshold=float(threshold),
+                    min_separation=max(0, int(min_separation)),
+                    max_stars=None if max_stars is None else int(max_stars),
+                    refine=bool(refine),
+                    coarse=bool(coarse),
+                )
+            if count_out is not None:
+                count_out[:] = [int(res["total_count"])]
+            if candidates_out is not None:
+                candidates_out[:] = [
+                    StarDetection(float(x), float(y), float(b), float(bg), float(s))
+                    for x, y, b, bg, s in res["candidates_out"]
+                ]
+            return [
+                StarDetection(float(x), float(y), float(b), float(bg), float(s))
+                for x, y, b, bg, s in res["stars"]
+            ]
+
     if (refine or count_out is not None) and max_stars is not None:
         all_candidates = _detect_stars(image, sigma, threshold, min_separation,
                                        max_stars=None, method=method, xp=xp,
