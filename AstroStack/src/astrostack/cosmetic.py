@@ -406,6 +406,7 @@ def _cosmetic_gpu(
     neigh -= same_median
     cp.abs(neigh, out=neigh)
     same_mad = _gpu_nanmedian_cp(neigh)
+    del neigh
 
     # colour-class MAD floor (stride-2 subgrids, on device) — card 89:
     # per-frame floors when supplied (whole-frame statistics), the
@@ -441,6 +442,7 @@ def _cosmetic_gpu(
         ],
         axis=0,
     )
+    del padded
     cross_median = _gpu_nanmedian_cp(cross)
 
     scale = cp.maximum(same_mad, cp.float32(1e-6))
@@ -663,13 +665,14 @@ def _lift_pool_cap_mb(needed_mb: float, *, cp=None) -> float:
         pool = cp.get_default_memory_pool()
         free_bytes, _total = cp.cuda.runtime.memGetInfo()
         ceiling = int(free_bytes * 0.9)
-        wanted = int(needed_mb * 1e6 * 1.1)      # 10 % headroom over the peak
+        used_bytes = int(getattr(pool, "used_bytes", lambda: 0)())
+        wanted = used_bytes + int(needed_mb * 1e6 * 1.1)      # 10 % headroom over the peak
         current = int(pool.get_limit() or 0)
         if current == 0:
             return 0.0          # unlimited: nothing to lift, never cap it
         if current >= wanted:
             return float(current / 1e6)         # already holds the work
-        pool.set_limit(size=min(wanted, ceiling))
+        pool.set_limit(size=min(wanted, ceiling + used_bytes))
         return float((pool.get_limit() or 0) / 1e6)
     except Exception:
         return 0.0
@@ -700,13 +703,22 @@ def _fullframe_cosmetic_gates(frame_bytes: int):
                 if dev_call_mb > 0 else 0
             )
             dev_slots = max(0, min(_FULLFRAME_MAX_SLOTS, dev_slots))
+            if frame_bytes >= _FULLFRAME_BYTES and dev_slots > 2:
+                # 2 concurrent GPU calls saturate memory bandwidth without
+                # spiking CuPy pool usage past ~2 GB alongside caller buffers.
+                dev_slots = 2
             # The pool cap must hold ALL slots, or the 2nd concurrent call
             # OOMs at the cap (card 130: one call alone exceeded the
             # import-time 512 MiB cap).  Bounded by 0.9 x free VRAM and
             # never shrunk — this is what keeps the run inside the
             # machine's device budget (user directive 2026-11-23).
             if dev_slots > 0:
-                cap_mb = _lift_pool_cap_mb(dev_slots * dev_call_mb)
+                sort_headroom_mb = (
+                    (16.0 * frame_bytes / 1e6) * dev_slots
+                    if frame_bytes >= _FULLFRAME_BYTES
+                    else 0.0
+                )
+                cap_mb = _lift_pool_cap_mb(dev_slots * dev_call_mb + sort_headroom_mb)
                 if cap_mb > 0 and cap_mb + 1 < dev_slots * dev_call_mb:
                     dev_slots = max(0, int(cap_mb // dev_call_mb))
             cpu_slots = (
@@ -829,6 +841,27 @@ def cosmetic_correction(
                         mask_only=mask_only, class_mads_out=class_mads_out,
                     )
                 except Exception as exc:
+                    msg = str(exc)
+                    is_oom = isinstance(exc, MemoryError) or (
+                        "MemoryError" in type(exc).__name__
+                        or "MemoryAllocation" in msg
+                        or "OutOfMemory" in msg
+                        or "bad allocation" in msg
+                    )
+                    if is_oom:
+                        try:
+                            import gc
+                            import cupy as _cp
+
+                            gc.collect()
+                            _cp.get_default_memory_pool().free_all_blocks()
+                            _cp.get_default_pinned_memory_pool().free_all_blocks()
+                            return _cosmetic_gpu(
+                                values, sigma, warm_fraction, class_mads,
+                                mask_only=mask_only, class_mads_out=class_mads_out,
+                            )
+                        except Exception as retry_exc:
+                            exc = retry_exc
                     _cosmetic_fallback_notice("gpu", exc)
     cpu_gate = gates[1] if gates is not None else _NULL_GATE
     with cpu_gate:

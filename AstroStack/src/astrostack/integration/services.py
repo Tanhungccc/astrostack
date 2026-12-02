@@ -980,36 +980,40 @@ def _run_auto_finish_inner(
     if not skip_denoise and alcyone_denoiser is not None:
         if work.ndim == 2:
             work = np.repeat(work[..., None], 3, axis=2)
-        work = alcyone_denoiser.denoise_tiled(
-            work,
-            tile=1024,
-            overlap=48,
-            halo=48,
-            batch_size=2,
-            strength=alcyone_strength,
-        )
-        alcyone_meta = getattr(alcyone_denoiser, "last_meta", None)
-        chain_tag += "+ALCYONE-V10"
-        if denoiser_note:
-            chain_tag += "-CPU"
-            log.warning("Finish denoiser: %s", denoiser_note)
-        if isinstance(alcyone_meta, dict):
-            log.info(
-                "Finish denoiser: Alcyone v10 (%s, device=%s, strength=%.2f, eff=%.2f, relief=%.2f, sig_lum=%.2f)",
-                alcyone_denoiser.model_path,
-                alcyone_denoiser.device,
-                alcyone_strength,
-                float(alcyone_meta.get("effective_strength", alcyone_strength)),
-                float(alcyone_meta.get("spatial_relief", 0.0)),
-                float(alcyone_meta.get("sigma_luma", 0.0)),
+        try:
+            work = alcyone_denoiser.denoise_tiled(
+                work,
+                tile=1024,
+                overlap=48,
+                halo=48,
+                batch_size=2,
+                strength=alcyone_strength,
             )
-        else:
-            log.info(
-                "Finish denoiser: Alcyone v10 (%s, device=%s, strength=%.2f)",
-                alcyone_denoiser.model_path,
-                alcyone_denoiser.device,
-                alcyone_strength,
-            )
+            alcyone_meta = getattr(alcyone_denoiser, "last_meta", None)
+            chain_tag += "+ALCYONE-V10"
+            if denoiser_note:
+                chain_tag += "-CPU"
+                log.warning("Finish denoiser: %s", denoiser_note)
+            if isinstance(alcyone_meta, dict):
+                log.info(
+                    "Finish denoiser: Alcyone v10 (%s, device=%s, strength=%.2f, eff=%.2f, relief=%.2f, sig_lum=%.2f)",
+                    alcyone_denoiser.model_path,
+                    alcyone_denoiser.device,
+                    alcyone_strength,
+                    float(alcyone_meta.get("effective_strength", alcyone_strength)),
+                    float(alcyone_meta.get("spatial_relief", 0.0)),
+                    float(alcyone_meta.get("sigma_luma", 0.0)),
+                )
+            else:
+                log.info(
+                    "Finish denoiser: Alcyone v10 (%s, device=%s, strength=%.2f)",
+                    alcyone_denoiser.model_path,
+                    alcyone_denoiser.device,
+                    alcyone_strength,
+                )
+        finally:
+            alcyone_denoiser.close()
+            alcyone_denoiser = None
     elif not skip_denoise and denoiser is not None:
         from astrostack.ai.onnx_denoise import normalisation_from_sidecar
 

@@ -37,5 +37,5 @@ where = ["src"]
 astrostack = ["models/*.onnx", "models/*.json"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "rust/astrostack_core_rs/python"]
 testpaths = ["tests"]

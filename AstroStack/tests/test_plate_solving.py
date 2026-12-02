@@ -12,7 +12,7 @@ def test_triangle_plate_solver_recovers_local_wcs() -> None:
     scale = 0.002
     catalog = np.column_stack(
         (
-            ra0 + (pixels[:, 0] - 80) * scale,
+            ra0 + (pixels[:, 0] - 80) * scale / np.cos(np.radians(dec0)),
             dec0 + (pixels[:, 1] - 80) * scale,
             np.ones(len(pixels)),
         )
@@ -43,7 +43,7 @@ def test_precomputed_image_pixels_are_bit_exact() -> None:
     scale = 0.002
     catalog = np.column_stack(
         (
-            ra0 + (pixels[:, 0] - 80) * scale,
+            ra0 + (pixels[:, 0] - 80) * scale / np.cos(np.radians(dec0)),
             dec0 + (pixels[:, 1] - 80) * scale,
             np.ones(len(pixels)),
         )

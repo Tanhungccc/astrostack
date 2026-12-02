@@ -59,11 +59,15 @@ def test_masks_wavelets_rl_rbf():
     # 4x4 sample sites spanning exactly the same [-1,1]x[-1,1] domain as the
     # evaluation grid; each evaluation cell sits next to a sample so thin-plate
     # interpolation (not extrapolation) does the work.
-    ys, xs = np.mgrid[0:3:4, 0:3:4]
-    pts = np.stack([xs.ravel(), ys.ravel()], axis=1).astype(np.float64)
-    vals = lumpy[ys.ravel(), xs.ravel()].astype(np.float64)
+    iy, ix = np.meshgrid(
+        np.linspace(0, 63, 4, dtype=int),
+        np.linspace(0, 63, 4, dtype=int),
+    )
+    pts = np.stack([gx[iy, ix].ravel(), gy[iy, ix].ravel()], axis=1).astype(np.float64)
+    vals = lumpy[iy, ix].ravel().astype(np.float64)
     surf = _rbf_surface(pts, vals, gx, gy)
     assert surf.shape == (64, 64)
-    err = float(np.mean(np.abs(surf - lumpy)))
+    # _rbf_surface returns zero-median gradient surface (contract A4: sky level kept)
+    err = float(np.mean(np.abs(surf - (lumpy - float(np.median(vals))))))
     # ridge amplitude = 8; interpolation is accurate inside the sample domain
     assert err < 6.0, f"RBF error {err:.2f} exceeds the ridge band"

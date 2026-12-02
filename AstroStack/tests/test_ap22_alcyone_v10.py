@@ -151,3 +151,55 @@ def test_soft_star_protect_mask_rejects_noisy_nebula_knots_while_keeping_real_st
     neb_only = neb & (rr_star > 10.0)
     assert float((alpha[neb_only] > 0.15).mean()) < 0.02, "shot-noise peaks on nebula must not leak into alpha"
 
+
+def test_alcyone_cuda_no_torch_import_and_following_cosmetic_gpu_no_oom(tmp_path: Path) -> None:
+    """Bug #2 regression: CUDA ORT init skips `import torch` and releases VRAM for CuPy cosmetic."""
+    import os
+    import subprocess
+    import sys
+
+    ort = pytest.importorskip("onnxruntime")
+    if "CUDAExecutionProvider" not in ort.get_available_providers():
+        pytest.skip("CUDAExecutionProvider unavailable")
+    try:
+        import cupy as cp  # noqa: F401
+    except Exception:
+        pytest.skip("CuPy CUDA unavailable")
+
+    model_path = resolve_alcyone_v10_model_path()
+    assert model_path is not None
+
+    script = (
+        "import sys, time, numpy as np\n"
+        "from astrostack.ai.alcyone_v10 import AlcyoneV10Denoiser, resolve_alcyone_v10_model_path\n"
+        "from astrostack import cosmetic\n"
+        "d = AlcyoneV10Denoiser(resolve_alcyone_v10_model_path(), use_gpu=True)\n"
+        "assert 'torch' not in sys.modules, 'torch must not be imported during ORT CUDA init'\n"
+        "rgb = np.full((1024, 1024, 3), 1200.0, dtype=np.float32)\n"
+        "_ = d.denoise_tiled(rgb, tile=1024, overlap=48, halo=48, batch_size=1, strength=0.85)\n"
+        "d.close()\n"
+        "notices = []\n"
+        "orig = cosmetic._cosmetic_fallback_notice\n"
+        "cosmetic._cosmetic_fallback_notice = lambda route, exc: (notices.append((route, str(exc))), orig(route, exc))\n"
+        "mosaic = np.full((2080, 3724), 1000.0, dtype=np.float32)\n"
+        "mosaic[100, 100] = 50000.0\n"
+        "corr, mask = cosmetic.cosmetic_correction(mosaic, sigma=5.0, use_gpu=True)\n"
+        "assert not notices, f'unexpected GPU->CPU fallback: {notices}'\n"
+        "assert bool(mask[100, 100])\n"
+        "print('OK_CUDA_CHAIN')\n"
+    )
+    env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = src_dir + (os.pathsep + prev_pp if prev_pp else "")
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert "OK_CUDA_CHAIN" in proc.stdout
+

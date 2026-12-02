@@ -4098,6 +4098,7 @@ def _estimate_registrations(
                 star_dy = float(source_map[1][2])
                 sm_sp = np.asarray(source_map, dtype=np.float64).copy()
                 sm_sp[:, 2] /= scale
+                rot_deg = float(np.degrees(np.arctan2(sm_sp[1, 0], sm_sp[0, 0])))
                 n_pairs, frac = affine_star_support(
                     get_reference_stars(), detect_stars(moving), sm_sp
                 )
@@ -4106,19 +4107,44 @@ def _estimate_registrations(
                 # expensive phase FFT correlation (~90 ms/frame).
                 if n_pairs >= 6 and frac >= 0.25:
                     agree = True
+                elif abs(rot_deg) > 2.0:
+                    # Translation-only phase FFT breaks under >2 deg field
+                    # rotation, and source_map[:, 2] is the (0,0) corner shift
+                    # (~1400 px under 60 deg rotation). Accept rotated fits with
+                    # >=4 sub-pixel inliers rather than bogus corner vs phase diff.
+                    if n_pairs >= 4:
+                        agree = True
+                    else:
+                        source_map = None
+                        confidence = 0.0
+                        print(
+                            f"astrostack: notice: rotated star affine on {path.name} "
+                            f"(rot={rot_deg:.1f} deg) has low support "
+                            f"({n_pairs} stars, {frac * 100:.1f}%); using phase translation.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                 else:
+                    h_sp, w_sp = reference.shape[:2]
+                    cx, cy = 0.5 * float(w_sp), 0.5 * float(h_sp)
+                    center_dx = float(
+                        (sm_sp[0, 0] * cx + sm_sp[0, 1] * cy + sm_sp[0, 2] - cx) * scale
+                    )
+                    center_dy = float(
+                        (sm_sp[1, 0] * cx + sm_sp[1, 1] * cy + sm_sp[1, 2] - cy) * scale
+                    )
                     phase = estimate_translation_hierarchical(reference, moving)
                     phase_dx = float(phase.dx) * scale
                     phase_dy = float(phase.dy) * scale
-                    if np.hypot(star_dx - phase_dx, star_dy - phase_dy) <= 5.0:
+                    diff_px = float(np.hypot(center_dx - phase_dx, center_dy - phase_dy))
+                    if diff_px <= 5.0:
                         agree = True
                     else:
                         source_map = None
                         confidence = 0.0
                         print(
                             f"astrostack: notice: star affine on {path.name} "
-                            f"disagrees with phase by "
-                            f"{np.hypot(star_dx - phase_dx, star_dy - phase_dy):.1f} px; "
+                            f"disagrees with phase by {diff_px:.1f} px; "
                             "using phase translation.",
                             file=sys.stderr,
                             flush=True,

@@ -1211,9 +1211,13 @@ def extended_object_mask(image: np.ndarray, *, k: float = 2.0,
     )
     m = (resid > rmed + max(4.5 * rs_sm, 0.65 * rs_raw)) & finite
     if dilate and dilate > 1:
-        m = _ndi.binary_dilation(
-            m, structure=np.ones((int(dilate), int(dilate)), bool)
-        )
+        k = int(dilate)
+        if k % 2 == 1:
+            m = cv2.dilate(m.astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+        else:
+            m = _ndi.binary_dilation(
+                m, structure=np.ones((k, k), bool)
+            )
     return m
 
 

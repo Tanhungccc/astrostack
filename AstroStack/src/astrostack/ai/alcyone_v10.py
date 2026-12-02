@@ -15,8 +15,13 @@ Replaces NL-means / N2V in the auto-finish chain using the 30/30 gate-verified
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gc
+import glob
+import importlib.util
 import os
 from pathlib import Path
+import site
+import sys
 from typing import Optional
 
 import cv2
@@ -114,11 +119,10 @@ def compute_soft_star_protect_mask(
         return np.zeros_like(safe, dtype=np.float32)
 
     n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(raw_det, connectivity=8)
-    keep = np.zeros(n_lbl, dtype=np.uint8)
     min_a = max(1, int(min_area_px))
-    for lbl_id in range(1, n_lbl):
-        if int(stats[lbl_id, cv2.CC_STAT_AREA]) >= min_a:
-            keep[lbl_id] = 1
+    keep = np.zeros(n_lbl, dtype=np.uint8)
+    if n_lbl > 1:
+        keep[1:] = (stats[1:, cv2.CC_STAT_AREA] >= min_a).astype(np.uint8)
 
     kept_ids = np.flatnonzero(keep)
     if kept_ids.size == 0:
@@ -278,6 +282,58 @@ def resolve_alcyone_v10_model_path(model_path: Optional[str | Path] = None) -> O
     return bundled if bundled.is_file() else None
 
 
+def _register_ort_cuda_dlls() -> None:
+    """Register CUDA DLL directories by path without importing ``torch``."""
+    roots: list[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).parent
+        roots.extend([exe_dir, exe_dir / "_internal"])
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            roots.append(Path(meipass))
+    try:
+        roots.extend(Path(p) for p in site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if user_site:
+            roots.append(Path(user_site))
+    except Exception:
+        pass
+
+    candidate_dirs: list[Path] = []
+    cuda_path = os.environ.get("CUDA_PATH")
+    if cuda_path:
+        candidate_dirs.append(Path(cuda_path) / "bin")
+    try:
+        torch_spec = importlib.util.find_spec("torch")
+        if torch_spec and torch_spec.origin:
+            candidate_dirs.append(Path(torch_spec.origin).resolve().parent / "lib")
+    except Exception:
+        pass
+
+    for root in roots:
+        for pattern in ("nvidia/*/bin", "nvidia/*/lib/x64", "nvidia/*/lib", "torch/lib"):
+            for match in glob.glob(str(root / pattern)):
+                candidate_dirs.append(Path(match))
+
+    path_parts = os.environ.get("PATH", "").split(os.pathsep)
+    seen = set(path_parts)
+    for d in candidate_dirs:
+        if not d.is_dir():
+            continue
+        ds = str(d)
+        try:
+            os.add_dll_directory(ds)
+        except (AttributeError, OSError):
+            pass
+        if ds not in seen:
+            path_parts.insert(0, ds)
+            seen.add(ds)
+    os.environ["PATH"] = os.pathsep.join(path_parts)
+
+
 class AlcyoneV10Denoiser:
     """ONNX Runtime tiled inference wrapper for Alcyone v10.3c (CUDA/CPU)."""
 
@@ -288,17 +344,8 @@ class AlcyoneV10Denoiser:
         if not os.path.isfile(self.model_path):
             raise FileNotFoundError(self.model_path)
 
-        try:
-            import torch as _torch
-
-            tlib = Path(_torch.__file__).parent / "lib"
-            if tlib.exists():
-                os.add_dll_directory(str(tlib))
-                os.environ["PATH"] = str(tlib) + os.pathsep + os.environ.get("PATH", "")
-        except Exception:
-            pass
-
         if use_gpu:
+            _register_ort_cuda_dlls()
             try:
                 import cupy as _cp
 
@@ -306,8 +353,14 @@ class AlcyoneV10Denoiser:
                 _cp.get_default_pinned_memory_pool().free_all_blocks()
             except Exception:
                 pass
+            cuda_opts = {
+                "arena_extend_strategy": "kSameAsRequested",
+                "cudnn_conv_algo_search": "HEURISTIC",
+            }
+            providers: list = [("CUDAExecutionProvider", cuda_opts), "CPUExecutionProvider"]
+        else:
+            providers = ["CPUExecutionProvider"]
 
-        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_gpu else ["CPUExecutionProvider"]
         self.session = ort.InferenceSession(self.model_path, providers=providers)
         active = self.session.get_providers()
         if use_gpu and "CUDAExecutionProvider" not in active:
@@ -317,6 +370,20 @@ class AlcyoneV10Denoiser:
         self.device = "cuda" if "CUDAExecutionProvider" in active else "cpu"
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
+
+    def close(self) -> None:
+        """Release the ONNX Runtime session and CUDA arena immediately."""
+        if getattr(self, "session", None) is not None:
+            self.session = None
+            gc.collect()
+        if "cupy" in sys.modules:
+            try:
+                import cupy as _cp
+
+                _cp.get_default_memory_pool().free_all_blocks()
+                _cp.get_default_pinned_memory_pool().free_all_blocks()
+            except Exception:
+                pass
 
     def denoise_tiled(
         self,

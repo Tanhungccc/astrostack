@@ -227,8 +227,13 @@ class TestStarDetection:
     
     def test_detect_multiple_stars(self):
         """Test detection of multiple stars."""
-        image, positions = generate_star_field(width=256, height=256, 
-                                              num_stars=10, noise=10)
+        rng_state = np.random.get_state()
+        try:
+            np.random.seed(42)
+            image, positions = generate_star_field(width=256, height=256,
+                                                  num_stars=10, noise=10)
+        finally:
+            np.random.set_state(rng_state)
         
         stars = detect_stars_log(image, sigma=2.0, threshold=3.0,
                                 min_separation=10, max_stars=20)

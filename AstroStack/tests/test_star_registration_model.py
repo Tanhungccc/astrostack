@@ -198,3 +198,83 @@ def test_star_model_accepts_via_support_when_phase_degenerate(
     # source_map translation = the real displacement (full-res, scale 2).
     assert abs(estimate.source_map[0][2] - (-11.0)) < 1.5
     assert abs(estimate.source_map[1][2] - 14.0) < 1.5
+
+
+def test_rotated_star_affine_with_low_fraction_accepts_by_inlier_count(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Bug #1 regression: >2 deg rotation must not compare corner star_dx vs phase FFT."""
+    import astrostack.fits_stack as fs
+    import astrostack.registration.pipeline as reg_pl
+    from astrostack.cfa import RegistrationEstimate
+    from astrostack.registration.pipeline import RegistrationResult
+
+    base = _field()
+    p0 = tmp_path / "f0.fit"
+    p1 = tmp_path / "f1.fit"
+    _write(p0, base)
+    _write(p1, base)
+
+    # 55-deg rotation around superpixel center (32, 32): corner translation is huge
+    # even when frame center stays pinned.
+    theta = np.radians(55.0)
+    c, s = float(np.cos(theta)), float(np.sin(theta))
+    mat = np.array(
+        [
+            [c, -s, 32.0 - 32.0 * c + 32.0 * s],
+            [s, c, 32.0 - 32.0 * s - 32.0 * c],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+    def rotated_star_reg(ref, mov, **kwargs):
+        return RegistrationResult(
+            registered_image=mov,
+            translation=(0.0, 0.0),
+            confidence=0.92,
+            method="star",
+            transform_matrix=mat,
+        )
+
+    def phase_should_not_reject(*args, **kwargs):
+        return RegistrationEstimate(
+            source_map=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+            response=0.1,
+            method="PHASE",
+            dx=0.0,
+            dy=0.0,
+        )
+
+    # 12 confirmed pairs out of >50 ref stars -> frac < 0.25, valid rotated fit
+    monkeypatch.setattr(reg_pl, "register_images", rotated_star_reg)
+    monkeypatch.setattr(reg_pl, "affine_star_support", lambda *a, **k: (12, 0.18))
+    monkeypatch.setattr(fs, "estimate_translation_hierarchical", phase_should_not_reject)
+
+    estimates = _estimate_registrations(
+        [p0, p1],
+        (H, W),
+        model="star",
+        saturation_limits={},
+        cfa_patterns={p0: "GRBG", p1: "GRBG"},
+        workers=1,
+        use_gpu=False,
+    )
+    err = capsys.readouterr().err
+    assert estimates[1].method == "STAR"
+    assert "disagrees with phase" not in err
+
+    # Below minimum rotated inlier count (< 4 pairs & < 25% frac) -> loud fallback
+    monkeypatch.setattr(reg_pl, "affine_star_support", lambda *a, **k: (2, 0.04))
+    estimates_low = _estimate_registrations(
+        [p0, p1],
+        (H, W),
+        model="star",
+        saturation_limits={},
+        cfa_patterns={p0: "GRBG", p1: "GRBG"},
+        workers=1,
+        use_gpu=False,
+    )
+    err_low = capsys.readouterr().err
+    assert estimates_low[1].method != "STAR"
+    assert "has low support" in err_low
