@@ -637,27 +637,36 @@ def pool_guard(label: str = "", threshold: float = 0.9):
     """Measure CuPy pool growth around one tile and drain it when too large.
 
     The pool is capped at import (``estimate_memory_cap_bytes``), but tiles
-    allocate and release in a loop; without this guard a leak or heavy
-    fragmentation only shows up as a late OutOfMemoryError. Yields a stats
-    dict so the caller can emit telemetry (``freed`` = pool was drained).
+    allocate and release in a loop; without this guard fragmented free blocks
+    stay cached in ``total_bytes()`` and starve CUDA ``memGetInfo()``. Yields a
+    stats dict so the caller can emit telemetry (``freed`` = pool was drained).
     """
-    stats = {"label": label, "used_mb": 0.0, "freed": False}
+    stats = {"label": label, "used_mb": 0.0, "total_mb": 0.0, "freed": False}
     cp = _try_import()
     if cp is None:
         yield stats
         return
-    before = pool_used_mb()
+    pool = cp.get_default_memory_pool()
+    before_used = float(pool.used_bytes()) / (1024 * 1024)
+    before_total = float(pool.total_bytes()) / (1024 * 1024)
     try:
         yield stats
     finally:
-        after = pool_used_mb()
-        stats["used_mb"] = round(after, 1)
+        after_used = float(pool.used_bytes()) / (1024 * 1024)
+        after_total = float(pool.total_bytes()) / (1024 * 1024)
+        stats["used_mb"] = round(after_used, 1)
+        stats["total_mb"] = round(after_total, 1)
         try:
-            cap = int(cp.get_default_memory_pool().limit() or 0)
+            limit_fn = getattr(pool, "get_limit", None) or getattr(pool, "limit", None)
+            cap = int((limit_fn() if limit_fn is not None else 0) or 0)
         except Exception:
             cap = 0
-        if cap and after > threshold * (cap / (1024 * 1024)) and after > before:
-            cp.get_default_memory_pool().free_all_blocks()
+        free_cached_mb = max(0.0, after_total - after_used)
+        over_cap = bool(cap and after_total > threshold * (cap / (1024 * 1024)) and after_total > before_total)
+        over_used = bool(cap and after_used > threshold * (cap / (1024 * 1024)) and after_used > before_used)
+        fragmented = free_cached_mb > 256.0 and after_total > 1024.0
+        if over_cap or over_used or fragmented:
+            pool.free_all_blocks()
             stats["freed"] = True
 
 

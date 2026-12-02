@@ -1152,12 +1152,278 @@ pub fn median_fwhm_from_positions_rs<'py>(
     Ok(out)
 }
 
+#[inline]
+fn exact_median_f32(vals: &mut [f32]) -> f64 {
+    let n = vals.len();
+    debug_assert!(n > 0);
+    let mid = n / 2;
+    let (_, hi_ref, _) = vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let hi_val = *hi_ref;
+    let hi = hi_val as f64;
+    if n.is_multiple_of(2) {
+        let lo = vals[..mid]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.total_cmp(b))
+            .unwrap_or(hi_val) as f64;
+        0.5 * (lo + hi)
+    } else {
+        hi
+    }
+}
+
+#[inline]
+fn median_and_mad_from_hist(hist: &[u32; 65536], total: usize) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    let rank_hi = total / 2;
+    let rank_lo = if total.is_multiple_of(2) {
+        rank_hi - 1
+    } else {
+        rank_hi
+    };
+    let mut acc = 0_usize;
+    let mut val_lo = 0_u16;
+    let mut found_lo = false;
+    let mut val_hi = 0_u16;
+    for (k, &cnt) in hist.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        acc += cnt as usize;
+        if !found_lo && acc > rank_lo {
+            val_lo = k as u16;
+            found_lo = true;
+        }
+        if acc > rank_hi {
+            val_hi = k as u16;
+            break;
+        }
+    }
+    let half_int = !((val_lo as u32 + val_hi as u32).is_multiple_of(2));
+    let m_base = ((val_lo as u32 + val_hi as u32) / 2) as isize;
+
+    let mut acc_mad = 0_usize;
+    let mut mad_lo = 0.0_f64;
+    let mut got_lo = false;
+    let mut mad_hi = 0.0_f64;
+
+    if half_int {
+        // median = m_base + 0.5 => distances are step + 0.5 for step = 0, 1, ...
+        for step in 0..=65535_isize {
+            let left = m_base - step;
+            let right = m_base + 1 + step;
+            if left < 0 && right > 65535 {
+                break;
+            }
+            let c_l = if left >= 0 { hist[left as usize] as usize } else { 0 };
+            let c_r = if right <= 65535 { hist[right as usize] as usize } else { 0 };
+            let c = c_l + c_r;
+            if c == 0 {
+                continue;
+            }
+            let dist = step as f64 + 0.5;
+            acc_mad += c;
+            if !got_lo && acc_mad > rank_lo {
+                mad_lo = dist;
+                got_lo = true;
+            }
+            if acc_mad > rank_hi {
+                mad_hi = dist;
+                break;
+            }
+        }
+    } else {
+        // median = m_base (exact integer) => distances are 0, 1, 2, ...
+        let c0 = hist[m_base as usize] as usize;
+        if c0 > 0 {
+            acc_mad += c0;
+            if acc_mad > rank_lo {
+                mad_lo = 0.0;
+                got_lo = true;
+            }
+            if acc_mad > rank_hi {
+                return 0.0;
+            }
+        }
+        for step in 1..=65535_isize {
+            let left = m_base - step;
+            let right = m_base + step;
+            if left < 0 && right > 65535 {
+                break;
+            }
+            let c_l = if left >= 0 { hist[left as usize] as usize } else { 0 };
+            let c_r = if right <= 65535 { hist[right as usize] as usize } else { 0 };
+            let c = c_l + c_r;
+            if c == 0 {
+                continue;
+            }
+            let dist = step as f64;
+            acc_mad += c;
+            if !got_lo && acc_mad > rank_lo {
+                mad_lo = dist;
+                got_lo = true;
+            }
+            if acc_mad > rank_hi {
+                mad_hi = dist;
+                break;
+            }
+        }
+    }
+    let mad = if total.is_multiple_of(2) {
+        0.5 * (mad_lo + mad_hi)
+    } else {
+        mad_hi
+    };
+    (mad * 1.4826) as f32
+}
+
+/// Exact per-colour-class MAD floors `[c00, c01, c10, c11]` for a 2D `u16` CFA mosaic.
+pub fn class_mads_cfa_u16_core(grid: &[u16], h: usize, w: usize) -> [f32; 4] {
+    if h == 0 || w == 0 || grid.len() < h * w {
+        return [0.0; 4];
+    }
+    // Split into coarse horizontal bands aligned to 2-row Bayer periods.
+    let band_rows = (h / 8).max(64);
+    let band_rows = if band_rows.is_multiple_of(2) {
+        band_rows
+    } else {
+        band_rows + 1
+    };
+    let n_bands = h.div_ceil(band_rows);
+    let band_hists: Vec<(Vec<u32>, [usize; 4])> = (0..n_bands)
+        .into_par_iter()
+        .map(|bi| {
+            let y0 = bi * band_rows;
+            let y1 = (y0 + band_rows).min(h);
+            let mut hists = vec![0_u32; 4 * 65536];
+            let mut counts = [0_usize; 4];
+            for y in y0..y1 {
+                let row = &grid[y * w..(y + 1) * w];
+                let r_off = (y & 1) * 2;
+                let base0 = r_off * 65536;
+                let base1 = (r_off + 1) * 65536;
+                let pairs = w / 2;
+                for p in 0..pairs {
+                    let v0 = row[2 * p] as usize;
+                    let v1 = row[2 * p + 1] as usize;
+                    hists[base0 + v0] += 1;
+                    hists[base1 + v1] += 1;
+                }
+                counts[r_off] += pairs;
+                counts[r_off + 1] += pairs;
+                if w % 2 == 1 {
+                    let v0 = row[w - 1] as usize;
+                    hists[base0 + v0] += 1;
+                    counts[r_off] += 1;
+                }
+            }
+            (hists, counts)
+        })
+        .collect();
+
+    let mut merged = vec![0_u32; 4 * 65536];
+    let mut totals = [0_usize; 4];
+    for (bh, bc) in band_hists {
+        for (dst, src) in merged.iter_mut().zip(bh.iter()) {
+            *dst += *src;
+        }
+        for c in 0..4 {
+            totals[c] += bc[c];
+        }
+    }
+    let out_vec: Vec<f32> = (0..4)
+        .into_par_iter()
+        .map(|cls| {
+            let start = cls * 65536;
+            let hist_slice: &[u32; 65536] = merged[start..start + 65536]
+                .try_into()
+                .expect("fixed 65536 histogram");
+            median_and_mad_from_hist(hist_slice, totals[cls])
+        })
+        .collect();
+    [out_vec[0], out_vec[1], out_vec[2], out_vec[3]]
+}
+
+/// Exact per-colour-class MAD floors `[c00, c01, c10, c11]` for a 2D `f32` CFA mosaic.
+pub fn class_mads_cfa_f32_core(grid: &[f32], h: usize, w: usize) -> [f32; 4] {
+    if h == 0 || w == 0 || grid.len() < h * w {
+        return [0.0; 4];
+    }
+    let out_vec: Vec<f32> = (0..4)
+        .into_par_iter()
+        .map(|cls| {
+            let r0 = cls / 2;
+            let c0 = cls % 2;
+            let cap = h.div_ceil(2) * w.div_ceil(2);
+            let mut vals: Vec<f32> = Vec::with_capacity(cap);
+            for y in (r0..h).step_by(2) {
+                let row = &grid[y * w..(y + 1) * w];
+                for x in (c0..w).step_by(2) {
+                    let v = row[x];
+                    if v.is_finite() {
+                        vals.push(v);
+                    }
+                }
+            }
+            if vals.is_empty() {
+                return 0.0;
+            }
+            let med = exact_median_f32(&mut vals);
+            let med_f32 = med as f32;
+            for v in &mut vals {
+                *v = (*v - med_f32).abs();
+            }
+            let mad = exact_median_f32(&mut vals);
+            (mad * 1.4826) as f32
+        })
+        .collect();
+    [out_vec[0], out_vec[1], out_vec[2], out_vec[3]]
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(name = "class_mads_cfa_u16")]
+fn class_mads_cfa_u16_rs<'py>(
+    py: Python<'py>,
+    mosaic: numpy::PyReadonlyArray2<'py, u16>,
+) -> PyResult<Vec<f32>> {
+    let view = mosaic.as_array();
+    let (h, w) = view.dim();
+    let flat: std::borrow::Cow<'_, [u16]> = match view.as_slice() {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(view.iter().copied().collect::<Vec<u16>>()),
+    };
+    let out = py.detach(|| class_mads_cfa_u16_core(&flat, h, w));
+    Ok(out.to_vec())
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(name = "class_mads_cfa_f32")]
+fn class_mads_cfa_f32_rs<'py>(
+    py: Python<'py>,
+    mosaic: PyReadonlyArray2<'py, f32>,
+) -> PyResult<Vec<f32>> {
+    let view = mosaic.as_array();
+    let (h, w) = view.dim();
+    let flat: std::borrow::Cow<'_, [f32]> = match view.as_slice() {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(view.iter().copied().collect::<Vec<f32>>()),
+    };
+    let out = py.detach(|| class_mads_cfa_f32_core(&flat, h, w));
+    Ok(out.to_vec())
+}
+
 #[cfg(feature = "python-module")]
 pub fn register_quality_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(parent.py(), "quality")?;
     sub.add_function(wrap_pyfunction!(detect_satellite_trail_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(measure_star_shapes_and_fwhm_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(median_fwhm_from_positions_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(class_mads_cfa_u16_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(class_mads_cfa_f32_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(crate::star_detect::detect_and_refine_stars_f32_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(crate::star_detect::detect_and_refine_stars_f64_rs, &sub)?)?;
     parent.add_submodule(&sub)?;
@@ -1345,5 +1611,35 @@ mod tests {
         );
         // Gaussian sigma=1.6 -> FWHM = 2.3548 * 1.6 ~ 3.77 px
         assert!((fwhm - 3.77).abs() < 0.45, "fwhm={fwhm}");
+    }
+
+    #[test]
+    fn test_class_mads_cfa_u16_and_f32_parity() {
+        // 5x6 grid tests odd height, even width, and half-integer median on u16.
+        let (h, w) = (5, 6);
+        let u16_grid: Vec<u16> = (0..(h * w))
+            .map(|idx| {
+                let r = idx / w;
+                let c = idx % w;
+                let base = ((r & 1) * 2 + (c & 1)) as u16 * 100;
+                base + (idx as u16 % 11) * 3
+            })
+            .collect();
+        let f32_grid: Vec<f32> = u16_grid.iter().map(|&v| v as f32).collect();
+        let m_u16 = class_mads_cfa_u16_core(&u16_grid, h, w);
+        let m_f32 = class_mads_cfa_f32_core(&f32_grid, h, w);
+        for cls in 0..4 {
+            assert!(
+                (m_u16[cls] - m_f32[cls]).abs() == 0.0,
+                "cls={cls}: u16={} f32={}",
+                m_u16[cls],
+                m_f32[cls]
+            );
+        }
+        // Flat + all-NaN f32 edge cases
+        let nans = vec![f32::NAN; 16];
+        assert_eq!(class_mads_cfa_f32_core(&nans, 4, 4), [0.0; 4]);
+        let flat = vec![512_u16; 16];
+        assert_eq!(class_mads_cfa_u16_core(&flat, 4, 4), [0.0; 4]);
     }
 }

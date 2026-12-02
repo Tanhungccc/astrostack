@@ -262,6 +262,12 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
       2. `screening_stats_from_data` chiếm `7.61 s` cumtime trong Quality Gate (`rank1b` QG Top 1).
       3. CuPy `get()/array()` transfer H2D/D2H chiếm `7.03 s` (`4.25 s` + `2.78 s`, `437 + 3,546` calls) trong `stack_fits` (`rank1b` Stack Top 1).
       4. `auto_ghs_params`: mở rộng giãn mặt nạ sao (`45×45` cho sao siêu sáng đơn lẻ kiểu 52 Cygni khi `p9985/p99 > 1.8`) để tránh `high_snr_damp` (`0.25`) kéo giảm nhẹ độ nổi sợi Veil (`+10%` khi tắt `damp`) mà vẫn giữ nguyên `NGC 7293 825f`.
+  - **Phase B — Triệt tiêu I/O bomb `stack_fits`, Rust `class_mads_cfa`, & Fix CuPy H2D/D2H + VRAM Pool (`2026-12-02`):**
+    - `RawFramePool` (Chronos Đ1 + Đ4, trần RAM tường minh `<= min(1.5 GiB, 28% avail RAM)` + Tier 2 spill liên tục `mmap`/`readinto` trên `D:/tmp` + Tier 3 streaming fallback an toàn **1.000 frame 4K**, cleanup tất định trong `finally`), nối toàn bộ đường đọc `stack_fits` (`read_green`, `_frame_cosmetic_class_mads`, `_frame_cfa_gains`, `_stack_band_device_warp`, `aligned_frame_tiles`, `_prepare_aligned_tile`).
+    - Port `_class_mads_values` sang Rust (`astrostack_core_rs.quality.class_mads_cfa_u16/f32`, counting histogram `O(N)` `[u32; 65536]` + `select_nth_unstable`, nhả GIL), xóa sạch `493` lần upload `15.6 GB` & `5,916` `.get()` dưới lock GPU.
+    - Thêm `finish_moments_device` & `clip_bounds_device` giữ `sigma-clip` trên GPU (xóa `45,972` lần H2D `36.04 GB`) + hoist `norm_s`/`norm_t`/`acoeffs`, sửa `pool_guard` xả phân mảnh CuPy `total_bytes()`.
+    - Đo A/B (`RTX 5060`, `15.28 GB` RAM, sau `Alcyone v10 CUDA -> close()`): `C34_LP 278f` `stack_wall_s` `552.15 s → 83.58 s` (`6.61×`), `total_wall` `601.06→125.84 s`, `stack_fits` reads `31,400 calls (251.53 GB) → 278 calls (4.295 GB)`, `VRAM_pool` `6,598.8→0.0 MB`, `C34_sub 120f` `total_wall` `27.65→23.42 s`, **bit-exact `max_abs_diff == 0.0`**, `0` OOM, `0` spill leak, `136/136` pytest (1 gpu_idle skip), `19/19` cargo test, `0` clippy warnings.
+      - **Radar Tự Chủ (mục mở cho Phase B2):** (1) Chuyển `screening_stats_from_data` (`_cfa_class_medians` + `frame_stats_from_data`) sang Rust, (2) Cắt `~17.8 GB` upload/download thừa của `_cosmetic_tile` trong `read_green`, (3) Nối `_drizzle_tile` vào `RawFramePool`.
 
 ## 7. Liên kết
 

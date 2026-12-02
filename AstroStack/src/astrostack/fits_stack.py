@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import warnings
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,6 +54,7 @@ from astrostack.fits_io import (
     read_tile_strided,
 )
 from astrostack.guards import outlier_safe_weights, precheck_stack_method
+from astrostack.raw_frame_pool import RawFramePool
 from astrostack.pipeline import (
     TileOperation,
     TilePipeline,
@@ -3315,14 +3317,18 @@ def screening_stats_from_data(
         )
         class_mads = _mads_holder.get("class_mads")
     elif want_class_mads and stat is not None:
-        from astrostack.cosmetic import _class_mads_from, class_mads_device_module
+        from astrostack.cosmetic import (
+            _class_mads_from,
+            _rust_class_mads,
+            class_mads_device_module,
+        )
 
-        # card 161c: the DEVICE path (22 ms after the kernel warm-up vs
-        # 172 ms host, and GIL-free: 18 ms/frame across 4 threads) -- the
-        # 1171 ms first call is JIT, never a reason to stay on the host.
+        # Chronos H2: GIL-free Rust class_mads_cfa (O(N) counting histogram
+        # on uint16 raw mosaics / select_nth_unstable on float32) eliminates
+        # 15.6 GB of GPU uploads and synchronous .get() serialization.
         class_mads = _class_mads_from(
             raw if raw is not None else data,
-            cp=class_mads_device_module(),
+            cp=None if _rust_class_mads() is not None else class_mads_device_module(),
         )
     return reason, stat, medians, class_mads, warm_flags
 
@@ -3739,6 +3745,7 @@ def _estimate_frame_cfa_gains(
     pattern: str | None,
     shape: tuple[int, int],
     reference: str = "green",
+    image_reader: Callable[[Path], np.ndarray] | None = None,
 ) -> dict[str, float] | None:
     """Whole-frame CFA class gains for one raw frame (research 47 A3/R50).
 
@@ -3764,7 +3771,8 @@ def _estimate_frame_cfa_gains(
     canonical = str(pattern).strip().upper()
     if canonical not in _CFA_CLASS_LAYOUTS:
         raise StackError(f"Unknown Bayer pattern: {pattern!r}.")
-    mosaic = np.asarray(_read_tile(path, 0, shape[0]), dtype=np.float32)
+    mosaic_raw = image_reader(path) if image_reader is not None else _read_tile(path, 0, shape[0])
+    mosaic = np.asarray(mosaic_raw, dtype=np.float32)
     height, width = mosaic.shape
     if height < 2 or width < 2:
         return None
@@ -3964,13 +3972,18 @@ def _estimate_registrations(
     min_quality: float = 0.25,
     cosmetic_mads_for: Callable[[Path], np.ndarray] | None = None,
     on_telemetry: Callable[[dict], None] | None = None,
+    image_reader: Callable[[Path], np.ndarray] | None = None,
 ) -> list[RegistrationEstimate]:
     gate_tally: dict[str, int] = {}
 
     def read_green(path: Path) -> np.ndarray:
         if rgb_input:
             return read_rgb_channel(path, 1, 0, shape[0], 0, shape[1])
-        mosaic = _read_image(path, shape)
+        mosaic = (
+            np.asarray(image_reader(path), dtype=np.float32)
+            if image_reader is not None
+            else _read_image(path, shape)
+        )
         mosaic = convert_pattern_to_grbg(mosaic, cfa_patterns[path])
 
         # Hot/warm pixels are single-site spikes: mask them BEFORE the
@@ -4259,6 +4272,8 @@ def _estimate_registrations(
             )
 
             def read_mosaic(path: Path) -> np.ndarray:
+                if image_reader is not None:
+                    return np.asarray(image_reader(path), dtype=np.float32)
                 return _read_image(path, shape)
 
             def prep_luminance(
@@ -4425,7 +4440,11 @@ def _estimate_registrations(
         estimates = _lattice_registrations(
             paths, estimates,
             pattern=(cfa_patterns.get(paths[0]) or "GRBG"),
-            read_image=lambda path: _read_image(path, shape),
+            read_image=(
+                (lambda path: np.asarray(image_reader(path), dtype=np.float32))
+                if image_reader is not None
+                else (lambda path: _read_image(path, shape))
+            ),
         )
     if model == "similarity" and min_quality > 0.0 and results:
         # Registration quality guard (v11 finding): ECC confidence is the
@@ -4454,6 +4473,9 @@ def _estimate_registrations(
                 warm_fraction=warm_fraction,
                 workers=workers,
                 use_gpu=use_gpu,
+                cosmetic_mads_for=cosmetic_mads_for,
+                on_telemetry=on_telemetry,
+                image_reader=image_reader,
             )
     return estimates
 
@@ -4655,6 +4677,7 @@ def _prepare_aligned_tile(
     | None = None,
     cosmetic_mads_for: Callable[[Path], np.ndarray] | None = None,
     frame_dither: tuple[float, float] | None = None,
+    region_reader: Callable[..., np.ndarray] | None = None,
 ) -> np.ndarray:
     height, width = image_shape
     output_region = TileRegion(image_shape, y_start, y_end, x_start, x_end)
@@ -4749,7 +4772,7 @@ def _prepare_aligned_tile(
             path, source_y_start, source_y_end, source_x_start, source_x_end
         )
         if rgb_input
-        else _read_tile(
+        else (region_reader or _read_tile)(
             path, source_y_start, source_y_end, source_x_start, source_x_end
         )
     )
@@ -6955,14 +6978,42 @@ def stack_fits(
     }
     cosmetic_mad_lock = threading.Lock()
 
+    raw_pool = RawFramePool(paths, shape, _read_tile, rgb_input=rgb_input)
+    _raw_pool_finalizer = weakref.finalize(raw_pool, raw_pool.close)
+
+    def _full_frame_reader(path: Path) -> np.ndarray:
+        return raw_pool.get_full(path, preserve_uint16=True)
+
+    def _region_reader(
+        path: Path,
+        y_start: int,
+        y_end: int,
+        x_start: int = 0,
+        x_end: int | None = None,
+        *,
+        preserve_uint16: bool = False,
+    ) -> np.ndarray:
+        return raw_pool.read_region(
+            path,
+            y_start,
+            y_end,
+            x_start,
+            x_end,
+            preserve_uint16=preserve_uint16,
+        )
+
     def _frame_cosmetic_class_mads(path: Path) -> np.ndarray:
         with cosmetic_mad_lock:
             if path in cosmetic_mad_cache:
                 return cosmetic_mad_cache[path]
         from astrostack.cosmetic import _class_mads_from
 
+        raw_arr = _full_frame_reader(path)
         mads = _class_mads_from(
-            np.asarray(_read_tile(path, 0, shape[0]), dtype=np.float32))
+            raw_arr
+            if getattr(raw_arr, "dtype", None) == np.uint16
+            else np.asarray(raw_arr, dtype=np.float32)
+        )
         with cosmetic_mad_lock:
             return cosmetic_mad_cache.setdefault(path, mads)
 
@@ -6974,7 +7025,9 @@ def stack_fits(
         with cfa_gain_lock:
             if path in cfa_gain_cache:
                 return cfa_gain_cache[path]
-        gains = _estimate_frame_cfa_gains(path, pattern, shape)
+        gains = _estimate_frame_cfa_gains(
+            path, pattern, shape, image_reader=_full_frame_reader
+        )
         with cfa_gain_lock:
             return cfa_gain_cache.setdefault(path, gains)
 
@@ -7375,6 +7428,7 @@ def stack_fits(
                 cosmetic_mads_for=_frame_cosmetic_class_mads,
                 min_quality=registration_min_quality,
                 on_telemetry=lambda event: _telemetry(event, output_path),
+                image_reader=_full_frame_reader,
             )
             _write_registration_cache(
                 registration_cache_path,
@@ -8473,6 +8527,18 @@ def stack_fits(
                     warp_tile_active = False
             elif warp_tile_active and combine == "sigma-clip":
                 try:
+                    # Trim fragmented CuPy free blocks BEFORE querying free VRAM
+                    # so available_memory() does not under-estimate and shrink
+                    # chunk_rows down from ~108 to ~34 (Chronos VRAM pool fix).
+                    try:
+                        _cp_pool = backend._cp.get_default_memory_pool()
+                        if (
+                            _cp_pool.total_bytes() - _cp_pool.used_bytes()
+                            > 128 * 1024 * 1024
+                        ):
+                            _cp_pool.free_all_blocks()
+                    except Exception:
+                        pass
                     # Card 165 Tap 3 / Card 167: cap the device warp buffer to
                     # <= 768 MiB and chunk_rows <= 512 (keeping total peak
                     # CuPy pool <= 2 GiB on 8 GB GPUs) instead of overflowing
@@ -8592,19 +8658,27 @@ def stack_fits(
                     for batch_start in range(0, len(jobs), batch_size):
                         batch_jobs = jobs[batch_start:batch_start + batch_size]
                         _t_read = time.perf_counter()
-                        with ThreadPoolExecutor(
-                            max_workers=min(registration_workers, len(batch_jobs), _OPEN_FITS_LIMIT.capacity)
-                        ) as executor:
-                            raw_frames = list(
-                                executor.map(
-                                    lambda job: _read_tile(
-                                        job[0], source_y_start, source_y_end,
-                                        source_x_start, source_x_end,
-                                        preserve_uint16=True,
-                                    ),
-                                    batch_jobs,
-                                )
+                        if raw_pool.all_cached([job[0] for job in batch_jobs]):
+                            raw_frames = raw_pool.read_regions_batch(
+                                [job[0] for job in batch_jobs],
+                                source_y_start, source_y_end,
+                                source_x_start, source_x_end,
+                                preserve_uint16=True,
                             )
+                        else:
+                            with ThreadPoolExecutor(
+                                max_workers=min(registration_workers, len(batch_jobs), _OPEN_FITS_LIMIT.capacity)
+                            ) as executor:
+                                raw_frames = list(
+                                    executor.map(
+                                        lambda job: _region_reader(
+                                            job[0], source_y_start, source_y_end,
+                                            source_x_start, source_x_end,
+                                            preserve_uint16=True,
+                                        ),
+                                        batch_jobs,
+                                    )
+                                )
                         _HOT["read"] += time.perf_counter() - _t_read
                         _batch_cfa_gains = (
                             [
@@ -9043,6 +9117,7 @@ def stack_fits(
                         cfa_gains_for=_frame_cfa_gains,
                         cosmetic_mads_for=_frame_cosmetic_class_mads,
                         frame_dither=frame_dither,
+                        region_reader=_region_reader,
                     )
 
                 if workers == 1:
@@ -9119,6 +9194,16 @@ def stack_fits(
                     np.float32(-source_y_start),
                     np.float32(shape[0] - 1 - source_y_start),
                 )
+                if combine in ("opt_wmean", "sigma-clip"):
+                    try:
+                        _cp_pool = cp.get_default_memory_pool()
+                        if (
+                            _cp_pool.total_bytes() - _cp_pool.used_bytes()
+                            > 128 * 1024 * 1024
+                        ):
+                            _cp_pool.free_all_blocks()
+                    except Exception:
+                        pass
                 if combine == "opt_wmean":
                     if (
                         _warp_buffer_projected_bytes(
@@ -9175,23 +9260,44 @@ def stack_fits(
                     )
                 )
                 _HOT["read"] += time.perf_counter() - _t_calib_read
+                acoeffs_dev = _h2d_timed(cp, acoeffs)
+                if norm_s is not None:
+                    norm_s_dev = cp.asarray(norm_s, dtype=cp.float32)
+                    norm_t_dev = cp.asarray(norm_t, dtype=cp.float32)
+                    if norm_s_dev.ndim == 1:
+                        norm_s_dev = norm_s_dev[:, None, None, None]
+                        norm_t_dev = norm_t_dev[:, None, None, None]
+                    else:
+                        norm_s_dev = norm_s_dev[:, None, None, :]
+                        norm_t_dev = norm_t_dev[:, None, None, :]
+                else:
+                    norm_s_dev = None
+                    norm_t_dev = None
                 launches = 0
                 for batch_start in range(0, len(jobs), batch_size):
                     batch_jobs = jobs[batch_start:batch_start + batch_size]
                     _t_read = time.perf_counter()
-                    with ThreadPoolExecutor(
-                        max_workers=min(registration_workers, len(batch_jobs), _OPEN_FITS_LIMIT.capacity)
-                    ) as executor:
-                        raw_frames = list(
-                            executor.map(
-                                lambda job: _read_tile(
-                                    job[0], source_y_start, source_y_end,
-                                    source_x_start, source_x_end,
-                                    preserve_uint16=True,
-                                ),
-                                batch_jobs,
-                            )
+                    if raw_pool.all_cached([job[0] for job in batch_jobs]):
+                        raw_frames = raw_pool.read_regions_batch(
+                            [job[0] for job in batch_jobs],
+                            source_y_start, source_y_end,
+                            source_x_start, source_x_end,
+                            preserve_uint16=True,
                         )
+                    else:
+                        with ThreadPoolExecutor(
+                            max_workers=min(registration_workers, len(batch_jobs), _OPEN_FITS_LIMIT.capacity)
+                        ) as executor:
+                            raw_frames = list(
+                                executor.map(
+                                    lambda job: _region_reader(
+                                        job[0], source_y_start, source_y_end,
+                                        source_x_start, source_x_end,
+                                        preserve_uint16=True,
+                                    ),
+                                    batch_jobs,
+                                )
+                            )
                     _HOT["read"] += time.perf_counter() - _t_read
                     _batch_cfa_gains = (
                         [
@@ -9236,9 +9342,9 @@ def stack_fits(
                             output_path,
                         )
                     _HOT["prep"] += time.perf_counter() - _t_bp
-                    a_batch = _h2d_timed(cp, (
-                        acoeffs[batch_start:batch_start + len(batch_jobs)]
-                    ))
+                    _i0 = batch_start
+                    _i1 = _i0 + len(batch_jobs)
+                    a_batch = acoeffs_dev[_i0:_i1]
                     _t_bw = time.perf_counter()
                     warped = backend.warp_device_batch(
                         rgb_dev,
@@ -9253,18 +9359,8 @@ def stack_fits(
                     launches += 1
                     _HOT["warp_dev"] += time.perf_counter() - _t_bw
                     _t_bc = time.perf_counter()
-                    if norm_s is not None:
-                        _i0 = batch_start
-                        _i1 = _i0 + warped.shape[0]
-                        _s = cp.asarray(norm_s[_i0:_i1], dtype=cp.float32)
-                        _tv = cp.asarray(norm_t[_i0:_i1], dtype=cp.float32)
-                        if _s.ndim == 1:
-                            _s = _s[:, None, None, None]
-                            _tv = _tv[:, None, None, None]
-                        else:
-                            _s = _s[:, None, None, :]
-                            _tv = _tv[:, None, None, :]
-                        warped = warped * _s + _tv
+                    if norm_s_dev is not None:
+                        warped = warped * norm_s_dev[_i0:_i1] + norm_t_dev[_i0:_i1]
                     if warp_buffer is not None:
                         n1 = filled + warped.shape[0]
                         warp_buffer[filled:n1] = warped
@@ -9274,33 +9370,76 @@ def stack_fits(
                         backend.add_frame_batch_device(acc, warped)
                         del warped
                     _HOT["combine"] += time.perf_counter() - _t_bc
-                del rgb_dev
+                del rgb_dev, acoeffs_dev
+                if norm_s_dev is not None:
+                    del norm_s_dev, norm_t_dev
                 if combine == "mean":
                     stacked = backend.finish(acc)
                 elif combine == "sigma-clip":
                     _t_sc = time.perf_counter()
-                    center: np.ndarray | None = None
-                    spread: np.ndarray | None = None
-                    final: np.ndarray | None = None
-                    for _pass in range(sigma_iterations + 1):
-                        acc = backend.create_moment_accumulator(
-                            (out_h, out_w, 3)
-                        )
-                        for _n0 in range(0, len(jobs), batch_size):
-                            backend.add_moment_batch_device(
-                                acc,
-                                warp_buffer[_n0:_n0 + batch_size],
-                                center=center,
-                                spread=spread,
-                                sigma_low=sigma_low,
-                                sigma_high=sigma_high,
+                    _device_moments = hasattr(backend, "finish_moments_device") and hasattr(
+                        backend, "clip_bounds_device"
+                    )
+                    if _device_moments:
+                        center_dev = spread_dev = None
+                        final_host: np.ndarray | None = None
+                        for _pass in range(sigma_iterations + 1):
+                            acc = backend.create_moment_accumulator(
+                                (out_h, out_w, 3)
                             )
-                        center, spread = backend.finish_moments(acc)
-                        final = center
-                        del acc
-                    del warp_buffer
+                            can_clip = lower = upper = None
+                            if center_dev is not None and spread_dev is not None:
+                                can_clip, lower, upper = backend.clip_bounds_device(
+                                    center_dev, spread_dev, sigma_low, sigma_high
+                                )
+                            for _n0 in range(0, len(jobs), batch_size):
+                                backend.add_moment_batch_device(
+                                    acc,
+                                    warp_buffer[_n0:_n0 + batch_size],
+                                    center=None,
+                                    spread=None,
+                                    sigma_low=sigma_low,
+                                    sigma_high=sigma_high,
+                                    can_clip=can_clip,
+                                    lower=lower,
+                                    upper=upper,
+                                )
+                            del can_clip, lower, upper
+                            if _pass < sigma_iterations:
+                                center_dev, spread_dev, _enough_dev = (
+                                    backend.finish_moments_device(acc)
+                                )
+                                del _enough_dev
+                            else:
+                                final_host, _ = backend.finish_moments(acc)
+                                del center_dev, spread_dev
+                                center_dev = spread_dev = None
+                            del acc
+                        del warp_buffer
+                        stacked = final_host
+                    else:
+                        center: np.ndarray | None = None
+                        spread: np.ndarray | None = None
+                        final: np.ndarray | None = None
+                        for _pass in range(sigma_iterations + 1):
+                            acc = backend.create_moment_accumulator(
+                                (out_h, out_w, 3)
+                            )
+                            for _n0 in range(0, len(jobs), batch_size):
+                                backend.add_moment_batch_device(
+                                    acc,
+                                    warp_buffer[_n0:_n0 + batch_size],
+                                    center=center,
+                                    spread=spread,
+                                    sigma_low=sigma_low,
+                                    sigma_high=sigma_high,
+                                )
+                            center, spread = backend.finish_moments(acc)
+                            final = center
+                            del acc
+                        del warp_buffer
+                        stacked = final
                     _HOT["combine"] += time.perf_counter() - _t_sc
-                    stacked = final
                 else:
                     combined_dev, rej, tot = backend.opt_wmean_combine_device(
                         warp_buffer,
@@ -9313,6 +9452,12 @@ def stack_fits(
                     tile_stacker.total_samples += tot
                     stacked = cp.asnumpy(combined_dev)
                     del combined_dev, warp_buffer
+                try:
+                    _cp_pool = cp.get_default_memory_pool()
+                    if _cp_pool.free_bytes() > 256 * 1024 * 1024:
+                        _cp_pool.free_all_blocks()
+                except Exception:
+                    pass
                 return stacked, identity_frames, launches, batch_size
 
             while sub_y_start < tile_y_end:
@@ -9570,6 +9715,11 @@ def stack_fits(
                     ):
                         halvings += 1
                         chunk_rows = max(1, chunk_rows // 2)
+                        try:
+                            if isinstance(backend, CudaBackend):
+                                backend._cp.get_default_memory_pool().free_all_blocks()
+                        except Exception:
+                            pass
                         print(
                             f"astrostack: out of memory while stacking tile "
                             f"{tile_index}; retrying with {chunk_rows}-row "
@@ -10078,6 +10228,11 @@ def stack_fits(
         # exception — flush loudly only when the body succeeded; close
         # unconditionally so the memmap handles never leak (Windows).
         pending_exc = sys.exc_info()[0] is not None
+        try:
+            _raw_pool_finalizer.detach()
+        except Exception:
+            pass
+        raw_pool.close()
         # R3: restore the batch-plan env override BEFORE returning
         # (or unwinding) — a leaked pinned batch makes every later
         # CUDA batch-size pin in-process order-dependent.

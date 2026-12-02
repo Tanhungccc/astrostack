@@ -496,6 +496,38 @@ def _cosmetic_gpu(
 _CLASS_MADS_DEVICE_LOCK = __import__("threading").Lock()
 
 
+def _rust_class_mads():
+    """Return ``astrostack_core_rs.quality`` with ``class_mads_cfa_*`` unless disabled."""
+    import os
+    import sys as _sys
+    from pathlib import Path
+
+    if os.environ.get("ASTROSTACK_DISABLE_RUST", "").strip().lower() in (
+        "1", "true", "yes",
+    ):
+        return None
+    try:
+        import astrostack_core_rs  # type: ignore
+
+        mod = getattr(astrostack_core_rs, "quality", None)
+        if mod is not None and hasattr(mod, "class_mads_cfa_u16"):
+            return mod
+    except Exception:
+        pass
+    rs_py = Path(__file__).resolve().parents[2] / "rust" / "astrostack_core_rs" / "python"
+    if rs_py.is_dir() and str(rs_py) not in _sys.path:
+        _sys.path.append(str(rs_py))
+        try:
+            import astrostack_core_rs  # type: ignore
+
+            mod = getattr(astrostack_core_rs, "quality", None)
+            if mod is not None and hasattr(mod, "class_mads_cfa_u16"):
+                return mod
+        except Exception:
+            return None
+    return None
+
+
 def _class_mads_values(grid, cp=None) -> np.ndarray:
     """Per-colour-class noise floors ``(2, 2)`` of a mosaic — the PURE core.
 
@@ -530,6 +562,15 @@ def _class_mads_values(grid, cp=None) -> np.ndarray:
                     cp.abs(finite_sub - class_median))) * 1.4826
                 del finite_sub
         return np.nan_to_num(out, nan=0.0).astype(np.float32)
+    if isinstance(grid, np.ndarray) and grid.ndim == 2 and grid.size > 0:
+        rs_mod = _rust_class_mads()
+        if rs_mod is not None:
+            if grid.dtype == np.uint16:
+                vals = rs_mod.class_mads_cfa_u16(np.ascontiguousarray(grid))
+                return np.asarray(vals, dtype=np.float32).reshape(2, 2)
+            if grid.dtype == np.float32:
+                vals = rs_mod.class_mads_cfa_f32(np.ascontiguousarray(grid))
+                return np.asarray(vals, dtype=np.float32).reshape(2, 2)
     host = np.where(np.isfinite(grid), grid, np.nan)
     out = np.zeros((2, 2), dtype=np.float32)
     with np.errstate(all="ignore"):
@@ -573,9 +614,12 @@ def _class_mads_from(values: np.ndarray, *, cp=None) -> np.ndarray:
     median partitions per frame — the largest serialised statistic in
     the engine (25 % of its thread time, card 104).
     """
-    values = np.asarray(values, dtype=np.float32)
     if cp is None:
-        return _class_mads_values(values)
+        arr = np.asarray(values)
+        if arr.dtype != np.uint16:
+            arr = np.asarray(arr, dtype=np.float32)
+        return _class_mads_values(arr)
+    values = np.asarray(values, dtype=np.float32)
     # Card 105b (the S23/S24 lesson, replayed): the device path
     # exhausted the GPU pool when the SCREENING's parallel workers
     # called it concurrently (the product OOM'd at 534/512 MB on the

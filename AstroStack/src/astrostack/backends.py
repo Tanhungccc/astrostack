@@ -765,10 +765,13 @@ class CudaBackend:
         accumulator: tuple[Any, Any, Any],
         frames: np.ndarray,
         *,
-        center: np.ndarray | None,
-        spread: np.ndarray | None,
+        center: Any = None,
+        spread: Any = None,
         sigma_low: float,
         sigma_high: float,
+        can_clip: Any = None,
+        lower: Any = None,
+        upper: Any = None,
     ) -> None:
         """Accumulate clipped first/second moments for a host frame batch.
 
@@ -788,7 +791,9 @@ class CudaBackend:
         try:
             values = staged_upload(cp, frames, dtype=cp.float32)
             valid = cp.isfinite(values)
-            if center is not None and spread is not None:
+            if can_clip is not None and lower is not None and upper is not None:
+                valid &= ~can_clip | ((values >= lower) & (values <= upper))
+            elif center is not None and spread is not None:
                 gpu_center = cp.asarray(center, dtype=cp.float32)
                 gpu_spread = cp.asarray(spread, dtype=cp.float32)
                 can_clip = cp.isfinite(gpu_center) & cp.isfinite(gpu_spread)
@@ -843,20 +848,15 @@ class CudaBackend:
         accumulator: tuple[Any, Any, Any],
         frames_device: Any,
         *,
-        center: np.ndarray | None,
-        spread: np.ndarray | None,
+        center: Any = None,
+        spread: Any = None,
         sigma_low: float,
         sigma_high: float,
+        can_clip: Any = None,
+        lower: Any = None,
+        upper: Any = None,
     ) -> None:
-        """Accumulate clipped moments for a *device* batch (no H2D).
-
-        Semi-fused path (card 39 §2.1): identical body to
-        :meth:`add_moment_batch` — ``cp.asarray`` on a device fp32 array
-        is a no-op passthrough, so the ops are bit-identical; only the
-        H2D of the warped batch is gone.  ``center``/``spread`` remain
-        host arrays (small per-pixel moment planes from
-        :meth:`finish_moments`).
-        """
+        """Accumulate clipped moments for a *device* batch (no H2D)."""
         cp = self._cp
         if not isinstance(frames_device, cp.ndarray):
             raise BackendError(
@@ -869,7 +869,29 @@ class CudaBackend:
             spread=spread,
             sigma_low=sigma_low,
             sigma_high=sigma_high,
+            can_clip=can_clip,
+            lower=lower,
+            upper=upper,
         )
+
+    def clip_bounds_device(
+        self,
+        center: Any,
+        spread: Any,
+        sigma_low: float,
+        sigma_high: float,
+    ) -> tuple[Any, Any, Any]:
+        """Precompute device clip mask and bounds once per sigma-clip pass."""
+        cp = self._cp
+        try:
+            gpu_center = cp.asarray(center, dtype=cp.float32)
+            gpu_spread = cp.asarray(spread, dtype=cp.float32)
+            can_clip = cp.isfinite(gpu_center) & cp.isfinite(gpu_spread)
+            lower = gpu_center - sigma_low * gpu_spread
+            upper = gpu_center + sigma_high * gpu_spread
+            return can_clip, lower, upper
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("sigma-clipping bounds preparation", exc) from exc
 
     def calibrate_batch(
         self,
@@ -1397,10 +1419,11 @@ class CudaBackend:
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("sigma-clipping accumulation", exc) from exc
 
-    def finish_moments(
+    def finish_moments_device(
         self,
         accumulator: tuple[Any, Any, Any],
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[Any, Any, Any]:
+        """Finalize moments staying on the device (``mean, spread, enough_samples``)."""
         cp = self._cp
         total, square_total, count = accumulator
         try:
@@ -1410,10 +1433,24 @@ class CudaBackend:
             variance = cp.where(valid, square_total / safe_count - mean * mean, 0)
             spread = cp.sqrt(cp.maximum(variance, 0))
             enough_samples = count >= 3
-            mean = cp.where(enough_samples, mean, cp.nan)
-            spread = cp.where(enough_samples, spread, cp.nan)
-            mean_host = cp.asnumpy(mean.astype(cp.float32))
-            spread_host = cp.asnumpy(spread.astype(cp.float32))
+            mean_f32 = cp.where(enough_samples, mean, cp.nan).astype(cp.float32)
+            spread_f32 = cp.where(enough_samples, spread, cp.nan).astype(cp.float32)
+            spread_f32 = cp.where(
+                enough_samples, cp.maximum(spread_f32, cp.float32(0.0)), cp.nan
+            )
+            return mean_f32, spread_f32, enough_samples
+        except (MemoryError, RuntimeError) as exc:
+            raise _cuda_operation_error("sigma-clipping statistics", exc) from exc
+
+    def finish_moments(
+        self,
+        accumulator: tuple[Any, Any, Any],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        cp = self._cp
+        mean_f32, spread_f32, enough_samples = self.finish_moments_device(accumulator)
+        try:
+            mean_host = cp.asnumpy(mean_f32)
+            spread_host = cp.asnumpy(spread_f32)
             enough_host = cp.asnumpy(enough_samples)
         except (MemoryError, RuntimeError) as exc:
             raise _cuda_operation_error("sigma-clipping statistics", exc) from exc

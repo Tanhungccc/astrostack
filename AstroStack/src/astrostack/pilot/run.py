@@ -811,8 +811,9 @@ def quality_gate_scores(
         _stat_policy = ExclusionPolicy()
         if not warm_needed:
             try:
-                from astrostack.cosmetic import class_mads_device_module
-                class_mads_device_module()
+                from astrostack.cosmetic import _rust_class_mads, class_mads_device_module
+                if _rust_class_mads() is None:
+                    class_mads_device_module()
             except Exception:
                 pass
 
