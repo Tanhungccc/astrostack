@@ -1,7 +1,7 @@
 ---
 tags: [hub, roadmap]
 aliases: [Roadmap Autopilot, Danh sách việc, AP, Việc cần làm]
-cap-nhat: 2026-12-01
+cap-nhat: 2026-12-02
 nguon: [AGENTS.md, "reports/research_20261121/95_research_card_dspx_competitive_scan.md", "src/astrostack/ai/agent.py", "src/astrostack/integration/pipeline.py", "docs/astrostackflow/50_Lessons/Nợ kỹ thuật và rủi ro.md", "docs/astrostackflow/60_Research/Kế hoạch PCC, WCS và plate solving.md", "reports/research_20261106/49_research_card_fused_probe_gate.md"]
 ---
 
@@ -244,9 +244,13 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
   - **Vòng SNR-Adaptive Auto-Finish (`2026-12-02`, `452a29a`):** `adaptive_alcyone_strength` + spatial high-SNR relief (`50f` giữ nguyên `ALCYSTR=0.85, ALCYREL=0.0`, `825f` giảm về `0.591 / 0.280`) và `auto_ghs_params/stretch` `high_snr_damp` (`dr_hi` `36..52`: `50f` bất biến `0.0`, `825f` `0.460` giảm mây loang `30–80 px` từ `1.82 -> 1.23/255`, sâu lõi OIII `0.431 -> 0.263`, đạt `92/100` trên `825f` và giữ `89/100` trên `50f`; `87/87` pytest xanh).
   - **Mốc Clean-Star & Đa đối tượng (`2026-12-02`):** vá sao donut/bullseye trên `M 45` (log-domain smoothstep C1 highlight shoulder `max dL/dr <= 0.136/px`, `hi_cap <= 6.5*ns_span` giữ mây Merope), khóa `AP-36a` theo thành phần liên thông lớn (`largest_cc_frac >= 0.0035`: bật `M 42`, tắt `M 45` & `NGC 7293`), nối $C^0$ tại `knee=62` trong `hdr_wavelet.py` xóa cung ranh Huygens, thêm `star_halo_prot` che sao cho `SCNR`, và `GAIA-WB` / `LP-NEUTRAL` fallback (`91/91` pytest xanh; `NGC 7293 825f` 93/100, `M 45 160f` 84/100, `M 42 378f` 83/100).
   - **Lộ trình AI hậu kỳ chuyên biệt (chờ triển khai sau khi chốt sạch viền đỏ sao):**
-    - `AP-36b` (Ưu tiên 1): Lab huấn luyện `NAFNet Starless` (`starless_lab_v1/` trong miền `asinh`, bảo toàn thông lượng `starless + stars == orig`, 9 cổng `eval_starless_gate.py`) + tái hợp sao lấp lánh (`Sparkling Stars` + trộn `Screen`).
+    - `AP-36b` (Ưu tiên 1): Lab huấn luyện `NAFNet Starless` (`starless_lab_v1/` trong miền `asinh`, bảo toàn thông lượng `starless + stars == orig`, 9 cổng `eval_starless_gate.py`) + tái hợp sao lấp lánh (`Sparkling Stars` + trộn `Screen`). Bản v1 từ chối merge tại Checkpoint 3 ([V1_POSTMORTEM.md](../../../../starless_lab_v1/V1_POSTMORTEM.md), pass 9/11, fail `G4=0.8223 < 0.985`, `G8=1.08e-4`).
     - `AP-38` (Ưu tiên 2): AI Regime Classifier siêu nhẹ (`< 5 ms`) nhận diện *HDR Core / Reflection Cluster / Faint Emission / Galaxy* để chọn preset toán học, không sửa pixel.
     - `AP-39` (Ưu tiên 3 — dài hạn): AI PSF Deconvolution gọt sao 4 góc & phục hồi sợi khí theo PSF thực Seestar.
+  - **Mốc Phương án (A) — Vá lõi Quality Gate (wind/elongation), Alt-Az ±180° Registration & Filter Mix Guard (`2026-12-02`):**
+    - Audit-First giải oan hoàn toàn `RGBALN` 2D affine (`scale <= 0.004%`, `ecc/ab` bất biến `+-0.004` trên 5 bộ thật) và bắt đúng 2 lỗi gốc: (1) `quality_threshold` mù độ dẹt (`100%` frame vệt gió `a/b=1.42..1.61` chấm `8.7–9.2` lọt stack), (2) `_ImplausibleStarTransform` dùng `abs(dx) > 0.8*w` ở gốc `(0,0)` + trần `45°` làm rụng `25/48` frame nửa sau đêm `C34_sub`.
+    - Đã nối `measure_star_shapes_from_fullres` (local 22×22 patch từ ảnh full-res trong RAM, Chronos Đ4 = 0 extra I/O, bit-parity GPU/CPU) + `compute_roundness_score` + `select_frames_by_quality(..., shapes=)` tách vệt gió đồng hướng (`ab > 1.32 & coh > 0.65`) khỏi coma 4 góc (`coh` thấp); gỡ trần `45°`, kiểm tra dịch tâm `(w/2, h/2)`, polish affine toàn trường 100 sao (`KDTree`), neo `REFFRAME` trung vị thời gian sau `E25`; thêm `detect_filter_groups` & `filter_policy="warn|dominant|raise"` trong `pilot.run`.
+    - Kiểm chứng `132/132` pytest (3 GPU parity skip), A/B `frames50` (`42→38f`, `CENTER coh 0.462→0.239`, `BL ab 1.198→1.158`) & `C34_sub` 60f (`NSTACK 23→37` warn / `34` LP-only, `TL ab 1.193→1.093`, `TL FWHM 4.190→3.915`, `reg TL dr_p90 0.668→0.471 px`).
 
 ## 7. Liên kết
 

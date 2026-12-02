@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -653,6 +654,7 @@ def quality_gate_scores(
     *,
     warm_needed: bool = False,
     out_trails: dict | None = None,
+    out_shapes: dict | None = None,
 ) -> list:
     """The quality gate's per-frame scores (card 106).
 
@@ -681,11 +683,13 @@ def quality_gate_scores(
 
     from astrostack.integration.pipeline import assess_image_quality
 
+    _sig_params = _inspect.signature(assess_image_quality).parameters
     _assess_kwargs = (
         {"compute_background": False}
-        if "compute_background" in _inspect.signature(assess_image_quality).parameters
+        if "compute_background" in _sig_params
         else {}
     )
+    _accepts_cfa = "cfa_pattern" in _sig_params
 
     screening_stats_from_data = None
     _stat_policy = None
@@ -716,12 +720,22 @@ def quality_gate_scores(
         for e in (analysis or {}).get("files") or []
         if isinstance(e, dict) and "has_satellite_trail" in e
     }
+    pre_shapes = {
+        Path(e["path"]).name: {
+            k: e[k]
+            for k in ("median_ab", "ellipticity", "theta_coh", "central_ab", "roundness_score", "shape_n_stars")
+            if k in e
+        }
+        for e in (analysis or {}).get("files") or []
+        if isinstance(e, dict) and ("median_ab" in e or "shape_n_stars" in e)
+    }
     missing = [
         (index, f) for index, f in enumerate(frames)
         if pre_scores.get(Path(f).name) is None
     ]
     results: dict[int, float | None] = {}
     trail_results: dict[int, dict[str, Any]] = {}
+    shape_results: dict[int, dict[str, Any]] = {}
 
     def _screening_stats(f: Path, data, raw=None, hdr=None) -> None:
         # card 161 (user): the screening statistics ride THIS read (the same
@@ -758,13 +772,26 @@ def quality_gate_scores(
                 _raw = _fits.getdata(f, memmap=False)
                 _hdr = None
             data = np.asarray(_raw, dtype=np.float32)
+            _kw = dict(_assess_kwargs)
+            if _accepts_cfa and _hdr is not None and data.ndim == 2:
+                try:
+                    from astrostack.fits_io import detect_cfa_pattern as _d_cfa
+                    _kw["cfa_pattern"] = _d_cfa(_hdr)
+                except Exception:
+                    pass
             if data.size:
-                _q = assess_image_quality(data, **_assess_kwargs)
+                _q = assess_image_quality(data, **_kw)
                 results[index] = float(_q["score"])
                 if "has_satellite_trail" in _q:
                     trail_results[index] = {
                         "has_satellite_trail": bool(_q["has_satellite_trail"]),
                         "trail_score": float(_q.get("trail_score", 0.0)),
+                    }
+                if "median_ab" in _q or "shape_n_stars" in _q:
+                    shape_results[index] = {
+                        k: _q[k]
+                        for k in ("median_ab", "ellipticity", "theta_coh", "central_ab", "roundness_score", "shape_n_stars")
+                        if k in _q
                     }
             else:
                 results[index] = None
@@ -793,10 +820,14 @@ def quality_gate_scores(
             scored.append(float(pre))
             if out_trails is not None and name in pre_trails:
                 out_trails[index] = pre_trails[name]
+            if out_shapes is not None and name in pre_shapes:
+                out_shapes[index] = pre_shapes[name]
         else:
             scored.append(results.get(index))
             if out_trails is not None and index in trail_results:
                 out_trails[index] = trail_results[index]
+            if out_shapes is not None and index in shape_results:
+                out_shapes[index] = shape_results[index]
     return scored
 
 
@@ -813,7 +844,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         on_self_check: str = "raise",
         warm_site_map: Any = None,
         dry_run: bool = False,
-        max_retries: int = 1) -> RunResult:
+        max_retries: int = 1,
+        filter_policy: str = "warn") -> RunResult:
     """Execute the session through ``stack_fits`` — the only engine here.
 
     Parameters
@@ -848,6 +880,11 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         so falling back to ``IntegratedPipeline.process`` here would reintroduce
         the bug in a new file.
     """
+    if filter_policy not in ("warn", "dominant", "raise"):
+        raise StackError(
+            f"pilot.run: filter_policy must be 'warn', 'dominant', or 'raise', got {filter_policy!r}"
+        )
+    _plan_was_auto = plan is None
     _t_run_start = time.perf_counter()
     _t_post_start = _t_run_start          # overwritten after the engine
     _io_by_phase: dict = {}
@@ -869,6 +906,53 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     frames, unpack_info = _unpack_fits(
         frames, out.parent / f".{out.stem}_unpack_cache"
     )
+    filter_mix_info: dict[str, Any] | None = None
+    if len(frames) >= 2:
+        try:
+            import sys as _sys_flt
+            from astrostack.fits_meta import detect_filter_groups
+
+            _fmix = detect_filter_groups(frames)
+            if _fmix.is_mixed:
+                _counts_desc = ", ".join(
+                    f"{k} (N={len(_fmix.groups[k])})" for k in _fmix.distinct_filters
+                )
+                filter_mix_info = {
+                    "is_mixed": True,
+                    "counts": {k: len(v) for k, v in _fmix.groups.items() if k},
+                    "dominant": _fmix.dominant_filter,
+                    "policy": filter_policy,
+                    "action": filter_policy,
+                }
+                _msg = (
+                    f"astrostack: WARNING: mixed FILTER headers detected ({_counts_desc}) — "
+                    "stacking different optical filters together degrades star alignment & color accuracy."
+                )
+                if filter_policy == "raise":
+                    raise StackError(_msg)
+                elif filter_policy == "dominant":
+                    _dom = _fmix.dominant_filter
+                    _keep_idx = _fmix.groups[_dom]
+                    _dropped_flt = len(frames) - len(_keep_idx)
+                    frames = [frames[i] for i in _keep_idx]
+                    filter_mix_info["selected"] = _dom
+                    filter_mix_info["dropped_count"] = _dropped_flt
+                    if analysis is not None and isinstance(analysis.get("files"), list):
+                        _keep_names = {p.name for p in frames}
+                        _an_ovr = dict(analysis)
+                        _an_ovr["files"] = [
+                            e for e in _an_ovr["files"]
+                            if isinstance(e, dict) and Path(str(e.get("path", e.get("name", "")))).name in _keep_names
+                        ]
+                        _an_ovr["n_lights"] = len(frames)
+                        analysis = _an_ovr
+                    _msg += f" Keeping dominant FILTER={_dom} ({len(frames)} frame(s); dropped {_dropped_flt})."
+                print(_msg, file=_sys_flt.stderr, flush=True)
+                _LOG.warning(_msg)
+        except StackError:
+            raise
+        except Exception:
+            filter_mix_info = None
     pre_calib_skipped: list[dict[str, Any]] = []
     if calib:
         calib_work = dict(calib)
@@ -1022,6 +1106,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     # into an existing traversal later (Đ4 note, card 64 §3).
     quality_gate_info = None
     _warm_needed = bool(plan.warm_fraction.value > 0)
+    _best_ref_path: Path | None = None
     if plan.quality_threshold.value > 0:
         _report(progress_callback, "Quality gate", 0.07)
         _t_qg = time.perf_counter()
@@ -1031,20 +1116,38 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
         from astrostack.integration.pipeline import assess_image_quality
 
         _sat_trails: dict[int, dict[str, Any]] = {}
+        _frame_shapes: dict[int, dict[str, Any]] = {}
         scored: list = quality_gate_scores(
             frames, an, out_cache=screening_cache, warm_needed=_warm_needed,
-            out_trails=_sat_trails,
+            out_trails=_sat_trails, out_shapes=_frame_shapes,
         )
         _phases["pre_quality_gate_s"] = round(time.perf_counter() - _t_qg, 3)
+        _shape_list = [_frame_shapes.get(i) for i in range(len(frames))]
+        _drop_reasons: dict[int, str] = {}
         keep = select_frames_by_quality(
-            scored, float(plan.quality_threshold.value)
+            scored,
+            float(plan.quality_threshold.value),
+            shapes=_shape_list,
+            out_reasons=_drop_reasons,
         )
         # AP-31(b) / card 139: every dropped frame says WHO dropped it —
         # "user pin" when the threshold itself is pinned, else the rule name.
         dropper = ("user pin" if "quality_threshold" in plan.pinned
                    else "rule:quality_threshold")
         dropped = [
-            {"name": frames[i].name, "score": scored[i], "dropper": dropper}
+            {
+                "name": frames[i].name,
+                "score": scored[i],
+                "dropper": _drop_reasons.get(i, dropper),
+                **(
+                    {
+                        "median_ab": round(float(_frame_shapes[i]["median_ab"]), 3),
+                        "theta_coh": round(float(_frame_shapes[i]["theta_coh"]), 3),
+                    }
+                    if i in _frame_shapes and "median_ab" in _frame_shapes[i]
+                    else {}
+                ),
+            }
             for i in range(len(frames)) if i not in set(keep)
         ]
 
@@ -1068,6 +1171,24 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 })
             keep = [keep[pos] for pos in range(len(keep)) if pos not in _exc_pos]
 
+        # Pick temporal-midpoint best frame on auto-planned Alt-Az star sessions
+        # (halves cumulative field rotation & increases overlap across the night).
+        if _plan_was_auto and str(plan.registration_model.value) == "star" and len(keep) >= 12:
+            lo_m = int(0.30 * len(keep))
+            hi_m = max(lo_m + 1, int(0.70 * len(keep)))
+            mid_pos = len(keep) // 2
+            _cands = [
+                (
+                    float(scored[keep[p]]) if scored[keep[p]] is not None and math.isfinite(float(scored[keep[p]])) else -1.0,
+                    -abs(p - mid_pos),
+                    keep[p],
+                )
+                for p in range(lo_m, hi_m)
+            ]
+            if _cands:
+                _best_idx = max(_cands)[2]
+                _best_ref_path = frames[_best_idx]
+
         quality_gate_info = {
             "threshold": float(plan.quality_threshold.value),
             "scored": int(sum(1 for s in scored if s is not None)),
@@ -1075,6 +1196,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             "dropped": dropped,
             "dropper_source": dropper,
             "satellite_trails": _sat_policy,
+            "wind_rejected": int(sum(1 for r in _drop_reasons.values() if r == "rule:wind_elongation")),
         }
         frames = [frames[i] for i in keep]
         if not frames:
@@ -1083,6 +1205,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 f"({len(dropped)} scored below {plan.quality_threshold.value}); "
                 "lower the threshold — nothing to stack"
             )
+    if _best_ref_path is not None and "reference_path" not in kwargs:
+        kwargs["reference_path"] = str(_best_ref_path)
 
     # card 161c: only compute screening statistics for frames not already
     # populated by quality_gate_scores (e.g. the 10-frame analyze sample or
@@ -1314,6 +1438,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             "'two sources of truth')")
 
     facts = _engine_facts(out)
+    if filter_mix_info is not None:
+        facts["filter_mix"] = filter_mix_info
     all_calib_skipped = list(pre_calib_skipped) + list(calib_skipped)
     if all_calib_skipped:
         facts["calib_skipped"] = all_calib_skipped
@@ -1576,6 +1702,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             kwargs = to_stack_kwargs(plan)
             if tile_mb is not None:
                 kwargs["tile_mb"] = int(tile_mb)
+            if _best_ref_path is not None and "reference_path" not in kwargs:
+                kwargs["reference_path"] = str(_best_ref_path)
             from astrostack.fits_stack import stack_fits as _sf_m4
 
             _sf_m4(
@@ -1588,6 +1716,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 **kwargs,
             )
             facts = _engine_facts(out)
+            if filter_mix_info is not None:
+                facts["filter_mix"] = filter_mix_info
             if all_calib_skipped:
                 facts["calib_skipped"] = all_calib_skipped
             if unpack_info.get("compressed"):

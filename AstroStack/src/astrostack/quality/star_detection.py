@@ -499,6 +499,7 @@ def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,
                            refine: bool = True,
                            *, method: str = "log", xp=None,
                            count_out: Optional[List[int]] = None,
+                           candidates_out: Optional[List[StarDetection]] = None,
                            fast_bg: bool = False) -> List[StarDetection]:
     """
     Detect stars and optionally refine centroids.
@@ -536,6 +537,8 @@ def detect_and_refine_stars(image: np.ndarray, sigma: float = 2.0,
         total_count = len(candidates)
     if count_out is not None:
         count_out[:] = [int(total_count)]
+    if candidates_out is not None:
+        candidates_out[:] = list(all_candidates[:120]) if (refine or count_out is not None) and max_stars is not None else list(candidates[:120])
 
     if refine:
         # The Powell fit runs on the HOST float64 values for BOTH paths

@@ -457,13 +457,10 @@ def compute_affine_transform(
         # Skip degenerate (near-singular) matrices during search.
         linear = matrix[:2, :2]
         det = float(linear[0, 0] * linear[1, 1] - linear[0, 1] * linear[1, 0])
-        if abs(det) < 0.5 or not np.isfinite(matrix).all():
+        if det < 0.5 or not np.isfinite(matrix).all():
             continue
-        scale = float(np.sqrt(abs(det)))
+        scale = float(np.sqrt(det))
         if scale < 0.7 or scale > 1.3:
-            continue
-        rot = float(np.degrees(np.arctan2(linear[1, 0], linear[0, 0])))
-        if abs(rot) > 45.0:
             continue
 
         # Count inlier points without sqrt or repeated full-matrix hstack

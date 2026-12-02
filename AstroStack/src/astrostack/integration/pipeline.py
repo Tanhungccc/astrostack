@@ -334,6 +334,7 @@ def assess_image_quality(
     use_gpu: Optional[bool] = None,
     *,
     compute_background: bool = True,
+    cfa_pattern: Optional[str] = None,
 ) -> Dict:
     """
     Assess image quality using the Phase 2 quality module.
@@ -349,9 +350,12 @@ def assess_image_quality(
     their large-batch callers, and ``use_gpu=True`` still selects the
     device path explicitly (same values).
 
-    Downsamples to ``max_dim`` on the longest edge before scoring.
+    Downsamples to ``max_dim`` on the longest edge before star detection, while
+    extracting tiny 22x22 local patches on the in-memory full-res input for
+    unbiased 2D star elongation (a/b) & axis coherence (Chronos D4: 0 extra I/O).
 
-    Returns dict with keys: score, fwhm, snr, saturation, star_count, background.
+    Returns dict with keys: score, fwhm, snr, saturation, star_count, background,
+    median_ab, ellipticity, theta_coh, central_ab, roundness_score, shape_n_stars.
     """
     if use_gpu is None:
         use_gpu = False
@@ -359,14 +363,15 @@ def assess_image_quality(
         try:
             from astrostack.gpu.quality_gpu import assess_image_gpu
 
-            return assess_image_gpu(image, max_dim=max_dim)
+            return assess_image_gpu(image, max_dim=max_dim, cfa_pattern=cfa_pattern)
         except Exception as exc:  # pragma: no cover - device failure
             logger.warning("GPU quality assessment failed (%s); using CPU", exc)
 
     from astrostack.quality.quality_score import compute_quality_score
     import cv2
 
-    image = np.asarray(image, dtype=np.float32)
+    raw_image = np.asarray(image, dtype=np.float32)
+    image = raw_image
     background = float(np.median(image)) if compute_background else 0.0
 
     if max(image.shape) > max_dim:
@@ -392,7 +397,12 @@ def assess_image_quality(
         else:
             image = np.zeros_like(image, dtype=np.float32)
 
-    result = compute_quality_score(image, num_stars=30)
+    result = compute_quality_score(
+        image,
+        num_stars=30,
+        fullres_image=raw_image,
+        cfa_pattern=cfa_pattern,
+    )
 
     return {
         "score": float(result.score),
@@ -401,6 +411,12 @@ def assess_image_quality(
         "saturation": float(result.metrics.saturation),
         "star_count": int(result.metrics.num_stars),
         "background": background,
+        "median_ab": float(result.metrics.median_ab),
+        "ellipticity": float(result.metrics.median_ellipticity),
+        "theta_coh": float(result.metrics.theta_coh),
+        "central_ab": float(result.metrics.central_ab),
+        "roundness_score": float(result.metrics.roundness_score),
+        "shape_n_stars": int(result.metrics.shape_n_stars),
         "has_satellite_trail": bool(_trail.get("has_satellite_trail", False)),
         "trail_score": float(_trail.get("trail_score", 0.0)),
         "trail_angle_deg": float(_trail.get("angle_deg", 0.0)),

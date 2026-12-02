@@ -385,3 +385,62 @@ def extract_cfa_photometry_channel(
     # Kept zero-copy NumPy vector path (avoids 2x full-frame PyBytes copy over PyO3 FFI);
     # `astrostack_core_rs.fits_meta.extract_cfa_channel_rs` remains exported for Rust callers & parity tests.
     return _extract_cfa_python(arr, _CFA_PATTERNS[pat], ch)
+
+
+@dataclass(frozen=True)
+class FilterMixSummary:
+    """Detected FILTER header distribution across a frame sequence."""
+
+    groups: dict[str, list[int]]
+    filters_per_frame: tuple[str, ...]
+    distinct_filters: tuple[str, ...]
+    dominant_filter: str
+    is_mixed: bool
+
+
+def detect_filter_groups(
+    paths: Sequence[Any],
+    headers: Mapping[str, Mapping[str, Any]] | Sequence[Mapping[str, Any]] | None = None,
+) -> FilterMixSummary:
+    """Inspect ``FILTER`` FITS headers and detect mixed-filter sessions (e.g. IRCUT + LP).
+
+    Accepts optional pre-read headers (dict keyed by path str/name or aligned sequence)
+    so callers that already opened FITS headers incur zero extra disk reads.
+    """
+    from astropy.io import fits
+
+    groups: dict[str, list[int]] = {}
+    per_frame: list[str] = []
+    for idx, raw_p in enumerate(paths):
+        p_str = str(raw_p)
+        p_name = os.path.basename(p_str)
+        hdr: Mapping[str, Any] | None = None
+        if isinstance(headers, Mapping):
+            hdr = headers.get(p_str) or headers.get(p_name)
+        elif headers is not None and idx < len(headers):
+            hdr = headers[idx]
+        if hdr is None:
+            try:
+                hdr = fits.getheader(p_str)
+            except Exception:
+                hdr = {}
+        raw_flt = hdr.get("FILTER", "") if hdr is not None else ""
+        flt = str(raw_flt).strip().upper() if raw_flt is not None else ""
+        if flt in ("NONE", "UNKNOWN", "N/A"):
+            flt = ""
+        per_frame.append(flt)
+        groups.setdefault(flt, []).append(idx)
+
+    non_empty = [f for f in groups if f]
+    is_mixed = len(non_empty) >= 2
+    if non_empty:
+        dominant = max(non_empty, key=lambda k: (len(groups[k]), -groups[k][0]))
+    else:
+        dominant = next(iter(groups), "")
+    return FilterMixSummary(
+        groups=groups,
+        filters_per_frame=tuple(per_frame),
+        distinct_filters=tuple(sorted(non_empty, key=lambda k: (-len(groups[k]), k))),
+        dominant_filter=dominant,
+        is_mixed=is_mixed,
+    )

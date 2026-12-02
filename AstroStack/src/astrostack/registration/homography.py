@@ -128,10 +128,9 @@ def _plausible(matrix: np.ndarray, image_shape: tuple[int, int]) -> bool:
         base[2] * base[2]
     )
     det = float(np.linalg.det(linear))
-    if not np.isfinite(det) or not 0.5 <= abs(det) <= 2.0:
+    if not np.isfinite(det) or not 0.5 <= det <= 2.0:
         return False
-    rotation = abs(math.degrees(math.atan2(linear[1, 0], linear[0, 0])))
-    return rotation <= 45.0
+    return True
 
 
 def _correspondences(

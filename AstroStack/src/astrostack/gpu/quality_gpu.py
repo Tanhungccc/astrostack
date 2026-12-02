@@ -66,21 +66,23 @@ def prepare_frame(data: np.ndarray, max_dim: int = 1200) -> Tuple[np.ndarray, fl
     return image, background
 
 
-def _score_from_stars(image_norm: np.ndarray, stars: List[Tuple[float, float, float, float]]):
+def _score_from_stars(
+    image_norm: np.ndarray,
+    stars: List[Tuple[float, float, float, float]],
+    *,
+    fullres_image: Optional[np.ndarray] = None,
+    all_candidates=None,
+    cfa_pattern: Optional[str] = None,
+):
     """Turn detected stars [(x, y, brightness, snr)] into a quality dict."""
-    from astrostack.quality.fwhm import measure_fwhm_profile
     from astrostack.quality.quality_score import (
         compute_fwhm_score,
         compute_saturation_score,
         compute_snr_score,
         measure_saturation,
+        measure_star_shapes_from_fullres,
+        median_fwhm_from_positions,
     )
-    from astrostack.quality.star_detection import extract_star_image
-
-    # Card 112: THE shared fwhm definition (the CPU path's adaptive
-    # stamps + the saturation filter) — the GPU path used a fixed 32-px
-    # stamp and measured 6 % narrower on the same stars.
-    from astrostack.quality.quality_score import median_fwhm_from_positions
 
     fwhm = median_fwhm_from_positions(
         image_norm, [(s[0], s[1], s[2]) for s in stars]
@@ -91,10 +93,21 @@ def _score_from_stars(image_norm: np.ndarray, stars: List[Tuple[float, float, fl
 
     saturation = measure_saturation(image_norm, threshold=0.98)
 
-    overall = 100.0 * (
-        compute_fwhm_score(fwhm, 2.5)
+    shape_src = fullres_image if fullres_image is not None else image_norm
+    shape_stars = all_candidates if all_candidates else stars
+    shape_summary = measure_star_shapes_from_fullres(
+        shape_src,
+        shape_stars,
+        (image_norm.shape[0], image_norm.shape[1]),
+        cfa_pattern=cfa_pattern,
+    )
+
+    overall = (
+        100.0
+        * compute_fwhm_score(fwhm, 2.5)
         * compute_snr_score(snr, min_snr=10.0, max_snr=100.0)
         * compute_saturation_score(saturation, max_acceptable=0.01)
+        * shape_summary.roundness_score
     )
     return {
         "score": float(overall),
@@ -102,6 +115,12 @@ def _score_from_stars(image_norm: np.ndarray, stars: List[Tuple[float, float, fl
         "snr": snr,
         "saturation": float(saturation),
         "star_count": len(stars),
+        "median_ab": float(shape_summary.median_ab),
+        "ellipticity": float(shape_summary.median_ellipticity),
+        "theta_coh": float(shape_summary.theta_coh),
+        "central_ab": float(shape_summary.central_ab),
+        "roundness_score": float(shape_summary.roundness_score),
+        "shape_n_stars": int(shape_summary.n_measured),
     }
 
 
@@ -198,6 +217,7 @@ def assess_images_gpu(
     max_dim: int = 1200,
     num_stars: int = 30,
     batch_size: int = 8,
+    cfa_pattern: Optional[str] = None,
 ) -> List[dict]:
     """Assess a list of raw frames on the GPU. Returns one dict per frame."""
     if not gpu_available():
@@ -205,29 +225,29 @@ def assess_images_gpu(
     import cupyx.scipy.ndimage as cnd
 
     cp = get_cupy()
-    prepared = [prepare_frame(img, max_dim=max_dim) for img in images]
+    raw_list = [np.asarray(img, dtype=np.float32) for img in images]
+    prepared = [prepare_frame(img, max_dim=max_dim) for img in raw_list]
     results = []
-    for image_norm, background in prepared:
-        # Card 114: THE shared detection (quality.star_detection
-        # .detect_stars_log, xp=cp — the doctrine's xp-compatible math
-        # core, parity by construction; measured: 655 stars both paths,
-        # top-30 positions bit-identical).  The old device-only
-        # _detect_batch found different stars (12/30 overlap at 1 px) and
-        # made the quality gate device-dependent (card 111).
+    for raw_img, (image_norm, background) in zip(raw_list, prepared):
         from astrostack.quality.quality_score import image_normalized
         from astrostack.quality.star_detection import detect_and_refine_stars
 
-        # Card 115: THE one scorer input + THE one detection+refine
-        # definition (the CPU path runs the same two calls) — identical
-        # values, so the fwhm gap is closed by construction (card 111).
         normed = image_normalized(image_norm)
         total_out: list[int] = []
+        all_candidates: list = []
         stars = detect_and_refine_stars(
             normed, 2.0, 3.0, 10, max_stars=num_stars, refine=True, xp=cp,
             count_out=total_out,
+            candidates_out=all_candidates,
         )
         refined = [(s.x, s.y, s.brightness, s.snr or 0.0) for s in stars]
-        q = _score_from_stars(normed, refined)
+        q = _score_from_stars(
+            normed,
+            refined,
+            fullres_image=raw_img,
+            all_candidates=all_candidates,
+            cfa_pattern=cfa_pattern,
+        )
         if total_out:
             q["star_count"] = int(total_out[0])
         q["background"] = background
@@ -235,9 +255,16 @@ def assess_images_gpu(
     return results
 
 
-def assess_image_gpu(image: np.ndarray, max_dim: int = 1200, num_stars: int = 30) -> dict:
+def assess_image_gpu(
+    image: np.ndarray,
+    max_dim: int = 1200,
+    num_stars: int = 30,
+    cfa_pattern: Optional[str] = None,
+) -> dict:
     """Assess one raw frame on the GPU."""
-    return assess_images_gpu([image], max_dim=max_dim, num_stars=num_stars)[0]
+    return assess_images_gpu(
+        [image], max_dim=max_dim, num_stars=num_stars, cfa_pattern=cfa_pattern
+    )[0]
 
 
 def _read_fits(path: Path) -> np.ndarray:

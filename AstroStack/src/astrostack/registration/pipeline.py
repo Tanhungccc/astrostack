@@ -627,19 +627,68 @@ def _register_stars(
             if sup_refine >= sup_coarse and sup_refine > 0:
                 matrix, confidence, used_ds = r_matrix, r_conf, 1
                 final_stars = (rr_stars, rm_stars, r_matches)
-    # Sanity-check the transform; if implausible, the ladder (AUTO/HYBRID)
-    # may attempt PC with the candidate-rotation veto (card 41 A.5.3) — the
-    # typed carry of the rotation makes that veto possible.
+    # Full-field star polish across ALL detected stars (not only top-30 triangle
+    # vertices): anchors corners tightly on strongly rotated Alt-Az frames.
+    try:
+        from scipy.spatial import cKDTree
+        from .star_alignment import _apply_affine_to_points, _estimate_affine_from_points
+
+        rr_s, mm_s, _ = final_stars
+        if len(rr_s) >= 6 and len(mm_s) >= 6:
+            r_pts_all = np.array([(s.x, s.y) for s in rr_s], dtype=np.float64)
+            m_pts_all = np.array([(s.x, s.y) for s in mm_s], dtype=np.float64)
+            pred_all = _apply_affine_to_points(m_pts_all, np.asarray(matrix, dtype=np.float64))
+            dists_all, nn_idx = cKDTree(r_pts_all).query(pred_all, distance_upper_bound=1.5)
+            used_r: dict[int, tuple[int, float]] = {}
+            for mi_idx, (ri_idx, d_val) in enumerate(zip(nn_idx, dists_all)):
+                if not np.isfinite(d_val) or ri_idx >= len(r_pts_all):
+                    continue
+                if ri_idx not in used_r or d_val < used_r[ri_idx][1]:
+                    used_r[ri_idx] = (mi_idx, float(d_val))
+            if len(used_r) >= 6:
+                src_p = m_pts_all[[v[0] for v in used_r.values()]]
+                dst_p = r_pts_all[list(used_r.keys())]
+                polished = _estimate_affine_from_points(src_p, dst_p)
+                if polished is not None and np.isfinite(polished).all():
+                    p_lin = polished[:2, :2]
+                    p_det = float(np.linalg.det(p_lin))
+                    p_scale = float(np.sqrt(max(p_det, 0.0)))
+                    if 0.95 <= p_scale <= 1.05 and p_det > 0.0:
+                        res_before = np.median([v[1] for v in used_r.values()])
+                        res_after = np.median(np.linalg.norm(_apply_affine_to_points(src_p, polished) - dst_p, axis=1))
+                        if res_after <= max(res_before, 1.0):
+                            matrix = polished
+    except Exception:
+        pass
+
+    # Sanity-check the transform using image-center displacement, scale isotropy,
+    # and inlier consistency without an artificial 45 deg rotation cap (Alt-Az
+    # sessions routinely span +/-180 deg across meridian/zenith crossings).
     m = np.asarray(matrix, dtype=float)
     if m.shape == (3, 3):
         linear = m[:2, :2]
         rot = float(np.degrees(np.arctan2(linear[1, 0], linear[0, 0])))
-        scale = float(np.sqrt(max(np.linalg.det(linear), 0.0)))
-        dx, dy = float(m[0, 2]), float(m[1, 2])
+        det = float(np.linalg.det(linear))
+        scale = float(np.sqrt(max(det, 0.0)))
+        sv = np.linalg.svd(linear, compute_uv=False)
+        anisotropy = float(sv[0] / max(sv[1], 1e-12)) if len(sv) == 2 else 1.0
         h, w = ref.shape[:2]
-        if (abs(rot) > 45.0 or scale < 0.7 or scale > 1.3
-                or abs(dx) > 0.8 * w or abs(dy) > 0.8 * h
-                or confidence < 0.05):
+        cx_out = float(m[0, 0] * (0.5 * w) + m[0, 1] * (0.5 * h) + m[0, 2])
+        cy_out = float(m[1, 0] * (0.5 * w) + m[1, 1] * (0.5 * h) + m[1, 2])
+        cdx = cx_out - 0.5 * w
+        cdy = cy_out - 0.5 * h
+        n_inl_chk, med_res_chk = _affine_inlier_stats(m, *final_stars, tol=2.0)
+        if (
+            det <= 0.0
+            or scale < 0.95
+            or scale > 1.05
+            or anisotropy > 1.10
+            or abs(cdx) > 0.8 * w
+            or abs(cdy) > 0.8 * h
+            or confidence < 0.05
+            or (n_inl_chk >= 0 and n_inl_chk < 3)
+            or (np.isfinite(med_res_chk) and med_res_chk > 2.5)
+        ):
             raise _ImplausibleStarTransform(
                 "Implausible star transform; registration failed.", rot
             )

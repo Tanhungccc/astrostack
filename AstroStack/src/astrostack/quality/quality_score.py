@@ -20,10 +20,28 @@ class QualityMetrics:
     saturation: float
     saturation_score: float
     num_stars: int
-    
+    median_ab: float = 1.0
+    median_ellipticity: float = 0.0
+    theta_coh: float = 0.0
+    central_ab: float = 1.0
+    roundness_score: float = 1.0
+    shape_n_stars: int = 0
+
     def __repr__(self):
         return (f"QualityMetrics(FWHM={self.fwhm_pixels:.2f}px, "
+                f"a/b={self.median_ab:.2f}, coh={self.theta_coh:.2f}, "
                 f"SNR={self.snr:.1f}, saturation={self.saturation*100:.1f}%)")
+
+
+@dataclass(frozen=True)
+class StarShapeSummary:
+    """Summary of 2D PSF elongation and field coherence from local star stamps."""
+    n_measured: int = 0
+    median_ab: float = 1.0
+    median_ellipticity: float = 0.0
+    theta_coh: float = 0.0
+    central_ab: float = 1.0
+    roundness_score: float = 1.0
 
 
 @dataclass
@@ -273,10 +291,215 @@ def measure_saturation(
     return fraction
 
 
+# Coherent trailing thresholds calibrated against Seestar S30 Pro NGC7293/C34 sessions:
+# optical corner coma exhibits ab~1.20-1.32 with theta_coh~0.17-0.38; wind/tracking drift
+# raises both central/median ab (>1.28) and coherent alignment (theta_coh > 0.55..0.95).
+_WIND_COH_FLOOR = 0.55
+_WIND_COH_SAT = 0.85
+_WIND_AB_BASELINE = 1.28
+_WIND_CENTER_AB_BASELINE = 1.26
+_WIND_AB_SCALE = 0.14
+_CORE_MASK_RADIUS_PX = 4.8
+_ANNULUS_R_MIN_PX = 6.0
+_ANNULUS_R_MAX_PX = 7.5
+_STAMP_HALF_PX = 7
+_YY_STAMP, _XX_STAMP = np.mgrid[
+    -_STAMP_HALF_PX : _STAMP_HALF_PX + 1, -_STAMP_HALF_PX : _STAMP_HALF_PX + 1
+]
+_RR_STAMP = np.hypot(_YY_STAMP, _XX_STAMP)
+_CORE_MASK = _RR_STAMP <= _CORE_MASK_RADIUS_PX
+_ANNULUS_MASK = (_RR_STAMP >= _ANNULUS_R_MIN_PX) & (_RR_STAMP <= _ANNULUS_R_MAX_PX)
+
+
+def compute_roundness_score(
+    median_ab: float,
+    theta_coh: float,
+    *,
+    central_ab: Optional[float] = None,
+    n_measured: int = 0,
+) -> float:
+    """Penalize coherent wind/tracking trailing while sparing radial corner coma.
+
+    Returns a multiplier in ``[0.10, 1.0]``.  Unmeasurable frames (``n_measured < 5``)
+    or low-coherence frames (``theta_coh <= 0.55``, characteristic of optical corner coma)
+    receive ``1.0`` (no penalty).
+    """
+    if n_measured < 5 or not np.isfinite(median_ab) or not np.isfinite(theta_coh):
+        return 1.0
+    coh_w = float(np.clip((theta_coh - _WIND_COH_FLOOR) / (_WIND_COH_SAT - _WIND_COH_FLOOR), 0.0, 1.0))
+    if coh_w <= 0.0:
+        return 1.0
+    cab = float(central_ab) if (central_ab is not None and np.isfinite(central_ab)) else float(median_ab)
+    excess = max(max(0.0, float(median_ab) - _WIND_AB_BASELINE), max(0.0, cab - _WIND_CENTER_AB_BASELINE) * 0.9)
+    if excess <= 0.0:
+        return 1.0
+    penalty = float(np.exp(-((excess / _WIND_AB_SCALE) ** 2) * (0.5 + 1.5 * coh_w)))
+    return float(max(0.10, min(1.0, penalty)))
+
+
+def _patch_green_plane(sub: np.ndarray, cfa_pattern: Optional[str]) -> np.ndarray:
+    """Extract luminance/green plane on a small 22x22 stamp for unbiased 2D moments."""
+    if sub.ndim == 3:
+        if sub.shape[0] == 3 and sub.shape[2] != 3:
+            return np.asarray(sub[1], dtype=np.float32)
+        return np.asarray(sub[..., 1], dtype=np.float32)
+    if cfa_pattern:
+        from astrostack.cfa import debayer_any_pattern
+
+        return debayer_any_pattern(sub, cfa_pattern)[..., 1].astype(np.float32)
+    return np.asarray(sub, dtype=np.float32)
+
+
+def measure_star_shapes_from_fullres(
+    image: np.ndarray,
+    positions,
+    small_shape: tuple[int, int],
+    *,
+    cfa_pattern: Optional[str] = None,
+    sat_limit: Optional[float] = None,
+    max_stars_measure: int = 120,
+) -> StarShapeSummary:
+    """Measure isolated 2D star elongation (a/b) and field axis coherence from local stamps.
+
+    Zero full-frame copies and zero extra disk reads (Chronos D4): extracts only
+    22x22 patches around candidate coordinates mapped back onto ``image``.
+    """
+    arr = np.asarray(image)
+    if arr.ndim == 3:
+        H, W = (arr.shape[1], arr.shape[2]) if (arr.shape[0] == 3 and arr.shape[2] != 3) else (arr.shape[0], arr.shape[1])
+    elif arr.ndim == 2:
+        H, W = arr.shape
+    else:
+        return StarShapeSummary()
+
+    sh, sw = int(small_shape[0]), int(small_shape[1])
+    if sh <= 0 or sw <= 0 or H < 24 or W < 24 or not positions:
+        return StarShapeSummary()
+
+    sx = W / float(sw)
+    sy = H / float(sh)
+
+    # Estimate sky noise & saturation limit on a fast strided view (no full copy)
+    if arr.ndim == 2:
+        stride_view = np.asarray(arr[::4, ::4], dtype=np.float32)
+    elif arr.shape[0] == 3 and arr.shape[2] != 3:
+        stride_view = np.asarray(arr[1, ::4, ::4], dtype=np.float32)
+    else:
+        stride_view = np.asarray(arr[::4, ::4, 1], dtype=np.float32)
+    fin_view = stride_view[np.isfinite(stride_view)]
+    if fin_view.size == 0:
+        return StarShapeSummary()
+    sky_est = float(np.median(fin_view))
+    sig_est = max(1.4826 * float(np.median(np.abs(fin_view - sky_est))), 1e-4)
+    if sat_limit is None:
+        max_est = float(np.max(fin_view))
+        sat_limit = 52000.0 if max_est > 20000.0 else float("inf")
+
+    rows: list[tuple[float, float, float, float]] = []
+    half_crop = 10
+    patch_span = 2 * half_crop + 2  # 22x22 preserves Bayer 2x2 parity alignment
+    xx = _XX_STAMP.astype(np.float64)
+    yy = _YY_STAMP.astype(np.float64)
+
+    for star in positions[:max_stars_measure]:
+        px_s = float(star.x) if hasattr(star, "x") else float(star[0])
+        py_s = float(star.y) if hasattr(star, "y") else float(star[1])
+        cx0 = int(round(px_s * sx))
+        cy0 = int(round(py_s * sy))
+        x0 = (cx0 - half_crop) & ~1
+        y0 = (cy0 - half_crop) & ~1
+        if x0 < 0 or y0 < 0 or x0 + patch_span > W or y0 + patch_span > H:
+            continue
+        if arr.ndim == 2:
+            sub_raw = arr[y0 : y0 + patch_span, x0 : x0 + patch_span]
+        elif arr.shape[0] == 3 and arr.shape[2] != 3:
+            sub_raw = arr[:, y0 : y0 + patch_span, x0 : x0 + patch_span]
+        else:
+            sub_raw = arr[y0 : y0 + patch_span, x0 : x0 + patch_span, :]
+        if not np.isfinite(sub_raw).all() or float(np.max(sub_raw)) >= sat_limit:
+            continue
+        g = _patch_green_plane(np.asarray(sub_raw, dtype=np.float32), cfa_pattern)
+        sub_c = g[5:17, 5:17]
+        iy, ix = np.unravel_index(int(np.argmax(sub_c)), sub_c.shape)
+        px_c, py_c = 5 + ix, 5 + iy
+        if (
+            px_c < _STAMP_HALF_PX
+            or py_c < _STAMP_HALF_PX
+            or px_c + _STAMP_HALF_PX + 1 > patch_span
+            or py_c + _STAMP_HALF_PX + 1 > patch_span
+        ):
+            continue
+        patch = g[
+            py_c - _STAMP_HALF_PX : py_c + _STAMP_HALF_PX + 1,
+            px_c - _STAMP_HALF_PX : px_c + _STAMP_HALF_PX + 1,
+        ].astype(np.float64)
+        ann = patch[_ANNULUS_MASK]
+        b_loc = float(np.median(ann))
+        ann_sig = max(1.4826 * float(np.median(np.abs(ann - b_loc))), sig_est, 1e-4)
+        sub = np.maximum(patch - b_loc, 0.0)
+        pk = float(np.max(sub[5:10, 5:10]))
+        if pk < 15.0 * ann_sig:
+            continue
+        w_m = np.where(_CORE_MASK & (sub > 0.12 * pk), sub, 0.0)
+        s_w = float(np.sum(w_m))
+        if s_w <= 0.0:
+            continue
+        mx = float(np.sum(w_m * xx) / s_w)
+        my = float(np.sum(w_m * yy) / s_w)
+        if max(abs(mx), abs(my)) > 3.2:
+            continue
+        dx, dy = xx - mx, yy - my
+        ixx = float(np.sum(w_m * dx * dx) / s_w)
+        iyy = float(np.sum(w_m * dy * dy) / s_w)
+        ixy = float(np.sum(w_m * dx * dy) / s_w)
+        tr = ixx + iyy
+        disc = max(0.0, (ixx - iyy) ** 2 + 4.0 * ixy * ixy)
+        lam1 = max(0.5 * (tr + np.sqrt(disc)), 1e-6)
+        lam2 = max(0.5 * (tr - np.sqrt(disc)), 1e-6)
+        ab = float(np.sqrt(lam1 / lam2))
+        theta = float(np.degrees(0.5 * np.arctan2(2.0 * ixy, ixx - iyy)))
+        rows.append((float(x0 + px_c) + mx, float(y0 + py_c) + my, ab, theta))
+
+    if len(rows) < 5:
+        if rows:
+            med_ab = float(np.median([r[2] for r in rows]))
+            return StarShapeSummary(
+                n_measured=len(rows),
+                median_ab=med_ab,
+                median_ellipticity=max(0.0, 1.0 - 1.0 / med_ab),
+                theta_coh=0.0,
+                central_ab=med_ab,
+                roundness_score=1.0,
+            )
+        return StarShapeSummary()
+
+    abs_arr = np.array([r[2] for r in rows], dtype=np.float64)
+    th_rad = np.deg2rad([r[3] for r in rows])
+    coh = float(np.abs(np.mean(np.exp(2j * th_rad))))
+    med_ab = float(np.median(abs_arr))
+    c_abs = [
+        r[2] for r in rows
+        if abs(r[0] - 0.5 * W) < 0.30 * W and abs(r[1] - 0.5 * H) < 0.30 * H
+    ]
+    cen_ab = float(np.median(c_abs)) if c_abs else med_ab
+    rnd = compute_roundness_score(med_ab, coh, central_ab=cen_ab, n_measured=len(rows))
+    return StarShapeSummary(
+        n_measured=len(rows),
+        median_ab=med_ab,
+        median_ellipticity=max(0.0, 1.0 - 1.0 / med_ab),
+        theta_coh=coh,
+        central_ab=cen_ab,
+        roundness_score=rnd,
+    )
+
+
 def compute_quality_score(image: np.ndarray, ideal_fwhm: float = 2.5,
                          num_stars: int = 50,
                          pixel_scale: Optional[float] = None,
-                         use_gpu: bool = False) -> QualityScore:
+                         use_gpu: bool = False,
+                         *,
+                         fullres_image: Optional[np.ndarray] = None,
+                         cfa_pattern: Optional[str] = None) -> QualityScore:
     """
     Compute overall image quality score.
     
@@ -310,9 +533,11 @@ def compute_quality_score(image: np.ndarray, ideal_fwhm: float = 2.5,
     # refining only the brightest ``num_stars`` for FWHM/SNR estimation.
     from .star_detection import detect_and_refine_stars
     total_out: List[int] = []
+    all_candidates: list = []
     stars = detect_and_refine_stars(image_norm, sigma=2.0, threshold=3.0,
                                     min_separation=10, max_stars=num_stars,
-                                    refine=True, count_out=total_out)
+                                    refine=True, count_out=total_out,
+                                    candidates_out=all_candidates)
     num_detected = total_out[0] if total_out else len(stars)
 
     # Measure FWHM from the detected stars (avoids a second detection pass)
@@ -324,14 +549,26 @@ def compute_quality_score(image: np.ndarray, ideal_fwhm: float = 2.5,
     # Measure saturation on the native (unnormalised) scale; see A12.
     saturation = measure_saturation(image, threshold=0.98)
 
+    # Measure 2D PSF elongation (a/b) and field coherence from full-res local patches.
+    shape_src = fullres_image if fullres_image is not None else image
+    shape_summary = measure_star_shapes_from_fullres(
+        shape_src,
+        all_candidates if all_candidates else stars,
+        (image_norm.shape[0], image_norm.shape[1]),
+        cfa_pattern=cfa_pattern,
+    )
+
     # Compute individual scores
     fwhm_score = compute_fwhm_score(fwhm_pixels, ideal_fwhm)
     snr_score = compute_snr_score(snr, min_snr=10.0, max_snr=100.0)
     saturation_score = compute_saturation_score(saturation, max_acceptable=0.01)
 
     # Combine into overall score
-    overall = 100.0 * fwhm_score * snr_score * saturation_score
-    
+    overall = (
+        100.0 * fwhm_score * snr_score * saturation_score
+        * shape_summary.roundness_score
+    )
+
     metrics = QualityMetrics(
         fwhm_pixels=fwhm_pixels,
         fwhm_score=fwhm_score,
@@ -339,7 +576,13 @@ def compute_quality_score(image: np.ndarray, ideal_fwhm: float = 2.5,
         snr_score=snr_score,
         saturation=saturation,
         saturation_score=saturation_score,
-        num_stars=num_detected
+        num_stars=num_detected,
+        median_ab=shape_summary.median_ab,
+        median_ellipticity=shape_summary.median_ellipticity,
+        theta_coh=shape_summary.theta_coh,
+        central_ab=shape_summary.central_ab,
+        roundness_score=shape_summary.roundness_score,
+        shape_n_stars=shape_summary.n_measured,
     )
     
     return QualityScore(score=overall, metrics=metrics)

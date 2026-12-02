@@ -466,6 +466,30 @@ def test_ladder_star_fail_falls_to_pc_with_reason() -> None:
     assert excinfo.value.reason == "pc_no_peak"
 
 
+def test_star_registration_supports_large_altaz_rotation() -> None:
+    """Long Alt-Az sessions rotating 60..115 deg register cleanly without 45 deg cap."""
+    import cv2
+
+    from astrostack.registration import RegistrationMethod, register_images
+
+    y, x = np.indices((256, 256), dtype=np.float32)
+    img = np.full((256, 256), 500.0, dtype=np.float32)
+    rng = np.random.default_rng(9)
+    for _ in range(18):
+        cx, cy = float(rng.uniform(55, 200)), float(rng.uniform(55, 200))
+        img += float(rng.uniform(25000, 50000)) * np.exp(
+            -(((x - cx) ** 2 + (y - cy) ** 2) / 6.0)
+        )
+    for deg in (60.0, 115.0):
+        rot = cv2.getRotationMatrix2D((128.0, 128.0), deg, 1.0)
+        moved = cv2.warpAffine(img, rot, (256, 256)).astype(np.float32)
+        res = register_images(img, moved, method="auto", return_matrix=True)
+        assert res.method == RegistrationMethod.STAR_BASED
+        lin = res.transform_matrix[:2, :2]
+        got_deg = float(np.degrees(np.arctan2(lin[1, 0], lin[0, 0])))
+        assert abs(((got_deg - (-deg) + 180.0) % 360.0) - 180.0) < 0.5 or abs(((got_deg - deg + 180.0) % 360.0) - 180.0) < 0.5
+
+
 def test_ladder_rotation_veto_skips_pc() -> None:
     """A failed star candidate with |rot| > 2 deg vetoes the PC attempt."""
     import cv2
@@ -481,11 +505,10 @@ def test_ladder_rotation_veto_skips_pc() -> None:
         img += float(rng.uniform(25000, 50000)) * np.exp(
             -(((x - cx) ** 2 + (y - cy) ** 2) / 6.0)
         )
-    # 60 deg rotation (beyond the 45 deg plausibility bound): the triangle
-    # matcher finds it, the plausibility guard rejects, and the candidate
-    # rotation (60 deg > 2 deg) vetoes PC (card 41 A.5.3) — the failure
-    # propagates as the plausibility error, NOT as a PC attempt.
-    rot = cv2.getRotationMatrix2D((128.0, 128.0), 60.0, 1.0)
+    # 60 deg rotation + implausible 18% scale magnification: the triangle matcher
+    # finds it, the scale plausibility guard rejects carrying rot ~60 deg (> 2 deg),
+    # which vetoes PC (card 41 A.5.3) instead of trying translation-only PC.
+    rot = cv2.getRotationMatrix2D((128.0, 128.0), 60.0, 1.18)
     moved = cv2.warpAffine(img, rot, (256, 256)).astype(np.float32)
 
     with pytest.raises(ValueError, match="Implausible star transform") as excinfo:

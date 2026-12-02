@@ -5721,6 +5721,7 @@ def stack_fits(
     keep_ramp_frames: bool = False,
     dark_optim: bool = False,
     wcs_header: dict | None = None,
+    reference_path: Path | str | None = None,
 ) -> None:
     """Calibrate and combine FITS frames with optional Bayer registration.
 
@@ -6761,6 +6762,37 @@ def stack_fits(
             # here is a gate failure and must stop the run loudly.
             raise StackError(f"auto-exclusion gate failed: {exc}") from exc
         _phases["phase_ramp_gate_s"] = time.perf_counter() - _t_ramp
+    if reference_path is not None and len(paths) >= 2:
+        _ref_target = Path(reference_path)
+        _ref_idx = next(
+            (
+                i for i, p in enumerate(paths)
+                if p == _ref_target or p.name == _ref_target.name
+            ),
+            None,
+        )
+        if _ref_idx is not None and _ref_idx > 0:
+            _order = [_ref_idx] + [i for i in range(len(paths)) if i != _ref_idx]
+            paths = [paths[i] for i in _order]
+            patterns = [patterns[i] for i in _order]
+            if frame_weights is not None:
+                frame_weights = frame_weights[_order]
+            if ramp_norm_cache is not None:
+                ramp_norm_cache = (
+                    ramp_norm_cache[0][_order],
+                    ramp_norm_cache[1][_order],
+                )
+            if _norm_future is not None:
+                try:
+                    _norm_future.cancel()
+                except Exception:
+                    pass
+                _norm_future = None
+            print(
+                f"astrostack: registration reference anchored to midpoint frame {paths[0].name}",
+                file=sys.stderr,
+                flush=True,
+            )
     try:
         _io_ramp1 = _irs_ramp()
         _phases["phase_ramp_read_calls"] = _io_ramp1["calls"] - _io_ramp0["calls"]
@@ -7516,6 +7548,8 @@ def stack_fits(
         )
     header["STACKDEV"] = (backend.name.upper(), "Processing backend")
     header["WARPCON"] = (WARP_CONTRACT, "Registration warp contract")
+    if paths:
+        header["REFFRAME"] = (paths[0].name, "Registration & normalization reference frame")
     if wcs_header:
         # Card 34 WCS bootstrap (task items 2+3): the caller solves the
         # reference frame and passes the WCSBOOT/WCS key block from

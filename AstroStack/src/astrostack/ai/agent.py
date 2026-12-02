@@ -297,12 +297,18 @@ class ImageAnalyzer:
 
         def _quality(path: Path):
             try:
+                import inspect as _inspect
                 from astrostack.integration.pipeline import assess_image_quality
+                from astrostack.fits_io import detect_cfa_pattern
 
                 with fits.open(path, mode="readonly", memmap=False) as hdul:
+                    hdr = hdul[0].header
                     data = np.asarray(hdul[0].data, dtype=np.float32)
                 if data is None or data.size == 0:
                     return None
+                if "cfa_pattern" in _inspect.signature(assess_image_quality).parameters:
+                    pat = detect_cfa_pattern(hdr) if data.ndim == 2 else None
+                    return assess_image_quality(data, cfa_pattern=pat)
                 return assess_image_quality(data)
             except Exception as exc:  # returned, never raised (pool.map)
                 return exc
@@ -353,6 +359,9 @@ class ImageAnalyzer:
                     entry["snr"] = q["snr"]
                     entry["star_count"] = q["star_count"]
                     entry["saturation"] = q["saturation"]
+                    for _k in ("median_ab", "ellipticity", "theta_coh", "central_ab", "roundness_score", "shape_n_stars"):
+                        if _k in q:
+                            entry[_k] = q[_k]
                     if "has_satellite_trail" in q:
                         entry["has_satellite_trail"] = bool(q["has_satellite_trail"])
                         entry["trail_score"] = float(q.get("trail_score", 0.0))

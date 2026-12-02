@@ -238,9 +238,16 @@ def recommend_postprocess(
 
 
 def select_frames_by_quality(
-    scores: Sequence[float | None], threshold: float
+    scores: Sequence[float | None],
+    threshold: float,
+    *,
+    shapes: Sequence[Mapping[str, Any] | None] | None = None,
+    ab_hard: float = 1.32,
+    coh_hard: float = 0.65,
+    mad_k: float = 3.0,
+    out_reasons: dict[int, str] | None = None,
 ) -> list[int]:
-    """Indices kept by the plan's quality gate (card 64 / M4a).
+    """Indices kept by the plan's quality gate (card 64 / M4a + wind-elongation guard).
 
     ``threshold`` is on the SAME scale as ``assess_image_quality``'s score —
     the brain computes it from that scale's sampled distribution
@@ -248,15 +255,77 @@ def select_frames_by_quality(
     KEPT, never silently dropped (S31's honesty rule applied to the gate).
     ``threshold <= 0`` keeps everything — the decision "quality_threshold=0"
     is applied faithfully as a no-op.
+
+    When ``shapes`` is supplied (each entry carrying ``median_ab``,
+    ``theta_coh``, ``central_ab``, ``shape_n_stars``), rejects wind/tracking-trailed
+    outliers WITHOUT dropping frames due to isotropic Seestar optical corner coma:
+      1) Coherent wind hard guard: ``median_ab > ab_hard`` AND ``theta_coh > coh_hard``.
+      2) Session-relative coherent MAD outlier: ``median_ab > max(1.26, med_ab + mad_k * mad_ab)``
+         AND elevated coherence (``theta_coh > 0.55``).
     """
     if threshold <= 0:
         return list(range(len(scores)))
+
+    # Session baseline (median + MAD of a/b) from measurable shapes
+    sess_med_ab: float | None = None
+    sess_mad_ab: float = 0.0
+    if shapes is not None:
+        ab_vals = []
+        for sh in shapes:
+            if not isinstance(sh, Mapping):
+                continue
+            n_st = int(sh.get("shape_n_stars", 0) or 0)
+            ab = sh.get("median_ab")
+            if n_st >= 5 and ab is not None and math.isfinite(float(ab)):
+                ab_vals.append(float(ab))
+        if len(ab_vals) >= 4:
+            ab_vals_sorted = sorted(ab_vals)
+            mid = len(ab_vals_sorted) // 2
+            sess_med_ab = (
+                ab_vals_sorted[mid]
+                if len(ab_vals_sorted) % 2 == 1
+                else 0.5 * (ab_vals_sorted[mid - 1] + ab_vals_sorted[mid])
+            )
+            devs = sorted(abs(v - sess_med_ab) for v in ab_vals_sorted)
+            raw_mad = (
+                devs[mid] if len(devs) % 2 == 1 else 0.5 * (devs[mid - 1] + devs[mid])
+            )
+            sess_mad_ab = 1.4826 * raw_mad
+
     kept = []
     for i, score in enumerate(scores):
-        if score is None or not math.isfinite(float(score)):
-            kept.append(i)
-        elif float(score) >= float(threshold):
-            kept.append(i)
+        if score is not None and not math.isfinite(float(score)):
+            pass
+        elif score is not None and float(score) < float(threshold):
+            if out_reasons is not None:
+                out_reasons[i] = "rule:quality_threshold"
+            continue
+
+        if shapes is not None and i < len(shapes) and isinstance(shapes[i], Mapping):
+            sh = shapes[i]
+            n_st = int(sh.get("shape_n_stars", 0) or 0)
+            ab = sh.get("median_ab")
+            coh = sh.get("theta_coh")
+            if (
+                n_st >= 5
+                and ab is not None
+                and coh is not None
+                and math.isfinite(float(ab))
+                and math.isfinite(float(coh))
+            ):
+                ab_f = float(ab)
+                coh_f = float(coh)
+                wind_hard = ab_f > float(ab_hard) and coh_f > float(coh_hard)
+                mad_outlier = (
+                    sess_med_ab is not None
+                    and coh_f > 0.55
+                    and ab_f > max(1.26, sess_med_ab + float(mad_k) * max(sess_mad_ab, 0.03))
+                )
+                if wind_hard or mad_outlier:
+                    if out_reasons is not None:
+                        out_reasons[i] = "rule:wind_elongation"
+                    continue
+        kept.append(i)
     return kept
 
 
