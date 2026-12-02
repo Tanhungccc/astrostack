@@ -976,6 +976,7 @@ def _run_auto_finish_inner(
                     denoiser = None
             except Exception:
                 denoiser = None
+    alcyone_meta = None
     if not skip_denoise and alcyone_denoiser is not None:
         if work.ndim == 2:
             work = np.repeat(work[..., None], 3, axis=2)
@@ -987,16 +988,28 @@ def _run_auto_finish_inner(
             batch_size=2,
             strength=alcyone_strength,
         )
+        alcyone_meta = getattr(alcyone_denoiser, "last_meta", None)
         chain_tag += "+ALCYONE-V10"
         if denoiser_note:
             chain_tag += "-CPU"
             log.warning("Finish denoiser: %s", denoiser_note)
-        log.info(
-            "Finish denoiser: Alcyone v10 (%s, device=%s, strength=%.2f)",
-            alcyone_denoiser.model_path,
-            alcyone_denoiser.device,
-            alcyone_strength,
-        )
+        if isinstance(alcyone_meta, dict):
+            log.info(
+                "Finish denoiser: Alcyone v10 (%s, device=%s, strength=%.2f, eff=%.2f, relief=%.2f, sig_lum=%.2f)",
+                alcyone_denoiser.model_path,
+                alcyone_denoiser.device,
+                alcyone_strength,
+                float(alcyone_meta.get("effective_strength", alcyone_strength)),
+                float(alcyone_meta.get("spatial_relief", 0.0)),
+                float(alcyone_meta.get("sigma_luma", 0.0)),
+            )
+        else:
+            log.info(
+                "Finish denoiser: Alcyone v10 (%s, device=%s, strength=%.2f)",
+                alcyone_denoiser.model_path,
+                alcyone_denoiser.device,
+                alcyone_strength,
+            )
     elif not skip_denoise and denoiser is not None:
         from astrostack.ai.onnx_denoise import normalisation_from_sidecar
 
@@ -1378,6 +1391,15 @@ def _run_auto_finish_inner(
             hdu.header["RGBSHFTR"] = (f"{_rgb_dx:+.3f},{_rgb_dy:+.3f}", "Measured R-G centroid offset (px)")
     if despiked_px:
         hdu.header["DESPIKE"] = (int(despiked_px), "Isolated 1-px spikes repaired pre-denoise")
+    if isinstance(alcyone_meta, dict):
+        hdu.header["ALCYSTR"] = (
+            float(alcyone_meta.get("effective_strength", alcyone_strength)),
+            "SNR-adaptive Alcyone v10 effective blend strength",
+        )
+        hdu.header["ALCYREL"] = (
+            float(alcyone_meta.get("spatial_relief", 0.0)),
+            "SNR-adaptive Alcyone v10 high-SNR core relief factor",
+        )
     if wb_method:
         hdu.header["WBMETH"] = (str(wb_method), "White balance method (SPCC-V2/GAIA-WB/STAR-WB)")
     hdu.header["FINCHAIN"] = (

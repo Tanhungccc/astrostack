@@ -131,3 +131,89 @@ def test_chroma_transition_bridge_and_tiled_bg_edge_anchor() -> None:
     mid_level = float(np.median(res[500:700, 500:700]))
     top_rim = float(np.median(res[8:36, 400:880]))
     assert abs(top_rim - mid_level) < 0.6, f"Outer rim residual too large: {top_rim - mid_level:+.3f}"
+
+
+def test_snr_adaptive_alcyone_strength_keeps_noisy_invariant_and_protects_deep_filaments() -> None:
+    from astrostack.ai.alcyone_v10 import adaptive_alcyone_strength, try_create_alcyone_v10_denoiser
+
+    s_50, rel_50 = adaptive_alcyone_strength(3.66, 0.85)
+    assert s_50 == pytest.approx(0.85, abs=1e-6)
+    assert rel_50 == pytest.approx(0.0, abs=1e-6)
+
+    s_825, rel_825 = adaptive_alcyone_strength(1.30, 0.85)
+    assert 0.52 <= s_825 <= 0.65, (s_825, rel_825)
+    assert rel_825 >= 0.20
+
+    den = try_create_alcyone_v10_denoiser(use_gpu=False)
+    if den is None:
+        return
+    rng = np.random.default_rng(77)
+    h, w = 128, 128
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    # Noisy 50f-like input (per-channel sigma=6.0 -> sigma_luma ~ 3.6 >= 2.6): bit-identical.
+    noisy = rng.normal(60.0, 6.0, (h, w, 3)).astype(np.float32)
+    noisy += (18.0 * np.exp(-((yy - 64.0) ** 2 + (xx - 64.0) ** 2) / 18.0))[..., None]
+    out_adapt = den.denoise_tiled(noisy, tile=128, overlap=32, halo=24, strength=0.85, adaptive_snr=True)
+    assert float(den.last_meta["effective_strength"]) == pytest.approx(0.85, abs=1e-6)
+    assert float(den.last_meta["spatial_relief"]) == pytest.approx(0.0, abs=1e-6)
+    out_fixed = den.denoise_tiled(noisy, tile=128, overlap=32, halo=24, strength=0.85, adaptive_snr=False)
+    assert float(np.max(np.abs(out_adapt - out_fixed))) < 1e-5
+
+    # Clean deep-stack input (sigma=1.2) with sharp 22-sigma filament: adaptive retains closer filament amplitude.
+    deep = rng.normal(60.0, 1.2, (h, w, 3)).astype(np.float32)
+    fil = 26.0 * np.exp(-((yy - 64.0) ** 2) / 3.2) * np.exp(-((xx - 64.0) ** 2) / 300.0)
+    deep += fil[..., None]
+    d_adapt = den.denoise_tiled(deep, tile=128, overlap=32, halo=24, strength=0.85, adaptive_snr=True)
+    assert float(den.last_meta["effective_strength"]) < 0.65
+    assert float(den.last_meta["spatial_relief"]) > 0.25
+    d_fixed = den.denoise_tiled(deep, tile=128, overlap=32, halo=24, strength=0.85, adaptive_snr=False)
+    ridge = (np.abs(yy - 64.0) <= 1.5) & (np.abs(xx - 64.0) <= 12.0)
+    err_adapt = float(np.mean(np.abs(d_adapt[ridge] - deep[ridge])))
+    err_fixed = float(np.mean(np.abs(d_fixed[ridge] - deep[ridge])))
+    assert err_adapt < err_fixed
+
+
+def test_snr_adaptive_auto_ghs_invariant_at_50f_and_tames_825f_sky_mottle() -> None:
+    from scipy.ndimage import gaussian_filter
+    from astrostack.stretch import auto_ghs_stretch
+
+    rng = np.random.default_rng(88)
+    h, w = 320, 320
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    rr = np.hypot(yy - 160.0, xx - 160.0)
+
+    # Low/moderate DR (~30, like 50f): high_snr_damp must be 0 and output bit-exact.
+    mod = rng.normal(60.0, 0.85, (h, w, 3)).astype(np.float32)
+    ring = np.exp(-((rr - 32.0) ** 2) / 60.0)
+    mod[..., 0] += 24.0 * ring
+    mod[..., 1] += 12.0 * ring
+    mod[..., 2] += 11.0 * ring
+    o_mod_a, p_mod_a = auto_ghs_stretch(mod, return_params=True, snr_adaptive=True)
+    o_mod_f, p_mod_f = auto_ghs_stretch(mod, return_params=True, snr_adaptive=False)
+    assert p_mod_a.high_snr_damp == 0.0
+    assert float(np.max(np.abs(o_mod_a - o_mod_f))) < 1e-6
+
+    # Deep high-SNR stack (dr_hi ~ 60) with subtle 0.75 ADU sky mottle + bright core.
+    deep = rng.normal(60.0, 0.50, (h, w, 3)).astype(np.float32)
+    mottle = 0.75 * np.sin(yy / 18.0) * np.cos(xx / 18.0)
+    deep += mottle[..., None]
+    deep[..., 0] += 55.0 * ring
+    deep[..., 1] += 30.0 * ring
+    deep[..., 2] += 28.0 * ring
+    core_disk = 7.5 * np.exp(-(rr ** 2) / 140.0)
+    deep[..., 0] += 0.9 * core_disk
+    deep[..., 1] += core_disk
+    deep[..., 2] += 1.05 * core_disk
+
+    o_deep_a, p_deep_a = auto_ghs_stretch(deep, return_params=True, snr_adaptive=True)
+    o_deep_f, _ = auto_ghs_stretch(deep, return_params=True, snr_adaptive=False)
+    assert p_deep_a.high_snr_damp > 0.75
+
+    sky_roi = (rr > 105.0) & (yy >= 24) & (yy < h - 24) & (xx >= 24) & (xx < w - 24)
+    la = gaussian_filter(o_deep_a.mean(axis=2), 12.0) - gaussian_filter(o_deep_a.mean(axis=2), 36.0)
+    lf = gaussian_filter(o_deep_f.mean(axis=2), 12.0) - gaussian_filter(o_deep_f.mean(axis=2), 36.0)
+    assert float(np.std(la[sky_roi])) < 0.75 * float(np.std(lf[sky_roi]))
+    # Core stays deeper (not washed-out pale grey) while still clearly above sky.
+    assert float(np.median(o_deep_a[rr <= 10.0])) < float(np.median(o_deep_f[rr <= 10.0]))
+    assert float(np.median(o_deep_a[rr <= 10.0])) - float(np.median(o_deep_a[sky_roi])) > 0.15

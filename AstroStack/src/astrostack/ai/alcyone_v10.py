@@ -246,6 +246,24 @@ def _hann1d(length: int) -> np.ndarray:
     )
 
 
+def adaptive_alcyone_strength(
+    sigma_luma: float,
+    base_strength: float = 0.85,
+) -> tuple[float, float]:
+    """Scale Alcyone blend strength smoothly down on high-SNR deep stacks.
+
+    Measured pre-Alcyone noise ``sigma_luma`` sits at ~3.66 ADU on 50-frame
+    Seestar stacks (keeps full ``base_strength`` and zero spatial relief) and
+    drops to ~1.30 ADU on 825-frame stacks where heavy blending softens real
+    filament structure. Returns ``(global_strength, spatial_relief)``.
+    """
+    base = float(np.clip(base_strength, 0.0, 1.0))
+    snr_scale = float(np.clip((float(sigma_luma) - 1.0) / 1.6, 0.0, 1.0))
+    global_strength = base * (0.62 + 0.38 * snr_scale)
+    spatial_relief = 0.35 * (1.0 - snr_scale)
+    return global_strength, spatial_relief
+
+
 def resolve_alcyone_v10_model_path(model_path: Optional[str | Path] = None) -> Optional[Path]:
     """Return the Alcyone v10.3c ONNX path (env override or packaged bundle)."""
     if model_path is not None:
@@ -309,6 +327,7 @@ class AlcyoneV10Denoiser:
         halo: int = 48,
         batch_size: int = 2,
         strength: float = 0.85,
+        adaptive_snr: bool = True,
     ) -> np.ndarray:
         """Run Hann-window tiled Alcyone v10 denoising preserving NaN state and contract."""
         arr = np.asarray(rgb_hwc, dtype=np.float32)
@@ -338,7 +357,28 @@ class AlcyoneV10Denoiser:
         if xs[-1] + tile < w:
             xs.append(max(0, w - tile))
 
-        strength_f = float(np.clip(strength, 0.0, 1.0))
+        base_str = float(np.clip(strength, 0.0, 1.0))
+        if adaptive_snr:
+            strength_f, spatial_relief = adaptive_alcyone_strength(stats.sigma_luma, base_str)
+        else:
+            strength_f, spatial_relief = base_str, 0.0
+
+        str_hw: np.ndarray | None = None
+        if spatial_relief > 1e-4:
+            lum_norm = (0.2126 * x6[0] + 0.7152 * x6[1] + 0.0722 * x6[2]).astype(np.float32)
+            lum_sm = cv2.GaussianBlur(lum_norm, (0, 0), sigmaX=1.5)
+            # Attenuate blend inside high-SNR filaments (>10..22 sigma) on deep stacks.
+            t_sig = np.clip((lum_sm - 10.0) / 12.0, 0.0, 1.0)
+            str_hw = (strength_f * (1.0 - spatial_relief * t_sig)).astype(np.float32)
+
+        self.last_meta = {
+            "base_strength": base_str,
+            "effective_strength": strength_f,
+            "spatial_relief": spatial_relief,
+            "sigma_luma": float(stats.sigma_luma),
+            "adaptive_snr": bool(adaptive_snr),
+        }
+
         buckets: dict[tuple[int, int], list[tuple[int, int, int, int, np.ndarray]]] = {}
         for y0 in ys:
             y1 = min(h, y0 + tile)
@@ -362,7 +402,8 @@ class AlcyoneV10Denoiser:
                     ph, pw = y1 - y0, x1 - x0
                     pred_full = pred_b[b_idx, :, halo_r : halo_r + ph, halo_r : halo_r + pw]
                     x_in = x6[:3, y0:y1, x0:x1]
-                    pred_blend = x_in + strength_f * (pred_full - x_in)
+                    str_tile = str_hw[None, y0:y1, x0:x1] if str_hw is not None else strength_f
+                    pred_blend = x_in + str_tile * (pred_full - x_in)
                     win = win_full[:ph, :pw][None, ...]
                     out_acc[:, y0:y1, x0:x1] += pred_blend * win
                     w_acc[:, y0:y1, x0:x1] += win

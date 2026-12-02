@@ -1085,6 +1085,7 @@ class AutoGHSParams:
     hp: float
     target_sky: float
     degenerate: bool = False
+    high_snr_damp: float = 0.0
 
 
 def auto_ghs_params(
@@ -1093,6 +1094,7 @@ def auto_ghs_params(
     target_sky: float = 0.032,
     border_frac: float = 0.06,
     b1: float = 2.0,
+    snr_adaptive: bool = True,
 ) -> AutoGHSParams:
     """Estimate AutoGHS3 stretch parameters from linear stacked pixels.
 
@@ -1193,9 +1195,19 @@ def auto_ghs_params(
     hp = 0.93 - 0.17 * t_hdr
 
     dr_hi = (hi - sky_med) / eff_sig
-    sp_cap = 0.45 * target_sky
+    # SNR-adaptive damping for deep high-SNR stacks (dr_hi >= 36, e.g. 200-1000+
+    # frames): prevents low sky_sig from exaggerating subtle BE residuals into
+    # sky mottling and keeps H-alpha crimson / OIII core depth intact, while
+    # leaving ~50-frame stacks (dr_hi ~ 32) completely invariant (damp == 0).
+    high_snr_damp = (
+        float(np.clip((dr_hi - 36.0) / 16.0, 0.0, 1.0)) if snr_adaptive else 0.0
+    )
+    eff_target_sky = float(target_sky) * (1.0 - 0.25 * high_snr_damp)
+    eff_b1 = float(b1) * (1.0 - 0.375 * high_snr_damp)
+    sp_cap = 0.45 * eff_target_sky
+    k_min = 2.0 + 0.55 * high_snr_damp
     k_ideal = dr_hi * sp_cap / max(1.0 - sp_cap, 1e-9)
-    k_black = float(np.clip(k_ideal, 2.0, 2.8))
+    k_black = float(np.clip(k_ideal, k_min, 2.8))
     lo = sky_med - k_black * eff_sig
 
     x_sky = float(np.clip((sky_med - lo) / max(hi - lo, 1e-12), 1e-5, 0.95))
@@ -1210,8 +1222,8 @@ def auto_ghs_params(
     sp_arr = np.array([sp1], dtype=np.float32)
     for _ in range(28):
         mid = 0.5 * (lo_d + hi_d)
-        val = float(ghs_payne_curve(sp_arr, mid, sp1, b1, 0.0, hp)[0])
-        if val < target_sky:
+        val = float(ghs_payne_curve(sp_arr, mid, sp1, eff_b1, 0.0, hp)[0])
+        if val < eff_target_sky:
             lo_d = mid
         else:
             hi_d = mid
@@ -1229,10 +1241,11 @@ def auto_ghs_params(
         gamma=gamma,
         sp1=sp1,
         d1=d1,
-        b1=b1,
+        b1=eff_b1,
         hp=hp,
-        target_sky=target_sky,
+        target_sky=eff_target_sky,
         degenerate=False,
+        high_snr_damp=high_snr_damp,
     )
 
 
@@ -1258,17 +1271,19 @@ def auto_ghs_stretch(
     border_frac: float = 0.06,
     params: AutoGHSParams | None = None,
     return_params: bool = False,
+    snr_adaptive: bool = True,
 ) -> np.ndarray | tuple[np.ndarray, AutoGHSParams]:
     """AutoGHS3 colour-preserving stretch for deep-sky linear masters.
 
     Pure float transform returning values in ``[0, 1]`` (with original non-finite
     pixels preserved as NaN).  Applies adaptive ``k_black`` + low-DR toe guard,
     2-pass Payne GHS with SNR-masked midtone contrast lift and SNR-masked
-    saturation boost so sky noise stays clean near ``target_sky`` (~9.7/255).
+    saturation boost so sky noise stays clean near ``target_sky`` (~9.7/255),
+    plus high-SNR damping (``high_snr_damp``) for deep multi-hundred-frame stacks.
     """
     arr = np.asarray(image, dtype=np.float32)
     p = params if params is not None else auto_ghs_params(
-        arr, target_sky=target_sky, border_frac=border_frac
+        arr, target_sky=target_sky, border_frac=border_frac, snr_adaptive=snr_adaptive
     )
 
     valid_all = np.isfinite(arr)
@@ -1294,19 +1309,24 @@ def auto_ghs_stretch(
     )
 
     sig_for_mask = p.sky_sig if p.sky_sig > 1e-9 else max(span * 1e-3, 1e-6)
-    need_mask = (contrast_d > 0.0) or (arr.ndim == 3 and abs(sat_boost - 1.0) > 1e-4)
+    damp = float(getattr(p, "high_snr_damp", 0.0)) if snr_adaptive else 0.0
+    eff_contrast_d = float(contrast_d) * (1.0 - 0.65 * damp)
+    low_snr = 1.5 + 1.7 * damp
+    high_snr = 6.0 + 3.5 * damp
+    sp2 = 0.22 + 0.06 * damp
+    need_mask = (eff_contrast_d > 0.0) or (arr.ndim == 3 and abs(sat_boost - 1.0) > 1e-4)
     if need_mask:
         from astrostack.wavelets import snr_mask
 
         mask = snr_mask(
-            lum_safe, sig_for_mask, low_snr=1.5, high_snr=6.0, smooth_px=16
+            lum_safe, sig_for_mask, low_snr=low_snr, high_snr=high_snr, smooth_px=16
         )
     else:
         mask = None
 
-    if contrast_d > 0.0 and mask is not None:
+    if eff_contrast_d > 0.0 and mask is not None:
         y2 = _eval_curve_fast(
-            y1, lambda t: ghs_payne_curve(t, float(contrast_d), 0.22, 1.5, 0.05, p.hp)
+            y1, lambda t: ghs_payne_curve(t, eff_contrast_d, sp2, 1.5, 0.05, p.hp)
         )
         y_lum = np.clip(y1 + mask * (y2 - y1), 0.0, 1.0).astype(np.float32)
     else:
