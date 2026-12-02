@@ -400,3 +400,21 @@ def test_suppress_star_chromatic_fringe_fixes_red_blue_bloat_keeps_red_stars_and
     sub_g4 = out2[..., 1] - (60.0 + 1.0 * neb_halpha)
     assert 0.90 <= float(np.median(sub_r4[ap4_sig] / np.maximum(sub_g4[ap4_sig], 1.0))) <= 1.25
     assert float(np.median(out2[..., 0][ap4] / np.maximum(out2[..., 1][ap4], 1.0))) >= 1.85
+
+
+def test_fringe_counter_ignores_subpixel_rounding_noise() -> None:
+    """FRINGESU counts meaningful fringe adjustments, not 1e-6 rounding dust on 65k ADU pixels."""
+    from astrostack.color_calib import suppress_star_chromatic_fringe
+
+    rng = np.random.default_rng(113)
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    img = rng.normal(2000.0, 0.5, size=(h, w, 3)).astype(np.float32)
+    r = np.hypot(yy - 128.0, xx - 128.0)
+    # Neutral star with negligible <0.05 ADU dispersion: FRINGESU count must be 0
+    g = 8000.0 * np.exp(-(r ** 2) / (2.0 * 1.8 ** 2))
+    img[..., 0] += g
+    img[..., 1] += g
+    img[..., 2] += g
+    _, n_adj = suppress_star_chromatic_fringe(img)
+    assert n_adj == 0

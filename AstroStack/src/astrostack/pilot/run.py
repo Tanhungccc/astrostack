@@ -129,13 +129,122 @@ def _report(callback, msg: str, frac: float) -> None:
         _LOG.warning("pilot: progress callback raised; continuing", exc_info=True)
 
 
+def _inspect_light_signature(path: Path) -> tuple[str, int, int, int, bool]:
+    """Read FITS header-only light signature: (kind, naxis1, naxis2, naxis3, has_bayer)."""
+    from astropy.io import fits as _fits
+
+    try:
+        hdr = _fits.getheader(path, 0)
+        naxis = int(hdr.get("NAXIS", 0) or 0)
+        if naxis == 0:
+            # Compressed FITS store image dimensions in HDU[1]
+            try:
+                hdr1 = _fits.getheader(path, 1)
+                znaxis = int(hdr1.get("ZNAXIS", hdr1.get("NAXIS", 0)) or 0)
+                if znaxis > 0:
+                    w = int(hdr1.get("ZNAXIS1", hdr1.get("NAXIS1", 0)) or 0)
+                    h = int(hdr1.get("ZNAXIS2", hdr1.get("NAXIS2", 0)) or 0)
+                    c = int(hdr1.get("ZNAXIS3", hdr1.get("NAXIS3", 1)) or 1) if znaxis >= 3 else 1
+                    has_bayer = bool(hdr1.get("BAYERPAT") or hdr.get("BAYERPAT"))
+                    kind = "raw2d" if (znaxis == 2 and w > 0 and h > 0) else f"cube{znaxis}d"
+                    return (kind, w, h, c, has_bayer)
+            except Exception:
+                pass
+            return ("empty0d", 0, 0, 0, False)
+        w = int(hdr.get("NAXIS1", 0) or 0)
+        h = int(hdr.get("NAXIS2", 0) or 0)
+        c = int(hdr.get("NAXIS3", 1) or 1) if naxis >= 3 else 1
+        has_bayer = bool(hdr.get("BAYERPAT"))
+        if naxis == 2 and w > 0 and h > 0:
+            return ("raw2d", w, h, 1, has_bayer)
+        return (f"cube{naxis}d", w, h, c, has_bayer)
+    except Exception:
+        return ("unreadable", 0, 0, 0, False)
+
+
+def filter_homogeneous_lights(
+    frames: Sequence[Path],
+    *,
+    return_report: bool = False,
+):
+    """Pre-check FITS header homogeneity (``NAXIS``, ``NAXIS1/2/3``, ``BAYERPAT``).
+
+    Detects stacked 3D RGB masters or mismatched-size leftovers sitting inside a
+    raw lights folder BEFORE ``analyze`` / Quality Gate runs, filtering to the
+    dominant raw 2D light group with a loud warning (or failing fast with an
+    explicit ``StackError`` when inputs are hopelessly heterogeneous).
+    """
+    import sys as _sys_hom
+
+    paths = [Path(f) for f in frames]
+    if len(paths) < 2:
+        return (paths, None) if return_report else paths
+
+    sigs = [_inspect_light_signature(p) for p in paths]
+    if any(s[0] in ("empty0d", "unreadable") for s in sigs):
+        valid = [(p, s) for p, s in zip(paths, sigs) if s[0] not in ("empty0d", "unreadable")]
+        if not valid:
+            return (paths, None) if return_report else paths
+    distinct = set(sigs)
+    if len(distinct) <= 1:
+        return (paths, None) if return_report else paths
+
+    groups: dict[tuple[str, int, int, int, bool], list[int]] = {}
+    for idx, s in enumerate(sigs):
+        groups.setdefault(s, []).append(idx)
+
+    raw_sigs = {k: v for k, v in groups.items() if k[0] == "raw2d"}
+    if not raw_sigs:
+        summary = ", ".join(f"{k}:{len(v)}" for k, v in groups.items())
+        raise StackError(
+            "pilot: input frames are not homogeneous raw 2D lights and have conflicting "
+            f"dimensions/layers ({summary}). Remove pre-stacked or mismatched files."
+        )
+
+    dom_sig = max(raw_sigs, key=lambda k: (len(raw_sigs[k]), int(k[4]), -raw_sigs[k][0]))
+    dom_indices = raw_sigs[dom_sig]
+    other_raw_cnt = sum(len(v) for k, v in raw_sigs.items() if k != dom_sig)
+    # Fail fast if raw 2D lights themselves are irreconcilably split (no >= 75% majority)
+    if other_raw_cnt > 0 and len(dom_indices) < max(2, int(0.75 * (len(dom_indices) + other_raw_cnt))):
+        summary = ", ".join(f"{k}:{len(v)}" for k, v in groups.items())
+        raise StackError(
+            "pilot: mixed light frame dimensions/CFA signatures with no clear dominant "
+            f"raw group ({summary}) — separate sessions before stacking."
+        )
+
+    keep_set = set(dom_indices)
+    kept = [paths[i] for i in dom_indices]
+    dropped = [
+        {"name": paths[i].name, "signature": list(sigs[i])}
+        for i in range(len(paths))
+        if i not in keep_set
+    ]
+    sample_names = ", ".join(d["name"] for d in dropped[:5])
+    if len(dropped) > 5:
+        sample_names += f", ... (+{len(dropped) - 5})"
+    msg = (
+        f"astrostack: WARNING: dropped {len(dropped)} non-matching file(s) from input "
+        f"[{sample_names}] (kept {len(kept)} homogeneous raw {dom_sig[1]}x{dom_sig[2]} "
+        f"{'CFA' if dom_sig[4] else 'mono'} frames)."
+    )
+    print(msg, file=_sys_hom.stderr, flush=True)
+    _LOG.warning(msg)
+    report = {
+        "kept_count": len(kept),
+        "dominant_signature": list(dom_sig),
+        "dropped": dropped,
+    }
+    return (kept, report) if return_report else kept
+
+
 def resolve_frames(inputs: Any) -> list[Path]:
     """Frames from a directory, a glob, or an explicit list — never a guess.
 
     ``find_fits_files`` is the discovery the CLI uses, so ``run`` sees exactly the
     frames ``astrostack stack`` would see (parity starts here, not in the
     combiner).  An empty result raises: an empty session must not "succeed" by
-    stacking nothing.
+    stacking nothing. Performs header-only light homogeneity filtering so stray
+    stacked 3D cubes or mismatched files are caught immediately.
     """
     if isinstance(inputs, (str, Path)):
         p = Path(inputs)
@@ -149,7 +258,7 @@ def resolve_frames(inputs: Any) -> list[Path]:
             f"pilot.run: no FITS frames found for {inputs!r} — refusing to "
             "produce an empty master (and refusing to fall back to another "
             "engine)")
-    return files
+    return filter_homogeneous_lights(files)
 
 
 def _first_header(frames: Sequence[Path]) -> dict:
@@ -906,6 +1015,7 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
     frames, unpack_info = _unpack_fits(
         frames, out.parent / f".{out.stem}_unpack_cache"
     )
+    frames, homogeneity_info = filter_homogeneous_lights(frames, return_report=True)
     filter_mix_info: dict[str, Any] | None = None
     if len(frames) >= 2:
         try:
@@ -1438,6 +1548,8 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             "'two sources of truth')")
 
     facts = _engine_facts(out)
+    if homogeneity_info is not None:
+        facts["input_homogeneity"] = homogeneity_info
     if filter_mix_info is not None:
         facts["filter_mix"] = filter_mix_info
     all_calib_skipped = list(pre_calib_skipped) + list(calib_skipped)

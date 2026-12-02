@@ -766,3 +766,33 @@ def test_registration_cache_reused_on_rerun(tmp_path, capsys):
     run(frames, out, analysis=an, overwrite=True, on_self_check="record")
     captured = capsys.readouterr()
     assert "reusing persisted registration estimates" in captured.err
+
+
+def test_resolve_frames_filters_stray_3d_rgb_master_from_raw_folder(tmp_path, capsys):
+    """M87 regression: stray 3D stacked FITS inside raw folder is dropped cleanly with warning."""
+    from astropy.io import fits
+
+    raw_frames = _grbg_session(tmp_path, n=4)
+    stray = tmp_path / "r_M87_stacked_GraXpert.fits"
+    fits.PrimaryHDU(np.zeros((3, 40, 40), dtype=np.float32)).writeto(stray, overwrite=True)
+
+    got = resolve_frames(tmp_path)
+    err = capsys.readouterr().err
+    assert [p.name for p in got] == [p.name for p in raw_frames]
+    assert "r_M87_stacked_GraXpert.fits" in err
+
+
+def test_pilot_run_fails_fast_on_heterogeneous_mixed_frames(tmp_path, monkeypatch):
+    """Irreconcilable mixed frame dimensions fail before analyze/quality gate executes."""
+    from astropy.io import fits
+
+    for i, (h, w) in enumerate(((48, 48), (64, 64))):
+        hdu = fits.PrimaryHDU(np.full((h, w), 900, dtype=np.uint16))
+        hdu.header["BAYERPAT"] = "GRBG"
+        hdu.writeto(tmp_path / f"f{i}.fit", overwrite=True)
+
+    called = []
+    monkeypatch.setattr("astrostack.pilot.run.analyze", lambda *a, **k: called.append(1))
+    with pytest.raises(StackError, match="mixed light frame dimensions"):
+        run(tmp_path, tmp_path / "out.fits", overwrite=True)
+    assert called == []

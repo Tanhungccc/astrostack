@@ -377,8 +377,12 @@ def _fit_background_surface(
     channel: int,
     image_shape: tuple[int, int],
 ) -> tuple[np.ndarray, float]:
-    height, width = image_shape
-    patch_size = min(64, height, width)
+    height, width = int(image_shape[0]), int(image_shape[1])
+    if height <= 0 or width <= 0:
+        raise StackError(
+            f"Background fit refused on degenerate image shape {image_shape}."
+        )
+    patch_size = max(1, min(64, height, width))
     row_count = max(2, min(7, height // patch_size))
     column_count = max(2, min(7, width // patch_size))
     y_starts = np.unique(

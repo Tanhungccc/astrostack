@@ -4135,10 +4135,30 @@ def _estimate_registrations(
                         (sm_sp[1, 0] * cx + sm_sp[1, 1] * cy + sm_sp[1, 2] - cy) * scale
                     )
                     phase = estimate_translation_hierarchical(reference, moving)
-                    phase_dx = float(phase.dx) * scale
-                    phase_dy = float(phase.dy) * scale
+                    gated_phase, _ = _support_gate_translation(
+                        reference,
+                        moving,
+                        RegistrationEstimate(
+                            source_map=(
+                                (1.0, 0.0, phase.dx * scale),
+                                (0.0, 1.0, phase.dy * scale),
+                            ),
+                            response=phase.response,
+                            method="PHASE_FALLBACK",
+                            dx=phase.dx,
+                            dy=phase.dy,
+                        ),
+                        scale=scale,
+                        name=path.name,
+                        tally=None,
+                    )
+                    phase_dx = float(gated_phase.source_map[0][2])
+                    phase_dy = float(gated_phase.source_map[1][2])
                     diff_px = float(np.hypot(center_dx - phase_dx, center_dy - phase_dy))
-                    if diff_px <= 5.0:
+                    if gated_phase.reg_state == "unreliable" and n_pairs >= 4:
+                        # Phase collapsed and could not place stars; keep star fit.
+                        agree = True
+                    elif gated_phase.reg_state != "unreliable" and diff_px <= 5.0:
                         agree = True
                     else:
                         source_map = None
@@ -7907,6 +7927,34 @@ def stack_fits(
                 f"{estimate.source_map[1][1]:.7f},"
                 f"{estimate.source_map[1][2]:.4f}"
             )
+        if not drizzle and registrations:
+            try:
+                from astrostack.fits_meta import inscribed_coverage_border_from_maps
+
+                _reg_maps = [
+                    (
+                        (
+                            float(est.source_map[0][0]),
+                            float(est.source_map[0][1]),
+                            float(est.source_map[0][2]),
+                        ),
+                        (
+                            float(est.source_map[1][0]),
+                            float(est.source_map[1][1]),
+                            float(est.source_map[1][2]),
+                        ),
+                    )
+                    for est in registrations
+                ]
+                _cl, _cr, _ct, _cb = inscribed_coverage_border_from_maps(
+                    _reg_maps, int(stack_shape[-2]), int(stack_shape[-1])
+                )
+                header["CROPTOP"] = (_ct, "Safe 85%-coverage inscribed crop top px")
+                header["CROPBOT"] = (_cb, "Safe 85%-coverage inscribed crop bottom px")
+                header["CROPLEFT"] = (_cl, "Safe 85%-coverage inscribed crop left px")
+                header["CROPRIGHT"] = (_cr, "Safe 85%-coverage inscribed crop right px")
+            except Exception:
+                pass
     header.add_history(
         "AstroStack: non-finite pixels were excluded from frame combination."
     )

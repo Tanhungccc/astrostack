@@ -353,22 +353,10 @@ def registration_shifts_from_history(header) -> dict | None:
             "n": len(full)}
 
 
-def coverage_border_from_history(header, shape) -> tuple[int, int, int, int] | None:
-    """``(left, right, top, bottom)`` margins where coverage < 100 % (card 148).
-
-    The engine stamps each registered frame's affine map into HISTORY as
-    ``REG nnnn map0=a,b,tx`` / ``map1=c,d,ty`` (fixed format).  The pixels
-    where EVERY warped frame contributes are the INTERSECTION of the warped
-    footprints; everything outside it is the dither border — measured on the
-    20-frame Helix LP session as ~78 px left / ~60 px top / ~56 px bottom of
-    1.4-1.65x noise that biased the background fit into a central "dome"
-    (user audit 2026-11-24).  Cropping that border BEFORE the background fit
-    is what keeps the QUAD surface honest.
-
-    Returns None when no transform lines are found (nothing to compute from)
-    — an absent measurement is never a zero border.
-    """
-    import math
+def _parse_reg_maps_from_history(
+    header,
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float]]]:
+    """Parse ``REG nnnn map0/map1`` inverse affine transforms from FITS HISTORY."""
     import re
 
     pat = re.compile(r"REG (\d+) map([01])=(-?[\d.]+),(-?[\d.]+),(-?[\d.]+)")
@@ -376,32 +364,57 @@ def coverage_border_from_history(header, shape) -> tuple[int, int, int, int] | N
     for card in header.get("HISTORY", []):
         m = pat.match(str(card).strip())
         if m:
-            idx, row = int(m.group(1)), m.group(2)   # row stays "0"/"1"
+            idx, row = int(m.group(1)), m.group(2)
             frames.setdefault(idx, {})[row] = (
-                float(m.group(3)), float(m.group(4)), float(m.group(5)))
-    full = [tr for tr in frames.values() if "0" in tr and "1" in tr]
+                float(m.group(3)),
+                float(m.group(4)),
+                float(m.group(5)),
+            )
+    return [
+        (tr["0"], tr["1"])
+        for tr in frames.values()
+        if "0" in tr and "1" in tr
+    ]
+
+
+def coverage_border_from_history(header, shape) -> tuple[int, int, int, int] | None:
+    """``(left, right, top, bottom)`` margins where coverage < 100 % (card 148).
+
+    The engine stamps each registered frame's affine map into HISTORY as
+    ``REG nnnn map0=a,b,tx`` / ``map1=c,d,ty`` (fixed format). For pure
+    translations this is the exact 100 % footprint intersection; for rotated
+    frames we shrink to the inner inscribed quad bounds rather than the outer
+    bounding box so corner wedges are not left inside the crop.
+    """
+    import math
+
+    full = _parse_reg_maps_from_history(header)
     if not full:
         return None
     H, W = int(shape[0]), int(shape[1])
     min_x, min_y, max_x, max_y = 0.0, 0.0, float(W), float(H)
-    for (a, b, tx), (c, d, ty) in ( (tr["0"], tr["1"]) for tr in full ):
-        # The REG map is the resampling INVERSE map (canvas -> frame): a
-        # canvas pixel (x, y) samples the frame at (a*x + b*y + tx, ...).
-        # So the canvas region a frame COVERS is the preimage of the source
-        # rectangle: x = M^-1 (s - t) over the four source corners.  (Getting
-        # the direction backwards puts the crop on the wrong edge -- the tx
-        # = -78 frames leave the LEFT band uncovered, matching the measured
-        # noisy left edge, card 148.)
+    for (a, b, tx), (c, d, ty) in full:
         det = a * d - b * c
         if abs(det) < 1e-12:
             return None
-        xs, ys = [], []
+        pts = []
         for (sx, sy) in ((0, 0), (W, 0), (0, H), (W, H)):
             ux, uy = sx - tx, sy - ty
-            xs.append((d * ux - b * uy) / det)
-            ys.append((-c * ux + a * uy) / det)
-        min_x, max_x = max(min_x, min(xs)), min(max_x, max(xs))
-        min_y, max_y = max(min_y, min(ys)), min(max_y, max(ys))
+            pts.append(((d * ux - b * uy) / det, (-c * ux + a * uy) / det))
+        # pts order: TL(0,0), TR(W,0), BL(0,H), BR(W,H)
+        if abs(b) > 1e-6 or abs(c) > 1e-6:
+            # Inner inscribed axis-aligned span of the rotated quad
+            q_min_x = max(pts[0][0], pts[2][0])
+            q_max_x = min(pts[1][0], pts[3][0])
+            q_min_y = max(pts[0][1], pts[1][1])
+            q_max_y = min(pts[2][1], pts[3][1])
+        else:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            q_min_x, q_max_x = min(xs), max(xs)
+            q_min_y, q_max_y = min(ys), max(ys)
+        min_x, max_x = max(min_x, q_min_x), min(max_x, q_max_x)
+        min_y, max_y = max(min_y, q_min_y), min(max_y, q_max_y)
     left = int(max(0, math.ceil(min_x)))
     right = int(max(0, math.ceil(W - max_x)))
     top = int(max(0, math.ceil(min_y)))
@@ -409,6 +422,88 @@ def coverage_border_from_history(header, shape) -> tuple[int, int, int, int] | N
     if left + right >= W or top + bottom >= H:
         return None
     return left, right, top, bottom
+
+
+def _detect_legacy_edge_trim(
+    arr: np.ndarray, *, max_edge_frac: float = 0.15
+) -> tuple[int, int, int, int]:
+    """Detect partial-coverage / steep chromatic sky-wedge borders on legacy masters.
+
+    Used only when ``CROPTOP/CROPBOT/CROPLEFT/CROPRIGHT`` are absent. Walks in
+    ``16 px`` strips inward from each edge (up to ``<= 15%`` of that dimension)
+    and trims contiguous strips that show either >18% elevated high-frequency sky
+    noise OR an empty-sky chromatic shift >1.15x MAD relative to the inner edge
+    anchor (never trimming smooth emission/reflection nebulae whose G rises).
+    """
+    hwc = np.moveaxis(arr, 0, -1) if (arr.ndim == 3 and arr.shape[0] == 3 and arr.shape[-1] != 3) else arr
+    if hwc.ndim != 3 or hwc.shape[-1] != 3:
+        return (0, 0, 0, 0)
+    H, W, _ = hwc.shape
+    if H < 256 or W < 256:
+        return (0, 0, 0, 0)
+
+    lum = (
+        0.2126 * hwc[..., 0] + 0.7152 * hwc[..., 1] + 0.0722 * hwc[..., 2]
+    ).astype(np.float32)
+    dx = np.abs(np.diff(lum, axis=1, prepend=lum[:, :1]))
+    core_dx = dx[H // 4 : 3 * H // 4, W // 4 : 3 * W // 4]
+    core_dx_fin = core_dx[np.isfinite(core_dx)]
+    if core_dx_fin.size < 64:
+        return (0, 0, 0, 0)
+    core_hf = float(np.median(core_dx_fin))
+    core_g = hwc[H // 4 : 3 * H // 4, W // 4 : 3 * W // 4, 1]
+    core_g_fin = core_g[np.isfinite(core_g)]
+    if core_g_fin.size < 64 or core_hf <= 1e-6:
+        return (0, 0, 0, 0)
+    c_mad_g = float(1.4826 * np.median(np.abs(core_g_fin - np.median(core_g_fin))))
+    if c_mad_g <= 1e-6:
+        return (0, 0, 0, 0)
+
+    step = 16
+    trims: list[int] = []
+    for edge in ("left", "right", "top", "bot"):
+        dim = W if edge in ("left", "right") else H
+        max_px = min(int(float(max_edge_frac) * dim), dim // 4)
+        n_steps = max_px // step
+        if n_steps < 3:
+            trims.append(0)
+            continue
+        strips: list[tuple[float, float, float, float]] = []
+        for k in range(n_steps + 1):
+            off = k * step
+            if edge == "top":
+                st, sd = hwc[off : off + step], dx[off : off + step]
+            elif edge == "bot":
+                st, sd = hwc[H - off - step : H - off], dx[H - off - step : H - off]
+            elif edge == "left":
+                st, sd = hwc[:, off : off + step], dx[:, off : off + step]
+            else:
+                st, sd = hwc[:, W - off - step : W - off], dx[:, W - off - step : W - off]
+            l_s = 0.2126 * st[..., 0] + 0.7152 * st[..., 1] + 0.0722 * st[..., 2]
+            fin = np.isfinite(l_s)
+            if int(fin.sum()) < 32:
+                strips.append((999.0, 0.0, 0.0, 0.0))
+                continue
+            thr = float(np.percentile(l_s[fin], 60.0))
+            m = fin & (l_s <= thr)
+            hf_r = float(np.median(sd[m]) / core_hf)
+            g_m = float(np.median(st[..., 1][m]))
+            rg_m = float(np.median(st[..., 0][m] - st[..., 1][m]))
+            bg_m = float(np.median(st[..., 2][m] - st[..., 1][m]))
+            strips.append((hf_r, g_m, rg_m, bg_m))
+        _, anc_g, anc_rg, anc_bg = strips[-1]
+        trim_k = 0
+        for k in range(n_steps):
+            hf_r, g_m, rg_m, bg_m = strips[k]
+            noise_bad = hf_r > 1.18
+            flat_sky = abs(g_m - anc_g) <= 2.0 * c_mad_g
+            chroma_jump = max(abs(rg_m - anc_rg), abs(bg_m - anc_bg)) > 1.15 * c_mad_g
+            if noise_bad or (flat_sky and chroma_jump):
+                trim_k = k + 1
+            else:
+                break
+        trims.append(trim_k * step)
+    return trims[0], trims[1], trims[2], trims[3]
 
 
 def run_auto_finish(
@@ -679,28 +774,87 @@ def _run_auto_finish_inner(
     be_input = input_stack
     if crop_edges:
         try:
+            from astrostack.fits_meta import (
+                clamp_crop_border,
+                inscribed_coverage_border_from_maps,
+            )
+
             with open_fits(input_stack, memmap=False) as _hd:
                 _arr = np.asarray(_hd[0].data, dtype=np.float32)
                 _hdr = _hd[0].header
-            _border = coverage_border_from_history(_hdr, _arr.shape[-2:])
-            if _border and any(_border):
-                _l, _r, _t, _b = _border
-                # Alt-Az field rotation leaves low-SNR corner wedges right inside the
-                # 100%-coverage bounding box; trim an extra 28 px margin when dither > 32 px.
-                _extra = 28 if max(_l, _r, _t, _b) > 32 else 0
-                _l, _r, _t, _b = _l + _extra, _r + _extra, _t + _extra, _b + _extra
-                if _arr.ndim == 3 and _arr.shape[0] == 3 and _arr.shape[-1] != 3:
-                    _cropped = _arr[:, _t:_arr.shape[1] - _b or None,
-                                    _l:_arr.shape[2] - _r or None]
+            _H, _W = int(_arr.shape[-2]), int(_arr.shape[-1])
+            _has_explicit_crop = all(
+                k in _hdr for k in ("CROPTOP", "CROPBOT", "CROPLEFT", "CROPRIGHT")
+            )
+            _l = _r = _t = _b = 0
+            _from_history = False
+            if _has_explicit_crop:
+                _l, _r, _t, _b = clamp_crop_border(
+                    int(_hdr["CROPLEFT"]),
+                    int(_hdr["CROPRIGHT"]),
+                    int(_hdr["CROPTOP"]),
+                    int(_hdr["CROPBOT"]),
+                    _H,
+                    _W,
+                )
+                _from_history = True
+            else:
+                _reg_maps = _parse_reg_maps_from_history(_hdr)
+                _has_rot = any(
+                    abs(b) > 0.02 or abs(c) > 0.02 for (_a, b, _tx), (c, _d, _ty) in _reg_maps
+                )
+                if _reg_maps and _has_rot:
+                    _l, _r, _t, _b = inscribed_coverage_border_from_maps(
+                        _reg_maps, _H, _W, min_cov_frac=0.85, safety_clamp=True
+                    )
+                    _from_history = True
                 else:
-                    _cropped = _arr[_t:_arr.shape[0] - _b or None,
-                                    _l:_arr.shape[1] - _r or None]
+                    _border = coverage_border_from_history(_hdr, (_H, _W))
+                    if _border and any(_border):
+                        _l, _r, _t, _b = _border
+                        _extra = 28 if max(_l, _r, _t, _b) > 32 else 0
+                        _l, _r, _t, _b = clamp_crop_border(
+                            _l + _extra, _r + _extra, _t + _extra, _b + _extra, _H, _W
+                        )
+                        _from_history = True
+                    elif _reg_maps:
+                        _l, _r, _t, _b = inscribed_coverage_border_from_maps(
+                            _reg_maps, _H, _W, min_cov_frac=0.85, safety_clamp=True
+                        )
+                        _from_history = True
+
+            _y0, _y1 = _t, _H - _b
+            _x0, _x1 = _l, _W - _r
+            if _arr.ndim == 3 and _arr.shape[0] == 3 and _arr.shape[-1] != 3:
+                _cur = _arr[:, _y0:_y1, _x0:_x1]
+            else:
+                _cur = _arr[_y0:_y1, _x0:_x1]
+
+            if not _has_explicit_crop:
+                _tl, _tr, _tt, _tb = _detect_legacy_edge_trim(_cur)
+                if _tl or _tr or _tt or _tb:
+                    _nl, _nr, _nt, _nb = clamp_crop_border(
+                        _l + _tl, _r + _tr, _t + _tt, _b + _tb, _H, _W
+                    )
+                    _l, _r, _t, _b = _nl, _nr, _nt, _nb
+                    if _arr.ndim == 3 and _arr.shape[0] == 3 and _arr.shape[-1] != 3:
+                        _cur = _arr[:, _t : _H - _b, _l : _W - _r]
+                    else:
+                        _cur = _arr[_t : _H - _b, _l : _W - _r]
+
+            if any((_l, _r, _t, _b)) and _cur.shape[-2] >= 1 and _cur.shape[-1] >= 1:
                 _cp = tmp_dir / "crop.fits"
-                _fits.PrimaryHDU(np.asarray(_cropped, dtype=np.float32),
-                                 header=_hdr).writeto(_cp, overwrite=True)
+                _fits.PrimaryHDU(np.asarray(_cur, dtype=np.float32), header=_hdr).writeto(
+                    _cp, overwrite=True
+                )
                 be_input = _cp
-                crop_info = {"left": _l, "right": _r, "top": _t, "bottom": _b,
-                             "n_frames_transforms": len(_border) and _l >= 0}
+                crop_info = {
+                    "left": _l,
+                    "right": _r,
+                    "top": _t,
+                    "bottom": _b,
+                    "n_frames_transforms": _from_history,
+                }
         except Exception as exc:
             crop_info = {"error": f"{type(exc).__name__}: {exc}"}
             log.warning("finish crop skipped (%s) — running uncropped", exc)

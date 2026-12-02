@@ -948,6 +948,7 @@ def suppress_star_chromatic_fringe(
     str_w = np.float32(np.clip(strength, 0.0, 1.0)) * annulus_w
     out = arr.copy()
     n_adj = 0
+    min_abs_adj = np.float32(0.5 if img_max > 20.0 else 1e-4)
     for ch, ref_ratio, tol in ((0, rg_ref, float(r_tol)), (2, bg_ref, float(b_tol))):
         s_ch = S[..., ch]
         cap = s_g_pos * ref_ratio * np.float32(tol)
@@ -963,5 +964,7 @@ def suppress_star_chromatic_fringe(
                 )
                 new_plane = np.maximum(new_plane, floor_r)
             out[..., ch] = np.where(fin_all, new_plane, arr[..., ch])
-            n_adj += int((out[..., ch] < safe[..., ch] - 1e-6).sum())
+            diff_ch = safe[..., ch] - out[..., ch]
+            sig_thr = np.maximum(min_abs_adj, np.float32(0.01) * np.abs(safe[..., ch]))
+            n_adj += int((fin_all & (diff_ch > sig_thr)).sum())
     return out.astype(np.float32, copy=False), n_adj

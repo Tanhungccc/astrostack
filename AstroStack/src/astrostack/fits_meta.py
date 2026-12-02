@@ -444,3 +444,131 @@ def detect_filter_groups(
         dominant_filter=dominant,
         is_mixed=is_mixed,
     )
+
+
+def clamp_crop_border(
+    left: int,
+    right: int,
+    top: int,
+    bottom: int,
+    height: int,
+    width: int,
+    *,
+    max_edge_frac: float = 0.25,
+    min_keep_frac: float = 0.50,
+    min_dim_px: int = 64,
+) -> tuple[int, int, int, int]:
+    """Enforce hard safety bounds on finish edge cropping.
+
+    Guarantees each edge trims at most ``max_edge_frac`` (25%) while retaining
+    at least ``max(min_dim_px, ceil(min_keep_frac * dim))`` pixels in both
+    height and width so empty slices or zero-division errors cannot occur.
+    """
+    import math
+
+    H, W = int(height), int(width)
+    if H < int(min_dim_px) or W < int(min_dim_px):
+        return (0, 0, 0, 0)
+
+    def _clamp_axis(a: int, b: int, dim: int) -> tuple[int, int]:
+        a = max(0, int(a))
+        b = max(0, int(b))
+        cap = int(math.floor(float(max_edge_frac) * dim))
+        a = min(a, cap)
+        b = min(b, cap)
+        min_keep = max(int(min_dim_px), int(math.ceil(float(min_keep_frac) * dim)))
+        max_sum = max(0, dim - min_keep)
+        if a + b > max_sum and (a + b) > 0:
+            scale = max_sum / float(a + b)
+            a = int(math.floor(a * scale))
+            b = int(math.floor(b * scale))
+        return a, b
+
+    l_c, r_c = _clamp_axis(left, right, W)
+    t_c, b_c = _clamp_axis(top, bottom, H)
+    return l_c, r_c, t_c, b_c
+
+
+def inscribed_coverage_border_from_maps(
+    maps: Sequence[tuple[tuple[float, float, float], tuple[float, float, float]]],
+    height: int,
+    width: int,
+    *,
+    min_cov_frac: float = 0.85,
+    grid_step: int = 8,
+    safety_clamp: bool = True,
+) -> tuple[int, int, int, int]:
+    """Maximum-area inscribed rectangle having >= ``min_cov_frac`` center coverage.
+
+    Each element of ``maps`` is ``((a, b, tx), (c, d, ty))`` mapping canvas
+    ``(x, y)`` to source ``(sx, sy)``. Evaluates coverage on a coarse grid and
+    solves the exact largest-rectangle-in-histogram problem in O(Hg * Wg) so
+    rotated Alt-Az session wedges are excluded cleanly without bounding-box bugs.
+    """
+    import math
+
+    H, W = int(height), int(width)
+    if H < 64 or W < 64 or not maps:
+        return (0, 0, 0, 0)
+    step = max(2, min(int(grid_step), H // 32, W // 32))
+    xs = np.arange(0, W, step, dtype=np.float32) + np.float32(0.5 * step)
+    ys = np.arange(0, H, step, dtype=np.float32) + np.float32(0.5 * step)
+    xs = np.minimum(xs, np.float32(W - 0.5))
+    ys = np.minimum(ys, np.float32(H - 0.5))
+    Hg, Wg = len(ys), len(xs)
+    if Hg == 0 or Wg == 0:
+        return (0, 0, 0, 0)
+
+    Xg = xs[None, :]
+    Yg = ys[:, None]
+    cov = np.zeros((Hg, Wg), dtype=np.int32)
+    w_lim = np.float32(W - 1.0)
+    h_lim = np.float32(H - 1.0)
+    for (a, b, tx), (c, d, ty) in maps:
+        sx = np.float32(a) * Xg + np.float32(b) * Yg + np.float32(tx)
+        sy = np.float32(c) * Xg + np.float32(d) * Yg + np.float32(ty)
+        cov += (sx >= 0.0) & (sx <= w_lim) & (sy >= 0.0) & (sy <= h_lim)
+
+    c_y0, c_y1 = Hg // 4, max(Hg // 4 + 1, 3 * Hg // 4)
+    c_x0, c_x1 = Wg // 4, max(Wg // 4 + 1, 3 * Wg // 4)
+    center_box = cov[c_y0:c_y1, c_x0:c_x1]
+    ref_cov = int(np.percentile(center_box, 90)) if center_box.size else int(cov.max())
+    if ref_cov <= 0:
+        return (0, 0, 0, 0)
+    need = math.ceil(float(min_cov_frac) * ref_cov)
+    mask = cov >= need
+    if not mask.any():
+        return (0, 0, 0, 0)
+
+    heights = [0] * Wg
+    best_area = 0
+    best_box = (0, Wg - 1, 0, Hg - 1)
+    for r in range(Hg):
+        row = mask[r]
+        for c_idx in range(Wg):
+            heights[c_idx] = heights[c_idx] + 1 if row[c_idx] else 0
+        stack: list[tuple[int, int]] = []
+        for c_idx in range(Wg + 1):
+            cur_h = heights[c_idx] if c_idx < Wg else 0
+            start = c_idx
+            while stack and stack[-1][1] > cur_h:
+                prev_c, prev_h = stack.pop()
+                area = prev_h * (c_idx - prev_c)
+                if area > best_area:
+                    best_area = area
+                    best_box = (prev_c, c_idx - 1, r - prev_h + 1, r)
+                start = prev_c
+            stack.append((start, cur_h))
+
+    if best_area <= 0:
+        return (0, 0, 0, 0)
+    x0, x1, y0, y1 = best_box
+    pad = step // 2
+    left = 0 if x0 == 0 else int(x0 * step + pad)
+    right = 0 if x1 == Wg - 1 else int(max(0, W - (x1 + 1) * step + pad))
+    top = 0 if y0 == 0 else int(y0 * step + pad)
+    bottom = 0 if y1 == Hg - 1 else int(max(0, H - (y1 + 1) * step + pad))
+    if safety_clamp:
+        return clamp_crop_border(left, right, top, bottom, H, W)
+    return left, right, top, bottom
+

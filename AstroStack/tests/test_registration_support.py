@@ -834,3 +834,63 @@ def test_star_phase_fallback_is_gated_and_culled(tmp_path, monkeypatch) -> None:
     assert telemetry and telemetry[-1]["unreliable"] == 1 and telemetry[-1]["culled"] == 1
 
 
+def test_star_affine_not_discarded_by_collapsed_zero_lag_phase(tmp_path, monkeypatch) -> None:
+    """M87 regression: when raw phase collapses to (0,0), star affine is checked against gated phase."""
+    from types import SimpleNamespace
+    from astropy.io import fits
+
+    from astrostack import cfa as cfa_mod
+    from astrostack import fits_stack as fs_mod
+    from astrostack.registration import pipeline as reg_pipe
+
+    ref, mov = _planes(*COLLAPSE_TRUTH)
+
+    def _to_cfa(plane: np.ndarray) -> np.ndarray:
+        out = np.broadcast_to(plane[:, None, :, None], (plane.shape[0], 2, plane.shape[1], 2))
+        return out.reshape(plane.shape[0] * 2, plane.shape[1] * 2).astype(np.float32)
+
+    paths = []
+    for i, p in enumerate((ref, mov)):
+        fp = tmp_path / f"f{i}.fit"
+        hdu = fits.PrimaryHDU(_to_cfa(p))
+        hdu.header["BAYERPAT"] = "GRBG"
+        hdu.writeto(fp, overwrite=True)
+        paths.append(fp)
+
+    # Simulate M87 case: 3x3 correction matrix mov->ref inverted by correction_matrix_to_source_map
+    # gives source_map shift (COLLAPSE_TRUTH[1], COLLAPSE_TRUTH[0]) in mosaic px,
+    # low pair count so it hits the `else:` phase check while raw phase collapsed to (0,0).
+    M_corr = np.array(
+        [
+            [1.0, 0.0, -COLLAPSE_TRUTH[1] / 2.0],
+            [0.0, 1.0, -COLLAPSE_TRUTH[0] / 2.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    monkeypatch.setattr(
+        reg_pipe, "register_images",
+        lambda *a, **k: SimpleNamespace(transform_matrix=M_corr, confidence=0.75),
+    )
+    monkeypatch.setattr(reg_pipe, "affine_star_support", lambda *a, **k: (3, 0.15))
+    monkeypatch.setattr(
+        cfa_mod, "estimate_translation_hierarchical",
+        lambda r, m: fs_mod.RegistrationEstimate(
+            source_map=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+            response=1.0, method="PHASE_HIER", dx=0.0, dy=0.0,
+        ),
+    )
+
+    cfa_patterns = {p: "GRBG" for p in paths}
+    estimates = fs_mod._estimate_registrations(
+        paths, (ref.shape[0] * 2, ref.shape[1] * 2),
+        rgb_input=False, model="star",
+        saturation_limits={}, cfa_patterns=cfa_patterns,
+        workers=1, use_gpu=False,
+    )
+    assert len(paths) == 2 and len(estimates) == 2
+    assert estimates[1].method == "STAR"
+    assert abs(estimates[1].dx - COLLAPSE_TRUTH[1] / 2.0) <= 1.0
+    assert abs(estimates[1].dy - COLLAPSE_TRUTH[0] / 2.0) <= 1.0
+
+
