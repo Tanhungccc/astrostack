@@ -150,22 +150,35 @@ def should_engage_wavelet_hdr(rgb_hwc: np.ndarray) -> tuple[bool, float]:
 
     Requires:
       - Peak channel near saturation (``p99.9 >= 0.88``)
-      - Significant spatial core area (``mean(peak >= 0.82) >= 0.008``, not isolated stars)
+      - Significant contiguous HDR core area (``core_frac >= 0.0070`` AND
+        largest 8-connected component ``>= 0.0035`` of finite pixels so a cluster
+        of many isolated bright stars such as M45 Pleiades never triggers HDR)
       - High contrast over sky (``(p99.9 - p50) / sigma_mad >= 35`` and ratio ``>= 6.0``)
     """
     fin = np.all(np.isfinite(rgb_hwc), axis=-1)
     if not np.any(fin):
         return False, 0.0
     lum = (0.2126 * rgb_hwc[..., 0] + 0.7152 * rgb_hwc[..., 1] + 0.0722 * rgb_hwc[..., 2])[fin]
-    peak_ch = np.max(rgb_hwc, axis=-1)[fin]
+    peak_full = np.max(rgb_hwc, axis=-1)
+    peak_ch = peak_full[fin]
     p50 = float(np.median(lum))
     sigma_mad = max(1.4826 * float(np.median(np.abs(lum - p50))), 1e-4)
     p999 = float(np.percentile(peak_ch, 99.9))
-    core_frac = float(np.mean(peak_ch >= 0.82))
+    core_frac = float(np.mean(peak_ch >= 0.80))
+    largest_cc_frac = 0.0
+    if core_frac >= 0.0070:
+        core_mask = ((peak_full >= 0.80) & fin).astype(np.uint8)
+        n_lbl, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
+            core_mask, connectivity=8
+        )
+        if n_lbl > 1:
+            max_area = int(stats[1:, cv2.CC_STAT_AREA].max())
+            largest_cc_frac = max_area / max(1, int(fin.sum()))
     snr_peak = (p999 - p50) / sigma_mad
     engage = bool(
         p999 >= 0.88
-        and core_frac >= 0.008
+        and core_frac >= 0.0070
+        and largest_cc_frac >= 0.0035
         and snr_peak >= 35.0
         and p50 <= 0.30
         and (p999 / max(p50, 1e-4)) >= 6.0
@@ -209,12 +222,14 @@ def gamut_ceiling_wavelet_hdr(
     details, residual = atrous_b3_decompose(L0, n_scales=n_scales)
     s_f = float(np.clip(strength, 0.0, 1.0))
 
-    # Compress bright macro-residual above knee while boosting local filament details
+    # Compress bright macro-residual above knee while boosting local filament details.
+    # Make sub-knee boost reach 0 cleanly at `residual == knee` (C0-continuous so no
+    # contour step rings ever form around bright HDR cores such as M42 Huygens).
     knee = 62.0
     res_compressed = np.where(
         residual > knee,
         knee + (residual - knee) / (1.0 + 1.25 * s_f * ((residual - knee) / (100.0 - knee))),
-        residual * (1.0 + 0.12 * s_f * (1.0 - residual / 100.0)),
+        residual * (1.0 + 0.12 * s_f * (1.0 - np.clip(residual / knee, 0.0, 1.0))),
     )
     detail_sum = np.zeros_like(L0, dtype=np.float32)
     for sc, d_layer in enumerate(details):

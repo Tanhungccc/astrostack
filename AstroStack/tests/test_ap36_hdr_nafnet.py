@@ -59,6 +59,15 @@ def test_ap36a_gamut_ceiling_wavelet_hdr_zero_oob_and_preserves_nan() -> None:
     res_neb = gamut_ceiling_wavelet_hdr(neb_dim, auto_only=True)
     assert res_neb.engaged is False
 
+    # Open cluster of many disconnected bright stars (total core_frac >= 0.01, e.g. M45)
+    # must NOT falsely engage Wavelet HDR because no single connected core reaches threshold.
+    cluster = np.full((160, 160, 3), 0.04, dtype=np.float32)
+    for y_s in range(16, 150, 22):
+        for x_s in range(16, 150, 22):
+            cluster[y_s - 2 : y_s + 3, x_s - 2 : x_s + 3, :] = 0.94
+    res_cluster = gamut_ceiling_wavelet_hdr(cluster, auto_only=True)
+    assert res_cluster.engaged is False
+
 
 def test_ap36b_nafnet_starless_toggle_and_cuda_cpu_onnx_parity(tmp_path: Path) -> None:
     rng = np.random.default_rng(360)

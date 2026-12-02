@@ -1167,7 +1167,33 @@ def auto_ghs_params(
     else:
         p9985 = p999
 
-    hi = max(p999, p9985)
+    hi_raw = max(p999, p9985)
+    hi = hi_raw
+    if interior.shape[0] >= 32 and interior.shape[1] >= 32 and sky_sig > 0.0:
+        import cv2
+
+        clean_int_ns = np.where(np.isfinite(interior), interior, sky_med).astype(np.float32)
+        ih, iw = clean_int_ns.shape
+        sub4 = cv2.resize(
+            clean_int_ns, (max(8, iw // 4), max(8, ih // 4)), interpolation=cv2.INTER_AREA
+        )
+        bg_est = cv2.resize(cv2.medianBlur(sub4, 5), (iw, ih), interpolation=cv2.INTER_LINEAR)
+        star_pts = (
+            ((clean_int_ns - bg_est) > 10.0 * sky_sig)
+            & ((clean_int_ns - sky_med) > 15.0 * sky_sig)
+        ).astype(np.uint8)
+        if star_pts.any():
+            star_mask = (
+                cv2.dilate(star_pts, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))) > 0
+            )
+            ns_vals = clean_int_ns[~star_mask]
+            if ns_vals.size >= 64:
+                ns_span = float(np.percentile(ns_vals, 99.9)) - sky_med
+                # Only engage when bright point stars push hi_raw >= 8x above the
+                # brightest non-star nebula/halo pixel (e.g. M45 = 38x), keeping
+                # high-DR nebulae like M42 (6.3x) & normal nebulae (NGC7293 2.5x) intact.
+                if ns_span > 0.0 and (hi_raw - sky_med) >= 8.0 * ns_span:
+                    hi = min(hi_raw, sky_med + 6.5 * ns_span)
     if hi <= sky_med + 1e-12:
         return AutoGHSParams(
             lo=sky_med,
@@ -1195,13 +1221,14 @@ def auto_ghs_params(
     hp = 0.93 - 0.17 * t_hdr
 
     dr_hi = (hi - sky_med) / eff_sig
-    # SNR-adaptive damping for deep high-SNR stacks (dr_hi >= 36, e.g. 200-1000+
-    # frames): prevents low sky_sig from exaggerating subtle BE residuals into
-    # sky mottling and keeps H-alpha crimson / OIII core depth intact, while
-    # leaving ~50-frame stacks (dr_hi ~ 32) completely invariant (damp == 0).
-    high_snr_damp = (
-        float(np.clip((dr_hi - 36.0) / 16.0, 0.0, 1.0)) if snr_adaptive else 0.0
-    )
+    # Band-pass SNR-adaptive damping for deep moderate-DR stacks (e.g. 825f
+    # NGC 7293 at dr_hi ~ 43, core_snr ~ 22): prevents low sky_sig from turning
+    # subtle BE residuals into sky mottle while keeping both 50f stacks (dr_hi<=36)
+    # AND bright-star / HDR-core targets (M42/M45 where core_snr/dr_hi >= 85)
+    # at full stretch (high_snr_damp == 0).
+    band_up = float(np.clip((dr_hi - 36.0) / 16.0, 0.0, 1.0))
+    band_dn = 1.0 - float(np.clip((max(dr_hi, core_snr) - 85.0) / 45.0, 0.0, 1.0))
+    high_snr_damp = band_up * band_dn if snr_adaptive else 0.0
     eff_target_sky = float(target_sky) * (1.0 - 0.25 * high_snr_damp)
     eff_b1 = float(b1) * (1.0 - 0.375 * high_snr_damp)
     sp_cap = 0.45 * eff_target_sky
@@ -1338,42 +1365,42 @@ def auto_ghs_stretch(
 
     rgb_pos = np.maximum((arr_safe - p.lo) / span, 0.0)
     gain = np.where(x_lin > 1e-5, y_lum / np.maximum(x_lin, 1e-5), 0.0)
-    out_rgb = np.where(
+    out_raw = np.where(
         x_lin[..., None] > 1e-5,
         rgb_pos * gain[..., None],
         y_lum[..., None],
     ).astype(np.float32)
 
-    # Color-preserving C1 highlight rolloff: compress peak max(R, G, B) > knee
-    # smoothly into [knee, ceiling] using one uniform multiplier across all 3
-    # channels so R/G/B hue ratios stay true (prevents R-channel clipping to
-    # salmon-pink on bright H-alpha shells and keeps OIII arc contrast intact).
-    _knee = 0.82
-    _ceil = 0.975
-    _span_hi = _ceil - _knee
-    _peak = np.max(out_rgb, axis=2)
-    _hi_mask = _peak > _knee
-    if _hi_mask.any():
-        _delta = _peak[_hi_mask] - _knee
-        _mapped = _knee + _span_hi * (_delta / (_delta + _span_hi))
-        _scale_hi = (_mapped / np.maximum(_peak[_hi_mask], 1e-6)).astype(np.float32)
-        out_rgb[_hi_mask] *= _scale_hi[:, None]
+    # Broad C1 highlight shoulder + log-domain smoothstep white convergence:
+    # 1. Wide knee/scale (0.78, scale=0.50, ceil=0.992) spreads star shoulders
+    #    over 4-5 px so no bullseye "fried-egg" step forms around Pleiades stars.
+    # 2. Converge hue toward neutral white smoothly in log(intensity) (matched
+    #    to exponential star wings, max dL/dr <= 0.14/px) while preserving
+    #    nebula/Huygens hue structure below saturation.
+    out_rgb = out_raw.copy()
+    _knee = 0.78
+    _ceil = 0.992
+    _scale_hi_curve = 0.50
+    _peak = np.max(out_raw, axis=2)
+    _hm = _peak > _knee
+    if _hm.any():
+        _pk_h = _peak[_hm]
+        _dl = _pk_h - _knee
+        _mapped = (_knee + (_ceil - _knee) * (_dl / (_dl + _scale_hi_curve))).astype(np.float32)
+        _hue_rgb = out_raw[_hm] * (_mapped / np.maximum(_pk_h, 1e-6))[:, None]
+        _mid_ch = np.partition(out_raw[_hm], 1, axis=1)[:, 1]
+        _t1 = np.clip(np.log(np.maximum(_pk_h, 1.15) / 1.15) / np.log(24.0 / 1.15), 0.0, 1.0)
+        _s1 = _t1 * _t1 * (3.0 - 2.0 * _t1)
+        _t2 = np.clip(np.log(np.maximum(_mid_ch, 0.85) / 0.85) / np.log(10.0 / 0.85), 0.0, 1.0)
+        _s2 = _t2 * _t2 * (3.0 - 2.0 * _t2)
+        _w_wh = np.maximum(0.80 * _s2, _s1)[:, None].astype(np.float32)
+        out_rgb[_hm] = _hue_rgb * (1.0 - _w_wh) + _mapped[:, None] * _w_wh
 
-    over = (out_rgb > 1.0).any(axis=2)
-    if over.any():
-        rgb_sub = np.clip(rgb_pos[over], 0.0, 1.0).astype(np.float32)
-        if p.gamma > 1.001:
-            rgb_sub = np.power(rgb_sub, p.gamma, dtype=np.float32)
-        tf = ghs_payne_curve(rgb_sub, p.d1, p.sp1, p.b1, 0.0, p.hp)
-        if contrast_d > 0.0 and mask is not None:
-            tf2 = ghs_payne_curve(tf, float(contrast_d), 0.22, 1.5, 0.05, p.hp)
-            tf = np.clip(tf + mask[over, None] * (tf2 - tf), 0.0, 1.0)
-        out_rgb[over] = rgb_blend_clip(rgb_sub, out_rgb[over], tf).astype(np.float32)
     out_rgb = np.clip(out_rgb, 0.0, 1.0).astype(np.float32)
 
     if abs(sat_boost - 1.0) > 1e-4 and mask is not None:
         y_cur = luminance(out_rgb)[..., None]
-        _hi_guard = np.clip((_ceil - np.max(out_rgb, axis=2)) / max(_span_hi, 1e-4), 0.0, 1.0)
+        _hi_guard = np.clip((0.80 - np.max(out_rgb, axis=2)) / 0.40, 0.0, 1.0)
         sat_map = 1.0 + (float(sat_boost) - 1.0) * (mask * _hi_guard)[..., None]
         out_rgb = np.clip(y_cur + (out_rgb - y_cur) * sat_map, 0.0, 1.0).astype(np.float32)
 

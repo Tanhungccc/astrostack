@@ -1193,20 +1193,43 @@ def _run_auto_finish_inner(
                         log.info("Auto-finish Gaia WB unavailable (%s)", _gaia_exc)
                     return False
 
-                if not spcc_neutral:
+                if spcc_neutral:
+                    # SPCC-V2 checked broad slope first: try Gaia BP-RP white stars
+                    # (G2V, immune to hot-blue clusters like M45) before STAR-WB,
+                    # otherwise fall back to SPCC-FALLBACK-STARWB or SPCC-NEUTRAL.
+                    if not _try_gaia_wb():
+                        try:
+                            _swb_res = _apply_star_wb_safe(guided)
+                        except Exception as _swb_exc:
+                            _swb_res = None
+                            log.info("Auto-finish star WB fallback unavailable (%s)", _swb_exc)
+                        if _swb_res is not None:
+                            guided, wb_gains, n_white = _swb_res
+                            wb_method = "SPCC-FALLBACK-STARWB"
+                        else:
+                            wb_gains = (1.0, 1.0, 1.0)
+                            wb_method = "SPCC-NEUTRAL"
+                else:
                     _try_gaia_wb()
-                if wb_method is None:
-                    try:
-                        _swb_res = _apply_star_wb_safe(guided)
-                    except Exception as _swb_exc:
+                    if wb_method is None:
+                        _filt_l = str(header.get("FILTER", "") or "").lower()
+                        _is_lp_filt = any(k in _filt_l for k in _LP_FILTER_KEYS)
                         _swb_res = None
-                        log.info("Auto-finish star WB fallback unavailable (%s)", _swb_exc)
-                    if _swb_res is not None:
-                        guided, wb_gains, n_white = _swb_res
-                        wb_method = "SPCC-FALLBACK-STARWB" if spcc_neutral else "STAR-WB"
-                    elif spcc_neutral and not _try_gaia_wb():
-                        wb_gains = (1.0, 1.0, 1.0)
-                        wb_method = "SPCC-NEUTRAL"
+                        if not _is_lp_filt:
+                            try:
+                                _swb_res = _apply_star_wb_safe(guided)
+                            except Exception as _swb_exc:
+                                _swb_res = None
+                                log.info("Auto-finish star WB fallback unavailable (%s)", _swb_exc)
+                        if _swb_res is not None:
+                            guided, wb_gains, n_white = _swb_res
+                            wb_method = "STAR-WB"
+                        elif _is_lp_filt:
+                            wb_gains = (1.0, 1.0, 1.0)
+                            wb_method = "LP-NEUTRAL"
+                            log.info(
+                                "Auto-finish dual-band LP without SPCC/Gaia BP-RP — keeping neutral channel ratios instead of blind STAR-WB"
+                            )
             # Defence in depth (card 67): a guided pass that LOSES finite
             # pixels is rejected with a named fallback — never silently
             # written (the NaN-medians bug wrote an all-zero finish once).
@@ -1269,20 +1292,41 @@ def _run_auto_finish_inner(
     # leaves emission untouched (where B is brightest, min(G, m) = G) and
     # still trims a real green cast; ``protect`` shields stars/real signal.
     _g_before = data[..., 1].copy()
-    data = scnr_green(data, amount=finish_scnr, mode="max", protect=protect)
+    _scnr_protect = protect
+    try:
+        from astrostack.ai.alcyone_v10 import compute_soft_star_protect_mask
+
+        _y_scnr = (
+            0.299 * data[..., 0] + 0.587 * data[..., 1] + 0.114 * data[..., 2]
+        ).astype(np.float32)
+        _star_halo_prot = compute_soft_star_protect_mask(
+            _y_scnr,
+            core_sigma_thr=5.5,
+            local_snr_thr=5.0,
+            feather_sigma=4.2,
+            dilate_px=3,
+        )
+        _scnr_protect = (
+            np.maximum(protect, _star_halo_prot)
+            if protect is not None
+            else _star_halo_prot
+        )
+    except Exception:
+        _scnr_protect = protect
+    data = scnr_green(data, amount=finish_scnr, mode="max", protect=_scnr_protect)
     # card 148: the SCNR's own effect, measured where it ran (in-memory, no
     # extra pass): protected pixels vs the rest.  The walk's SCNRCORE/SCNRSKY
     # were target-specific; these two numbers are the generic record.
     # card 155: always stamped -- 0 is honest provenance ("the SCNR ran with
     # NO protection"), an absent card is not.
     scnr_shift = {"protected": None, "unprotected": None,
-                  "nprotect": (int(np.count_nonzero(protect))
-                               if protect is not None else 0)}
+                  "nprotect": (int(np.count_nonzero(_scnr_protect))
+                               if _scnr_protect is not None else 0)}
     try:
         _dg = data[..., 1] - _g_before
         _fin = np.isfinite(_dg)
-        if protect is not None:
-            _p = np.asarray(protect)
+        if _scnr_protect is not None:
+            _p = np.asarray(_scnr_protect)
             _m_prot = _fin & (_p > 0.5)
             _m_sky = _fin & (_p <= 0.5)
             scnr_shift["protected"] = (float(np.mean(_dg[_m_prot]))

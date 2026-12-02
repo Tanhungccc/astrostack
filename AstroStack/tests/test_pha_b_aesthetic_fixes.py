@@ -217,3 +217,72 @@ def test_snr_adaptive_auto_ghs_invariant_at_50f_and_tames_825f_sky_mottle() -> N
     # Core stays deeper (not washed-out pale grey) while still clearly above sky.
     assert float(np.median(o_deep_a[rr <= 10.0])) < float(np.median(o_deep_f[rr <= 10.0]))
     assert float(np.median(o_deep_a[rr <= 10.0])) - float(np.median(o_deep_a[sky_roi])) > 0.15
+
+
+def test_auto_ghs_saturated_star_no_hollow_donut_core() -> None:
+    from astrostack.stretch import auto_ghs_stretch, luminance
+
+    rng = np.random.default_rng(101)
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    rr = np.hypot(yy - 128.0, xx - 128.0)
+
+    # Synthetic Pleiades-like 55k ADU sensor-clipped star with smooth optical wing
+    # (R/G clamped below B in saturated core, blue halo across r=4..10 px).
+    img = rng.normal(120.0, 1.1, (h, w, 3)).astype(np.float32)
+    wing = 1.0 / (1.0 + (rr / 2.2) ** 3.6)
+    prof_b = 72000.0 * wing
+    prof_g = np.minimum(50500.0, 52000.0 * wing * 0.78)
+    prof_r = np.minimum(49000.0, 50000.0 * wing * 0.85)
+    img[..., 0] += prof_r
+    img[..., 1] += prof_g
+    img[..., 2] += prof_b
+    # Add blue reflection nebula halo around star (~15..45 px)
+    img[..., 2] += (18.0 * np.exp(-((rr - 24.0) ** 2) / (2.0 * 14.0 ** 2))).astype(np.float32)
+
+    out, p = auto_ghs_stretch(img, return_params=True)
+    assert p.high_snr_damp == 0.0
+    lum = luminance(out)
+    core_lum = float(np.mean(lum[rr <= 1.5]))
+    ring3_lum = float(np.mean(lum[(rr >= 2.5) & (rr <= 3.5)]))
+    ring10_lum = float(np.mean(lum[(rr >= 9.5) & (rr <= 10.5)]))
+    assert core_lum >= 0.96, f"Saturated star core depressed to {core_lum:.3f}"
+    assert core_lum >= ring3_lum - 1e-4, f"Donut inversion: core={core_lum:.3f} < r=3:{ring3_lum:.3f}"
+    assert ring3_lum > ring10_lum + 0.15
+    # Verify smooth radial shoulder roll-off without steep bullseye shelves (> 0.25/px)
+    r_means = [
+        float(np.mean(lum[(rr >= max(0.0, r - 0.5)) & (rr < r + 0.5)] if r > 0 else lum[rr < 0.6]))
+        for r in range(11)
+    ]
+    shoulder_drops = [
+        r_means[i] - r_means[i + 1]
+        for i in range(10)
+        if 0.45 <= r_means[i + 1] <= 0.985 or 0.45 <= r_means[i] <= 0.985
+    ]
+    assert max(shoulder_drops, default=0.0) <= 0.25, f"Bullseye cliff in shoulder: {shoulder_drops}"
+
+
+def test_auto_ghs_bright_cluster_does_not_crush_reflection_nebula() -> None:
+    from astrostack.stretch import auto_ghs_stretch, luminance
+
+    rng = np.random.default_rng(102)
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    img = rng.normal(60.0, 1.15, (h, w, 3)).astype(np.float32)
+    # 5 very bright saturated open-cluster stars pushing p9985/p999 high (<0.4% area)
+    for cy_s, cx_s in [(80, 80), (95, 130), (140, 110), (160, 170), (70, 180)]:
+        r_s = np.hypot(yy - cy_s, xx - cx_s)
+        img += (50000.0 * np.exp(-(r_s ** 2) / (2.0 * 1.9 ** 2)))[..., None]
+    # Faint extended blue reflection nebulosity (+14 ADU = ~12 sigma)
+    r_neb = np.hypot(yy - 128.0, xx - 128.0)
+    neb = np.exp(-((r_neb - 35.0) ** 2) / (2.0 * 18.0 ** 2))
+    img[..., 0] += 5.0 * neb
+    img[..., 1] += 10.0 * neb
+    img[..., 2] += 18.0 * neb
+
+    out, p = auto_ghs_stretch(img, return_params=True)
+    assert p.high_snr_damp == 0.0
+    lum = luminance(out)
+    sky_med = float(np.median(lum[r_neb > 95.0]))
+    neb_med = float(np.median(out[(r_neb >= 25.0) & (r_neb <= 45.0), 2]))
+    assert neb_med - sky_med >= 0.08, f"Reflection halo too faint: neb_B={neb_med:.3f}, sky={sky_med:.3f}"
