@@ -5,9 +5,39 @@ Combines FWHM, SNR, and saturation metrics into overall quality score.
 Reference: Siril quality.c - quality assessment
 """
 
+import os
+from pathlib import Path
 import numpy as np
 from typing import Dict, Optional, List
 from dataclasses import dataclass
+
+
+def _rust_quality_shapes():
+    """Return ``astrostack_core_rs.quality`` when enabled and built, else None."""
+    if os.environ.get("ASTROSTACK_DISABLE_RUST", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    try:
+        import astrostack_core_rs  # type: ignore
+
+        mod = getattr(astrostack_core_rs, "quality", None)
+        if mod is not None and hasattr(mod, "measure_star_shapes_and_fwhm"):
+            return mod
+    except Exception:
+        pass
+    import sys as _sys
+
+    rs_py = Path(__file__).resolve().parents[3] / "rust" / "astrostack_core_rs" / "python"
+    if rs_py.is_dir() and str(rs_py) not in _sys.path:
+        _sys.path.append(str(rs_py))
+        try:
+            import astrostack_core_rs  # type: ignore
+
+            mod = getattr(astrostack_core_rs, "quality", None)
+            if mod is not None and hasattr(mod, "measure_star_shapes_and_fwhm"):
+                return mod
+        except Exception:
+            return None
+    return None
 
 
 @dataclass
@@ -199,6 +229,16 @@ def median_fwhm_from_positions(image: np.ndarray, positions) -> float:
     from .fwhm import measure_fwhm_profile
     from .star_detection import extract_star_image
 
+    rs_q = _rust_quality_shapes()
+    img_arr = np.asarray(image)
+    if rs_q is not None and hasattr(rs_q, "median_fwhm_from_positions") and img_arr.ndim == 2 and len(positions) > 0:
+        img64 = img_arr if img_arr.dtype == np.float64 else np.asarray(img_arr, dtype=np.float64)
+        stars_arr = np.asarray(
+            [(float(s[0]), float(s[1]), float(s[2])) for s in positions],
+            dtype=np.float64,
+        )
+        return float(rs_q.median_fwhm_from_positions(img64, stars_arr))
+
     unsaturated = [s for s in positions if s[2] < 0.98]
     candidates = unsaturated if len(unsaturated) >= 3 else positions
     used = list(candidates[:20])
@@ -376,6 +416,38 @@ def measure_star_shapes_from_fullres(
     if sh <= 0 or sw <= 0 or H < 24 or W < 24 or not positions:
         return StarShapeSummary()
 
+    rs_q = _rust_quality_shapes()
+    if rs_q is not None and arr.ndim == 2 and (
+        cfa_pattern is None or str(cfa_pattern).strip().upper() in ("", "MONO", "NONE", "GRBG", "RGGB", "BGGR", "GBRG")
+    ):
+        arr32 = arr if arr.dtype == np.float32 else np.asarray(arr, dtype=np.float32)
+        pos_arr = np.asarray(
+            [
+                (
+                    float(star.x) if hasattr(star, "x") else float(star[0]),
+                    float(star.y) if hasattr(star, "y") else float(star[1]),
+                )
+                for star in positions[:max_stars_measure]
+            ],
+            dtype=np.float64,
+        ).reshape(-1, 2)
+        res = rs_q.measure_star_shapes_and_fwhm(
+            arr32,
+            pos_arr,
+            (sh, sw),
+            cfa_pattern=cfa_pattern,
+            sat_limit=sat_limit,
+            max_stars_measure=int(max_stars_measure),
+        )
+        return StarShapeSummary(
+            n_measured=int(res["n_measured"]),
+            median_ab=float(res["median_ab"]),
+            median_ellipticity=float(res["median_ellipticity"]),
+            theta_coh=float(res["theta_coh"]),
+            central_ab=float(res["central_ab"]),
+            roundness_score=float(res["roundness_score"]),
+        )
+
     sx = W / float(sw)
     sy = H / float(sh)
 
@@ -540,23 +612,68 @@ def compute_quality_score(image: np.ndarray, ideal_fwhm: float = 2.5,
                                     candidates_out=all_candidates)
     num_detected = total_out[0] if total_out else len(stars)
 
-    # Measure FWHM from the detected stars (avoids a second detection pass)
-    fwhm_pixels = _median_fwhm_from_stars(stars, image_norm)
+    # Measure 2D PSF elongation (a/b) and radial FWHM together when Rust core is available.
+    shape_src = fullres_image if fullres_image is not None else image
+    shape_candidates = all_candidates if all_candidates else stars
+    rs_q = _rust_quality_shapes()
+    shape_arr = np.asarray(shape_src)
+    if (
+        rs_q is not None
+        and shape_arr.ndim == 2
+        and image_norm.ndim == 2
+        and shape_candidates
+        and (
+            cfa_pattern is None
+            or str(cfa_pattern).strip().upper() in ("", "MONO", "NONE", "GRBG", "RGGB", "BGGR", "GBRG")
+        )
+    ):
+        arr32 = shape_arr if shape_arr.dtype == np.float32 else np.asarray(shape_arr, dtype=np.float32)
+        pos_arr = np.asarray(
+            [
+                (
+                    float(s.x) if hasattr(s, "x") else float(s[0]),
+                    float(s.y) if hasattr(s, "y") else float(s[1]),
+                )
+                for s in shape_candidates[:120]
+            ],
+            dtype=np.float64,
+        ).reshape(-1, 2)
+        img64 = image_norm if image_norm.dtype == np.float64 else np.asarray(image_norm, dtype=np.float64)
+        fwhm_arr = np.asarray(
+            [(float(s.x), float(s.y), float(s.brightness)) for s in stars],
+            dtype=np.float64,
+        ).reshape(-1, 3)
+        res = rs_q.measure_star_shapes_and_fwhm(
+            arr32,
+            pos_arr,
+            (image_norm.shape[0], image_norm.shape[1]),
+            cfa_pattern=cfa_pattern,
+            fwhm_image=img64,
+            fwhm_stars=fwhm_arr,
+        )
+        fwhm_pixels = float(res["median_fwhm"])
+        shape_summary = StarShapeSummary(
+            n_measured=int(res["n_measured"]),
+            median_ab=float(res["median_ab"]),
+            median_ellipticity=float(res["median_ellipticity"]),
+            theta_coh=float(res["theta_coh"]),
+            central_ab=float(res["central_ab"]),
+            roundness_score=float(res["roundness_score"]),
+        )
+    else:
+        fwhm_pixels = _median_fwhm_from_stars(stars, image_norm)
+        shape_summary = measure_star_shapes_from_fullres(
+            shape_src,
+            shape_candidates,
+            (image_norm.shape[0], image_norm.shape[1]),
+            cfa_pattern=cfa_pattern,
+        )
 
     # Measure SNR from detected stars
     snr = _median_snr_from_stars(stars)
 
     # Measure saturation on the native (unnormalised) scale; see A12.
     saturation = measure_saturation(image, threshold=0.98)
-
-    # Measure 2D PSF elongation (a/b) and field coherence from full-res local patches.
-    shape_src = fullres_image if fullres_image is not None else image
-    shape_summary = measure_star_shapes_from_fullres(
-        shape_src,
-        all_candidates if all_candidates else stars,
-        (image_norm.shape[0], image_norm.shape[1]),
-        cfa_pattern=cfa_pattern,
-    )
 
     # Compute individual scores
     fwhm_score = compute_fwhm_score(fwhm_pixels, ideal_fwhm)

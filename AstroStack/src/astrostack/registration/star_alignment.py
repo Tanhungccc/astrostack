@@ -11,6 +11,8 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
+import os
+from pathlib import Path
 import threading
 from typing import List, Tuple
 
@@ -497,6 +499,102 @@ def compute_affine_transform(
         unique_total = 1
     confidence = float(best_unique_confidence_inliers) / unique_total
     return refined_matrix, confidence
+
+
+def _rust_registration():
+    """Return ``astrostack_core_rs.registration`` unless disabled or missing."""
+    if os.environ.get("ASTROSTACK_DISABLE_RUST", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    try:
+        import astrostack_core_rs  # type: ignore
+
+        mod = getattr(astrostack_core_rs, "registration", None)
+        if mod is not None and hasattr(mod, "match_triangles_ransac"):
+            return mod
+    except Exception:
+        pass
+    import sys as _sys
+
+    rs_py = Path(__file__).resolve().parents[3] / "rust" / "astrostack_core_rs" / "python"
+    if rs_py.is_dir() and str(rs_py) not in _sys.path:
+        _sys.path.append(str(rs_py))
+        try:
+            import astrostack_core_rs  # type: ignore
+
+            mod = getattr(astrostack_core_rs, "registration", None)
+            if mod is not None and hasattr(mod, "match_triangles_ransac"):
+                return mod
+        except Exception:
+            return None
+    return None
+
+
+def match_triangles_ransac_stars(
+    ref_stars: List[StarCandidate],
+    mov_stars: List[StarCandidate],
+    *,
+    max_triangles: int = 200,
+    ratio_tolerance: float = 0.02,
+    angle_tolerance: float = 0.05,
+    min_inliers: int = 3,
+    ransac_iterations: int = 500,
+    ransac_threshold: float = 2.0,
+    support_tol: float = 1.0,
+) -> Tuple[np.ndarray | None, float, np.ndarray | List[TriangleMatch]]:
+    """Triangle match + deterministic RANSAC 2D affine with Rust fast path.
+
+    Returns ``(matrix, confidence, matches_or_pairs)`` where ``matches_or_pairs``
+    is an ``(M, 2)`` ``int64`` pair index array on the Rust path or a Python
+    ``list[TriangleMatch]`` when ``ASTROSTACK_DISABLE_RUST=1``.
+    """
+    if len(ref_stars) < 3 or len(mov_stars) < 3:
+        return None, 0.0, []
+
+    rs_reg = _rust_registration()
+    if rs_reg is not None:
+        ref_arr = np.asarray([(float(s.x), float(s.y), float(s.intensity)) for s in ref_stars], dtype=np.float64)
+        mov_arr = np.asarray([(float(s.x), float(s.y), float(s.intensity)) for s in mov_stars], dtype=np.float64)
+        res = rs_reg.match_triangles_ransac(
+            ref_arr,
+            mov_arr,
+            max_triangles=int(max_triangles),
+            ratio_tolerance=float(ratio_tolerance),
+            angle_tolerance=float(angle_tolerance),
+            min_inliers=int(min_inliers),
+            ransac_iterations=int(ransac_iterations),
+            ransac_threshold=float(ransac_threshold),
+            seed=12345,
+            support_tol=float(support_tol),
+        )
+        mat_raw = res.get("matrix")
+        if mat_raw is None:
+            return None, 0.0, []
+        return (
+            np.asarray(mat_raw, dtype=np.float64),
+            float(res["confidence"]),
+            np.asarray(res["matched_pairs"], dtype=np.int64).reshape(-1, 2),
+        )
+
+    r_tris = build_triangle_patterns(ref_stars, max_triangles=max_triangles)
+    m_tris = build_triangle_patterns(mov_stars, max_triangles=max_triangles)
+    if not r_tris or not m_tris:
+        return None, 0.0, []
+    matches = match_triangles(
+        r_tris, m_tris, ratio_tolerance=ratio_tolerance, angle_tolerance=angle_tolerance
+    )
+    if not matches:
+        return None, 0.0, []
+    matrix, confidence = compute_affine_transform(
+        ref_stars,
+        mov_stars,
+        matches,
+        min_inliers=min_inliers,
+        ransac_iterations=ransac_iterations,
+        ransac_threshold=ransac_threshold,
+    )
+    if matrix is None:
+        return None, 0.0, []
+    return matrix, confidence, matches
 
 
 def _estimate_affine_from_points(src: np.ndarray, dst: np.ndarray) -> np.ndarray | None:

@@ -381,10 +381,783 @@ pub fn detect_satellite_trail_rs<'py>(
     Ok(d.into_any().unbind())
 }
 
+// =========================================================================
+// AP-37 / Rank 1: Zero-copy star shapes (22x22 inline Bayer) + radial FWHM
+// =========================================================================
+
+const WIND_COH_FLOOR: f64 = 0.55;
+const WIND_COH_SAT: f64 = 0.85;
+const WIND_AB_BASELINE: f64 = 1.28;
+const WIND_CENTER_AB_BASELINE: f64 = 1.26;
+const WIND_AB_SCALE: f64 = 0.14;
+const CORE_MASK_RADIUS_PX: f64 = 4.8;
+const ANNULUS_R_MIN_PX: f64 = 6.0;
+const ANNULUS_R_MAX_PX: f64 = 7.5;
+const STAMP_HALF_PX: usize = 7;
+const STAMP_SPAN: usize = 2 * STAMP_HALF_PX + 1; // 15
+const PATCH_HALF_CROP: usize = 10;
+const PATCH_SPAN: usize = 2 * PATCH_HALF_CROP + 2; // 22
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BayerPattern {
+    Mono,
+    Grbg,
+    Rggb,
+    Bggr,
+    Gbrg,
+}
+
+impl BayerPattern {
+    pub fn parse(pattern: Option<&str>) -> Result<Self, String> {
+        match pattern {
+            None => Ok(Self::Mono),
+            Some(s) => match s.trim().to_ascii_uppercase().as_str() {
+                "" | "MONO" | "NONE" => Ok(Self::Mono),
+                "GRBG" => Ok(Self::Grbg),
+                "RGGB" => Ok(Self::Rggb),
+                "BGGR" => Ok(Self::Bggr),
+                "GBRG" => Ok(Self::Gbrg),
+                other => Err(format!("Unsupported Bayer pattern: {other}")),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StarShapeFwhmReport {
+    pub n_measured: usize,
+    pub median_ab: f64,
+    pub median_ellipticity: f64,
+    pub theta_coh: f64,
+    pub central_ab: f64,
+    pub roundness_score: f64,
+    pub median_fwhm: f64,
+}
+
+impl Default for StarShapeFwhmReport {
+    fn default() -> Self {
+        Self {
+            n_measured: 0,
+            median_ab: 1.0,
+            median_ellipticity: 0.0,
+            theta_coh: 0.0,
+            central_ab: 1.0,
+            roundness_score: 1.0,
+            median_fwhm: 0.0,
+        }
+    }
+}
+
+/// Exact NumPy-compatible median (`(lo + hi) * 0.5` on even length) via quickselect.
+pub fn exact_median_f64(vals: &mut [f64]) -> f64 {
+    let n = vals.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let mid = n / 2;
+    vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let hi = vals[mid];
+    if n % 2 == 1 {
+        hi
+    } else {
+        let mut lo = f64::NEG_INFINITY;
+        for &v in &vals[..mid] {
+            if v > lo {
+                lo = v;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+}
+
+pub fn compute_roundness_score_core(
+    median_ab: f64,
+    theta_coh: f64,
+    central_ab: Option<f64>,
+    n_measured: usize,
+) -> f64 {
+    if n_measured < 5 || !median_ab.is_finite() || !theta_coh.is_finite() {
+        return 1.0;
+    }
+    let coh_w = ((theta_coh - WIND_COH_FLOOR) / (WIND_COH_SAT - WIND_COH_FLOOR)).clamp(0.0, 1.0);
+    if coh_w <= 0.0 {
+        return 1.0;
+    }
+    let cab = match central_ab {
+        Some(v) if v.is_finite() => v,
+        _ => median_ab,
+    };
+    let ex1 = (median_ab - WIND_AB_BASELINE).max(0.0);
+    let ex2 = (cab - WIND_CENTER_AB_BASELINE).max(0.0) * 0.9;
+    let excess = ex1.max(ex2);
+    if excess <= 0.0 {
+        return 1.0;
+    }
+    let ratio = excess / WIND_AB_SCALE;
+    let penalty = (-(ratio * ratio) * (0.5 + 1.5 * coh_w)).exp();
+    penalty.clamp(0.10, 1.0)
+}
+
+#[inline]
+fn reflect_idx_22(i: isize) -> usize {
+    if i < 0 {
+        (-i) as usize
+    } else if i >= PATCH_SPAN as isize {
+        2 * (PATCH_SPAN - 1) - (i as usize)
+    } else {
+        i as usize
+    }
+}
+
+/// Convert a 22x22 CFA patch into a bilinear-interpolated GRBG Green plane on the stack.
+/// Matches `convert_pattern_to_grbg` + `debayer_grbg_bilinear[..., 1]` bit-for-bit.
+fn extract_patch_green_22x22(raw: &[f32; PATCH_SPAN * PATCH_SPAN], pattern: BayerPattern) -> [f32; PATCH_SPAN * PATCH_SPAN] {
+    if pattern == BayerPattern::Mono {
+        return *raw;
+    }
+    let mut grbg = [0.0_f32; PATCH_SPAN * PATCH_SPAN];
+    if pattern == BayerPattern::Grbg {
+        grbg = *raw;
+    } else {
+        let map: [usize; 4] = match pattern {
+            BayerPattern::Rggb => [2, 0, 3, 1],
+            BayerPattern::Bggr => [1, 3, 0, 2],
+            BayerPattern::Gbrg => [0, 2, 1, 3],
+            BayerPattern::Mono | BayerPattern::Grbg => [0, 1, 2, 3],
+        };
+        for by in 0..(PATCH_SPAN / 2) {
+            let r0 = by * 2;
+            let r1 = r0 + 1;
+            for bx in 0..(PATCH_SPAN / 2) {
+                let c0 = bx * 2;
+                let c1 = c0 + 1;
+                let quad = [
+                    raw[r0 * PATCH_SPAN + c0],
+                    raw[r0 * PATCH_SPAN + c1],
+                    raw[r1 * PATCH_SPAN + c0],
+                    raw[r1 * PATCH_SPAN + c1],
+                ];
+                grbg[r0 * PATCH_SPAN + c0] = quad[map[0]];
+                grbg[r0 * PATCH_SPAN + c1] = quad[map[1]];
+                grbg[r1 * PATCH_SPAN + c0] = quad[map[2]];
+                grbg[r1 * PATCH_SPAN + c1] = quad[map[3]];
+            }
+        }
+    }
+
+    let mut green = [0.0_f32; PATCH_SPAN * PATCH_SPAN];
+    for r in 0..PATCH_SPAN {
+        let ru = reflect_idx_22(r as isize - 1);
+        let rd = reflect_idx_22(r as isize + 1);
+        for c in 0..PATCH_SPAN {
+            let idx = r * PATCH_SPAN + c;
+            if (r % 2) == (c % 2) {
+                green[idx] = grbg[idx];
+            } else if r % 2 == 0 {
+                // red site in GRBG -> horizontal G average
+                let cl = reflect_idx_22(c as isize - 1);
+                let cr = reflect_idx_22(c as isize + 1);
+                green[idx] = (grbg[r * PATCH_SPAN + cl] + grbg[r * PATCH_SPAN + cr]) * 0.5_f32;
+            } else {
+                // blue site in GRBG -> vertical G average
+                green[idx] = (grbg[ru * PATCH_SPAN + c] + grbg[rd * PATCH_SPAN + c]) * 0.5_f32;
+            }
+        }
+    }
+    green
+}
+
+pub fn measure_star_shapes_core<F>(
+    get_px: F,
+    height: usize,
+    width: usize,
+    positions: &[[f64; 2]],
+    small_shape: (usize, usize),
+    pattern: BayerPattern,
+    sat_limit: Option<f64>,
+    max_stars_measure: usize,
+) -> StarShapeFwhmReport
+where
+    F: Fn(usize, usize) -> f32,
+{
+    let (sh, sw) = small_shape;
+    if sh == 0 || sw == 0 || height < 24 || width < 24 || positions.is_empty() {
+        return StarShapeFwhmReport::default();
+    }
+
+    let sx = width as f64 / sw as f64;
+    let sy = height as f64 / sh as f64;
+
+    // Fast stride-4 sky baseline & MAD
+    let mut fin_view: Vec<f64> = Vec::with_capacity(height.div_ceil(4) * width.div_ceil(4));
+    let mut max_est = f64::NEG_INFINITY;
+    for y in (0..height).step_by(4) {
+        for x in (0..width).step_by(4) {
+            let v = get_px(y, x) as f64;
+            if v.is_finite() {
+                if v > max_est {
+                    max_est = v;
+                }
+                fin_view.push(v);
+            }
+        }
+    }
+    if fin_view.is_empty() {
+        return StarShapeFwhmReport::default();
+    }
+    let sky_est = exact_median_f64(&mut fin_view);
+    let mut devs: Vec<f64> = fin_view.iter().map(|&v| (v - sky_est).abs()).collect();
+    let sig_est = (1.4826 * exact_median_f64(&mut devs)).max(1e-4);
+    let sat_lim = sat_limit.unwrap_or(if max_est > 20000.0 {
+        52000.0
+    } else {
+        f64::INFINITY
+    });
+
+    // Precompute annulus/core masks & local coordinates for the 15x15 stamp
+    let mut is_core = [false; STAMP_SPAN * STAMP_SPAN];
+    let mut is_annulus = [false; STAMP_SPAN * STAMP_SPAN];
+    let mut xx_lut = [0.0_f64; STAMP_SPAN * STAMP_SPAN];
+    let mut yy_lut = [0.0_f64; STAMP_SPAN * STAMP_SPAN];
+    let mut ann_count = 0_usize;
+    for r in 0..STAMP_SPAN {
+        let dy = r as f64 - STAMP_HALF_PX as f64;
+        for c in 0..STAMP_SPAN {
+            let dx = c as f64 - STAMP_HALF_PX as f64;
+            let rr = dy.hypot(dx);
+            let idx = r * STAMP_SPAN + c;
+            xx_lut[idx] = dx;
+            yy_lut[idx] = dy;
+            is_core[idx] = rr <= CORE_MASK_RADIUS_PX;
+            if (ANNULUS_R_MIN_PX..=ANNULUS_R_MAX_PX).contains(&rr) {
+                is_annulus[idx] = true;
+                ann_count += 1;
+            }
+        }
+    }
+
+    let n_check = positions.len().min(max_stars_measure);
+    let mut rows: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(n_check);
+    let mut raw_buf = [0.0_f32; PATCH_SPAN * PATCH_SPAN];
+    let mut ann_buf: Vec<f64> = Vec::with_capacity(ann_count);
+    let mut ann_dev_buf: Vec<f64> = Vec::with_capacity(ann_count);
+    let mut patch_buf = [0.0_f64; STAMP_SPAN * STAMP_SPAN];
+
+    for pos in &positions[..n_check] {
+        let px_s = pos[0];
+        let py_s = pos[1];
+        let cx0 = (px_s * sx).round_ties_even() as isize;
+        let cy0 = (py_s * sy).round_ties_even() as isize;
+        let x0 = (cx0 - PATCH_HALF_CROP as isize) & !1;
+        let y0 = (cy0 - PATCH_HALF_CROP as isize) & !1;
+        if x0 < 0
+            || y0 < 0
+            || (x0 as usize) + PATCH_SPAN > width
+            || (y0 as usize) + PATCH_SPAN > height
+        {
+            continue;
+        }
+        let ux0 = x0 as usize;
+        let uy0 = y0 as usize;
+        let mut valid_patch = true;
+        for r in 0..PATCH_SPAN {
+            for c in 0..PATCH_SPAN {
+                let v = get_px(uy0 + r, ux0 + c);
+                if !v.is_finite() || (v as f64) >= sat_lim {
+                    valid_patch = false;
+                    break;
+                }
+                raw_buf[r * PATCH_SPAN + c] = v;
+            }
+            if !valid_patch {
+                break;
+            }
+        }
+        if !valid_patch {
+            continue;
+        }
+
+        let g = extract_patch_green_22x22(&raw_buf, pattern);
+        let mut best_val = f32::NEG_INFINITY;
+        let mut best_iy = 0_usize;
+        let mut best_ix = 0_usize;
+        for iy in 0..12 {
+            for ix in 0..12 {
+                let val = g[(5 + iy) * PATCH_SPAN + (5 + ix)];
+                if val > best_val {
+                    best_val = val;
+                    best_iy = iy;
+                    best_ix = ix;
+                }
+            }
+        }
+        let px_c = 5 + best_ix;
+        let py_c = 5 + best_iy;
+        if px_c < STAMP_HALF_PX
+            || py_c < STAMP_HALF_PX
+            || px_c + STAMP_HALF_PX + 1 > PATCH_SPAN
+            || py_c + STAMP_HALF_PX + 1 > PATCH_SPAN
+        {
+            continue;
+        }
+
+        ann_buf.clear();
+        for r in 0..STAMP_SPAN {
+            let sr = py_c - STAMP_HALF_PX + r;
+            for c in 0..STAMP_SPAN {
+                let sc = px_c - STAMP_HALF_PX + c;
+                let idx = r * STAMP_SPAN + c;
+                let v = g[sr * PATCH_SPAN + sc] as f64;
+                patch_buf[idx] = v;
+                if is_annulus[idx] {
+                    ann_buf.push(v);
+                }
+            }
+        }
+        let b_loc = exact_median_f64(&mut ann_buf);
+        ann_dev_buf.clear();
+        for &v in &ann_buf {
+            ann_dev_buf.push((v - b_loc).abs());
+        }
+        let ann_sig = (1.4826 * exact_median_f64(&mut ann_dev_buf))
+            .max(sig_est)
+            .max(1e-4);
+
+        let mut pk = 0.0_f64;
+        for val in &mut patch_buf {
+            *val = (*val - b_loc).max(0.0);
+        }
+        for r in 5..10 {
+            for c in 5..10 {
+                let v = patch_buf[r * STAMP_SPAN + c];
+                if v > pk {
+                    pk = v;
+                }
+            }
+        }
+        if pk < 15.0 * ann_sig {
+            continue;
+        }
+
+        let thresh = 0.12 * pk;
+        let mut s_w = 0.0_f64;
+        let mut sx_w = 0.0_f64;
+        let mut sy_w = 0.0_f64;
+        for i in 0..(STAMP_SPAN * STAMP_SPAN) {
+            if is_core[i] && patch_buf[i] > thresh {
+                let w = patch_buf[i];
+                s_w += w;
+                sx_w += w * xx_lut[i];
+                sy_w += w * yy_lut[i];
+            }
+        }
+        if s_w <= 0.0 {
+            continue;
+        }
+        let mx = sx_w / s_w;
+        let my = sy_w / s_w;
+        if mx.abs().max(my.abs()) > 3.2 {
+            continue;
+        }
+
+        let mut ixx_s = 0.0_f64;
+        let mut iyy_s = 0.0_f64;
+        let mut ixy_s = 0.0_f64;
+        for i in 0..(STAMP_SPAN * STAMP_SPAN) {
+            if is_core[i] && patch_buf[i] > thresh {
+                let w = patch_buf[i];
+                let dx = xx_lut[i] - mx;
+                let dy = yy_lut[i] - my;
+                ixx_s += w * dx * dx;
+                iyy_s += w * dy * dy;
+                ixy_s += w * dx * dy;
+            }
+        }
+        let ixx = ixx_s / s_w;
+        let iyy = iyy_s / s_w;
+        let ixy = ixy_s / s_w;
+        let tr = ixx + iyy;
+        let disc = ((ixx - iyy) * (ixx - iyy) + 4.0 * ixy * ixy).max(0.0);
+        let root = disc.sqrt();
+        let lam1 = (0.5 * (tr + root)).max(1e-6);
+        let lam2 = (0.5 * (tr - root)).max(1e-6);
+        let ab = (lam1 / lam2).sqrt();
+        let theta_deg = (0.5 * (2.0 * ixy).atan2(ixx - iyy)).to_degrees();
+        rows.push(((ux0 + px_c) as f64 + mx, (uy0 + py_c) as f64 + my, ab, theta_deg));
+    }
+
+    if rows.len() < 5 {
+        if rows.is_empty() {
+            return StarShapeFwhmReport::default();
+        }
+        let mut abs_v: Vec<f64> = rows.iter().map(|r| r.2).collect();
+        let med_ab = exact_median_f64(&mut abs_v);
+        return StarShapeFwhmReport {
+            n_measured: rows.len(),
+            median_ab: med_ab,
+            median_ellipticity: (1.0 - 1.0 / med_ab).max(0.0),
+            theta_coh: 0.0,
+            central_ab: med_ab,
+            roundness_score: 1.0,
+            median_fwhm: 0.0,
+        };
+    }
+
+    let mut abs_arr: Vec<f64> = Vec::with_capacity(rows.len());
+    let mut cos_sum = 0.0_f64;
+    let mut sin_sum = 0.0_f64;
+    let mut c_abs: Vec<f64> = Vec::with_capacity(rows.len());
+    let w_f = width as f64;
+    let h_f = height as f64;
+    for &(rx, ry, ab, th_deg) in &rows {
+        abs_arr.push(ab);
+        let a2 = 2.0 * th_deg.to_radians();
+        cos_sum += a2.cos();
+        sin_sum += a2.sin();
+        if (rx - 0.5 * w_f).abs() < 0.30 * w_f && (ry - 0.5 * h_f).abs() < 0.30 * h_f {
+            c_abs.push(ab);
+        }
+    }
+    let coh = (cos_sum / rows.len() as f64).hypot(sin_sum / rows.len() as f64);
+    let med_ab = exact_median_f64(&mut abs_arr);
+    let cen_ab = if c_abs.is_empty() {
+        med_ab
+    } else {
+        exact_median_f64(&mut c_abs)
+    };
+    let rnd = compute_roundness_score_core(med_ab, coh, Some(cen_ab), rows.len());
+    StarShapeFwhmReport {
+        n_measured: rows.len(),
+        median_ab: med_ab,
+        median_ellipticity: (1.0 - 1.0 / med_ab).max(0.0),
+        theta_coh: coh,
+        central_ab: cen_ab,
+        roundness_score: rnd,
+        median_fwhm: 0.0,
+    }
+}
+
+/// Measure radial-profile median FWHM matching `quality_score.median_fwhm_from_positions`
+/// + `quality.fwhm.measure_fwhm_profile(..., num_bins=80)`.
+pub fn median_fwhm_from_positions_core<F>(
+    get_px: F,
+    height: usize,
+    width: usize,
+    stars: &[[f64; 3]],
+) -> f64
+where
+    F: Fn(usize, usize) -> f64,
+{
+    if height == 0 || width == 0 || stars.is_empty() {
+        return 0.0;
+    }
+    let unsat: Vec<[f64; 3]> = stars.iter().copied().filter(|s| s[2] < 0.98).collect();
+    let src = if unsat.len() >= 3 {
+        unsat.as_slice()
+    } else {
+        stars
+    };
+    let used = &src[..src.len().min(20)];
+    let mut fwhm_values: Vec<f64> = Vec::with_capacity(used.len());
+    const NUM_BINS: usize = 80;
+    let mut counts = [0_usize; NUM_BINS];
+    let mut sums = [0.0_f64; NUM_BINS];
+    let mut bin_edges = [0.0_f64; NUM_BINS + 1];
+
+    for (idx, star) in used.iter().enumerate() {
+        let mut nearest = 32.0_f64;
+        if used.len() > 1 {
+            let mut min_d = f64::INFINITY;
+            for (j, other) in used.iter().enumerate() {
+                if j == idx {
+                    continue;
+                }
+                let d = (other[0] - star[0]).hypot(other[1] - star[1]);
+                if d > 0.0 && d < min_d {
+                    min_d = d;
+                }
+            }
+            if min_d.is_finite() {
+                nearest = min_d;
+            }
+        }
+        let size = (2 * ((nearest / 2.0).floor() as usize) + 1).clamp(9, 32);
+        let half = (size / 2) as isize;
+        let y_min = (star[1].round_ties_even() as isize - half)
+            .max(0)
+            .min(height.saturating_sub(size) as isize) as usize;
+        let x_min = (star[0].round_ties_even() as isize - half)
+            .max(0)
+            .min(width.saturating_sub(size) as isize) as usize;
+        let y_max = (y_min + size).min(height);
+        let x_max = (x_min + size).min(width);
+        let sh = y_max - y_min;
+        let sw = x_max - x_min;
+        if sh == 0 || sw == 0 {
+            continue;
+        }
+        let cx = star[0] - x_min as f64;
+        let cy = star[1] - y_min as f64;
+        let max_r = cx
+            .min(cy)
+            .min(sw as f64 - cx)
+            .min(sh as f64 - cy)
+            .max(1.0);
+        for (k, slot) in bin_edges.iter_mut().enumerate() {
+            *slot = (k as f64) * max_r / (NUM_BINS as f64);
+        }
+        counts.fill(0);
+        sums.fill(0.0);
+        for ry in 0..sh {
+            let dy = ry as f64 - cy;
+            for rx in 0..sw {
+                let dx = rx as f64 - cx;
+                let r = dx.hypot(dy);
+                let pos = bin_edges.partition_point(|&e| e <= r);
+                if (1..=NUM_BINS).contains(&pos) {
+                    let b = pos - 1;
+                    counts[b] += 1;
+                    sums[b] += get_px(y_min + ry, x_min + rx);
+                }
+            }
+        }
+
+        let mut radii: Vec<f64> = Vec::with_capacity(NUM_BINS);
+        let mut profile: Vec<f64> = Vec::with_capacity(NUM_BINS);
+        for b in 0..NUM_BINS {
+            if counts[b] > 0 {
+                radii.push(0.5 * (bin_edges[b] + bin_edges[b + 1]));
+                profile.push(sums[b] / counts[b] as f64);
+            }
+        }
+        if profile.len() < 3 {
+            continue;
+        }
+        let mut peak = f64::NEG_INFINITY;
+        for &p in &profile {
+            if p > peak {
+                peak = p;
+            }
+        }
+        let tail_start = profile.len().saturating_sub(5);
+        let mut tail: Vec<f64> = profile[tail_start..].to_vec();
+        let bg = exact_median_f64(&mut tail);
+        let half_max = bg + 0.5 * (peak - bg);
+
+        let above: Vec<bool> = profile.iter().map(|&p| p >= half_max).collect();
+        let n_above: usize = above.iter().filter(|&&b| b).count();
+        if n_above < 2 {
+            continue;
+        }
+        let mut rising: Vec<usize> = Vec::new();
+        let mut falling: Vec<usize> = Vec::new();
+        for i in 0..(above.len() - 1) {
+            let d = (above[i + 1] as i8) - (above[i] as i8);
+            if d == 1 {
+                rising.push(i);
+            } else if d == -1 {
+                falling.push(i);
+            }
+        }
+        let mut fwhm_meas: Vec<f64> = Vec::new();
+        for (&r_idx, &f_idx) in rising.iter().zip(falling.iter()) {
+            if r_idx < f_idx {
+                let r_left = if r_idx + 1 < profile.len() {
+                    let (r1, p1) = (radii[r_idx], profile[r_idx]);
+                    let (r2, p2) = (radii[r_idx + 1], profile[r_idx + 1]);
+                    if (p2 - p1).abs() > 1e-6 {
+                        r1 + (half_max - p1) * (r2 - r1) / (p2 - p1)
+                    } else {
+                        r1
+                    }
+                } else {
+                    radii[r_idx]
+                };
+                let r_right = if f_idx + 1 < profile.len() {
+                    let (r1, p1) = (radii[f_idx], profile[f_idx]);
+                    let (r2, p2) = (radii[f_idx + 1], profile[f_idx + 1]);
+                    if (p2 - p1).abs() > 1e-6 {
+                        r1 + (half_max - p1) * (r2 - r1) / (p2 - p1)
+                    } else {
+                        r1
+                    }
+                } else {
+                    radii[f_idx]
+                };
+                let w_fwhm = 2.0 * (r_right - r_left);
+                if w_fwhm > 0.0 {
+                    fwhm_meas.push(w_fwhm);
+                }
+            }
+        }
+        let fwhm = if !fwhm_meas.is_empty() {
+            exact_median_f64(&mut fwhm_meas)
+        } else {
+            let mut best_idx = 0_usize;
+            let mut best_diff = f64::INFINITY;
+            for (i, &p) in profile.iter().enumerate() {
+                let d = (p - half_max).abs();
+                if d < best_diff {
+                    best_diff = d;
+                    best_idx = i;
+                }
+            }
+            2.0 * radii[best_idx]
+        };
+        if (0.5..=25.0).contains(&fwhm) {
+            fwhm_values.push(fwhm);
+        }
+    }
+    if fwhm_values.is_empty() {
+        0.0
+    } else {
+        exact_median_f64(&mut fwhm_values)
+    }
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(
+    name = "measure_star_shapes_and_fwhm",
+    signature = (
+        image,
+        positions,
+        small_shape,
+        *,
+        cfa_pattern=None,
+        sat_limit=None,
+        max_stars_measure=120,
+        fwhm_image=None,
+        fwhm_stars=None
+    )
+)]
+pub fn measure_star_shapes_and_fwhm_rs<'py>(
+    py: Python<'py>,
+    image: PyReadonlyArray2<'py, f32>,
+    positions: PyReadonlyArray2<'py, f64>,
+    small_shape: (usize, usize),
+    cfa_pattern: Option<&str>,
+    sat_limit: Option<f64>,
+    max_stars_measure: usize,
+    fwhm_image: Option<PyReadonlyArray2<'py, f64>>,
+    fwhm_stars: Option<PyReadonlyArray2<'py, f64>>,
+) -> PyResult<Py<PyAny>> {
+    let pattern = BayerPattern::parse(cfa_pattern)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let pos_view = positions.as_array();
+    if pos_view.ndim() != 2 || (pos_view.shape()[0] > 0 && pos_view.shape()[1] < 2) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "positions must have shape (N, 2)",
+        ));
+    }
+    let mut pos_vec: Vec<[f64; 2]> = Vec::with_capacity(pos_view.shape()[0]);
+    for row in pos_view.rows() {
+        pos_vec.push([row[0], row[1]]);
+    }
+
+    let fwhm_stars_vec: Option<Vec<[f64; 3]>> = match &fwhm_stars {
+        Some(fs) => {
+            let fv = fs.as_array();
+            if fv.ndim() != 2 || (fv.shape()[0] > 0 && fv.shape()[1] < 3) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "fwhm_stars must have shape (M, 3)",
+                ));
+            }
+            let mut v = Vec::with_capacity(fv.shape()[0]);
+            for row in fv.rows() {
+                v.push([row[0], row[1], row[2]]);
+            }
+            Some(v)
+        }
+        None => None,
+    };
+
+    let img_view = image.as_array();
+    let (h, w) = img_view.dim();
+    let fwhm_view = fwhm_image.as_ref().map(|a| a.as_array());
+
+    let report = py.detach(|| {
+        let mut rep = if let Some(slice) = img_view.as_slice() {
+            measure_star_shapes_core(
+                |y, x| slice[y * w + x],
+                h,
+                w,
+                &pos_vec,
+                small_shape,
+                pattern,
+                sat_limit,
+                max_stars_measure,
+            )
+        } else {
+            measure_star_shapes_core(
+                |y, x| img_view[[y, x]],
+                h,
+                w,
+                &pos_vec,
+                small_shape,
+                pattern,
+                sat_limit,
+                max_stars_measure,
+            )
+        };
+        if let (Some(fv), Some(fs_v)) = (&fwhm_view, &fwhm_stars_vec) {
+            let (fh, fw) = fv.dim();
+            rep.median_fwhm = if let Some(fslice) = fv.as_slice() {
+                median_fwhm_from_positions_core(|y, x| fslice[y * fw + x], fh, fw, fs_v)
+            } else {
+                median_fwhm_from_positions_core(|y, x| fv[[y, x]], fh, fw, fs_v)
+            };
+        }
+        rep
+    });
+
+    let d = PyDict::new(py);
+    d.set_item("n_measured", report.n_measured)?;
+    d.set_item("median_ab", report.median_ab)?;
+    d.set_item("median_ellipticity", report.median_ellipticity)?;
+    d.set_item("theta_coh", report.theta_coh)?;
+    d.set_item("central_ab", report.central_ab)?;
+    d.set_item("roundness_score", report.roundness_score)?;
+    d.set_item("median_fwhm", report.median_fwhm)?;
+    Ok(d.into_any().unbind())
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(name = "median_fwhm_from_positions", signature = (image, stars))]
+pub fn median_fwhm_from_positions_rs<'py>(
+    py: Python<'py>,
+    image: PyReadonlyArray2<'py, f64>,
+    stars: PyReadonlyArray2<'py, f64>,
+) -> PyResult<f64> {
+    let sv = stars.as_array();
+    if sv.ndim() != 2 || (sv.shape()[0] > 0 && sv.shape()[1] < 3) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "stars must have shape (N, 3)",
+        ));
+    }
+    let mut stars_vec = Vec::with_capacity(sv.shape()[0]);
+    for row in sv.rows() {
+        stars_vec.push([row[0], row[1], row[2]]);
+    }
+    let iv = image.as_array();
+    let (h, w) = iv.dim();
+    let out = py.detach(|| {
+        if let Some(slice) = iv.as_slice() {
+            median_fwhm_from_positions_core(|y, x| slice[y * w + x], h, w, &stars_vec)
+        } else {
+            median_fwhm_from_positions_core(|y, x| iv[[y, x]], h, w, &stars_vec)
+        }
+    });
+    Ok(out)
+}
+
 #[cfg(feature = "python-module")]
 pub fn register_quality_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(parent.py(), "quality")?;
     sub.add_function(wrap_pyfunction!(detect_satellite_trail_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(measure_star_shapes_and_fwhm_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(median_fwhm_from_positions_rs, &sub)?)?;
     parent.add_submodule(&sub)?;
     Ok(())
 }
@@ -462,5 +1235,113 @@ mod tests {
         );
         assert!(rep.seg_hits >= 5);
         assert!(rep.active_frac >= 0.42);
+    }
+
+    #[test]
+    fn test_exact_median_even_and_odd() {
+        let mut odd = vec![9.0, 1.0, 5.0, 3.0, 7.0];
+        assert!((exact_median_f64(&mut odd) - 5.0).abs() < 1e-12);
+        let mut even = vec![10.0, 2.0, 4.0, 20.0];
+        assert!((exact_median_f64(&mut even) - 7.0).abs() < 1e-12);
+        let mut two = vec![1.0, 4.0];
+        assert!((exact_median_f64(&mut two) - 2.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_bayer_4_patterns_extract_green_parity() {
+        // Uniform G value across true G sites and R/B offset on non-G sites:
+        // check bilinear interpolation uses exact G neighbor values per Bayer pattern.
+        for &(pat, g_coords) in &[
+            (BayerPattern::Grbg, [(0usize, 0usize), (1usize, 1usize)]),
+            (BayerPattern::Gbrg, [(0, 0), (1, 1)]),
+            (BayerPattern::Rggb, [(0, 1), (1, 0)]),
+            (BayerPattern::Bggr, [(0, 1), (1, 0)]),
+        ] {
+            let mut raw = [100.0_f32; PATCH_SPAN * PATCH_SPAN];
+            for r in 0..PATCH_SPAN {
+                for c in 0..PATCH_SPAN {
+                    let is_g = (r % 2, c % 2) == g_coords[0] || (r % 2, c % 2) == g_coords[1];
+                    raw[r * PATCH_SPAN + c] = if is_g { 500.0 } else { 9999.0 };
+                }
+            }
+            let green = extract_patch_green_22x22(&raw, pat);
+            for (idx, &v) in green.iter().enumerate() {
+                assert!(
+                    (v - 500.0).abs() < 1e-3,
+                    "pattern={pat:?} leaked non-G site at idx={idx}: {v}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_star_shapes_and_fwhm_round_vs_trailed() {
+        let (h, w) = (256, 256);
+        let mut round_img = vec![100.0_f32; h * w];
+        let mut trail_img = vec![100.0_f32; h * w];
+        let stars_pos = [
+            [40.0, 40.0],
+            [128.0, 44.0],
+            [210.0, 48.0],
+            [48.0, 128.0],
+            [128.0, 128.0],
+            [204.0, 130.0],
+            [44.0, 208.0],
+            [132.0, 212.0],
+            [208.0, 206.0],
+        ];
+        for &[sx, sy] in &stars_pos {
+            for y in (sy as isize - 10)..=(sy as isize + 10) {
+                for x in (sx as isize - 10)..=(sx as isize + 10) {
+                    let dx = x as f64 - sx;
+                    let dy = y as f64 - sy;
+                    round_img[y as usize * w + x as usize] +=
+                        (2000.0 * (-(dx * dx + dy * dy) / (2.0 * 1.6 * 1.6)).exp()) as f32;
+                    // Coherent elongated stars (a/b ~ 2.0 along x)
+                    trail_img[y as usize * w + x as usize] +=
+                        (2000.0 * (-(dx * dx / (2.0 * 3.0 * 3.0) + dy * dy / (2.0 * 1.4 * 1.4))).exp())
+                            as f32;
+                }
+            }
+        }
+
+        let r_round = measure_star_shapes_core(
+            |y, x| round_img[y * w + x],
+            h,
+            w,
+            &stars_pos,
+            (h, w),
+            BayerPattern::Grbg,
+            None,
+            120,
+        );
+        assert_eq!(r_round.n_measured, 9);
+        assert!(r_round.median_ab < 1.10, "round ab={}", r_round.median_ab);
+        assert!(r_round.roundness_score > 0.99);
+
+        let r_trail = measure_star_shapes_core(
+            |y, x| trail_img[y * w + x],
+            h,
+            w,
+            &stars_pos,
+            (h, w),
+            BayerPattern::Grbg,
+            None,
+            120,
+        );
+        assert_eq!(r_trail.n_measured, 9);
+        assert!(r_trail.median_ab > 1.5, "trail ab={}", r_trail.median_ab);
+        assert!(r_trail.theta_coh > 0.90, "coh={}", r_trail.theta_coh);
+        assert!(r_trail.roundness_score < 0.25);
+
+        let fwhm_stars: Vec<[f64; 3]> = stars_pos.iter().map(|&[x, y]| [x, y, 0.5]).collect();
+        let fwhm = median_fwhm_from_positions_core(
+            |y, x| round_img[y * w + x] as f64,
+            h,
+            w,
+            &fwhm_stars,
+        );
+        // Gaussian sigma=1.6 -> FWHM = 2.3548 * 1.6 ~ 3.77 px
+        assert!((fwhm - 3.77).abs() < 0.45, "fwhm={fwhm}");
     }
 }

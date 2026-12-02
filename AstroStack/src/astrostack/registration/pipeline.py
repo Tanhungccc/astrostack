@@ -519,6 +519,8 @@ def _register_stars(
        smear every star in the stack by a visible fraction of its diameter.
     """
     def _try(ds: int, ransac_threshold: float = 2.0):
+        from .star_alignment import match_triangles_ransac_stars
+
         if ds > 1:
             r = ref[::ds, ::ds]
             m = mov[::ds, ::ds]
@@ -529,20 +531,15 @@ def _register_stars(
         m_stars = detect_stars(m)
         if len(r_stars) < 3 or len(m_stars) < 3:
             return None
-        r_tris = build_triangle_patterns(r_stars)
-        m_tris = build_triangle_patterns(m_stars)
-        if not r_tris or not m_tris:
-            return None
-        matches = match_triangles(r_tris, m_tris)
-        if not matches:
-            return None
         # RANSAC inlier floor. Kept at the original values: a 4-star field
         # has at most 4 unique pairs, and lowering the floor for sparse
         # fields let a wrong 5-pair fit through (rotation-gate regression).
         n_common = min(len(r_stars), len(m_stars))
         min_inliers = 4 if 8 <= n_common < 12 else 6
-        matrix, confidence = compute_affine_transform(
-            r_stars, m_stars, matches, min_inliers=min_inliers,
+        matrix, confidence, matches = match_triangles_ransac_stars(
+            r_stars,
+            m_stars,
+            min_inliers=min_inliers,
             ransac_threshold=ransac_threshold,
         )
         if matrix is None:
@@ -590,6 +587,20 @@ def _register_stars(
         if mat is None:
             return -1, float("inf")
         m = np.asarray(mat, dtype=float)
+        if isinstance(match_list, np.ndarray):
+            if match_list.size == 0:
+                return 0, float("inf")
+            r_idx = match_list[:, 0]
+            m_idx = match_list[:, 1]
+            r_xy = np.array([(ref_s[i].x, ref_s[i].y) for i in r_idx], dtype=np.float64)
+            m_xy = np.array([(mov_s[i].x, mov_s[i].y) for i in m_idx], dtype=np.float64)
+            pred_x = m[0, 0] * m_xy[:, 0] + m[0, 1] * m_xy[:, 1] + m[0, 2]
+            pred_y = m[1, 0] * m_xy[:, 0] + m[1, 1] * m_xy[:, 1] + m[1, 2]
+            res_vals = np.hypot(r_xy[:, 0] - pred_x, r_xy[:, 1] - pred_y)
+            inliers = res_vals[res_vals <= tol]
+            if inliers.size == 0:
+                return 0, float("inf")
+            return int(inliers.size), float(np.median(inliers))
         residuals: dict[tuple[int, int], float] = {}
         for match in match_list:
             ref_ids = match.ref_triangle.star_indices

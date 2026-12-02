@@ -14,6 +14,7 @@ pub mod port;
 pub mod pyconv;
 pub mod pynum;
 pub mod quality;
+pub mod registration;
 pub mod wcs;
 
 #[allow(unused_imports)]
@@ -171,5 +172,6 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     wcs::register_wcs_submodule(m)?;
     fits_meta::register_fits_meta_submodule(m)?;
     quality::register_quality_submodule(m)?;
+    registration::register_registration_submodule(m)?;
     Ok(())
 }

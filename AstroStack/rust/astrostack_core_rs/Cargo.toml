@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 memmap2 = "0.9"
-numpy = "0.30"
+numpy = { version = "0.30", optional = true }
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }
 rayon = "1.12"
 serde = "1"
@@ -19,7 +19,7 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "
 
 [features]
 default = ["python-module"]
-python-module = []
+python-module = ["dep:numpy"]
 
 [profile.release]
 lto = true
