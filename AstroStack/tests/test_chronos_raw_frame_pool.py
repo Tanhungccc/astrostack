@@ -243,3 +243,221 @@ def test_cuda_finish_moments_device_bit_exact():
             c_fast, _ = backend.finish_moments(acc)
 
     np.testing.assert_array_equal(c_fast, c_ref)
+
+
+def test_phase_b2_rust_screening_stats_parity(monkeypatch, tmp_path):
+    """Rust cfa_class_medians, frame_stats_from_data, and screening_stats_from_data match Python."""
+    from astrostack.fits_stack import _cfa_class_medians, screening_stats_from_data
+    from astrostack.quality.auto_exclusion import ExclusionPolicy, frame_stats_from_data
+
+    rng = np.random.default_rng(20261203)
+    h, w = 64, 80
+    u16_mosaic = rng.integers(900, 1600, size=(h, w), dtype=np.uint16)
+    u16_mosaic[8:12, 12:16] += 4000  # synthetic star
+    f32_mosaic = u16_mosaic.astype(np.float32)
+    f32_mosaic[1, 2] = np.nan
+    policy = ExclusionPolicy()
+    dummy_path = tmp_path / "frame_001.fit"
+
+    # 1. Disable Rust -> Python reference
+    monkeypatch.setenv("ASTROSTACK_DISABLE_RUST", "1")
+    py_meds_u16 = {
+        pat: _cfa_class_medians(u16_mosaic, pat)
+        for pat in ("GRBG", "RGGB", "BGGR", "GBRG")
+    }
+    py_meds_f32 = _cfa_class_medians(f32_mosaic, "GRBG")
+    py_stat_f32 = frame_stats_from_data(dummy_path, f32_mosaic, policy)
+    py_screen = screening_stats_from_data(
+        u16_mosaic.astype(np.float32),
+        dummy_path,
+        (h, w),
+        stat_policy=policy,
+        cfa_pattern="GRBG",
+        want_medians=True,
+        want_class_mads=True,
+        raw=u16_mosaic,
+    )
+
+    # 2. Enable Rust -> compare
+    monkeypatch.delenv("ASTROSTACK_DISABLE_RUST", raising=False)
+    for pat, ref_map in py_meds_u16.items():
+        got = _cfa_class_medians(u16_mosaic, pat)
+        for k, rv in ref_map.items():
+            assert abs(got[k] - rv) == 0.0, f"{pat} {k}: {got[k]} vs {rv}"
+
+    got_f32 = _cfa_class_medians(f32_mosaic, "GRBG")
+    for k, rv in py_meds_f32.items():
+        assert abs(got_f32[k] - rv) <= 1e-5, f"f32 {k}: {got_f32[k]} vs {rv}"
+
+    rs_stat_f32 = frame_stats_from_data(dummy_path, f32_mosaic, policy)
+    assert rs_stat_f32.n_samples == py_stat_f32.n_samples
+    assert abs(rs_stat_f32.raw_median - py_stat_f32.raw_median) <= 1e-5
+    assert abs(rs_stat_f32.star_masked_median - py_stat_f32.star_masked_median) <= 1e-5
+    assert abs(rs_stat_f32.scales[0] - py_stat_f32.scales[0]) <= 1e-5
+
+    rs_screen = screening_stats_from_data(
+        u16_mosaic.astype(np.float32),
+        dummy_path,
+        (h, w),
+        stat_policy=policy,
+        cfa_pattern="GRBG",
+        want_medians=True,
+        want_class_mads=True,
+        raw=u16_mosaic,
+    )
+    assert rs_screen[0] == py_screen[0]  # reason
+    assert rs_screen[1].n_samples == py_screen[1].n_samples
+    assert abs(rs_screen[1].raw_median - py_screen[1].raw_median) == 0.0
+    assert abs(rs_screen[1].star_masked_median - py_screen[1].star_masked_median) == 0.0
+    assert abs(rs_screen[1].scales[0] - py_screen[1].scales[0]) <= 1e-5
+    for k, rv in py_screen[2].items():
+        assert abs(rs_screen[2][k] - rv) == 0.0
+    np.testing.assert_array_equal(rs_screen[3], py_screen[3])
+
+
+def test_phase_b2_rust_clean_green_superpixels_parity():
+    """Rust grbg_clean_green_superpixels matches convert_pattern_to_grbg + _cosmetic_tile + grbg_green_superpixels."""
+    import astrostack_core_rs
+    from astrostack.cfa import convert_pattern_to_grbg, grbg_green_superpixels
+    from astrostack.cosmetic import _class_mads_from
+    from astrostack.fits_stack import _cosmetic_tile
+
+    rs_q = astrostack_core_rs.quality
+    rng = np.random.default_rng(77)
+    h, w = 48, 64
+    base = rng.normal(1100.0, 12.0, size=(h, w))
+    # Star at (24, 32) plus isolated hot pixel at (10, 11) and (20, 20)
+    yy, xx = np.mgrid[0:h, 0:w]
+    base += 3000.0 * np.exp(-((yy - 24.0) ** 2 + (xx - 32.0) ** 2) / (2 * 1.8**2))
+    base[10, 11] = 28000.0
+    base[20, 20] = 29000.0
+    u16_mosaic = np.clip(np.round(base), 0, 65535).astype(np.uint16)
+
+    mads = _class_mads_from(u16_mosaic)
+    mads4 = [float(v) for v in mads.ravel()]
+
+    for pat in ("GRBG", "RGGB", "BGGR", "GBRG"):
+        for warm_fraction in (0.0, 0.25):
+            for sat_lim in (None, 25000.0):
+                # Python reference path
+                py_grbg = convert_pattern_to_grbg(u16_mosaic.astype(np.float32), pat)
+                py_clean = _cosmetic_tile(py_grbg, None, warm_fraction, cp=None, class_mads=mads)
+                if sat_lim is not None:
+                    valid = np.isfinite(py_clean) & (py_clean < sat_lim)
+                    py_green = grbg_green_superpixels(py_clean, valid)
+                else:
+                    py_green = grbg_green_superpixels(py_clean)
+
+                # Rust zero-GPU path (u16 and f32)
+                rs_u16 = rs_q.grbg_clean_green_superpixels_u16(
+                    u16_mosaic, pat, mads4, warm_fraction, sat_lim
+                )
+                rs_f32 = rs_q.grbg_clean_green_superpixels_f32(
+                    u16_mosaic.astype(np.float32), pat, mads4, warm_fraction, sat_lim
+                )
+                np.testing.assert_array_equal(np.isnan(rs_u16), np.isnan(py_green))
+                np.testing.assert_array_equal(np.isnan(rs_f32), np.isnan(py_green))
+                fin = np.isfinite(py_green)
+                assert np.max(np.abs(rs_u16[fin] - py_green[fin])) <= 1e-4
+                assert np.max(np.abs(rs_f32[fin] - py_green[fin])) <= 1e-4
+
+
+def test_phase_b2_drizzle_tile_via_raw_frame_pool(tmp_path):
+    """_drizzle_tile routed through RawFramePool reads each frame once and matches direct reads bitwise."""
+    from astropy.io import fits
+    from astrostack.backends import CpuBackend
+    from astrostack.cfa import RegistrationEstimate
+    from astrostack.fits_io import read_tile
+    from astrostack.fits_stack import _drizzle_tile
+
+    rng = np.random.default_rng(1234)
+    h, w = 64, 64
+    paths: list[Path] = []
+    for i in range(4):
+        p = tmp_path / f"sub_{i}.fits"
+        data = rng.integers(900, 1500, size=(h, w), dtype=np.uint16)
+        data[28:35, 28:35] += 1500
+        hdu = fits.PrimaryHDU(data)
+        hdu.header["BAYERPAT"] = "GRBG"
+        hdu.writeto(p, overwrite=True)
+        paths.append(p)
+
+    jobs = [
+        (
+            p,
+            RegistrationEstimate(
+                source_map=((1.0, 0.0, float(i * 0.25)), (0.0, 1.0, float(i * -0.15))),
+                response=0.95,
+                method="PHASE",
+                dx=float(i * 0.25),
+                dy=float(i * -0.15),
+            ),
+            "GRBG",
+        )
+        for i, p in enumerate(paths)
+    ]
+
+    backend = CpuBackend()
+    masters = {"bias": None, "dark": None, "flat": None}
+    regions = [(0, 32, 0, 64), (32, 64, 0, 64)]
+
+    # Direct reference output across 2 tiles (each frame read per tile)
+    ref_blocks = [
+        _drizzle_tile(
+            region=reg,
+            jobs=jobs,
+            shape=(h, w),
+            backend=backend,
+            masters=masters,
+            dark_bias_subtracted=False,
+            flat_mean=None,
+            reject_saturated=False,
+            saturation_limits={},
+            warm_fraction=0.0,
+            dark_scale=1.0,
+            frame_weights=None,
+            rejection_map=None,
+            scale=2.0,
+            pixfrac=0.7,
+        )
+        for reg in regions
+    ]
+
+    # Pooled output through RawFramePool
+    read_counts = {p: 0 for p in paths}
+
+    def counted_reader(path, ys, ye, xs=0, xe=None, *, preserve_uint16=False):
+        read_counts[Path(path)] += 1
+        return read_tile(path, ys, ye, xs, xe, preserve_uint16=preserve_uint16)
+
+    pool = RawFramePool(paths, (h, w), counted_reader)
+    try:
+        pool_blocks = [
+            _drizzle_tile(
+                region=reg,
+                jobs=jobs,
+                shape=(h, w),
+                backend=backend,
+                masters=masters,
+                dark_bias_subtracted=False,
+                flat_mean=None,
+                reject_saturated=False,
+                saturation_limits={},
+                warm_fraction=0.0,
+                dark_scale=1.0,
+                frame_weights=None,
+                rejection_map=None,
+                scale=2.0,
+                pixfrac=0.7,
+                region_reader=pool.read_region,
+            )
+            for reg in regions
+        ]
+    finally:
+        pool.close()
+
+    assert all(c == 1 for c in read_counts.values()), read_counts
+    for ref_b, pool_b in zip(ref_blocks, pool_blocks):
+        np.testing.assert_array_equal(np.isnan(pool_b), np.isnan(ref_b))
+        fin = np.isfinite(ref_b)
+        assert float(np.max(np.abs(pool_b[fin] - ref_b[fin]))) <= 1e-6

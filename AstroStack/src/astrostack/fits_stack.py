@@ -2341,6 +2341,7 @@ def _drizzle_tile(
     norm_locations: np.ndarray | None = None,
     norm_scales: np.ndarray | None = None,
     normalize_mode: str = "none",
+    region_reader: Callable[..., np.ndarray] | None = None,
 ) -> np.ndarray:
     """Drizzle one input tile region onto the supersampled output grid.
 
@@ -2396,6 +2397,7 @@ def _drizzle_tile(
             warm_fraction=warm_fraction,
             warm_site_map=warm_site_map,
             dark_scale=dark_scale,
+            region_reader=region_reader,
         )
         if rejection_map is not None:
             # The prepared tile is output-shaped; the mask is per output
@@ -3169,6 +3171,7 @@ def _frame_rejection_reason(
     *,
     rgb_input: bool = False,
     data: np.ndarray | None = None,
+    raw: np.ndarray | None = None,
 ) -> str | None:
     """Return why a frame is black/corrupt garbage, or None when usable.
 
@@ -3194,6 +3197,21 @@ def _frame_rejection_reason(
     stride = max(
         1, int(math.sqrt(max(1.0, (height * width) / _FRAME_REJECTION_SAMPLE_TARGET)))
     )
+    if (
+        raw is not None
+        and not rgb_input
+        and isinstance(raw, np.ndarray)
+        and raw.dtype == np.uint16
+        and raw.shape == (height, width)
+    ):
+        # Unsigned 16-bit integer samples are 100% finite by construction;
+        # checking only the strided sample avoids scanning 8.3M floats for NaN.
+        sample_u16 = raw[::stride, ::stride]
+        if sample_u16.size == 0:
+            return None
+        if int(sample_u16.max()) == 0 and int(sample_u16.min()) == 0:
+            return "constant (all-black) frame"
+        return None
     total = 0
     finite = 0
     sample_rows: list[np.ndarray] = []
@@ -3295,11 +3313,21 @@ def screening_stats_from_data(
     """
     from astrostack.quality.auto_exclusion import frame_stats_from_data
 
-    reason = _frame_rejection_reason(path, shape, data=data)
+    reason = _frame_rejection_reason(path, shape, data=data, raw=raw)
+    stat_input = (
+        raw
+        if (
+            raw is not None
+            and isinstance(raw, np.ndarray)
+            and raw.dtype == np.uint16
+            and raw.shape == shape
+        )
+        else data
+    )
     stat = (
         None
         if reason is not None
-        else frame_stats_from_data(path, data, stat_policy)
+        else frame_stats_from_data(path, stat_input, stat_policy)
     )
     medians = None
     if want_medians and stat is not None and cfa_pattern is not None:
@@ -3669,6 +3697,32 @@ def _cfa_gains_from_medians(
     }
 
 
+def _rust_quality_module():
+    """Return ``astrostack_core_rs.quality`` when enabled and built, else None."""
+    if os.environ.get("ASTROSTACK_DISABLE_RUST", "").strip().lower() in (
+        "1", "true", "yes",
+    ):
+        return None
+    try:
+        import astrostack_core_rs  # type: ignore
+
+        mod = getattr(astrostack_core_rs, "quality", None)
+        if mod is not None:
+            return mod
+    except Exception:
+        pass
+    rs_py = Path(__file__).resolve().parents[2] / "rust" / "astrostack_core_rs" / "python"
+    if rs_py.is_dir() and str(rs_py) not in sys.path:
+        sys.path.append(str(rs_py))
+        try:
+            import astrostack_core_rs  # type: ignore
+
+            return getattr(astrostack_core_rs, "quality", None)
+        except Exception:
+            return None
+    return None
+
+
 def _cfa_class_medians(mosaic: np.ndarray, pattern: str) -> dict[str, float]:
     """Per-Bayer-class medians of a raw mosaic (research 47 A3/R50).
 
@@ -3687,6 +3741,19 @@ def _cfa_class_medians(mosaic: np.ndarray, pattern: str) -> dict[str, float]:
     canonical = str(pattern).strip().upper()
     if canonical not in _CFA_CLASS_LAYOUTS:
         raise StackError(f"Unknown Bayer pattern: {pattern!r}.")
+    if isinstance(mosaic, np.ndarray) and mosaic.ndim == 2 and mosaic.size > 0:
+        rs_mod = _rust_quality_module()
+        if rs_mod is not None:
+            vals = None
+            if mosaic.dtype == np.uint16 and hasattr(rs_mod, "cfa_class_medians_u16"):
+                vals = rs_mod.cfa_class_medians_u16(np.ascontiguousarray(mosaic))
+            elif mosaic.dtype == np.float32 and hasattr(rs_mod, "cfa_class_medians_f32"):
+                vals = rs_mod.cfa_class_medians_f32(np.ascontiguousarray(mosaic))
+            if vals is not None:
+                return {
+                    name: float(vals[dr * 2 + dc])
+                    for name, (dr, dc) in _CFA_CLASS_LAYOUTS[canonical].items()
+                }
     medians: dict[str, float] = {}
     with warnings.catch_warnings():
         # An all-NaN class must degrade to gain 1, not raise.
@@ -3979,12 +4046,48 @@ def _estimate_registrations(
     def read_green(path: Path) -> np.ndarray:
         if rgb_input:
             return read_rgb_channel(path, 1, 0, shape[0], 0, shape[1])
-        mosaic = (
-            np.asarray(image_reader(path), dtype=np.float32)
+        mosaic_raw = (
+            image_reader(path)
             if image_reader is not None
             else _read_image(path, shape)
         )
-        mosaic = convert_pattern_to_grbg(mosaic, cfa_patterns[path])
+        from astrostack.cosmetic import _class_mads_from
+
+        pat = cfa_patterns[path]
+        class_mads = (
+            cosmetic_mads_for(path)
+            if cosmetic_mads_for is not None
+            else _class_mads_from(mosaic_raw)
+        )
+        rs_mod = _rust_quality_module()
+        if (
+            rs_mod is not None
+            and isinstance(mosaic_raw, np.ndarray)
+            and mosaic_raw.ndim == 2
+            and mosaic_raw.shape[0] % 2 == 0
+            and mosaic_raw.shape[1] % 2 == 0
+            and str(pat).strip().upper() in ("GRBG", "RGGB", "BGGR", "GBRG")
+        ):
+            mads4 = [float(x) for x in np.asarray(class_mads, dtype=np.float32).ravel()[:4]]
+            sat_lim = float(saturation_limits[path]) if path in saturation_limits else None
+            if mosaic_raw.dtype == np.uint16 and hasattr(rs_mod, "grbg_clean_green_superpixels_u16"):
+                return rs_mod.grbg_clean_green_superpixels_u16(
+                    np.ascontiguousarray(mosaic_raw),
+                    pat,
+                    mads4,
+                    float(warm_fraction),
+                    sat_lim,
+                )
+            if mosaic_raw.dtype == np.float32 and hasattr(rs_mod, "grbg_clean_green_superpixels_f32"):
+                return rs_mod.grbg_clean_green_superpixels_f32(
+                    np.ascontiguousarray(mosaic_raw),
+                    pat,
+                    mads4,
+                    float(warm_fraction),
+                    sat_lim,
+                )
+
+        mosaic = convert_pattern_to_grbg(np.asarray(mosaic_raw, dtype=np.float32), pat)
 
         # Hot/warm pixels are single-site spikes: mask them BEFORE the
         # superpixel average so one red-site hot pixel cannot poison a whole
@@ -3995,8 +4098,6 @@ def _estimate_registrations(
         # covers it too — the call site is bit-exact against
         # ``cosmetic_correction(mosaic, sigma=8.0, warm_fraction=…)`` and the
         # swap is pinned by test.
-        from astrostack.cosmetic import _class_mads_from
-
         mosaic = _cosmetic_tile(
             mosaic, None, warm_fraction,
             cp=_registration_cosmetic_cp(use_gpu),
@@ -4005,11 +4106,7 @@ def _estimate_registrations(
             # provider (ONE computation per frame per run), else computed
             # from this full-frame mosaic directly.  Geometry-free either
             # way.
-            class_mads=(
-                cosmetic_mads_for(path)
-                if cosmetic_mads_for is not None
-                else _class_mads_from(mosaic)
-            ),
+            class_mads=class_mads,
         )
         if path in saturation_limits:
             valid = np.isfinite(mosaic) & (mosaic < saturation_limits[path])
@@ -9680,6 +9777,7 @@ def stack_fits(
                             ),
                             normalize_mode=normalize,
                             rgb_input=rgb_input,
+                            region_reader=_region_reader,
                         )
                         band_ky0 = int(math.floor(y_start * drizzle_scale + 0.5))
                         band_ky1 = int(math.floor(y_end * drizzle_scale + 0.5))

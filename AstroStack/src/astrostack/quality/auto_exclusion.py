@@ -200,6 +200,36 @@ def mad_to_sigma_fallback(mad: float, finite: np.ndarray) -> float:
     return 1.4826 * mad if mad > 0 else float(np.std(finite))
 
 
+def _rust_frame_stats():
+    """Return ``astrostack_core_rs.quality`` with ``frame_stats_2d_*`` unless disabled."""
+    import sys as _sys
+
+    if os.environ.get("ASTROSTACK_DISABLE_RUST", "").strip().lower() in (
+        "1", "true", "yes",
+    ):
+        return None
+    try:
+        import astrostack_core_rs  # type: ignore
+
+        mod = getattr(astrostack_core_rs, "quality", None)
+        if mod is not None and hasattr(mod, "frame_stats_2d_u16"):
+            return mod
+    except Exception:
+        pass
+    rs_py = Path(__file__).resolve().parents[3] / "rust" / "astrostack_core_rs" / "python"
+    if rs_py.is_dir() and str(rs_py) not in _sys.path:
+        _sys.path.append(str(rs_py))
+        try:
+            import astrostack_core_rs  # type: ignore
+
+            mod = getattr(astrostack_core_rs, "quality", None)
+            if mod is not None and hasattr(mod, "frame_stats_2d_u16"):
+                return mod
+        except Exception:
+            return None
+    return None
+
+
 def frame_stats_from_data(
     path: Path,
     data: np.ndarray,
@@ -211,10 +241,45 @@ def frame_stats_from_data(
     that already holds the full frame (AP-21/C1b: the black/corrupt guard's
     shared contiguous read, card 56) computes the SAME numbers without a
     second traversal.  ``data`` is the full frame as ``read_tile`` returns
-    it (float32, 2-D mosaic or 3-D RGB).  Field-for-field identical to
-    ``_frame_stat`` on the same pixels — pinned by
+    it (float32, 2-D mosaic or 3-D RGB, or uint16 2-D raw).  Field-for-field
+    identical to ``_frame_stat`` on the same pixels — pinned by
     ``tests/test_frame_stats_pass.py``.
     """
+    if isinstance(data, np.ndarray) and data.ndim == 2 and data.size > 0:
+        rs_mod = _rust_frame_stats()
+        if rs_mod is not None:
+            if data.dtype == np.uint16:
+                n_samples, raw, masked, scale = rs_mod.frame_stats_2d_u16(
+                    np.ascontiguousarray(data),
+                    int(policy.min_samples),
+                    float(policy.clip_sigma),
+                    float(policy.mad_to_sigma),
+                )
+                return FrameStat(
+                    name=path.name,
+                    path=path,
+                    raw_median=float(raw),
+                    star_masked_median=float(masked),
+                    n_samples=int(n_samples),
+                    locations=(float(raw),),
+                    scales=(float(scale),),
+                )
+            if data.dtype == np.float32:
+                n_samples, raw, masked, scale = rs_mod.frame_stats_2d_f32(
+                    np.ascontiguousarray(data),
+                    int(policy.min_samples),
+                    float(policy.clip_sigma),
+                    float(policy.mad_to_sigma),
+                )
+                return FrameStat(
+                    name=path.name,
+                    path=path,
+                    raw_median=float(raw),
+                    star_masked_median=float(masked),
+                    n_samples=int(n_samples),
+                    locations=(float(raw),),
+                    scales=(float(scale),),
+                )
     if data.ndim == 3:
         sub = data[:, ::4, ::4]
         channels = [np.asarray(c).ravel() for c in sub]

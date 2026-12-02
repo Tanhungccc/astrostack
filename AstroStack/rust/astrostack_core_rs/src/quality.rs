@@ -11,7 +11,7 @@
 use std::f64::consts::PI;
 
 #[cfg(feature = "python-module")]
-use numpy::PyReadonlyArray2;
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2};
 #[cfg(feature = "python-module")]
 use pyo3::prelude::*;
 #[cfg(feature = "python-module")]
@@ -1158,17 +1158,16 @@ fn exact_median_f32(vals: &mut [f32]) -> f64 {
     debug_assert!(n > 0);
     let mid = n / 2;
     let (_, hi_ref, _) = vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    let hi_val = *hi_ref;
-    let hi = hi_val as f64;
+    let hi = *hi_ref;
     if n.is_multiple_of(2) {
         let lo = vals[..mid]
             .iter()
             .copied()
             .max_by(|a, b| a.total_cmp(b))
-            .unwrap_or(hi_val) as f64;
-        0.5 * (lo + hi)
+            .unwrap_or(hi);
+        (0.5_f32 * (lo + hi)) as f64
     } else {
-        hi
+        hi as f64
     }
 }
 
@@ -1416,6 +1415,708 @@ fn class_mads_cfa_f32_rs<'py>(
     Ok(out.to_vec())
 }
 
+// =========================================================================
+// Phase B2: Screening stats (CFA class medians + frame_stats 2D) &
+//           zero-GPU clean green superpixel extraction for registration
+// =========================================================================
+
+#[inline]
+fn median_from_hist_u16(hist: &[u32; 65536], total: usize) -> f64 {
+    if total == 0 {
+        return f64::NAN;
+    }
+    let rank_hi = total / 2;
+    let rank_lo = if total.is_multiple_of(2) {
+        rank_hi - 1
+    } else {
+        rank_hi
+    };
+    let mut acc = 0_usize;
+    let mut val_lo = 0_u16;
+    let mut found_lo = false;
+    let mut val_hi = 0_u16;
+    for (k, &cnt) in hist.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        acc += cnt as usize;
+        if !found_lo && acc > rank_lo {
+            val_lo = k as u16;
+            found_lo = true;
+        }
+        if acc > rank_hi {
+            val_hi = k as u16;
+            break;
+        }
+    }
+    0.5 * (val_lo as f64 + val_hi as f64)
+}
+
+#[inline]
+fn mad_only_from_hist_u16(hist: &[u32; 65536], total: usize, med: f64) -> f64 {
+    if total == 0 || !med.is_finite() {
+        return f64::NAN;
+    }
+    let rank_hi = total / 2;
+    let rank_lo = if total.is_multiple_of(2) {
+        rank_hi - 1
+    } else {
+        rank_hi
+    };
+    let dbl = (med * 2.0).round() as isize;
+    let half_int = dbl % 2 != 0;
+    let m_base = dbl / 2;
+
+    let mut acc_mad = 0_usize;
+    let mut mad_lo = 0.0_f64;
+    let mut got_lo = false;
+    let mut mad_hi = 0.0_f64;
+
+    if half_int {
+        for step in 0..=65535_isize {
+            let left = m_base - step;
+            let right = m_base + 1 + step;
+            if left < 0 && right > 65535 {
+                break;
+            }
+            let c_l = if left >= 0 { hist[left as usize] as usize } else { 0 };
+            let c_r = if right <= 65535 { hist[right as usize] as usize } else { 0 };
+            let c = c_l + c_r;
+            if c == 0 {
+                continue;
+            }
+            let dist = step as f64 + 0.5;
+            acc_mad += c;
+            if !got_lo && acc_mad > rank_lo {
+                mad_lo = dist;
+                got_lo = true;
+            }
+            if acc_mad > rank_hi {
+                mad_hi = dist;
+                break;
+            }
+        }
+    } else {
+        let c0 = hist[m_base as usize] as usize;
+        if c0 > 0 {
+            acc_mad += c0;
+            if acc_mad > rank_lo {
+                mad_lo = 0.0;
+                got_lo = true;
+            }
+            if acc_mad > rank_hi {
+                return 0.0;
+            }
+        }
+        for step in 1..=65535_isize {
+            let left = m_base - step;
+            let right = m_base + step;
+            if left < 0 && right > 65535 {
+                break;
+            }
+            let c_l = if left >= 0 { hist[left as usize] as usize } else { 0 };
+            let c_r = if right <= 65535 { hist[right as usize] as usize } else { 0 };
+            let c = c_l + c_r;
+            if c == 0 {
+                continue;
+            }
+            let dist = step as f64;
+            acc_mad += c;
+            if !got_lo && acc_mad > rank_lo {
+                mad_lo = dist;
+                got_lo = true;
+            }
+            if acc_mad > rank_hi {
+                mad_hi = dist;
+                break;
+            }
+        }
+    }
+    0.5 * (mad_lo + mad_hi)
+}
+
+/// Exact per-parity medians `[m00, m01, m10, m11]` over `mosaic[dr::4, dc::4]` for `u16`.
+pub fn cfa_class_medians_u16_core(grid: &[u16], h: usize, w: usize) -> [f64; 4] {
+    if h == 0 || w == 0 || grid.len() < h * w {
+        return [f64::NAN; 4];
+    }
+    let res: Vec<f64> = [(0_usize, 0_usize), (0, 1), (1, 0), (1, 1)]
+        .into_par_iter()
+        .map(|(dr, dc)| {
+            if dr >= h || dc >= w {
+                return f64::NAN;
+            }
+            let mut hist = vec![0_u32; 65536];
+            let mut count = 0_usize;
+            for y in (dr..h).step_by(4) {
+                let row = &grid[y * w..(y + 1) * w];
+                for x in (dc..w).step_by(4) {
+                    hist[row[x] as usize] += 1;
+                    count += 1;
+                }
+            }
+            let arr: &[u32; 65536] = hist.as_slice().try_into().expect("hist len");
+            median_from_hist_u16(arr, count)
+        })
+        .collect();
+    [res[0], res[1], res[2], res[3]]
+}
+
+/// Exact per-parity medians `[m00, m01, m10, m11]` over `mosaic[dr::4, dc::4]` for `f32`.
+pub fn cfa_class_medians_f32_core(grid: &[f32], h: usize, w: usize) -> [f64; 4] {
+    if h == 0 || w == 0 || grid.len() < h * w {
+        return [f64::NAN; 4];
+    }
+    let res: Vec<f64> = [(0_usize, 0_usize), (0, 1), (1, 0), (1, 1)]
+        .into_par_iter()
+        .map(|(dr, dc)| {
+            if dr >= h || dc >= w {
+                return f64::NAN;
+            }
+            let cap = (h - dr).div_ceil(4) * (w - dc).div_ceil(4);
+            let mut vals: Vec<f32> = Vec::with_capacity(cap);
+            for y in (dr..h).step_by(4) {
+                let row = &grid[y * w..(y + 1) * w];
+                for x in (dc..w).step_by(4) {
+                    let v = row[x];
+                    if v.is_finite() {
+                        vals.push(v);
+                    }
+                }
+            }
+            if vals.is_empty() {
+                f64::NAN
+            } else {
+                exact_median_f32(&mut vals)
+            }
+        })
+        .collect();
+    [res[0], res[1], res[2], res[3]]
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FrameStats2D {
+    pub n_samples: usize,
+    pub raw_median: f64,
+    pub star_masked_median: f64,
+    pub scale: f64,
+}
+
+/// Exact `frame_stats_from_data` over `grid[::4, ::4]` for a 2D `u16` mosaic.
+pub fn frame_stats_2d_u16_core(
+    grid: &[u16],
+    h: usize,
+    w: usize,
+    min_samples: usize,
+    clip_sigma: f64,
+    mad_to_sigma: f64,
+) -> FrameStats2D {
+    if h == 0 || w == 0 || grid.len() < h * w {
+        return FrameStats2D {
+            n_samples: 0,
+            raw_median: f64::NAN,
+            star_masked_median: f64::NAN,
+            scale: f64::NAN,
+        };
+    }
+    let mut hist = vec![0_u32; 65536];
+    let mut n = 0_usize;
+    let mut sum = 0.0_f64;
+    for y in (0..h).step_by(4) {
+        let row = &grid[y * w..(y + 1) * w];
+        for x in (0..w).step_by(4) {
+            let v = row[x];
+            hist[v as usize] += 1;
+            sum += v as f64;
+            n += 1;
+        }
+    }
+    if n < min_samples {
+        return FrameStats2D {
+            n_samples: n,
+            raw_median: f64::NAN,
+            star_masked_median: f64::NAN,
+            scale: f64::NAN,
+        };
+    }
+    let arr: &[u32; 65536] = hist.as_slice().try_into().expect("hist len");
+    let med = median_from_hist_u16(arr, n);
+    let mad = mad_only_from_hist_u16(arr, n, med);
+    let scale = if mad > 0.0 {
+        mad_to_sigma * mad
+    } else {
+        let mean = sum / n as f64;
+        let mut var = 0.0_f64;
+        for (k, &cnt) in arr.iter().enumerate() {
+            if cnt > 0 {
+                let d = k as f64 - mean;
+                var += d * d * cnt as f64;
+            }
+        }
+        (var / n as f64).sqrt()
+    };
+    let threshold = med + clip_sigma * mad_to_sigma * mad;
+    let mut kept_cnt = 0_usize;
+    for (k, &cnt) in arr.iter().enumerate() {
+        if (k as f64) < threshold {
+            kept_cnt += cnt as usize;
+        } else {
+            break;
+        }
+    }
+    let star_masked = if kept_cnt == 0 {
+        med
+    } else {
+        median_from_hist_u16(arr, kept_cnt)
+    };
+    FrameStats2D {
+        n_samples: n,
+        raw_median: med,
+        star_masked_median: star_masked,
+        scale,
+    }
+}
+
+/// Exact `frame_stats_from_data` over `grid[::4, ::4]` for a 2D `f32` frame.
+pub fn frame_stats_2d_f32_core(
+    grid: &[f32],
+    h: usize,
+    w: usize,
+    min_samples: usize,
+    clip_sigma: f64,
+    mad_to_sigma: f64,
+) -> FrameStats2D {
+    if h == 0 || w == 0 || grid.len() < h * w {
+        return FrameStats2D {
+            n_samples: 0,
+            raw_median: f64::NAN,
+            star_masked_median: f64::NAN,
+            scale: f64::NAN,
+        };
+    }
+    let cap = h.div_ceil(4) * w.div_ceil(4);
+    let mut vals: Vec<f32> = Vec::with_capacity(cap);
+    for y in (0..h).step_by(4) {
+        let row = &grid[y * w..(y + 1) * w];
+        for x in (0..w).step_by(4) {
+            let v = row[x];
+            if v.is_finite() {
+                vals.push(v);
+            }
+        }
+    }
+    let n = vals.len();
+    if n < min_samples {
+        return FrameStats2D {
+            n_samples: n,
+            raw_median: f64::NAN,
+            star_masked_median: f64::NAN,
+            scale: f64::NAN,
+        };
+    }
+    let mut work = vals.clone();
+    let med = exact_median_f32(&mut work);
+    let med_f32 = med as f32;
+    for v in &mut work {
+        *v = (*v - med_f32).abs();
+    }
+    let mad = exact_median_f32(&mut work);
+    let scale = if mad > 0.0 {
+        mad_to_sigma * mad
+    } else {
+        let sum: f64 = vals.iter().map(|&x| x as f64).sum();
+        let mean = sum / n as f64;
+        let var: f64 = vals
+            .iter()
+            .map(|&x| {
+                let d = x as f64 - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / n as f64;
+        var.sqrt()
+    };
+    let threshold = med + clip_sigma * mad_to_sigma * mad;
+    let mut kept: Vec<f32> = vals
+        .into_iter()
+        .filter(|&v| (v as f64) < threshold)
+        .collect();
+    let star_masked = if kept.is_empty() {
+        med
+    } else {
+        exact_median_f32(&mut kept)
+    };
+    FrameStats2D {
+        n_samples: n,
+        raw_median: med,
+        star_masked_median: star_masked,
+        scale,
+    }
+}
+
+#[inline(always)]
+fn nanmedian_small(buf: &mut [f32], len: usize) -> f32 {
+    if len == 0 {
+        return f32::NAN;
+    }
+    for i in 1..len {
+        let key = buf[i];
+        let mut j = i;
+        while j > 0 && buf[j - 1] > key {
+            buf[j] = buf[j - 1];
+            j -= 1;
+        }
+        buf[j] = key;
+    }
+    let mid = len / 2;
+    if len.is_multiple_of(2) {
+        0.5_f32 * (buf[mid - 1] + buf[mid])
+    } else {
+        buf[mid]
+    }
+}
+
+#[inline(always)]
+fn grbg_to_raw_coord(gy: isize, gx: isize, pat: BayerPattern) -> (isize, isize) {
+    let by = gy.div_euclid(2) * 2;
+    let bx = gx.div_euclid(2) * 2;
+    let py = gy.rem_euclid(2);
+    let px = gx.rem_euclid(2);
+    match pat {
+        BayerPattern::Grbg | BayerPattern::Mono => (gy, gx),
+        BayerPattern::Rggb => match (py, px) {
+            (0, 0) => (by + 1, bx),
+            (0, 1) => (by, bx),
+            (1, 0) => (by + 1, bx + 1),
+            _ => (by, bx + 1),
+        },
+        BayerPattern::Bggr => match (py, px) {
+            (0, 0) => (by, bx + 1),
+            (0, 1) => (by + 1, bx + 1),
+            (1, 0) => (by, bx),
+            _ => (by + 1, bx),
+        },
+        BayerPattern::Gbrg => match (py, px) {
+            (0, 0) => (by, bx),
+            (0, 1) => (by + 1, bx),
+            (1, 0) => (by, bx + 1),
+            _ => (by + 1, bx + 1),
+        },
+    }
+}
+
+#[inline(always)]
+fn repair_green_site<F>(
+    gy: isize,
+    gx: isize,
+    h: isize,
+    w: isize,
+    pat: BayerPattern,
+    floor: f32,
+    warm_fraction: f32,
+    raw_at: &F,
+) -> f32
+where
+    F: Fn(usize, usize) -> f32,
+{
+    let fetch = |yy: isize, xx: isize| -> f32 {
+        if yy < 0 || xx < 0 || yy >= h || xx >= w {
+            return f32::NAN;
+        }
+        let (ry, rx) = grbg_to_raw_coord(yy, xx, pat);
+        let v = raw_at(ry as usize, rx as usize);
+        if v.is_finite() { v } else { f32::NAN }
+    };
+    let centre = fetch(gy, gx);
+    if !centre.is_finite() {
+        return f32::NAN;
+    }
+
+    let mut same = [0.0_f32; 8];
+    let mut same_len = 0_usize;
+    let mut same_max = f32::NEG_INFINITY;
+    for dy in [-2_isize, 0, 2] {
+        for dx in [-2_isize, 0, 2] {
+            if dy == 0 && dx == 0 {
+                continue;
+            }
+            let v = fetch(gy + dy, gx + dx);
+            if v.is_finite() {
+                same[same_len] = v;
+                same_len += 1;
+                if v > same_max {
+                    same_max = v;
+                }
+            }
+        }
+    }
+    let mut same_sorted = same;
+    let same_median = nanmedian_small(&mut same_sorted, same_len);
+    let same_mad = if same_median.is_finite() {
+        let mut devs = [0.0_f32; 8];
+        for i in 0..same_len {
+            devs[i] = (same[i] - same_median).abs();
+        }
+        let m = nanmedian_small(&mut devs, same_len);
+        if m.is_finite() {
+            (m * 1.4826_f32).max(floor)
+        } else {
+            f32::INFINITY
+        }
+    } else {
+        f32::INFINITY
+    };
+
+    let mut cross = [0.0_f32; 4];
+    let mut cross_len = 0_usize;
+    for (dy, dx) in [(-1_isize, 0), (1, 0), (0, -1), (0, 1)] {
+        let v = fetch(gy + dy, gx + dx);
+        if v.is_finite() {
+            cross[cross_len] = v;
+            cross_len += 1;
+        }
+    }
+    let cross_median = nanmedian_small(&mut cross, cross_len);
+
+    if !same_median.is_finite() || !cross_median.is_finite() {
+        return centre;
+    }
+
+    let scale = same_mad.max(1e-6_f32);
+    let sigma = 8.0_f32;
+    let denom = (centre - same_median).max(1e-6_f32);
+    let spike_rho = (centre - cross_median) / denom;
+    let spike_like = spike_rho.is_finite() && spike_rho >= 0.75_f32;
+
+    let mut suspect = (centre - same_median).abs() > sigma * scale
+        && (centre - cross_median).abs() > sigma * scale
+        && centre > same_median
+        && centre > cross_median
+        && centre > same_max
+        && spike_like;
+
+    if !suspect && warm_fraction > 0.0_f32 {
+        let level = (warm_fraction * sigma).max(4.0_f32);
+        let warm_level = same_median + level * scale;
+        suspect = warm_level.is_finite()
+            && centre > warm_level
+            && centre > cross_median + scale
+            && spike_like;
+    }
+
+    if suspect { same_median } else { centre }
+}
+
+/// Bit-exact clean GRBG green superpixels directly from a raw `u16` or `f32` CFA mosaic.
+pub fn grbg_clean_green_superpixels_core<F>(
+    h: usize,
+    w: usize,
+    pat: BayerPattern,
+    class_mads: [f32; 4],
+    warm_fraction: f32,
+    sat_limit: Option<f32>,
+    raw_at: F,
+) -> Result<Vec<f32>, String>
+where
+    F: Fn(usize, usize) -> f32 + Sync,
+{
+    if pat == BayerPattern::Mono {
+        return Err("Clean green superpixels require a Bayer pattern".to_string());
+    }
+    if h == 0 || w == 0 || !h.is_multiple_of(2) || !w.is_multiple_of(2) {
+        return Err("GRBG registration requires an even-sized 2D CFA image.".to_string());
+    }
+    let out_h = h / 2;
+    let out_w = w / 2;
+    let floor00 = if class_mads[0].is_finite() { class_mads[0] } else { 0.0 };
+    let floor11 = if class_mads[3].is_finite() { class_mads[3] } else { 0.0 };
+    let hi = h as isize;
+    let wi = w as isize;
+
+    let mut out = vec![f32::NAN; out_h * out_w];
+    out.par_chunks_mut(out_w)
+        .enumerate()
+        .for_each(|(by, out_row)| {
+            let gy0 = (by * 2) as isize;
+            let gy1 = gy0 + 1;
+            for (bx, cell) in out_row.iter_mut().enumerate() {
+                let gx0 = (bx * 2) as isize;
+                let gx1 = gx0 + 1;
+                let g0 = repair_green_site(
+                    gy0, gx0, hi, wi, pat, floor00, warm_fraction, &raw_at,
+                );
+                let g1 = repair_green_site(
+                    gy1, gx1, hi, wi, pat, floor11, warm_fraction, &raw_at,
+                );
+                let ok0 = g0.is_finite() && sat_limit.is_none_or(|lim| g0 < lim);
+                let ok1 = g1.is_finite() && sat_limit.is_none_or(|lim| g1 < lim);
+                *cell = match (ok0, ok1) {
+                    (true, true) => 0.5_f32 * (g0 + g1),
+                    (true, false) => g0,
+                    (false, true) => g1,
+                    (false, false) => f32::NAN,
+                };
+            }
+        });
+    Ok(out)
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(name = "cfa_class_medians_u16")]
+fn cfa_class_medians_u16_rs<'py>(
+    py: Python<'py>,
+    mosaic: PyReadonlyArray2<'py, u16>,
+) -> PyResult<Vec<f64>> {
+    let view = mosaic.as_array();
+    let (h, w) = view.dim();
+    let flat: std::borrow::Cow<'_, [u16]> = match view.as_slice() {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(view.iter().copied().collect::<Vec<u16>>()),
+    };
+    let out = py.detach(|| cfa_class_medians_u16_core(&flat, h, w));
+    Ok(out.to_vec())
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(name = "cfa_class_medians_f32")]
+fn cfa_class_medians_f32_rs<'py>(
+    py: Python<'py>,
+    mosaic: PyReadonlyArray2<'py, f32>,
+) -> PyResult<Vec<f64>> {
+    let view = mosaic.as_array();
+    let (h, w) = view.dim();
+    let flat: std::borrow::Cow<'_, [f32]> = match view.as_slice() {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(view.iter().copied().collect::<Vec<f32>>()),
+    };
+    let out = py.detach(|| cfa_class_medians_f32_core(&flat, h, w));
+    Ok(out.to_vec())
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(name = "frame_stats_2d_u16")]
+fn frame_stats_2d_u16_rs<'py>(
+    py: Python<'py>,
+    mosaic: PyReadonlyArray2<'py, u16>,
+    min_samples: usize,
+    clip_sigma: f64,
+    mad_to_sigma: f64,
+) -> PyResult<(usize, f64, f64, f64)> {
+    let view = mosaic.as_array();
+    let (h, w) = view.dim();
+    let flat: std::borrow::Cow<'_, [u16]> = match view.as_slice() {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(view.iter().copied().collect::<Vec<u16>>()),
+    };
+    let r = py.detach(|| {
+        frame_stats_2d_u16_core(&flat, h, w, min_samples, clip_sigma, mad_to_sigma)
+    });
+    Ok((r.n_samples, r.raw_median, r.star_masked_median, r.scale))
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(name = "frame_stats_2d_f32")]
+fn frame_stats_2d_f32_rs<'py>(
+    py: Python<'py>,
+    mosaic: PyReadonlyArray2<'py, f32>,
+    min_samples: usize,
+    clip_sigma: f64,
+    mad_to_sigma: f64,
+) -> PyResult<(usize, f64, f64, f64)> {
+    let view = mosaic.as_array();
+    let (h, w) = view.dim();
+    let flat: std::borrow::Cow<'_, [f32]> = match view.as_slice() {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(view.iter().copied().collect::<Vec<f32>>()),
+    };
+    let r = py.detach(|| {
+        frame_stats_2d_f32_core(&flat, h, w, min_samples, clip_sigma, mad_to_sigma)
+    });
+    Ok((r.n_samples, r.raw_median, r.star_masked_median, r.scale))
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(
+    name = "grbg_clean_green_superpixels_u16",
+    signature = (mosaic, pattern, class_mads, warm_fraction=0.0, sat_limit=None)
+)]
+fn grbg_clean_green_superpixels_u16_rs<'py>(
+    py: Python<'py>,
+    mosaic: PyReadonlyArray2<'py, u16>,
+    pattern: &str,
+    class_mads: [f32; 4],
+    warm_fraction: f32,
+    sat_limit: Option<f32>,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let pat = BayerPattern::parse(Some(pattern))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let view = mosaic.as_array();
+    let (h, w) = view.dim();
+    let flat: std::borrow::Cow<'_, [u16]> = match view.as_slice() {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(view.iter().copied().collect::<Vec<u16>>()),
+    };
+    let slice = flat.as_ref();
+    let out = py
+        .detach(|| {
+            grbg_clean_green_superpixels_core(
+                h,
+                w,
+                pat,
+                class_mads,
+                warm_fraction,
+                sat_limit,
+                |r, c| slice[r * w + c] as f32,
+            )
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    PyArray1::from_vec(py, out).reshape([h / 2, w / 2])
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(
+    name = "grbg_clean_green_superpixels_f32",
+    signature = (mosaic, pattern, class_mads, warm_fraction=0.0, sat_limit=None)
+)]
+fn grbg_clean_green_superpixels_f32_rs<'py>(
+    py: Python<'py>,
+    mosaic: PyReadonlyArray2<'py, f32>,
+    pattern: &str,
+    class_mads: [f32; 4],
+    warm_fraction: f32,
+    sat_limit: Option<f32>,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let pat = BayerPattern::parse(Some(pattern))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let view = mosaic.as_array();
+    let (h, w) = view.dim();
+    let flat: std::borrow::Cow<'_, [f32]> = match view.as_slice() {
+        Some(s) => std::borrow::Cow::Borrowed(s),
+        None => std::borrow::Cow::Owned(view.iter().copied().collect::<Vec<f32>>()),
+    };
+    let slice = flat.as_ref();
+    let out = py
+        .detach(|| {
+            grbg_clean_green_superpixels_core(
+                h,
+                w,
+                pat,
+                class_mads,
+                warm_fraction,
+                sat_limit,
+                |r, c| slice[r * w + c],
+            )
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    PyArray1::from_vec(py, out).reshape([h / 2, w / 2])
+}
+
 #[cfg(feature = "python-module")]
 pub fn register_quality_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(parent.py(), "quality")?;
@@ -1424,6 +2125,12 @@ pub fn register_quality_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> 
     sub.add_function(wrap_pyfunction!(median_fwhm_from_positions_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(class_mads_cfa_u16_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(class_mads_cfa_f32_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(cfa_class_medians_u16_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(cfa_class_medians_f32_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(frame_stats_2d_u16_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(frame_stats_2d_f32_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(grbg_clean_green_superpixels_u16_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(grbg_clean_green_superpixels_f32_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(crate::star_detect::detect_and_refine_stars_f32_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(crate::star_detect::detect_and_refine_stars_f64_rs, &sub)?)?;
     parent.add_submodule(&sub)?;
@@ -1641,5 +2348,45 @@ mod tests {
         assert_eq!(class_mads_cfa_f32_core(&nans, 4, 4), [0.0; 4]);
         let flat = vec![512_u16; 16];
         assert_eq!(class_mads_cfa_u16_core(&flat, 4, 4), [0.0; 4]);
+    }
+
+    #[test]
+    fn test_cfa_class_medians_frame_stats_and_clean_green() {
+        let (h, w) = (16_usize, 16_usize);
+        let u16_grid: Vec<u16> = (0..(h * w))
+            .map(|idx| 1000_u16 + ((idx % 7) * 5) as u16)
+            .collect();
+        let f32_grid: Vec<f32> = u16_grid.iter().map(|&v| v as f32).collect();
+
+        let cm_u = cfa_class_medians_u16_core(&u16_grid, h, w);
+        let cm_f = cfa_class_medians_f32_core(&f32_grid, h, w);
+        for i in 0..4 {
+            assert!((cm_u[i] - cm_f[i]).abs() == 0.0);
+        }
+
+        let st_u = frame_stats_2d_u16_core(&u16_grid, h, w, 4, 3.0, 1.4826);
+        let st_f = frame_stats_2d_f32_core(&f32_grid, h, w, 4, 3.0, 1.4826);
+        assert_eq!(st_u.n_samples, st_f.n_samples);
+        assert!((st_u.raw_median - st_f.raw_median).abs() == 0.0);
+        assert!((st_u.star_masked_median - st_f.star_masked_median).abs() == 0.0);
+        assert!((st_u.scale - st_f.scale).abs() < 1e-6);
+
+        // Single hot pixel on a G site in each Bayer pattern must be repaired while R/B stay untouched
+        for (pat, gy, gx) in [
+            (BayerPattern::Grbg, 4_usize, 4_usize),
+            (BayerPattern::Rggb, 4, 5),
+            (BayerPattern::Bggr, 4, 5),
+            (BayerPattern::Gbrg, 4, 4),
+        ] {
+            let mut m = vec![1000_u16; h * w];
+            m[gy * w + gx] = 30000_u16; // isolated green spike
+            let mads = [5.0_f32; 4];
+            let green = grbg_clean_green_superpixels_core(
+                h, w, pat, mads, 0.0, None, |r, c| m[r * w + c] as f32,
+            )
+            .expect("valid pattern");
+            let val = green[(gy / 2) * (w / 2) + (gx / 2)];
+            assert!((val - 1000.0).abs() < 1e-3, "pat={pat:?} leaked spike {val}");
+        }
     }
 }

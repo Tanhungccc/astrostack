@@ -268,6 +268,12 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
     - Thêm `finish_moments_device` & `clip_bounds_device` giữ `sigma-clip` trên GPU (xóa `45,972` lần H2D `36.04 GB`) + hoist `norm_s`/`norm_t`/`acoeffs`, sửa `pool_guard` xả phân mảnh CuPy `total_bytes()`.
     - Đo A/B (`RTX 5060`, `15.28 GB` RAM, sau `Alcyone v10 CUDA -> close()`): `C34_LP 278f` `stack_wall_s` `552.15 s → 83.58 s` (`6.61×`), `total_wall` `601.06→125.84 s`, `stack_fits` reads `31,400 calls (251.53 GB) → 278 calls (4.295 GB)`, `VRAM_pool` `6,598.8→0.0 MB`, `C34_sub 120f` `total_wall` `27.65→23.42 s`, **bit-exact `max_abs_diff == 0.0`**, `0` OOM, `0` spill leak, `136/136` pytest (1 gpu_idle skip), `19/19` cargo test, `0` clippy warnings.
       - **Radar Tự Chủ (mục mở cho Phase B2):** (1) Chuyển `screening_stats_from_data` (`_cfa_class_medians` + `frame_stats_from_data`) sang Rust, (2) Cắt `~17.8 GB` upload/download thừa của `_cosmetic_tile` trong `read_green`, (3) Nối `_drizzle_tile` vào `RawFramePool`.
+  - **Phase B2 — Khép sổ hiệu năng stacking & Drizzle (`2026-12-02`):**
+    - Port `_cfa_class_medians` & `frame_stats_2d` sang Rust (`quality.rs`: counting histogram `O(N)` `[u32; 65536]` cho `uint16` + `select_nth_unstable` làm tròn `0.5_f32*(lo+hi)` khớp NumPy NEP 50 cho `f32`, kèm fast all-black `uint16`), xóa vòng upload/download `_cosmetic_tile` trong `read_green` bằng `grbg_clean_green_superpixels_u16/f32` trên CPU/Rayon (4 pattern), và nối `_drizzle_tile` vào `RawFramePool`.
+    - Đo sạch sau `Alcyone v10 CUDA -> close()`: `C34_LP 497f -> 273f` `pre_quality_gate` `37.32→22.86 s`, `stack_wall_s` `83.58→79.72 s` (`552.15→79.72 s`, `6.93×`), `total_wall_s` `125.84→106.63 s` (`601.06→106.63 s`, `5.64×`); `C34_120` `total_wall_s` `23.42→17.49 s`; **bit-exact `max_abs_diff == 0.0`**, `0` OOM, `0` spill leak, `164 passed, 1 skipped` pytest (`gpu_idle`), `20/20` cargo test, `0` clippy warnings.
+      - **Radar Tự Chủ (mục theo dõi cho vòng tối ưu kế tiếp):**
+        1. Tái sử dụng danh sách sao đã dò từ Quality Gate sang bước Registration (`STAR` affine) để loại trùng lặp phát hiện sao trên 278 frame (mục tiêu kéo tổng wall 497f xuống `< 80 s`).
+        2. Tối ưu `run_auto_finish` 4K từ `~23.5 s` xuống `< 12 s` (nay hậu kỳ chiếm >50% tổng thời gian 1 lệnh `120f`).
 
 ## 7. Liên kết
 
