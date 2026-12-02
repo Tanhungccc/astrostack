@@ -535,7 +535,11 @@ def despike_isolated_impulses(
     return out, total_repaired
 
 
-def _measure_rgb_channel_centroids(hwc: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
+def _measure_rgb_channel_centroids(
+    hwc: np.ndarray,
+    *,
+    return_xy: bool = False,
+):
     """Measure unsaturated field-star centroid offsets (R-G, B-G) in pixels."""
     import cv2
 
@@ -545,7 +549,8 @@ def _measure_rgb_channel_centroids(hwc: np.ndarray) -> tuple[np.ndarray, np.ndar
     B = hwc[..., 2].astype(np.float64)
     fin_g = np.isfinite(G)
     if int(fin_g.sum()) < 64:
-        return np.empty((0, 2)), np.empty((0, 2)), 0
+        empty = np.empty((0, 2), dtype=np.float64)
+        return (empty, empty, 0, empty) if return_xy else (empty, empty, 0)
     fill_g = float(np.median(G[fin_g]))
     g_safe = np.where(fin_g, G, fill_g).astype(np.float32)
     small = cv2.resize(g_safe, (max(8, w // 4), max(8, h // 4)), interpolation=cv2.INTER_AREA)
@@ -563,6 +568,7 @@ def _measure_rgb_channel_centroids(hwc: np.ndarray) -> tuple[np.ndarray, np.ndar
 
     rg_pts: list[tuple[float, float]] = []
     bg_pts: list[tuple[float, float]] = []
+    xy_pts: list[tuple[float, float]] = []
     for i in range(1, n_l):
         area = int(st[i, cv2.CC_STAT_AREA])
         if area < 4 or area > 250:
@@ -595,11 +601,96 @@ def _measure_rgb_channel_centroids(hwc: np.ndarray) -> tuple[np.ndarray, np.ndar
         if abs(drx) < 3.0 and abs(dry) < 3.0 and abs(dbx) < 3.0 and abs(dby) < 3.0:
             rg_pts.append((drx, dry))
             bg_pts.append((dbx, dby))
-    return (
-        np.asarray(rg_pts, dtype=np.float64),
-        np.asarray(bg_pts, dtype=np.float64),
-        len(rg_pts),
+            xy_pts.append((cg[0], cg[1]))
+    rg_a = np.asarray(rg_pts, dtype=np.float64)
+    bg_a = np.asarray(bg_pts, dtype=np.float64)
+    xy_a = np.asarray(xy_pts, dtype=np.float64)
+    if return_xy:
+        return rg_a, bg_a, len(rg_pts), xy_a
+    return rg_a, bg_a, len(rg_pts)
+
+
+def _fit_constrained_affine_shift(
+    xy: np.ndarray,
+    dxy: np.ndarray,
+    h: int,
+    w: int,
+    *,
+    max_scale_dev: float = 0.005,
+) -> tuple[np.ndarray, float, bool]:
+    """Fit constrained 2D affine warp correcting shift + radial lateral CA.
+
+    Model around image center ``(cx, cy)``:
+      ``dx(x,y) = a0*nx + a1*ny + tx``, ``dy(x,y) = b0*nx + b1*ny + ty``
+    where ``nx = (x - w/2) / max(w/2, 1)``, ``ny = (y - h/2) / max(h/2, 1)``.
+    Returns ``(M_2x3_cv2, corner_max_disp_px, used_affine)``.
+    """
+    med = np.median(dxy, axis=0)
+    M_trans = np.array(
+        [[1.0, 0.0, -float(med[0])], [0.0, 1.0, -float(med[1])]], dtype=np.float32
     )
+    trans_disp = float(np.hypot(med[0], med[1]))
+    if xy.shape[0] < 24:
+        return M_trans, trans_disp, False
+    sx_std = float(np.std(xy[:, 0])) / max(float(w), 1.0)
+    sy_std = float(np.std(xy[:, 1])) / max(float(h), 1.0)
+    if sx_std < 0.16 or sy_std < 0.16:
+        return M_trans, trans_disp, False
+
+    hw = max(0.5 * float(w), 1.0)
+    hh = max(0.5 * float(h), 1.0)
+    nx = (xy[:, 0] - hw) / hw
+    ny = (xy[:, 1] - hh) / hh
+    A = np.stack([nx, ny, np.ones_like(nx)], axis=1)
+
+    # 2-pass Huber/MAD trimmed OLS against outlier stars
+    keep = np.ones(xy.shape[0], dtype=bool)
+    coef_x = np.array([0.0, 0.0, float(med[0])], dtype=np.float64)
+    coef_y = np.array([0.0, 0.0, float(med[1])], dtype=np.float64)
+    for _ in range(2):
+        if int(keep.sum()) < 16:
+            return M_trans, trans_disp, False
+        Ak = A[keep]
+        cx_fit, _, _, _ = np.linalg.lstsq(Ak, dxy[keep, 0], rcond=None)
+        cy_fit, _, _, _ = np.linalg.lstsq(Ak, dxy[keep, 1], rcond=None)
+        rx = dxy[:, 0] - A @ cx_fit
+        ry = dxy[:, 1] - A @ cy_fit
+        dist = np.hypot(rx, ry)
+        mad = max(1.4826 * float(np.median(dist[keep])), 0.03)
+        keep = dist <= 3.0 * mad
+        coef_x, coef_y = cx_fit, cy_fit
+
+    # Reject unstable linear terms exceeding tight optical lateral-CA bounds
+    ax_s, ay_r, tx = float(coef_x[0]) / hw, float(coef_x[1]) / hh, float(coef_x[2])
+    bx_r, by_s, ty = float(coef_y[0]) / hw, float(coef_y[1]) / hh, float(coef_y[2])
+    if (
+        abs(ax_s) > max_scale_dev
+        or abs(by_s) > max_scale_dev
+        or abs(ay_r) > max_scale_dev
+        or abs(bx_r) > max_scale_dev
+    ):
+        return M_trans, trans_disp, False
+
+    # Forward channel map: dst = ch(x + dx, y + dy) => inverse warp M maps
+    # target (x_g, y_g) to source (x_c = x_g + dx, y_c = y_g + dy). With
+    # WARP_INVERSE_MAP we map directly dst(x, y) <- src(x + dx(x, y), y + dy(x, y)).
+    m00 = 1.0 + ax_s
+    m01 = ay_r
+    m02 = tx - ax_s * hw - ay_r * hh
+    m10 = bx_r
+    m11 = 1.0 + by_s
+    m12 = ty - bx_r * hw - by_s * hh
+    M_inv = np.array([[m00, m01, m02], [m10, m11, m12]], dtype=np.float64)
+
+    # Check max displacement at all 4 corners + center
+    corners = np.array(
+        [[0.0, 0.0], [float(w), 0.0], [0.0, float(h)], [float(w), float(h)], [hw, hh]],
+        dtype=np.float64,
+    )
+    dx_c = (corners[:, 0] - hw) * ax_s + (corners[:, 1] - hh) * ay_r + tx
+    dy_c = (corners[:, 0] - hw) * bx_r + (corners[:, 1] - hh) * by_s + ty
+    max_disp = float(np.max(np.hypot(dx_c, dy_c)))
+    return M_inv.astype(np.float32), max_disp, True
 
 
 def align_rgb_channels_subpixel(
@@ -610,22 +701,20 @@ def align_rgb_channels_subpixel(
     min_stars: int = 12,
     max_fwhm_ratio: float = 1.02,
 ) -> tuple[np.ndarray, dict]:
-    """Correct systematic RGB sub-pixel chromatic shift (e.g. DAR) relative to G.
+    """Correct systematic RGB sub-pixel chromatic shift & lateral CA relative to G.
 
-    Measures field-wide median centroid shifts ``(dx_rg, dy_rg)`` and
-    ``(dx_bg, dy_bg)`` on unsaturated stars.  When ``n_stars >= min_stars`` and
-    ``min_shift_px <= hypot(dx, dy) <= max_shift_px``, shifts the affected channel
-    using Lanczos-4 affine resampling (preserving NaN borders) and verifies that
-    luminance star FWHM does not widen by more than ``max_fwhm_ratio``.
+    Measures unsaturated field-star centroid offsets ``(dx, dy)`` across the
+    frame. When >= 24 stars span the field cleanly, fits a constrained 2D affine
+    model (translation + radial lateral-CA scale/shear <= 0.5%) so all 4 corners
+    stay < 0.08 px; otherwise applies sub-pixel translation via Lanczos-4.
     """
-    import math
     import cv2
 
     arr = np.asarray(rgb, dtype=np.float32)
     if arr.ndim != 3 or arr.shape[2] != 3:
         raise ValueError(f"Expected RGB (H, W, 3), got {arr.shape}.")
     h, w, _ = arr.shape
-    rg_pts, bg_pts, n_stars = _measure_rgb_channel_centroids(arr)
+    rg_pts, bg_pts, n_stars, xy_pts = _measure_rgb_channel_centroids(arr, return_xy=True)
     info: dict = {"applied": False, "n_stars": int(n_stars)}
     if n_stars < int(min_stars):
         info["status"] = "skipped(too_few_stars)"
@@ -633,13 +722,14 @@ def align_rgb_channels_subpixel(
 
     rg_med = np.median(rg_pts, axis=0)
     bg_med = np.median(bg_pts, axis=0)
-    rg_norm = float(math.hypot(rg_med[0], rg_med[1]))
-    bg_norm = float(math.hypot(bg_med[0], bg_med[1]))
     info["rg_before"] = (float(rg_med[0]), float(rg_med[1]))
     info["bg_before"] = (float(bg_med[0]), float(bg_med[1]))
 
-    need_r = float(min_shift_px) <= rg_norm <= float(max_shift_px)
-    need_b = float(min_shift_px) <= bg_norm <= float(max_shift_px)
+    M_r, max_disp_r, aff_r = _fit_constrained_affine_shift(xy_pts, rg_pts, h, w)
+    M_b, max_disp_b, aff_b = _fit_constrained_affine_shift(xy_pts, bg_pts, h, w)
+
+    need_r = float(min_shift_px) <= max_disp_r <= float(max_shift_px)
+    need_b = float(min_shift_px) <= max_disp_b <= float(max_shift_px)
     if not need_r and not need_b:
         info["status"] = "skipped(below_threshold_or_out_of_bounds)"
         return arr.copy(), info
@@ -654,15 +744,32 @@ def align_rgb_channels_subpixel(
 
     fwhm_before = _median_star_radius(arr)
     out = arr.copy()
-    for do_shift, ch, shift in ((need_r, 0, rg_med), (need_b, 2, bg_med)):
+    for do_shift, ch, M_mat, is_aff, d_med in (
+        (need_r, 0, M_r, aff_r, rg_med),
+        (need_b, 2, M_b, aff_b, bg_med),
+    ):
         if not do_shift:
             continue
         plane = arr[..., ch]
         fin = np.isfinite(plane)
         fill = float(np.median(plane[fin])) if fin.any() else 0.0
         safe = np.where(fin, plane, fill).astype(np.float32)
-        M = np.array([[1.0, 0.0, -float(shift[0])], [0.0, 1.0, -float(shift[1])]], dtype=np.float32)
-        warped = cv2.warpAffine(safe, M, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT101)
+        if is_aff:
+            warped = cv2.warpAffine(
+                safe,
+                M_mat,
+                (w, h),
+                flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_REFLECT101,
+            )
+        else:
+            M_t = np.array(
+                [[1.0, 0.0, -float(d_med[0])], [0.0, 1.0, -float(d_med[1])]],
+                dtype=np.float32,
+            )
+            warped = cv2.warpAffine(
+                safe, M_t, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT101
+            )
         out[..., ch] = np.where(fin, warped, np.nan) if not fin.all() else warped
 
     fwhm_after = _median_star_radius(out)
@@ -680,6 +787,181 @@ def align_rgb_channels_subpixel(
         info["rg_after"] = (float(rg_m2[0]), float(rg_m2[1]))
         info["bg_after"] = (float(bg_m2[0]), float(bg_m2[1]))
     info["applied"] = True
+    info["model"] = "affine2d" if (aff_r and need_r) or (aff_b and need_b) else "translation"
     info["status"] = "applied"
     info["shifted_channels"] = [c for ok, c in ((need_r, "R"), (need_b, "B")) if ok]
     return out.astype(np.float32, copy=False), info
+
+
+def suppress_star_chromatic_fringe(
+    rgb: np.ndarray,
+    *,
+    r_tol: float = 1.05,
+    b_tol: float = 1.14,
+    strength: float = 1.0,
+) -> tuple[np.ndarray, int]:
+    """Suppress longitudinal chromatic R/B bloat strictly inside star-apron annuli.
+
+    Because small APO optics focus sharpest in G (``FWHM_R/G ~ 1.15..1.23``,
+    ``FWHM_B/G ~ 1.10..1.20``), star aprons at ``r = 4..12 px`` develop bloated
+    red/violet fringes even when centroids align. Using local sky-subtracted
+    star cores (excluding saturated centers >42k ADU) as per-star color anchors,
+    this pass clamps excess R and B strictly inside star-skirt annuli while
+    leaving extended nebulae (H-alpha/OIII) and true red/blue star cores untouched.
+    """
+    import cv2
+
+    arr = np.asarray(rgb, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected RGB (H, W, 3), got {arr.shape}.")
+    h, w, _ = arr.shape
+    fin_all = np.isfinite(arr).all(axis=2)
+    if int(fin_all.sum()) < 64:
+        return arr.copy(), 0
+
+    med_rgb = np.array(
+        [float(np.nanmedian(arr[..., c])) if np.isfinite(arr[..., c]).any() else 0.0 for c in range(3)],
+        dtype=np.float32,
+    )
+    safe = np.where(np.isfinite(arr), arr, med_rgb[None, None, :]).astype(np.float32)
+
+    # Local 8x-downsampled median sky+nebula surface per channel (~40 px kernel):
+    # tracks nebular filaments while staying immune to 15-20 px bloated star aprons.
+    bg_local = np.empty_like(safe)
+    sh, sw = max(8, h // 8), max(8, w // 8)
+    for c in range(3):
+        sm_c = cv2.resize(safe[..., c], (sw, sh), interpolation=cv2.INTER_AREA)
+        bg_local[..., c] = cv2.resize(cv2.medianBlur(sm_c, 5), (w, h), interpolation=cv2.INTER_LINEAR)
+
+    lum = (0.2126 * safe[..., 0] + 0.7152 * safe[..., 1] + 0.0722 * safe[..., 2]).astype(np.float32)
+    bg_l = (0.2126 * bg_local[..., 0] + 0.7152 * bg_local[..., 1] + 0.0722 * bg_local[..., 2]).astype(np.float32)
+    lum_s = np.maximum(lum - bg_l, 0.0).astype(np.float32)
+    hp_psf = cv2.GaussianBlur(lum_s, (0, 0), sigmaX=1.2)
+    step = 2 if max(h, w) >= 1024 else 1
+    hp_sub = hp_psf[::step, ::step]
+    p70 = float(np.percentile(hp_sub, 70.0))
+    sky_hp = hp_sub[hp_sub <= p70]
+    sig_psf = max(1.4826 * float(np.median(np.abs(sky_hp - np.median(sky_hp)))), 1e-3)
+    local_sig = np.maximum(
+        cv2.boxFilter(np.abs(hp_psf), -1, (31, 31), borderType=cv2.BORDER_REFLECT) * 1.4826 * 1.25,
+        sig_psf,
+    )
+    det_bg = (hp_psf > 5.5 * sig_psf) & (hp_psf > 5.0 * local_sig)
+    # Union with tight 4.5 px DoG detector so embedded stars on bright steep H-alpha ridges
+    # are still detected even where nebula variance lifts local_sig.
+    lum_hp = np.maximum(lum - cv2.GaussianBlur(lum, (0, 0), sigmaX=4.5), 0.0).astype(np.float32)
+    hp_tight = cv2.GaussianBlur(lum_hp, (0, 0), sigmaX=1.1)
+    lsig_tight = np.maximum(
+        cv2.boxFilter(np.abs(hp_tight), -1, (31, 31), borderType=cv2.BORDER_REFLECT) * 1.4826 * 1.25,
+        sig_psf,
+    )
+    det = (det_bg | ((hp_tight > 5.5 * sig_psf) & (hp_tight > 4.0 * lsig_tight))).astype(np.uint8)
+    if not det.any():
+        return arr.copy(), 0
+
+    img_max = float(np.max(safe))
+    sat_limit = 42000.0 if img_max > 20000.0 else float("inf")
+    unsat = np.max(safe, axis=2) < sat_limit
+
+    # Tight FWHM core shield (<= 2.5 px for unsaturated stars, plus saturated plateaus)
+    k13 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    loc_peak = cv2.dilate(lum_s, k13)
+    core_seed = ((det > 0) & ((lum_s > 0.28 * loc_peak) | (~unsat))).astype(np.float32)
+    core_prot = np.clip(cv2.GaussianBlur(core_seed, (0, 0), sigmaX=0.8) * 1.2, 0.0, 1.0)
+
+    # Wide star-skirt envelope (r ~ 4..12 px; wider for bright >25 sigma stars)
+    bright_det = (det > 0) & (lum_s > 25.0 * sig_psf)
+    k17 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    k23 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23))
+    halo_seed = cv2.dilate(det, k17).astype(np.float32)
+    if bright_det.any():
+        halo_seed = np.maximum(halo_seed, cv2.dilate(bright_det.astype(np.uint8), k23).astype(np.float32))
+    halo_mask = np.clip(cv2.GaussianBlur(halo_seed, (0, 0), sigmaX=2.8) * 1.65, 0.0, 1.0)
+    annulus_w = np.clip(halo_mask - 0.95 * core_prot, 0.0, 1.0).astype(np.float32)
+
+    sig_g = max(1.4826 * float(np.median(np.abs(safe[..., 1] - float(np.median(safe[..., 1]))))), sig_psf)
+    # Conservative star-excluded local sky/nebula floor: bridge outside star halos ONLY
+    # where genuine extended nebula exists (so star-tail wings on empty sky never leak in).
+    sub_s = safe[::step, ::step]
+    sky_rgb = np.array([float(np.percentile(sub_s[..., c], 20.0)) for c in range(3)], dtype=np.float32)
+    bg_cons = bg_local.copy()
+    has_neb_bg = np.max(bg_local - sky_rgb[None, None, :], axis=2) > 8.0 * sig_g
+    if has_neb_bg.any():
+        w_neb = (fin_all & (halo_mask < 0.05)).astype(np.float32)
+        den_neb = cv2.GaussianBlur(w_neb, (0, 0), sigmaX=4.5)
+        has_neb = has_neb_bg & (den_neb > 1e-3)
+        for c in range(3):
+            num_neb = cv2.GaussianBlur(w_neb * safe[..., c], (0, 0), sigmaX=4.5)
+            neb_surf = np.where(has_neb, num_neb / np.maximum(den_neb, 1e-6), bg_local[..., c])
+            bg_cons[..., c] = np.where(has_neb_bg, np.maximum(bg_local[..., c], neb_surf), bg_local[..., c])
+        # On convex bright red H-alpha ridges (e.g. M42 Trapezium), reconstruct the G
+        # ridge hump outside tight star cores (5x5) and lift R by local neb_R/G.
+        neb_ex_r = np.maximum(bg_cons[..., 0] - sky_rgb[0], 0.0)
+        neb_ex_g = np.maximum(bg_cons[..., 1] - sky_rgb[1], 0.0)
+        in_red_neb = (neb_ex_r > 8.0 * sig_g) & (neb_ex_r > 1.25 * np.maximum(neb_ex_g, sig_g))
+        if in_red_neb.any():
+            core_tight = cv2.dilate((core_seed > 0).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+            w_inner = (fin_all & (~core_tight)).astype(np.float32)
+            den_in = cv2.GaussianBlur(w_inner, (0, 0), sigmaX=1.6)
+            g_in = cv2.GaussianBlur(w_inner * safe[..., 1], (0, 0), sigmaX=1.6)
+            g_ridge = np.where(den_in > 1e-3, g_in / np.maximum(den_in, 1e-6), bg_cons[..., 1])
+            neb_rg = np.clip(neb_ex_r / np.maximum(neb_ex_g, sig_g), 1.0, 6.0)
+            delta_neb_g = np.maximum(g_ridge - bg_cons[..., 1], 0.0)
+            bg_cons[..., 1] = np.where(in_red_neb, bg_cons[..., 1] + delta_neb_g, bg_cons[..., 1])
+            bg_cons[..., 0] = np.where(in_red_neb, bg_cons[..., 0] + delta_neb_g * neb_rg, bg_cons[..., 0])
+    S = np.maximum(safe - bg_cons, 0.0).astype(np.float32)
+
+    # Estimate per-star R/G and B/G from tight inner core (>0.45*peak) first, falling back to inner shoulder if clipped
+    g_valid = unsat & (S[..., 1] > 4.0 * sig_g)
+    inner_core = (det > 0) & (lum_s > 0.45 * loc_peak) & g_valid
+    w_core = inner_core.astype(np.float32)
+    w_shoulder = ((cv2.dilate(det, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0) & g_valid).astype(np.float32)
+
+    den_core = cv2.GaussianBlur(w_core * S[..., 1], (0, 0), sigmaX=5.5)
+    num_r_core = cv2.GaussianBlur(w_core * S[..., 0], (0, 0), sigmaX=5.5)
+    num_b_core = cv2.GaussianBlur(w_core * S[..., 2], (0, 0), sigmaX=5.5)
+
+    den_sh = cv2.GaussianBlur(w_shoulder * S[..., 1], (0, 0), sigmaX=7.0)
+    num_r_sh = cv2.GaussianBlur(w_shoulder * S[..., 0], (0, 0), sigmaX=7.0)
+    num_b_sh = cv2.GaussianBlur(w_shoulder * S[..., 2], (0, 0), sigmaX=7.0)
+
+    use_core = den_core > 0.05 * np.maximum(den_sh, 1e-4)
+    den_ref = np.where(use_core, den_core, den_sh)
+    num_r = np.where(use_core, num_r_core, num_r_sh)
+    num_b = np.where(use_core, num_b_core, num_b_sh)
+    has_ref = den_ref > 1e-4
+    # Lock R/G anchor floor at 0.92 (>= 0.92 * 1.05 ~ 0.966) so blue/LP-neutral stars
+    # never over-cut Red into a gray-green ring around the star skirt.
+    rg_ref = np.where(has_ref, np.clip(num_r / np.maximum(den_ref, 1e-6), 0.92, 3.5), 1.0).astype(np.float32)
+    bg_ref = np.where(has_ref, np.clip(num_b / np.maximum(den_ref, 1e-6), 0.35, 3.5), 1.0).astype(np.float32)
+
+    s_g_pos = np.maximum(S[..., 1], 0.0)
+    active = (
+        (annulus_w > 0.04)
+        & has_ref
+        & ((S[..., 0] > 1.8 * sig_psf) | (S[..., 2] > 1.8 * sig_psf))
+        & fin_all
+    )
+    if not active.any():
+        return arr.copy(), 0
+
+    str_w = np.float32(np.clip(strength, 0.0, 1.0)) * annulus_w
+    out = arr.copy()
+    n_adj = 0
+    for ch, ref_ratio, tol in ((0, rg_ref, float(r_tol)), (2, bg_ref, float(b_tol))):
+        s_ch = S[..., ch]
+        cap = s_g_pos * ref_ratio * np.float32(tol)
+        excess = active & (s_ch > cap)
+        if excess.any():
+            delta = (s_ch - cap) * str_w
+            new_plane = safe[..., ch] - np.where(excess, delta, 0.0)
+            if ch == 0:
+                # Floor R at conservative local nebula surface & 0.95*G (never below input)
+                floor_r = np.minimum(
+                    safe[..., 0],
+                    np.maximum(bg_cons[..., 0], safe[..., 1] * np.float32(0.95)),
+                )
+                new_plane = np.maximum(new_plane, floor_r)
+            out[..., ch] = np.where(fin_all, new_plane, arr[..., ch])
+            n_adj += int((out[..., ch] < safe[..., ch] - 1e-6).sum())
+    return out.astype(np.float32, copy=False), n_adj

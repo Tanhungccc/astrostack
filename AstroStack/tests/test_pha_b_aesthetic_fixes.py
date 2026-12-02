@@ -286,3 +286,117 @@ def test_auto_ghs_bright_cluster_does_not_crush_reflection_nebula() -> None:
     sky_med = float(np.median(lum[r_neb > 95.0]))
     neb_med = float(np.median(out[(r_neb >= 25.0) & (r_neb <= 45.0), 2]))
     assert neb_med - sky_med >= 0.08, f"Reflection halo too faint: neb_B={neb_med:.3f}, sky={sky_med:.3f}"
+
+
+def test_align_rgb_channels_affine_corrects_corner_lateral_ca_below_008px() -> None:
+    from astrostack.color_calib import _measure_rgb_channel_centroids, align_rgb_channels_subpixel
+
+    rng = np.random.default_rng(111)
+    h, w = 512, 512
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    img = rng.normal(60.0, 1.0, size=(h, w, 3)).astype(np.float32)
+
+    # Plant 49 well-distributed stars with 0.0 px shift at center and 0.35 px radial lateral CA at corners
+    for sy in range(40, h - 35, 70):
+        for sx in range(40, w - 35, 70):
+            nx = (sx - w / 2.0) / (w / 2.0)
+            ny = (sy - h / 2.0) / (h / 2.0)
+            dx_r, dy_r = 0.28 * nx + 0.08, 0.28 * ny - 0.05
+            dx_b, dy_b = -0.22 * nx - 0.04, -0.22 * ny + 0.06
+            amp = float(rng.uniform(400.0, 900.0))
+            img[..., 1] += amp * np.exp(-((yy - sy) ** 2 + (xx - sx) ** 2) / 3.2)
+            img[..., 0] += amp * np.exp(-((yy - (sy + dy_r)) ** 2 + (xx - (sx + dx_r)) ** 2) / 3.2)
+            img[..., 2] += amp * np.exp(-((yy - (sy + dy_b)) ** 2 + (xx - (sx + dx_b)) ** 2) / 3.2)
+
+    out, info = align_rgb_channels_subpixel(img)
+    assert info["applied"] is True
+    assert info.get("model") == "affine2d"
+    rg_pts, bg_pts, n_s, xy_pts = _measure_rgb_channel_centroids(out, return_xy=True)
+    assert n_s >= 30
+    for cond_name, mask in [
+        ("TL", (xy_pts[:, 0] < 0.3 * w) & (xy_pts[:, 1] < 0.3 * h)),
+        ("TR", (xy_pts[:, 0] > 0.7 * w) & (xy_pts[:, 1] < 0.3 * h)),
+        ("BL", (xy_pts[:, 0] < 0.3 * w) & (xy_pts[:, 1] > 0.7 * h)),
+        ("BR", (xy_pts[:, 0] > 0.7 * w) & (xy_pts[:, 1] > 0.7 * h)),
+    ]:
+        assert float(np.hypot(*np.median(rg_pts[mask], axis=0))) < 0.08, f"{cond_name} R-G failed"
+        assert float(np.hypot(*np.median(bg_pts[mask], axis=0))) < 0.08, f"{cond_name} B-G failed"
+
+
+def test_suppress_star_chromatic_fringe_fixes_red_blue_bloat_keeps_red_stars_and_nebula() -> None:
+    from astrostack.color_calib import suppress_star_chromatic_fringe
+
+    rng = np.random.default_rng(112)
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    img = rng.normal(60.0, 0.8, size=(h, w, 3)).astype(np.float32)
+
+    # 1. Blue/white Pleiades star at (80, 80) suffering severe Red bloat in apron (r=4..9 px)
+    r1 = np.hypot(yy - 80.0, xx - 80.0)
+    g1 = 2500.0 * np.exp(-(r1 ** 2) / (2.0 * 1.4 ** 2)) + 150.0 * np.exp(-(r1 ** 2) / (2.0 * 2.5 ** 2))
+    b1 = 3000.0 * np.exp(-(r1 ** 2) / (2.0 * 1.5 ** 2)) + 230.0 * np.exp(-(r1 ** 2) / (2.0 * 3.0 ** 2))
+    r_bloat = 2200.0 * np.exp(-(r1 ** 2) / (2.0 * 1.4 ** 2)) + 360.0 * np.exp(-(r1 ** 2) / (2.0 * 3.9 ** 2))
+    img[..., 0] += r_bloat
+    img[..., 1] += g1
+    img[..., 2] += b1
+
+    # 2. Genuine red K/M star at (180, 80) with core R/G ~ 2.0 (must stay warm red!)
+    r2 = np.hypot(yy - 180.0, xx - 80.0)
+    g2 = 1200.0 * np.exp(-(r2 ** 2) / (2.0 * 1.6 ** 2))
+    img[..., 0] += 2.0 * g2
+    img[..., 1] += g2
+    img[..., 2] += 0.6 * g2
+
+    # 3. Smooth extended H-alpha nebula at (130, 185) (must remain bit-exact untouched!)
+    r3 = np.hypot(yy - 130.0, xx - 185.0)
+    neb = 40.0 * np.exp(-(r3 ** 2) / (2.0 * 22.0 ** 2))
+    img[..., 0] += 2.5 * neb
+    img[..., 1] += neb
+    img[..., 2] += 1.05 * neb
+
+    out, n_adj = suppress_star_chromatic_fringe(img)
+    assert n_adj > 0
+
+    # Apron around blue/white star (r=5..8 px): R clamped down so B >= G and R <= 1.12 * G
+    apron = (r1 >= 5.0) & (r1 <= 8.0)
+    sg = out[..., 1] - 60.0
+    sr = out[..., 0] - 60.0
+    sb = out[..., 2] - 60.0
+    assert float(np.median(sb[apron])) >= float(np.median(sg[apron])) * 0.95
+    assert float(np.median(sr[apron] / np.maximum(sg[apron], 1.0))) <= 1.12
+
+    # Genuine red star body + inner apron preserves warm red ratio
+    red_body = r2 <= 3.5
+    assert float(np.median(sr[red_body] / np.maximum(sg[red_body], 1.0))) >= 1.75
+
+    # Smooth H-alpha nebula patch stays bit-exact untouched
+    neb_roi = r3 <= 20.0
+    assert float(np.max(np.abs(out[neb_roi] - img[neb_roi]))) < 1e-4
+
+    # 4. White/blue star sitting directly ON a steep bright H-alpha ridge (M42 Trapezium scenario):
+    # must suppress fringe without cutting R below local H-alpha or pulling apron R/G below 0.95
+    img2 = rng.normal(60.0, 0.8, size=(h, w, 3)).astype(np.float32)
+    neb_halpha = 800.0 * np.exp(-(((yy - 128.0) / 22.0) ** 2 + ((xx - 128.0) / 34.0) ** 2))
+    img2[..., 0] += 2.4 * neb_halpha
+    img2[..., 1] += 1.0 * neb_halpha
+    img2[..., 2] += 1.05 * neb_halpha
+    r4 = np.hypot(yy - 128.0, xx - 128.0)
+    # Cool/blueish LP-neutral star (core R/G ~ 0.78) with red bloat in apron
+    g4 = 3000.0 * np.exp(-(r4 ** 2) / (2.0 * 1.4 ** 2)) + 160.0 * np.exp(-(r4 ** 2) / (2.0 * 2.5 ** 2))
+    b4 = 3600.0 * np.exp(-(r4 ** 2) / (2.0 * 1.4 ** 2)) + 210.0 * np.exp(-(r4 ** 2) / (2.0 * 2.7 ** 2))
+    r4_bloat = 2300.0 * np.exp(-(r4 ** 2) / (2.0 * 1.4 ** 2)) + 320.0 * np.exp(-(r4 ** 2) / (2.0 * 3.8 ** 2))
+    img2[..., 0] += r4_bloat
+    img2[..., 1] += g4
+    img2[..., 2] += b4
+
+    out2, _ = suppress_star_chromatic_fringe(img2)
+    ap4 = (r4 >= 5.0) & (r4 <= 10.0)
+    # Local nebula beneath apron: must preserve >= 99% of underlying H-alpha ridge (zero moat)
+    neb_r_floor = 60.0 + 2.4 * neb_halpha
+    assert float(np.min(out2[..., 0][ap4] / neb_r_floor[ap4])) >= 0.99
+    # Star-excess R/G where star apron signal is clear (r=4..7 px) & total R/G preserve H-alpha
+    ap4_sig = (r4 >= 4.5) & (r4 <= 7.0) & ((img2[..., 1] - (60.0 + neb_halpha)) > 8.0)
+    sub_r4 = out2[..., 0] - neb_r_floor
+    sub_g4 = out2[..., 1] - (60.0 + 1.0 * neb_halpha)
+    assert 0.90 <= float(np.median(sub_r4[ap4_sig] / np.maximum(sub_g4[ap4_sig], 1.0))) <= 1.25
+    assert float(np.median(out2[..., 0][ap4] / np.maximum(out2[..., 1][ap4], 1.0))) >= 1.85

@@ -1299,13 +1299,16 @@ def _run_auto_finish_inner(
         _y_scnr = (
             0.299 * data[..., 0] + 0.587 * data[..., 1] + 0.114 * data[..., 2]
         ).astype(np.float32)
-        _star_halo_prot = compute_soft_star_protect_mask(
+        _star_halo_raw = compute_soft_star_protect_mask(
             _y_scnr,
-            core_sigma_thr=5.5,
-            local_snr_thr=5.0,
-            feather_sigma=4.2,
-            dilate_px=3,
+            core_sigma_thr=5.0,
+            local_snr_thr=4.5,
+            feather_sigma=5.2,
+            dilate_px=5,
         )
+        # Boost shield smoothly up to 1.0 across outer star aprons (r=5..13 px)
+        # so SCNR never strips Green from medium/bright star skirts.
+        _star_halo_prot = np.clip(_star_halo_raw * 1.55, 0.0, 1.0).astype(np.float32)
         _scnr_protect = (
             np.maximum(protect, _star_halo_prot)
             if protect is not None
@@ -1383,6 +1386,20 @@ def _run_auto_finish_inner(
     if stage_trace is not None:
         stage_trace.stage("chroma_flatten", data, note=chain_tag)
 
+    # Suppress longitudinal chromatic R/B bloat strictly inside star-skirt
+    # annuli (no effect on stars without chromatic bloat or on extended nebulae).
+    fringe_adj_px = 0
+    if data.ndim == 3 and data.shape[2] == 3:
+        try:
+            from astrostack.color_calib import suppress_star_chromatic_fringe
+
+            data, fringe_adj_px = suppress_star_chromatic_fringe(data)
+            if fringe_adj_px > 0:
+                chain_tag += "+STARFRINGE"
+            log.info("Auto-finish star chromatic fringe adjusted: %d px", fringe_adj_px)
+        except Exception as _fr_exc:
+            log.debug("star chromatic fringe suppression skipped (%s)", _fr_exc)
+
     # Re-align the three channels' dark-sky medians onto a uniform, small,
     # non-clipping positive pedestal (fin_ped).  Without this final alignment,
     # SCNR + chroma passes leave the sky near 0 (with ~1 ADU R/G residual or
@@ -1435,6 +1452,8 @@ def _run_auto_finish_inner(
             hdu.header["RGBSHFTR"] = (f"{_rgb_dx:+.3f},{_rgb_dy:+.3f}", "Measured R-G centroid offset (px)")
     if despiked_px:
         hdu.header["DESPIKE"] = (int(despiked_px), "Isolated 1-px spikes repaired pre-denoise")
+    if fringe_adj_px:
+        hdu.header["FRINGESU"] = (int(fringe_adj_px), "Star-annulus chromatic fringe px clamped")
     if isinstance(alcyone_meta, dict):
         hdu.header["ALCYSTR"] = (
             float(alcyone_meta.get("effective_strength", alcyone_strength)),
