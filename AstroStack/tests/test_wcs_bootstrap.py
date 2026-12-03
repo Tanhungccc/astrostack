@@ -538,13 +538,15 @@ def test_t5_star_fail_pc_gate_raises_typed(scene, caplog) -> None:
     assert any("wcs_few_stars" in rec.message for rec in caplog.records)
 
 
-def test_t5_wcs_rung_registers_rotated_frame_end_to_end(scene) -> None:
-    """A 60-deg-rotated sparse frame: the star rung finds it, the
-    plausibility guard rejects it, and the WCS rung (rotation-invariant)
-    registers it — the composed affine warps it back onto the reference."""
+def test_t5_wcs_rung_registers_rotated_frame_end_to_end(scene, monkeypatch) -> None:
+    """A 60-deg-rotated sparse frame: the star rung natively handles +/-180 deg
+    Alt-Az rotation since card 026a091; when the star plausibility guard vetoes
+    a frame, the WCS rung (rotation-invariant) takes over and the composed
+    affine warps it back onto the reference."""
     import cv2
 
-    from astrostack.registration.pipeline import _apply_affine
+    from astrostack.registration import pipeline as reg_pipeline
+    from astrostack.registration.pipeline import _ImplausibleStarTransform, _apply_affine
     from astrostack.registration.phase import phase_correlate_surface
 
     img, catalog, true = scene
@@ -577,6 +579,15 @@ def test_t5_wcs_rung_registers_rotated_frame_end_to_end(scene) -> None:
     rot[1, 2] += -4.0
     mov = cv2.warpAffine(img3, rot, (SHAPE[1], SHAPE[0])).astype(np.float32)
 
+    # First confirm the star rung solves 60 deg rotation cleanly (Alt-Az unlock).
+    star_result = register_images(img, mov, method="auto")
+    assert getattr(star_result.method, "value", str(star_result.method)) == "star"
+
+    # Now exercise the plausibility_failed -> WCS rung fallback end-to-end.
+    def _veto_star(*_a, **_kw):
+        raise _ImplausibleStarTransform("Plausibility guard veto for WCS rung test.", 60.0)
+
+    monkeypatch.setattr(reg_pipeline, "_register_stars", _veto_star)
     result = register_images(img, mov, method="auto", wcs_bootstrapper=boot)
     assert getattr(result.method, "value", str(result.method)) == "wcs"
     assert result.metadata.get("wcs") is True

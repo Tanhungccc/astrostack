@@ -197,7 +197,10 @@ def estimate_homography_from_triangles(
         g2, g3 = groups[second]
         sample_ref = np.vstack((ref_pts[g0:g1], ref_pts[g2:g3]))
         sample_mov = np.vstack((mov_pts[g0:g1], mov_pts[g2:g3]))
-        matrix = fit_homography_dlt(sample_mov, sample_ref)
+        try:
+            matrix = fit_homography_dlt(sample_mov, sample_ref)
+        except StackError:
+            continue
         if matrix is None or not _plausible(matrix, image_shape):
             continue
         mask = _inlier_mask(mov_pts, ref_pts, matrix, ransac_threshold)
@@ -212,7 +215,10 @@ def estimate_homography_from_triangles(
     if best_matrix is None or best_inliers < int(min_inliers):
         return None, 0.0, {"reason": "no_consensus", "inliers": best_inliers}
     mask = _inlier_mask(mov_pts, ref_pts, best_matrix, ransac_threshold)
-    refined = fit_homography_dlt(mov_pts[mask], ref_pts[mask])
+    try:
+        refined = fit_homography_dlt(mov_pts[mask], ref_pts[mask])
+    except StackError:
+        return None, 0.0, {"reason": "degenerate_inliers", "inliers": best_inliers}
     if refined is not None and _plausible(refined, image_shape):
         best_matrix = refined
     unique_total = len({(int(r), int(m)) for r, m in pair_ids}) or 1

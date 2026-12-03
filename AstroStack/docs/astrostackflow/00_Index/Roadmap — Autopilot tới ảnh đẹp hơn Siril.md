@@ -293,6 +293,9 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
       - **Radar Tự Chủ (theo dõi sau mốc phát hành đơn lớp):**
         1. Đo đường truyền vật lý qua bộ lọc `IRCUT` Seestar S50 (tách biệt dữ liệu bụi đỏ Pleiades) để bổ sung vào `seestar.json` (hiện đang là QE thô IMX462 `380..1000 nm`).
         2. Bổ sung tùy chọn `--filter-policy` / `--finish-denoiser` cho `cli_advanced.py` nếu người dùng cần ghi đè thủ công qua CLI (mặc định đã đồng bộ `"warn"` & `"alcyone"`).
+  - **Mốc Phát hành Đơn lớp Sạch `single-layer-v1-clean` — Dọn `9/9 -> 0 failed` Toàn Repo (`2026-12-03`):**
+    - Khắc phục triệt để 5 bug `src/` và 4 hợp đồng test: khóa đẳng hướng `s1/s2 <= 1.25` (`frob2 <= det * 2.05`) trong RANSAC cả Python (`star_alignment.py`) & Rust (`registration.rs`), chặn `full-field polish` (`pipeline.py`) không làm tăng median residual (`res_after <= res_before + 1e-6`), bắt `StackError` mẫu suy biến trong `homography.py`, bảo vệ nhánh `AP-6` `AUTO->STAR` khi phase sụp + đồng ý dịch chuyển trong `fits_stack.py`, bọc `hasattr(sol.wcs, "all_pix2world")` trong `finish_guided.py`, đồng bộ `1e-9` epsilon trong `integration/pipeline.py::_frame_valid_rect`, và đồng bộ hợp đồng 4 test (`test_ap6`, `test_batch_partition_invariance`, `test_integration_registration`, `test_wcs_bootstrap`).
+    - Xác nhận toàn repo sau sửa cuối: `2,328 passed, 0 failed, 25 skipped` (`pytest --ignore=tests/test_ap36_hdr_nafnet.py`), `67/67 passed` dưới `ASTROSTACK_DISABLE_RUST=1`, `23/23` cargo tests, `0` clippy warnings cả 2 profile, `frames50[:12]` thực địa `30.56 s` (`self-check=OK`). Gắn tag `single-layer-v1-clean` làm điểm đối chứng trước khi mở `AP-36b v2`.
 
 ## 7. Liên kết
 

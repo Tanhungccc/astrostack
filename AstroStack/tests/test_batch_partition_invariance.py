@@ -38,6 +38,8 @@ class _ShimBackend:
     def __init__(self):
         self._cp = _CpShim()
 
+    finish_moments_device = CudaBackend.finish_moments_device
+
     def _clamp_nonnegative(self, array):
         if array is not None:
             np.maximum(array, 0.0, out=array)

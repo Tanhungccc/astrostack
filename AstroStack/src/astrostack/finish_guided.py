@@ -433,22 +433,23 @@ def solve_stack_wcs(
                 if sol is None or len(sol.matches) < SOLVE_MIN_INLIERS:
                     continue
                 # AP-32: reject dense false-field Card 101 solutions via Decoy-Poisson
-                from astrostack.celestial.wcs_check import decoy_poisson_wcs_check
+                if hasattr(sol.wcs, "all_pix2world"):
+                    from astrostack.celestial.wcs_check import decoy_poisson_wcs_check
 
-                _sky = sol.wcs.all_pix2world(pixels, 0)
-                _decoy = decoy_poisson_wcs_check(
-                    _sky[:, 0],
-                    _sky[:, 1],
-                    cat_df["ra"].to_numpy(),
-                    cat_df["dec"].to_numpy(),
-                )
-                if _decoy["verdict"] == "bad":
-                    log.info(
-                        "solve_stack_wcs rejected %s via Decoy-Poisson "
-                        "(matched=%d chance=%.2f p=%.3g)",
-                        cf.name, _decoy["matched"], _decoy["chance"], _decoy["p"],
+                    _sky = sol.wcs.all_pix2world(pixels, 0)
+                    _decoy = decoy_poisson_wcs_check(
+                        _sky[:, 0],
+                        _sky[:, 1],
+                        cat_df["ra"].to_numpy(),
+                        cat_df["dec"].to_numpy(),
                     )
-                    continue
+                    if _decoy["verdict"] == "bad":
+                        log.info(
+                            "solve_stack_wcs rejected %s via Decoy-Poisson "
+                            "(matched=%d chance=%.2f p=%.3g)",
+                            cf.name, _decoy["matched"], _decoy["chance"], _decoy["p"],
+                        )
+                        continue
                 return sol.wcs, float(sol.rms_arcsec), cf
             except Exception:
                 continue

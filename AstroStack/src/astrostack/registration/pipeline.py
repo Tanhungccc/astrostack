@@ -671,7 +671,7 @@ def _register_stars(
                     if 0.95 <= p_scale <= 1.05 and p_det > 0.0:
                         res_before = np.median([v[1] for v in used_r.values()])
                         res_after = np.median(np.linalg.norm(_apply_affine_to_points(src_p, polished) - dst_p, axis=1))
-                        if res_after <= max(res_before, 1.0):
+                        if res_after <= res_before + 1e-6:
                             matrix = polished
     except Exception:
         pass

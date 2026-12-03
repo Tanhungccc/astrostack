@@ -4265,18 +4265,26 @@ def _estimate_registrations(
                     phase_dx = float(gated_phase.source_map[0][2])
                     phase_dy = float(gated_phase.source_map[1][2])
                     diff_px = float(np.hypot(center_dx - phase_dx, center_dy - phase_dy))
-                    if gated_phase.reg_state == "unreliable" and n_pairs >= 4:
-                        # Phase collapsed and could not place stars; keep star fit.
+                    if gated_phase.reg_state == "unreliable" and (
+                        n_pairs >= 4 or (diff_px <= 5.0 and confidence >= 0.5)
+                    ):
+                        # Phase collapsed and could not place stars; keep star
+                        # fit when confirmed by >=4 star pairs or a high-confidence
+                        # fit that matches the displacement.
                         agree = True
                     elif gated_phase.reg_state != "unreliable" and diff_px <= 5.0:
                         agree = True
                     else:
                         source_map = None
                         confidence = 0.0
+                        reason_msg = (
+                            f"disagrees with phase by {diff_px:.1f} px"
+                            if gated_phase.reg_state != "unreliable"
+                            else f"unverified against collapsed phase ({n_pairs} star pairs)"
+                        )
                         print(
                             f"astrostack: notice: star affine on {path.name} "
-                            f"disagrees with phase by {diff_px:.1f} px; "
-                            "using phase translation.",
+                            f"{reason_msg}; using phase translation.",
                             file=sys.stderr,
                             flush=True,
                         )

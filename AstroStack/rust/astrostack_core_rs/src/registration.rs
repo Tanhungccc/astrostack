@@ -405,6 +405,17 @@ pub fn match_triangles_ransac_core(
             }
             continue;
         }
+        // Anisotropy guard: s1/s2 <= 1.25  <=>  ||M||_F^2 <= det * (1.25 + 1/1.25).
+        let frob2 = mat[0][0] * mat[0][0]
+            + mat[0][1] * mat[0][1]
+            + mat[1][0] * mat[1][0]
+            + mat[1][1] * mat[1][1];
+        if !frob2.is_finite() || frob2 > det * 2.05 {
+            if seen_count >= n_groups {
+                break;
+            }
+            continue;
+        }
 
         let mut num_inliers = 0_usize;
         for i in 0..total_pts {

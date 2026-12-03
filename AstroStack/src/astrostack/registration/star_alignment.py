@@ -464,6 +464,17 @@ def compute_affine_transform(
         scale = float(np.sqrt(det))
         if scale < 0.7 or scale > 1.3:
             continue
+        # Anisotropy guard: s1/s2 <= 1.25  <=>  ||M||_F^2 <= det * (1.25 + 1/1.25).
+        # Prevents degenerate extreme-shear permutations with det~1 from winning
+        # RANSAC after the +/-180 deg Alt-Az unlock removed the 45 deg rot cap.
+        frob2 = float(
+            linear[0, 0] * linear[0, 0]
+            + linear[0, 1] * linear[0, 1]
+            + linear[1, 0] * linear[1, 0]
+            + linear[1, 1] * linear[1, 1]
+        )
+        if frob2 > det * 2.05:
+            continue
 
         # Count inlier points without sqrt or repeated full-matrix hstack
         diff = (mov_pts @ linear.T + matrix[:2, 2]) - ref_pts

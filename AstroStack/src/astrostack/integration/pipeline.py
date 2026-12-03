@@ -2015,10 +2015,12 @@ class IntegratedPipeline:
             dx, dy = meta.registration_shift
             x0, x1 = float(dx), float(dx) + w
             y0, y1 = float(dy), float(dy) + h
-        cx0 = max(0, int(np.ceil(x0)))
-        cy0 = max(0, int(np.ceil(y0)))
-        cx1 = min(w, int(np.floor(x1)))
-        cy1 = min(h, int(np.floor(y1)))
+        # Ignore 1e-9 floating-point noise around integer shift boundaries so
+        # QR (Rust) and SVD/lstsq (Python) never differ by 1 px crop.
+        cx0 = max(0, int(np.ceil(x0 - 1e-9)))
+        cy0 = max(0, int(np.ceil(y0 - 1e-9)))
+        cx1 = min(w, int(np.floor(x1 + 1e-9)))
+        cy1 = min(h, int(np.floor(y1 + 1e-9)))
         if cx1 - cx0 < 8 or cy1 - cy0 < 8:
             return None  # degenerate overlap — don't clip
         return cx0, cy0, cx1, cy1

@@ -50,7 +50,8 @@ def _force_unreliable(monkeypatch):
     def fake_gate(reference, moving, estimate, *, scale, name, tally,
                   on_unreliable):
         # the real gate returns (estimate, verdict) — the caller unpacks both
-        tally["unreliable"] = int(tally.get("unreliable", 0)) + 1
+        if tally is not None:
+            tally["unreliable"] = int(tally.get("unreliable", 0)) + 1
         return dataclasses.replace(estimate, reg_state="unreliable"), None
 
     monkeypatch.setattr(support, "gate_translation_estimate", fake_gate)

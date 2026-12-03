@@ -41,9 +41,9 @@ def test_auto_registration_accepts_star_registration_result(
 
     assert result.processed_count == 2
     assert result.rejected_count == 0
-    # Canvas clipping: the shifted frame's warp leaves a 2 px no-data
-    # border, so the stack is cropped to the common overlap (94, 94).
-    assert result.stacked_image.shape == (94, 94)
+    # Canvas clipping: the shifted frame's warp (dx=2, dy=-1) leaves a 2 px
+    # horizontal and 1 px vertical no-data border -> exact overlap (95, 94).
+    assert result.stacked_image.shape == (95, 94)
     header = fits.getheader(output)
     assert "CLIPX" in header and header["CLIPW"] == 94
     assert output.exists()
