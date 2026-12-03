@@ -231,9 +231,120 @@ def estimate_psf_sigma(
     return float(np.median(best))
 
 
+def forced_aperture_plane_photometry(
+    rgb: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    params: PSFPhotParams | None = None,
+    *,
+    saturation_threshold: float | None = None,
+) -> PSFPhotResult:
+    """Curve-of-growth aperture photometry over a fitted local background plane.
+
+    Audit finding (2026-12-03, M 45 / M 33 vs GAIA-WB): forcing one shared fixed
+    ``psf_sigma_px`` Gaussian across R, G, B channels systematically
+    underestimates wider-PSF R and B wings relative to the denser-sampled
+    Bayer-G core when ``estimate_psf_sigma`` selects ``1.0-1.25 px`` (pulling
+    both ``R/G`` and ``B/G`` gains up ~12-15%, tinting Pleiades haloes lavender).
+
+    This method refines the centroid around ``(xs, ys)``, fits a local linear
+    sky/nebula plane ``[1, dx, dy]`` on a clipped outer annulus
+    ``[r_ap + 1.5, r_ap + 6.5]`` (preserving NGC 7293 bright sloping-background
+    immunity), rejects saturated stars (``peak >= sat_cut``), and integrates
+    background-subtracted star flux inside ``r_ap = max(4.5, 3.0 * sigma_px)``.
+    """
+    p = params or PSFPhotParams()
+    arr = np.asarray(rgb, dtype=np.float64)
+    H, W = arr.shape[:2]
+    r_ap = max(5.0, 3.0 * float(p.psf_sigma_px))
+    r_in = r_ap + 2.0
+    r_out = r_in + 5.0
+    hb = max(int(p.half_box), int(np.ceil(r_out)) + 2)
+    if saturation_threshold is not None:
+        sat_cut = float(saturation_threshold)
+    else:
+        arr_max = float(np.nanmax(arr)) if np.isfinite(arr).any() else 0.0
+        sat_cut = 55000.0 if arr_max > 20000.0 else float("inf")
+
+    n = len(xs)
+    fluxes = np.full((n, 3), np.nan, dtype=np.float64)
+    flags: list[list[str]] = []
+    win_n = 2 * hb + 1
+    yy_base, xx_base = np.mgrid[0:win_n, 0:win_n].astype(np.float64)
+
+    for i in range(n):
+        cx, cy = int(round(float(xs[i]))), int(round(float(ys[i])))
+        if not (hb <= cx < W - hb and hb <= cy < H - hb):
+            flags.append(["near_edge"])
+            continue
+        cut = arr[cy - hb : cy + hb + 1, cx - hb : cx + hb + 1, :]
+        if not np.isfinite(cut).all():
+            flags.append(["non_finite"])
+            continue
+        gx, gy, _ = _refine_centroid(cut.sum(axis=2), float(hb), float(hb), p.max_shift_px)
+        dx = xx_base - gx
+        dy = yy_base - gy
+        rr2 = dx * dx + dy * dy
+        ap = rr2 <= (r_ap * r_ap)
+        n_ap = int(ap.sum())
+        if n_ap < 9:
+            flags.append(["fit_window_outside"])
+            continue
+        if float(np.max(cut[ap])) >= sat_cut:
+            flags.append(["saturated"])
+            continue
+        ann = (rr2 >= (r_in * r_in)) & (rr2 <= (r_out * r_out))
+        n_ann = int(ann.sum())
+        if n_ann < 20:
+            flags.append(["fit_window_outside"])
+            continue
+
+        A = np.column_stack([np.ones(n_ann, dtype=np.float64), dx[ann], dy[ann]])
+        Ap = np.column_stack([np.ones(n_ap, dtype=np.float64), dx[ap], dy[ap]])
+        Y_ann = cut[ann]  # (n_ann, 3)
+        Y_ap = cut[ap]    # (n_ap, 3)
+        coef_all, *_ = np.linalg.lstsq(A, Y_ann, rcond=None)
+        res_all = Y_ann - A @ coef_all
+
+        star_flux = np.empty(3, dtype=np.float64)
+        ok = True
+        fl: list[str] = []
+        for ch in range(3):
+            res = res_all[:, ch]
+            med_r = float(np.median(res))
+            mad = max(1.4826 * float(np.median(np.abs(res - med_r))), 1e-12)
+            keep = res <= float(p.clip_sigma) * mad
+            if int(keep.sum()) >= max(12, n_ann // 2) and not keep.all():
+                c_ch, *_ = np.linalg.lstsq(A[keep], Y_ann[keep, ch], rcond=None)
+                res_k = Y_ann[keep, ch] - A[keep] @ c_ch
+                med_k = float(np.median(res_k))
+                mad = max(1.4826 * float(np.median(np.abs(res_k - med_k))), 1e-12)
+            else:
+                c_ch = coef_all[:, ch]
+            bg_ap = Ap @ c_ch
+            flux = float((Y_ap[:, ch] - bg_ap).sum())
+            if flux <= 0.0:
+                ok = False
+                fl.append("nonpositive_amplitude")
+                break
+            snr = flux / max(np.sqrt(float(n_ap)) * mad, 1e-12)
+            if snr < float(p.min_amplitude_snr):
+                ok = False
+                fl.append("low_snr")
+                break
+            star_flux[ch] = flux
+        if not ok:
+            flags.append(fl)
+            continue
+        fluxes[i] = star_flux
+        flags.append(fl)
+    return PSFPhotResult(fluxes=fluxes, flags=flags)
+
+
 __all__ = [
     "PSFPhotParams",
     "PSFPhotResult",
     "forced_psf_photometry",
+    "forced_aperture_plane_photometry",
     "estimate_psf_sigma",
 ]

@@ -965,7 +965,7 @@ def main(argv=None):
     p.add_argument("--color-cal", action="store_true",
                    help="Enable star white-balance color calibration (default off)")
     p.add_argument("--no-finish-crop", action="store_true",
-                   help="keep the <100%-coverage dither border "
+                   help="keep the <100%%-coverage dither border "
                         "(card 148: default crops it before the background fit)")
     p.add_argument("--no-auto-finish", action="store_true",
                    help="Disable the automatic post-stack finish (BE + SCNR + denoise)")

@@ -286,6 +286,13 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
         1. `suppress_star_chromatic_fringe` (~`1.55 s` ở 4K): phần lớn thời gian nằm ở `bg_local`, `boxFilter(31,31)`, `dilate(17x17/23x23)` và 6 `GaussianBlur`; có thể gộp/chuyển separable filter sang Rust để rút thêm `~0.8–1.0 s`.
         2. `tiled_background._strip_med` (52 vòng Python) + `RectBivariateSpline` (~`1.1 s` cho `apply_tiled_background_in_memory`) & 3× `compute_soft_star_protect_mask` (~`0.45–0.65 s` mỗi chuỗi `alcyone`).
         3. Thẩm mỹ `ab_m45_spcc_restored.png`: trên `M45_v3`, `SPCC-V2` cho `gains=(0.6988, 0.8042, 1.0)` tăng đồng thời `R/G` (`0.75 -> 0.87`) và `B/G` (`1.11 -> 1.24`), khiến quầng sao sáng Alcyone và 3 sao đồng hành ngả nhẹ tím oải hương so với `GAIA-WB` — cần kiểm tra đường đáp ứng kênh `G` trong `seestar.json` (IRCUT) hoặc lọc sao bão hòa trên cụm sao sáng.
+  - **Chốt Hướng 2 — Đánh bóng thẩm mỹ `M 45 (SPCC-V2)` & `52 Cygni (C34_LP)` + Vá CLI `--help` (`2026-12-03`):**
+    - Audit số liệu trên `M45_v3` & `M33_fresh`: nguyên nhân gốc làm `SPCC-V2` thiên lệch `K_R/G, K_B/G` (+10–15%) không phải bão hòa sao hay nền tinh vân mà do `estimate_psf_sigma` chọn `sig=1.00..1.25 px` khiến `forced_psf_photometry` một sigma hụt flux ở cánh PSF Bayer `R/B` rộng hơn `G`. Thêm `forced_aperture_plane_photometry` (`r_ap = max(5.0, 3.0 * psf_sigma_px)` kèm trừ mặt phẳng nền `[1, dx, dy]`) trong `psf_photometry.py` và nối vào `pcc_v2.py`: `M 45` `dE 1.144 → 0.866`, `Alcyone halo_ghs [0.089,0.087,0.155] → [0.083,0.090,0.152]` (xanh băng trong trẻo), giữ không hồi quy `NGC 7293` (`dE=0.209`) & `M 33` (`dE=0.633`).
+    - Trong `stretch.py::auto_ghs_params`, bổ sung guard cục bộ `>60σ` giãn `45×45` có điều kiện `p9985/p99 > 1.8` chỉ để miễn `high_snr_damp` mà giữ nguyên `hi` `15×15`: `C34_LP` (52 Cygni) `damp 0.254 → 0.000`, `Veil P98.5 +9.9%` (`clip=0.0%`), 6 target còn lại (`NGC7293_825`, `M42_v3`, `M45_v3`, `M33`, `M87`, `NGC7023`) **bit-exact `0.000000`**.
+    - Vá bug `TypeError: %c requires int or char` ở `cli_advanced.py` (`<100%-coverage` → `<100%%-coverage`), kiểm định sạch GUI offscreen (`AstroStackMainWindow`), tự dựng `siril_allsky_teff.astidx` (`188.3 MB`), 2 phiên CUDA + `Alcyone` nối tiếp `0` OOM / `0` rò file tạm, `23/23` cargo test, `0` clippy warnings, `200/200` targeted pytest.
+      - **Radar Tự Chủ (theo dõi sau mốc phát hành đơn lớp):**
+        1. Đo đường truyền vật lý qua bộ lọc `IRCUT` Seestar S50 (tách biệt dữ liệu bụi đỏ Pleiades) để bổ sung vào `seestar.json` (hiện đang là QE thô IMX462 `380..1000 nm`).
+        2. Bổ sung tùy chọn `--filter-policy` / `--finish-denoiser` cho `cli_advanced.py` nếu người dùng cần ghi đè thủ công qua CLI (mặc định đã đồng bộ `"warn"` & `"alcyone"`).
 
 ## 7. Liên kết
 

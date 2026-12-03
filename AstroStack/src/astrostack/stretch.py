@@ -1238,10 +1238,12 @@ def auto_ghs_params(
         sky_sample = finite_int[np.isfinite(finite_int)] if _rs is not None else finite_int
     if _rs is not None:
         sky_med, sky_sig = _rs.median_mad_f32_rs(np.ascontiguousarray(sky_sample, dtype=np.float32))
+        p99 = float(_rs.percentile_f32_rs(finite_int, 99.0))
         p999 = float(_rs.percentile_f32_rs(finite_int, 99.9))
     else:
         sky_med = float(np.median(sky_sample))
         sky_sig = 1.4826 * float(np.median(np.abs(sky_sample - sky_med)))
+        p99 = float(np.percentile(finite_int, 99.0))
         p999 = float(np.percentile(finite_int, 99.9))
     if sky_sig <= 1e-9 and p999 > sky_med + 1e-12:
         # Guard against zero-clipped sky inputs where >=50% of background pixels
@@ -1273,6 +1275,7 @@ def auto_ghs_params(
 
     hi_raw = max(p999, p9985)
     hi = hi_raw
+    bright_star_tail = False
     if interior.shape[0] >= 32 and interior.shape[1] >= 32 and sky_sig > 0.0:
         import cv2
 
@@ -1299,6 +1302,33 @@ def auto_ghs_params(
                 # high-DR nebulae like M42 (6.3x) & normal nebulae (NGC7293 2.5x) intact.
                 if ns_span > 0.0 and (hi_raw - sky_med) >= 8.0 * ns_span:
                     hi = min(hi_raw, sky_med + 6.5 * ns_span)
+            # Isolated ultra-bright stars (e.g. 52 Cygni in C34, p9985/p99 > 1.8) cast >15 px
+            # haloes beyond star_mask; check a 45x45 mask around localized >60-sigma stars
+            # purely to exempt the field from mid-DR high_snr_damp (preserving Veil brightness
+            # +10% without crushing bright Pleiades star wings on small/saturated frames).
+            if p99 > 0.0 and (p9985 / p99) > 1.8:
+                ultra_pts = (
+                    ((clean_int_ns - bg_est) > 25.0 * sky_sig)
+                    & ((clean_int_ns - sky_med) > 60.0 * sky_sig)
+                ).astype(np.uint8)
+                if ultra_pts.any():
+                    star_mask_45 = star_mask | (
+                        cv2.dilate(
+                            ultra_pts,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (45, 45)),
+                        )
+                        > 0
+                    )
+                    ns_vals_45 = clean_int_ns[~star_mask_45]
+                    if ns_vals_45.size >= 64:
+                        _p999_ns45 = (
+                            float(_rs.percentile_f32_rs(np.ascontiguousarray(ns_vals_45, dtype=np.float32), 99.9))
+                            if _rs is not None
+                            else float(np.percentile(ns_vals_45, 99.9))
+                        )
+                        ns_span_45 = _p999_ns45 - sky_med
+                        if ns_span_45 > 0.0 and (hi_raw - sky_med) >= 8.0 * ns_span_45:
+                            bright_star_tail = True
     if hi <= sky_med + 1e-12:
         return AutoGHSParams(
             lo=sky_med,
@@ -1333,7 +1363,7 @@ def auto_ghs_params(
     # at full stretch (high_snr_damp == 0).
     band_up = float(np.clip((dr_hi - 36.0) / 16.0, 0.0, 1.0))
     band_dn = 1.0 - float(np.clip((max(dr_hi, core_snr) - 85.0) / 45.0, 0.0, 1.0))
-    high_snr_damp = band_up * band_dn if snr_adaptive else 0.0
+    high_snr_damp = (band_up * band_dn) if (snr_adaptive and not bright_star_tail) else 0.0
     eff_target_sky = float(target_sky) * (1.0 - 0.25 * high_snr_damp)
     eff_b1 = float(b1) * (1.0 - 0.375 * high_snr_damp)
     sp_cap = 0.45 * eff_target_sky

@@ -10,6 +10,7 @@ import pytest
 
 from astrostack.celestial.calib.psf_photometry import (
     PSFPhotParams,
+    forced_aperture_plane_photometry,
     forced_psf_photometry,
 )
 
@@ -72,3 +73,30 @@ def test_centroid_tolerance_small_offsets():
     res = forced_psf_photometry(img, np.array([25.0]), np.array([25.0]), PARAMS)
     expected = amp * 2 * np.pi * PARAMS.psf_sigma_px**2
     np.testing.assert_allclose(res.fluxes[0], expected, rtol=0.05)
+
+
+def test_aperture_plane_photometry_preserves_flux_on_chromatic_psf_and_sloping_bg():
+    """Chromatic PSF width mismatch (wider R/B vs sharper G) must preserve R/G/B total flux."""
+    n = 65
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float64)
+    total_flux = 15000.0
+    bg_map = 25.0 + 12.0 * (xx - n / 2) / n
+    img = np.empty((n, n, 3), dtype=np.float64)
+    for c, sig in enumerate((1.70, 1.15, 1.60)):
+        amp = total_flux / (2.0 * np.pi * sig * sig)
+        img[..., c] = bg_map + amp * np.exp(-((xx - 32.0) ** 2 + (yy - 32.0) ** 2) / (2.0 * sig * sig))
+
+    # Fixed-sigma Gaussian underestimates wide R/B relative to G; aperture-plane stays ~1.000
+    params = PSFPhotParams(half_box=25, psf_sigma_px=1.2, min_amplitude_snr=5.0)
+    res_ap = forced_aperture_plane_photometry(img, np.array([32.0]), np.array([32.0]), params)
+    assert res_ap.flags[0] == []
+    np.testing.assert_allclose(res_ap.fluxes[0], total_flux, rtol=0.04)
+    assert abs(float(res_ap.fluxes[0, 0] / res_ap.fluxes[0, 1]) - 1.0) < 0.03
+    assert abs(float(res_ap.fluxes[0, 2] / res_ap.fluxes[0, 1]) - 1.0) < 0.03
+
+    # Saturation gate catches clipped cores
+    sat_img = img.copy()
+    sat_img[32, 32, :] = 62000.0
+    res_sat = forced_aperture_plane_photometry(sat_img, np.array([32.0]), np.array([32.0]), params)
+    assert res_sat.flags[0] == ["saturated"]
+    assert np.isnan(res_sat.fluxes[0]).all()

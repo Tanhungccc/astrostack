@@ -418,3 +418,29 @@ def test_fringe_counter_ignores_subpixel_rounding_noise() -> None:
     img[..., 2] += g
     _, n_adj = suppress_star_chromatic_fringe(img)
     assert n_adj == 0
+
+
+def test_auto_ghs_isolated_ultra_bright_star_tail_exempts_high_snr_damp() -> None:
+    """One ultra-bright field star (52 Cygni / C34_LP) must not trigger high_snr_damp on faint filaments."""
+    from astrostack.stretch import auto_ghs_params
+
+    rng = np.random.default_rng(114)
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    img = rng.normal(65.0, 1.0, size=(h, w, 3)).astype(np.float32)
+    # Faint extended nebula filament (+10 ADU ~ 10 sigma)
+    neb = 10.0 * np.exp(-((xx - 128.0) ** 2) / (2.0 * 14.0 ** 2))
+    img[..., 0] += neb
+    img[..., 1] += 0.5 * neb
+    img[..., 2] += 0.4 * neb
+    # Moderate background stars (~200-400 ADU, keeping p99 moderate)
+    for cy_s, cx_s in [(40, 40), (40, 210), (210, 40), (210, 210), (128, 30), (128, 220)]:
+        r_s = np.hypot(yy - cy_s, xx - cx_s)
+        img += (350.0 * np.exp(-(r_s ** 2) / (2.0 * 1.6 ** 2)))[..., None]
+    # Single ultra-bright >60 sigma star (e.g. 52 Cygni) whose halo pushes p9985/p99 > 1.8
+    r_bright = np.hypot(yy - 128.0, xx - 128.0)
+    img += (45000.0 * np.exp(-(r_bright ** 2) / (2.0 * 4.5 ** 2)))[..., None]
+
+    p = auto_ghs_params(img)
+    assert p.high_snr_damp == 0.0, f"Expected isolated ultra-bright star tail to exempt damp, got {p.high_snr_damp}"
+

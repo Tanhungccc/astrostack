@@ -216,7 +216,7 @@ def compute_pcc_v2(
         clip_sigma=p.psf_params.clip_sigma,
         min_amplitude_snr=p.psf_params.min_amplitude_snr,
     )
-    phot = psf_photometry.forced_psf_photometry(rgb, px, py, psf_params)
+    phot = psf_photometry.forced_aperture_plane_photometry(rgb, px, py, psf_params)
     fluxes, flags = phot.fluxes, phot.flags
     flags_rejected: dict[str, int] = {}
     for fl in flags:
