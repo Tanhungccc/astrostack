@@ -274,6 +274,10 @@ Kết luận trung thực: **chưa vượt Siril.** Thắng độ nét, độ ph
       - **Radar Tự Chủ (mục theo dõi cho vòng tối ưu kế tiếp):**
         1. Tái sử dụng danh sách sao đã dò từ Quality Gate sang bước Registration (`STAR` affine) để loại trùng lặp phát hiện sao trên 278 frame (mục tiêu kéo tổng wall 497f xuống `< 80 s`).
         2. Tối ưu `run_auto_finish` 4K từ `~23.5 s` xuống `< 12 s` (nay hậu kỳ chiếm >50% tổng thời gian 1 lệnh `120f`).
+  - **Ưu tiên #1 — `ASTIDX02` + `GAIA-BPRP` Toàn Bầu Trời & Fix `pcc_v2` (`2026-12-03`):**
+    - Mở rộng `ASTIDX02` (8 byte/sao: 6B vị trí/mag + 2B màu `bp_rp` milli-mag hoặc `teff_k` K, giữ tương thích ngược `ASTIDX01`, `#![deny(unsafe_code)]`) trong `wcs.rs` + `memmap_index.py`, kèm `ensure_allsky_siril_astidx` tự build 1 lần `siril_allsky_teff.astidx` (`23,537,253` sao, `188.3 MB` từ `siril_cat_healpix8_astro.dat` trong `4.52 s`; warm mmap `0.0036 ms`).
+    - Thêm `gaia_bprp.py` (`Teff/BP-RP -> (crg, cbg)` hiệu chuẩn trên `114,888` phổ Gaia XP cho `seestar.json` IRCUT & `seestar_lp.json` LP + multiplicative ratio estimator tránh OLS attenuation bias), nối vào `services.py` (`SPCC-V2 → GAIA-BPRP → GAIA-WB → STAR-WB/LP-NEUTRAL`), cho `project_catalog` hỗ trợ `.astidx`/`.dat`, và vá bug `pcc_v2.py` (`gain_not_significant` từng loại oan `M 33`/`M 45` khi kênh `B` chuẩn hóa về `1.000`).
+    - Kiểm chứng: `NGC 7293` (ẩn XP) đạt parity `+2.87% / -2.59%` vs `SPCC-V2`; `C34_LP` (`LP-NEUTRAL → GAIA-BPRP` `601` sao, `dE 0.540→0.311`), `M42_v3` (`LP-NEUTRAL → GAIA-BPRP` `94` sao, `dE 0.419→0.369`), `M87_v3` (`STAR-WB → GAIA-BPRP` `188` sao, `dE 0.411→0.364`), `M33` & `M45` phục hồi `SPCC-V2`; `21/21` cargo tests, `0` clippy warnings, `94/94` pytest.
 
 ## 7. Liên kết
 

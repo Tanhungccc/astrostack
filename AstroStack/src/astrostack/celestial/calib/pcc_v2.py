@@ -320,15 +320,20 @@ def photometric_color_calibration_v2(
             f"gain_outside_sanity_bounds {tuple(round(float(g), 3) for g in res.gains)} "
             f"not within [{lo}, {hi}]"
         )
-    for name, g, s in (
-        ("R", res.gains[0], res.sigma_gains[0]),
-        ("B", res.gains[2], res.sigma_gains[2]),
+    g_ref = max(float(res.gains[1]), 1e-12)
+    kr_g = float(res.gains[0]) / g_ref
+    kb_g = float(res.gains[2]) / g_ref
+    sr_g = float(res.sigma_gains[0]) / g_ref
+    sb_g = float(res.sigma_gains[2]) / g_ref
+    if (
+        abs(kr_g - 1.0) < 2.0 * max(sr_g, 1e-12)
+        and abs(kb_g - 1.0) < 2.0 * max(sb_g, 1e-12)
     ):
-        if abs(g - 1.0) < 2.0 * max(s, 1e-12):
-            return _fail(
-                f"gain_not_significant ({name} {g:.3f} ± {s:.3f} — |K−1| < 2σ; "
-                "the field needs no photometric correction beyond noise)"
-            )
+        return _fail(
+            f"gain_not_significant (R/G {kr_g:.3f} ± {sr_g:.3f}, "
+            f"B/G {kb_g:.3f} ± {sb_g:.3f} — |K−1| < 2σ; "
+            "the field needs no photometric correction beyond noise)"
+        )
     if sc > par.warn_scatter_dex:
         logger.warning(
             "PCC v2 fit scatter (%.3f, %.3f dex) > %.2f — gains may be imprecise "

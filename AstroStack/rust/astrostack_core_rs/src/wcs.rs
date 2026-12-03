@@ -352,14 +352,30 @@ pub fn effective_focal_length_mm_core(
 // ---------------------------------------------------------------------------
 
 const INDEX_MAGIC: &[u8; 8] = b"ASTIDX01";
+const INDEX_MAGIC_V2: &[u8; 8] = b"ASTIDX02";
 const INDEX_HEADER_BYTES: usize = 32;
 const INDEX_RECORD_BYTES: usize = 6;
+const INDEX_RECORD_BYTES_V2: usize = 8;
+const FLAG_SORTED_DEC: u32 = 1;
+const FLAG_COLOR_BPRP: u32 = 2;
+const FLAG_COLOR_TEFF: u32 = 4;
+const BPRP_SENTINEL: i16 = i16::MIN;
 const Q20_MAX: f64 = 1_048_575.0; // 2^20 - 1
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMode {
+    None = 0,
+    BpRpMilli = 1,
+    TeffKelvin = 2,
+}
 
 #[derive(Debug)]
 pub struct MmapStarIndex {
     mmap: Mmap,
     pub n_stars: usize,
+    pub version: u32,
+    pub record_bytes: usize,
+    pub color_mode: ColorMode,
     star_offset: usize,
 }
 
@@ -398,6 +414,160 @@ fn decode_star_6b(rec: &[u8]) -> (f64, f64, f64, u32) {
     let dec_deg = (dec_q as f64 / Q20_MAX) * 180.0 - 90.0;
     let mag = (mag_q as f64 / 10.0) - 2.0;
     (ra_deg, dec_deg, mag, dec_q)
+}
+
+#[inline]
+fn bp_rp_to_teff_k(bp_rp: f64) -> f64 {
+    if !bp_rp.is_finite() {
+        return f64::NAN;
+    }
+    let x = bp_rp.clamp(-0.4, 4.0);
+    let denom_a = 0.92 * x + 1.7;
+    let denom_b = 0.92 * x + 0.62;
+    if denom_a.abs() < 1e-9 || denom_b.abs() < 1e-9 {
+        return 5800.0;
+    }
+    (4600.0 * (1.0 / denom_a + 1.0 / denom_b)).clamp(2400.0, 40000.0)
+}
+
+#[inline]
+fn teff_k_to_bp_rp(teff_k: f64) -> f64 {
+    if !teff_k.is_finite() || teff_k <= 0.0 {
+        return f64::NAN;
+    }
+    let t = teff_k.clamp(2400.0, 40000.0);
+    let r = t / 4600.0;
+    let b = 2.32 * r - 2.0;
+    let c = 1.054 * r - 2.32;
+    let disc = (b * b - 4.0 * r * c).max(0.0);
+    let u = (-b + disc.sqrt()) / (2.0 * r);
+    (u / 0.92).clamp(-0.5, 4.5)
+}
+
+#[inline]
+fn decode_color_2b(rec: &[u8], mode: ColorMode) -> (f64, f64) {
+    match mode {
+        ColorMode::None => (f64::NAN, f64::NAN),
+        ColorMode::BpRpMilli => {
+            let raw = i16::from_le_bytes([rec[6], rec[7]]);
+            if raw == BPRP_SENTINEL {
+                (f64::NAN, f64::NAN)
+            } else {
+                let bp_rp = (raw as f64) * 0.001;
+                (bp_rp, bp_rp_to_teff_k(bp_rp))
+            }
+        }
+        ColorMode::TeffKelvin => {
+            let raw = u16::from_le_bytes([rec[6], rec[7]]);
+            if raw == 0 {
+                (f64::NAN, f64::NAN)
+            } else {
+                let teff = raw as f64;
+                (teff_k_to_bp_rp(teff), teff)
+            }
+        }
+    }
+}
+
+pub fn build_star_index_v2_file_core(
+    path: &Path,
+    ra_deg: &[f64],
+    dec_deg: &[f64],
+    mag: &[f64],
+    bp_rp: Option<&[f64]>,
+    teff_k: Option<&[f64]>,
+) -> Result<usize, String> {
+    if ra_deg.len() != dec_deg.len() || ra_deg.len() != mag.len() {
+        return Err("ra_deg, dec_deg, mag length mismatch".to_string());
+    }
+    if let Some(b) = bp_rp
+        && b.len() != ra_deg.len()
+    {
+        return Err("bp_rp length mismatch".to_string());
+    }
+    if let Some(t) = teff_k
+        && t.len() != ra_deg.len()
+    {
+        return Err("teff_k length mismatch".to_string());
+    }
+    if bp_rp.is_none() && teff_k.is_none() {
+        return build_star_index_file_core(path, ra_deg, dec_deg, mag);
+    }
+
+    let use_teff = bp_rp.is_none() && teff_k.is_some();
+    let mode_flag = if use_teff {
+        FLAG_COLOR_TEFF
+    } else {
+        FLAG_COLOR_BPRP
+    };
+    let mut records: Vec<(u32, u32, u8, [u8; 8])> = Vec::with_capacity(ra_deg.len());
+    for i in 0..ra_deg.len() {
+        let (ra, dec, m) = (ra_deg[i], dec_deg[i], mag[i]);
+        if ra.is_finite() && dec.is_finite() && m.is_finite() {
+            let (b6, dec_q, ra_q, mag_q) = encode_star_6b(ra, dec, m);
+            let c2 = if use_teff {
+                let tv = teff_k.map_or(f64::NAN, |arr| arr[i]);
+                let q: u16 = if tv.is_finite() && tv > 0.0 {
+                    tv.round().clamp(1.0, u16::MAX as f64) as u16
+                } else {
+                    0
+                };
+                q.to_le_bytes()
+            } else {
+                let bv = bp_rp.map_or(f64::NAN, |arr| arr[i]);
+                let q: i16 = if bv.is_finite() {
+                    (bv * 1000.0)
+                        .round()
+                        .clamp((BPRP_SENTINEL + 1) as f64, i16::MAX as f64) as i16
+                } else {
+                    BPRP_SENTINEL
+                };
+                q.to_le_bytes()
+            };
+            records.push((
+                dec_q,
+                ra_q,
+                mag_q,
+                [b6[0], b6[1], b6[2], b6[3], b6[4], b6[5], c2[0], c2[1]],
+            ));
+        }
+    }
+    records.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let n_stars = records.len();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    }
+
+    let tmp_path = path.with_extension("astidx.tmp");
+    {
+        let mut f =
+            File::create(&tmp_path).map_err(|e| format!("create temp index failed: {e}"))?;
+        let mut hdr = [0_u8; INDEX_HEADER_BYTES];
+        hdr[0..8].copy_from_slice(INDEX_MAGIC_V2);
+        hdr[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(n_stars as u32).to_le_bytes());
+        hdr[16..24].copy_from_slice(&(INDEX_HEADER_BYTES as u64).to_le_bytes());
+        hdr[24..28].copy_from_slice(&(FLAG_SORTED_DEC | mode_flag).to_le_bytes());
+        f.write_all(&hdr)
+            .map_err(|e| format!("write header failed: {e}"))?;
+        let mut buf = Vec::with_capacity(n_stars * INDEX_RECORD_BYTES_V2);
+        for (_, _, _, bytes) in &records {
+            buf.extend_from_slice(bytes);
+        }
+        f.write_all(&buf)
+            .map_err(|e| format!("write records failed: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("sync index failed: {e}"))?;
+    }
+    fs::rename(&tmp_path, path).map_err(|e| format!("atomic rename failed: {e}"))?;
+    let key = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut guard) = mmap_cache().lock() {
+        guard.remove(&key);
+        guard.remove(path);
+    }
+    Ok(n_stars)
 }
 
 pub fn build_star_index_file_core(
@@ -478,17 +648,31 @@ pub fn open_or_get_mmap_index(path: &Path) -> Result<(Arc<MmapStarIndex>, bool, 
     #[allow(unsafe_code)]
     let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("memmap2::Mmap::map failed: {e}"))? };
 
-    if mmap.len() < INDEX_HEADER_BYTES || &mmap[0..8] != INDEX_MAGIC {
+    if mmap.len() < INDEX_HEADER_BYTES {
+        return Err("Invalid .astidx header size".to_string());
+    }
+    let magic = &mmap[0..8];
+    if magic != INDEX_MAGIC && magic != INDEX_MAGIC_V2 {
         return Err("Invalid .astidx header magic".to_string());
     }
     let version = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
-    if version != 1 {
+    if version != 1 && version != 2 {
         return Err(format!("Unsupported .astidx version: {version}"));
     }
+    let flags = u32::from_le_bytes(mmap[24..28].try_into().unwrap());
+    let (record_bytes, color_mode) = if version == 1 {
+        (INDEX_RECORD_BYTES, ColorMode::None)
+    } else if (flags & FLAG_COLOR_TEFF) != 0 {
+        (INDEX_RECORD_BYTES_V2, ColorMode::TeffKelvin)
+    } else if (flags & FLAG_COLOR_BPRP) != 0 {
+        (INDEX_RECORD_BYTES_V2, ColorMode::BpRpMilli)
+    } else {
+        (INDEX_RECORD_BYTES, ColorMode::None)
+    };
     let n_stars = u32::from_le_bytes(mmap[12..16].try_into().unwrap()) as usize;
     let star_offset = u64::from_le_bytes(mmap[16..24].try_into().unwrap()) as usize;
     let needed = star_offset
-        .checked_add(n_stars * INDEX_RECORD_BYTES)
+        .checked_add(n_stars * record_bytes)
         .ok_or_else(|| "star index size overflow".to_string())?;
     if mmap.len() < needed {
         return Err(format!(
@@ -501,6 +685,9 @@ pub fn open_or_get_mmap_index(path: &Path) -> Result<(Arc<MmapStarIndex>, bool, 
     let entry = Arc::new(MmapStarIndex {
         mmap,
         n_stars,
+        version,
+        record_bytes,
+        color_mode,
         star_offset,
     });
     let mut guard = mmap_cache()
@@ -520,7 +707,7 @@ fn radec_to_vec3(ra_deg: f64, dec_deg: f64) -> [f64; 3] {
 
 impl MmapStarIndex {
     fn dec_q_at(&self, idx: usize) -> u32 {
-        let off = self.star_offset + idx * INDEX_RECORD_BYTES;
+        let off = self.star_offset + idx * self.record_bytes;
         let b = &self.mmap[off..off + INDEX_RECORD_BYTES];
         let word = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0]);
         ((word >> 20) & 0xF_FFFF) as u32
@@ -547,6 +734,19 @@ impl MmapStarIndex {
         radius_deg: f64,
         max_stars: usize,
     ) -> Vec<(f64, f64, f64)> {
+        self.query_cone_color(ra_deg, dec_deg, radius_deg, max_stars)
+            .into_iter()
+            .map(|(ra, dec, mag, _, _)| (ra, dec, mag))
+            .collect()
+    }
+
+    pub fn query_cone_color(
+        &self,
+        ra_deg: f64,
+        dec_deg: f64,
+        radius_deg: f64,
+        max_stars: usize,
+    ) -> Vec<(f64, f64, f64, f64, f64)> {
         if self.n_stars == 0 || radius_deg <= 0.0 {
             return Vec::new();
         }
@@ -568,19 +768,25 @@ impl MmapStarIndex {
             4.0 * half * half
         };
 
-        let mut hits: Vec<(f64, f64, f64)> = Vec::new();
+        let mut hits: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
         for idx in i_start..i_end {
-            let off = self.star_offset + idx * INDEX_RECORD_BYTES;
-            let (s_ra, s_dec, s_mag, _) = decode_star_6b(&self.mmap[off..off + INDEX_RECORD_BYTES]);
+            let off = self.star_offset + idx * self.record_bytes;
+            let rec = &self.mmap[off..off + self.record_bytes];
+            let (s_ra, s_dec, s_mag, _) = decode_star_6b(&rec[..INDEX_RECORD_BYTES]);
             let p = radec_to_vec3(s_ra, s_dec);
             let dx = p[0] - center[0];
             let dy = p[1] - center[1];
             let dz = p[2] - center[2];
             if dx * dx + dy * dy + dz * dz <= max_chord2 {
-                hits.push((s_ra, s_dec, s_mag));
+                let (bp_rp, teff_k) = decode_color_2b(rec, self.color_mode);
+                hits.push((s_ra, s_dec, s_mag, bp_rp, teff_k));
             }
         }
-        hits.sort_unstable_by(|a, b| a.2.total_cmp(&b.2));
+        hits.sort_unstable_by(|a, b| {
+            a.2.total_cmp(&b.2)
+                .then(a.1.total_cmp(&b.1))
+                .then(a.0.total_cmp(&b.0))
+        });
         if max_stars > 0 && hits.len() > max_stars {
             hits.truncate(max_stars);
         }
@@ -1279,12 +1485,41 @@ pub fn build_star_index_rs<'py>(
 
 #[cfg(feature = "python-module")]
 #[pyfunction]
+#[pyo3(signature = (path, ra_deg, dec_deg, mag, bp_rp=None, teff_k=None))]
+pub fn build_star_index_v2_rs<'py>(
+    path: &str,
+    ra_deg: PyReadonlyArray1<'py, f64>,
+    dec_deg: PyReadonlyArray1<'py, f64>,
+    mag: PyReadonlyArray1<'py, f64>,
+    bp_rp: Option<PyReadonlyArray1<'py, f64>>,
+    teff_k: Option<PyReadonlyArray1<'py, f64>>,
+) -> PyResult<usize> {
+    let ra_s = ra_deg.as_slice()?;
+    let dec_s = dec_deg.as_slice()?;
+    let mag_s = mag.as_slice()?;
+    let bp_s = bp_rp.as_ref().map(|a| a.as_slice()).transpose()?;
+    let teff_s = teff_k.as_ref().map(|a| a.as_slice()).transpose()?;
+    build_star_index_v2_file_core(Path::new(path), ra_s, dec_s, mag_s, bp_s, teff_s)
+        .map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
 pub fn open_star_index_mmap_rs<'py>(py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
     let (idx, already_loaded, init_ms) = open_or_get_mmap_index(Path::new(path))
         .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
     let d = PyDict::new(py);
     d.set_item("path", path)?;
     d.set_item("n_stars", idx.n_stars)?;
+    d.set_item("version", idx.version)?;
+    d.set_item(
+        "color_mode",
+        match idx.color_mode {
+            ColorMode::None => "none",
+            ColorMode::BpRpMilli => "bp_rp",
+            ColorMode::TeffKelvin => "teff_k",
+        },
+    )?;
     d.set_item("already_loaded", already_loaded)?;
     d.set_item("init_ms", init_ms)?;
     Ok(d.into_any().unbind())
@@ -1304,6 +1539,15 @@ pub fn clear_star_index_mmap_cache_rs() -> usize {
 
 #[cfg(feature = "python-module")]
 type ConeQueryArrays<'py> = (
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+);
+
+#[cfg(feature = "python-module")]
+type ConeQueryColorArrays<'py> = (
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
     Bound<'py, PyArray1<f64>>,
     Bound<'py, PyArray1<f64>>,
     Bound<'py, PyArray1<f64>>,
@@ -1338,6 +1582,41 @@ pub fn query_star_index_cone_rs<'py>(
         ra_v.into_pyarray(py),
         dec_v.into_pyarray(py),
         mag_v.into_pyarray(py),
+    ))
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(signature = (path, ra_deg, dec_deg, radius_deg, max_stars=500))]
+pub fn query_star_index_cone_color_rs<'py>(
+    py: Python<'py>,
+    path: &str,
+    ra_deg: f64,
+    dec_deg: f64,
+    radius_deg: f64,
+    max_stars: usize,
+) -> PyResult<ConeQueryColorArrays<'py>> {
+    let (idx, _, _) = open_or_get_mmap_index(Path::new(path))
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    let hits = idx.query_cone_color(ra_deg, dec_deg, radius_deg, max_stars);
+    let mut ra_v = Vec::with_capacity(hits.len());
+    let mut dec_v = Vec::with_capacity(hits.len());
+    let mut mag_v = Vec::with_capacity(hits.len());
+    let mut bprp_v = Vec::with_capacity(hits.len());
+    let mut teff_v = Vec::with_capacity(hits.len());
+    for (r, d, m, b, t) in hits {
+        ra_v.push(r);
+        dec_v.push(d);
+        mag_v.push(m);
+        bprp_v.push(b);
+        teff_v.push(t);
+    }
+    Ok((
+        ra_v.into_pyarray(py),
+        dec_v.into_pyarray(py),
+        mag_v.into_pyarray(py),
+        bprp_v.into_pyarray(py),
+        teff_v.into_pyarray(py),
     ))
 }
 
@@ -1437,9 +1716,11 @@ pub fn register_wcs_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(decoy_poisson_wcs_check_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(effective_focal_length_mm_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(build_star_index_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(build_star_index_v2_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(open_star_index_mmap_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(clear_star_index_mmap_cache_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(query_star_index_cone_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(query_star_index_cone_color_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(select_dominance_stars_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(solve_plate_memmap_rs, &sub)?)?;
     parent.add_submodule(&sub)?;
@@ -1594,5 +1875,46 @@ mod tests {
         .unwrap();
         assert_eq!(aborted.status, "wcs_deadline_exceeded");
         let _ = fs::remove_file(&idx_path);
+    }
+
+    #[test]
+    fn test_astidx02_bprp_and_teff_roundtrip_plus_v1_compat() {
+        let dir = std::env::temp_dir().join("astrostack_wcs_v2_test");
+        let p_bprp = dir.join("bprp.astidx");
+        let p_teff = dir.join("teff.astidx");
+        let ra = [10.0, 20.0, 30.0];
+        let dec = [-5.0, 0.0, 5.0];
+        let mag = [9.5, 11.2, 13.0];
+        let bp_rp = [0.652, f64::NAN, 1.845];
+        let teff = [5800.0, 0.0, 3950.0];
+
+        assert_eq!(
+            build_star_index_v2_file_core(&p_bprp, &ra, &dec, &mag, Some(&bp_rp), None).unwrap(),
+            3
+        );
+        assert_eq!(fs::metadata(&p_bprp).unwrap().len(), 32 + 8 * 3);
+        let (idx_b, _, _) = open_or_get_mmap_index(&p_bprp).unwrap();
+        assert_eq!(idx_b.version, 2);
+        assert_eq!(idx_b.color_mode, ColorMode::BpRpMilli);
+        let hits_b = idx_b.query_cone_color(20.0, 0.0, 1.0, 10);
+        assert_eq!(hits_b.len(), 1);
+        assert!(hits_b[0].3.is_nan() && hits_b[0].4.is_nan());
+        let hits_all = idx_b.query_cone_color(10.0, -5.0, 1.0, 10);
+        assert!((hits_all[0].3 - 0.652).abs() < 0.002);
+        assert!(hits_all[0].4.is_finite() && (hits_all[0].4 - 5750.0).abs() < 200.0);
+
+        assert_eq!(
+            build_star_index_v2_file_core(&p_teff, &ra, &dec, &mag, None, Some(&teff)).unwrap(),
+            3
+        );
+        let (idx_t, _, _) = open_or_get_mmap_index(&p_teff).unwrap();
+        assert_eq!(idx_t.color_mode, ColorMode::TeffKelvin);
+        let ht0 = idx_t.query_cone_color(10.0, -5.0, 1.0, 10);
+        assert!((ht0[0].4 - 5800.0).abs() < 1e-6);
+        let ht1 = idx_t.query_cone_color(20.0, 0.0, 1.0, 10);
+        assert!(ht1[0].4.is_nan());
+
+        let _ = fs::remove_file(&p_bprp);
+        let _ = fs::remove_file(&p_teff);
     }
 }

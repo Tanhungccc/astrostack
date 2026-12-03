@@ -457,9 +457,14 @@ def solve_stack_wcs(
     all_files = list(_gaia_cache_files(cache_dir))
     # AP-33: try pre-built `.astidx` memmap indices first when hint_radec is known
     if hint_radec is not None:
-        from astrostack.celestial.plate_solving.memmap_index import solve_plate_memmap
+        from astrostack.celestial.plate_solving.memmap_index import (
+            ensure_allsky_siril_astidx,
+            solve_plate_memmap,
+        )
 
-        idx_root = cache_dir if cache_dir is not None else (all_files[0].parent if all_files else None)
+        idx_root = cache_dir if cache_dir is not None else (Path.home() / ".astrostack" / "gaia_cache")
+        if cache_dir is None:
+            ensure_allsky_siril_astidx(idx_root)
         astidx_files = (
             sorted(Path(idx_root).glob("*.astidx"))
             if (idx_root is not None and Path(idx_root).is_dir())
@@ -506,18 +511,49 @@ def solve_stack_wcs(
 
 
 def project_catalog(wcs, shape, cache_path, mag_limit: float = 18.0):
-    """All cache stars inside the frame: (x, y, mag, bp_rp) arrays."""
+    """All cache stars inside the frame: (x, y, mag, bp_rp) arrays (CSV, `.astidx`, or Siril `.dat`)."""
+    H, W = shape[:2]
+    cp = Path(cache_path) if cache_path is not None else None
+    if cp is not None and cp.is_file() and cp.suffix.lower() == ".astidx":
+        from astrostack.celestial.plate_solving.memmap_index import query_star_index_cone_color
+        from astrostack.photometric_calib import field_geometry_from_wcs
+
+        ra0, dec0, rad = field_geometry_from_wcs(wcs, shape[:2])
+        arr = query_star_index_cone_color(cp, ra0, dec0, max(0.8, rad * 1.1), max_stars=8000)
+        if arr.shape[0] == 0:
+            return np.empty(0), np.empty(0), np.empty(0), np.empty(0)
+        m_ok = arr[:, 2] < mag_limit
+        if not np.any(m_ok):
+            return np.empty(0), np.empty(0), np.empty(0), np.empty(0)
+        ra_v, dec_v, mag_v, bprp_v = arr[m_ok, 0], arr[m_ok, 1], arr[m_ok, 2], arr[m_ok, 3]
+        xs, ys = wcs.all_world2pix(ra_v, dec_v, 0)
+        ok = (xs > 2) & (xs < W - 3) & (ys > 2) & (ys < H - 3)
+        return xs[ok], ys[ok], mag_v[ok], bprp_v[ok]
+    if cp is not None and cp.is_file() and cp.suffix.lower() == ".dat":
+        from astrostack.celestial.catalogs.siril_pack import SirilCatalogFile, decode_astro_records
+        from astrostack.celestial.plate_solving.memmap_index import _teff_to_bp_rp_arr
+        from astrostack.photometric_calib import field_geometry_from_wcs
+
+        ra0, dec0, rad = field_geometry_from_wcs(wcs, shape[:2])
+        dec = decode_astro_records(SirilCatalogFile(cp).cone_search(ra0, dec0, max(0.8, rad * 1.1), mag_limit=mag_limit))
+        if dec["ra"].size == 0:
+            return np.empty(0), np.empty(0), np.empty(0), np.empty(0)
+        xs, ys = wcs.all_world2pix(dec["ra"], dec["dec"], 0)
+        ok = (xs > 2) & (xs < W - 3) & (ys > 2) & (ys < H - 3)
+        tf = dec.get("teff_k", np.zeros(dec["ra"].size, dtype=np.float64))
+        bprp = _teff_to_bp_rp_arr(np.where(tf > 0, tf, np.nan))
+        return xs[ok], ys[ok], dec["g_mag"][ok], bprp[ok]
+
     import pandas as pd
 
     df = pd.read_csv(cache_path)
     df = df[df["phot_g_mean_mag"] < mag_limit]
     if df.empty:
         return np.empty(0), np.empty(0), np.empty(0), np.empty(0)
-    H, W = shape[:2]
     xs, ys = wcs.all_world2pix(df["ra"].to_numpy(), df["dec"].to_numpy(), 0)
     ok = (xs > 2) & (xs < W - 3) & (ys > 2) & (ys < H - 3)
-    return (xs[ok], ys[ok], df["phot_g_mean_mag"].to_numpy()[ok],
-            df["bp_rp"].to_numpy()[ok])
+    bprp = df["bp_rp"].to_numpy() if "bp_rp" in df.columns else np.full(int(len(df)), np.nan)
+    return (xs[ok], ys[ok], df["phot_g_mean_mag"].to_numpy()[ok], bprp[ok])
 
 
 def snap_catalog_stars(lum, xs, ys, *, max_offset: float = 12.0,

@@ -650,10 +650,19 @@ def _apply_preflat_2d(
         return be_input, False
 
 
+def _resolve_siril_astro_path() -> Path | None:
+    """Locate monolithic all-sky ``siril_cat_healpix8_astro.dat`` when present."""
+    data_root = Path(__file__).resolve().parents[3] / "data"
+    if not data_root.is_dir():
+        data_root = Path("data")
+    cand = data_root / "catalogs" / "siril" / "siril_cat_healpix8_astro.dat"
+    return cand if cand.is_file() else None
+
+
 def _solve_wcs_offline_fallback(
     lum: np.ndarray, header, hint_radec, tmp_dir: Path
 ):
-    """Offline WCS fallback via GaiaCatalogProvider + solve_plate when cache misses."""
+    """Offline WCS fallback via Siril astro pack / GaiaCatalogProvider when cache misses."""
     try:
         import pandas as pd
 
@@ -664,20 +673,45 @@ def _solve_wcs_offline_fallback(
         if hint_radec is None:
             return None
         ra, dec = hint_radec
-        prov = GaiaCatalogProvider(allow_network=False)
-        res = prov.query_cone(ra, dec, 1.5, mag_limit=16.0)
-        if len(res) < 20:
-            return None
-        rows = [
-            {
-                "ra": float(r.ra),
-                "dec": float(r.dec),
-                "phot_g_mean_mag": float(r.phot_g_mean_mag),
-                "bp_rp": np.nan,
-            }
-            for r in res.records
-            if r.phot_g_mean_mag is not None
-        ]
+        astro_path = _resolve_siril_astro_path()
+        rows: list[dict[str, float]] = []
+        if astro_path is not None:
+            from astrostack.celestial.catalogs.siril_pack import (
+                SirilCatalogFile,
+                decode_astro_records,
+            )
+
+            dec_rec = decode_astro_records(
+                SirilCatalogFile(astro_path).cone_search(ra, dec, 1.5, mag_limit=16.0)
+            )
+            tf_arr = dec_rec.get("teff_k")
+            for idx in range(int(dec_rec["ra"].size)):
+                tv = float(tf_arr[idx]) if tf_arr is not None and tf_arr[idx] > 0 else np.nan
+                rows.append(
+                    {
+                        "ra": float(dec_rec["ra"][idx]),
+                        "dec": float(dec_rec["dec"][idx]),
+                        "phot_g_mean_mag": float(dec_rec["g_mag"][idx]),
+                        "bp_rp": np.nan,
+                        "teff_k": tv,
+                    }
+                )
+        else:
+            prov = GaiaCatalogProvider(allow_network=False)
+            res = prov.query_cone(ra, dec, 1.5, mag_limit=16.0)
+            if len(res) < 20:
+                return None
+            rows = [
+                {
+                    "ra": float(r.ra),
+                    "dec": float(r.dec),
+                    "phot_g_mean_mag": float(r.phot_g_mean_mag),
+                    "bp_rp": np.nan,
+                    "teff_k": np.nan,
+                }
+                for r in res.records
+                if r.phot_g_mean_mag is not None
+            ]
         if len(rows) < 10:
             return None
         df = pd.DataFrame(rows).sort_values("phot_g_mean_mag", kind="stable")
@@ -892,6 +926,9 @@ def _run_auto_finish_inner(
     pre_spcc_n = None
     pre_spcc_neutral = False
     pre_spcc_attempted = False
+    pre_bprp_gains = None
+    pre_bprp_n = None
+    pre_bprp_attempted = False
     if work.ndim == 3 and work.shape[2] == 3:
         # Pha B: clean isolated 1-px spikes and systematic RGB DAR offset BEFORE
         # Alcyone v10 & WCS/SPCC so star centroids and hues are crisp and aligned.
@@ -915,24 +952,13 @@ def _run_auto_finish_inner(
         # (Alcyone per-channel normalization shifts faint star B/G toward 1.000
         # and caused spurious gain_not_significant fallback afterwards).
         try:
+            from astrostack.celestial.calib.gaia_bprp import resolve_object_radec_hint
             from astrostack.finish_guided import solve_stack_wcs
 
             _lum_pre = (
                 0.299 * work[..., 0] + 0.587 * work[..., 1] + 0.114 * work[..., 2]
             ).astype(np.float32)
-            _hint_pre = None
-            for _rk, _dk in (("CRVAL1", "CRVAL2"), ("RA", "DEC")):
-                if _rk in header and _dk in header:
-                    try:
-                        _rv, _dv = float(header[_rk]), float(header[_dk])
-                        if (
-                            np.isfinite(_rv) and np.isfinite(_dv)
-                            and 0.0 <= _rv <= 360.0 and -90.0 <= _dv <= 90.0
-                        ):
-                            _hint_pre = (_rv, _dv)
-                            break
-                    except (TypeError, ValueError):
-                        pass
+            _hint_pre = resolve_object_radec_hint(header)
             pre_sol = (
                 solve_stack_wcs(_lum_pre, hint_radec=_hint_pre)
                 if _hint_pre is not None
@@ -983,6 +1009,45 @@ def _run_auto_finish_inner(
                             pre_spcc_neutral = True
                         else:
                             log.debug("Linear pre-Alcyone SPCC-V2 skipped: %s", _pcc_exc)
+
+                if pre_spcc_gains is None and not pre_spcc_neutral and _sens_p is not None:
+                    pre_bprp_attempted = True
+                    try:
+                        from astrostack.celestial.calib.gaia_bprp import (
+                            GaiaBprpParams,
+                            photometric_color_calibration_bprp,
+                            query_color_catalog_for_wcs,
+                        )
+
+                        _cat_q = query_color_catalog_for_wcs(
+                            pre_sol[0],
+                            work.shape,
+                            cache_path=pre_sol[2],
+                            siril_astro_path=_resolve_siril_astro_path(),
+                        )
+                        if _cat_q is not None:
+                            _cat_d, _cat_src = _cat_q
+                            _bprp_pre = photometric_color_calibration_bprp(
+                                work,
+                                pre_sol[0],
+                                catalog_ra=_cat_d["ra"],
+                                catalog_dec=_cat_d["dec"],
+                                catalog_mag=_cat_d["mag"],
+                                catalog_teff=_cat_d.get("teff_k"),
+                                catalog_bprp=_cat_d.get("bp_rp"),
+                                sensor_profile=_sens_p,
+                                filter_curves=_fcurves,
+                                catalog_source=_cat_src,
+                                params=GaiaBprpParams(white_ref="teff:6500"),
+                            )
+                            pre_bprp_gains = _bprp_pre.gains
+                            pre_bprp_n = int(getattr(_bprp_pre.provenance, "n_usable", _bprp_pre.n_matches) or 0)
+                            log.info(
+                                "Auto-finish linear pre-Alcyone GAIA-BPRP gains=%s (n=%d, src=%s)",
+                                pre_bprp_gains, pre_bprp_n, _cat_src,
+                            )
+                    except Exception as _bprp_exc:
+                        log.debug("Linear pre-Alcyone GAIA-BPRP skipped: %s", _bprp_exc)
         except Exception as _wcs_pre_exc:
             log.debug("Pre-Alcyone WCS/SPCC skipped (%s)", _wcs_pre_exc)
 
@@ -1235,21 +1300,11 @@ def _run_auto_finish_inner(
             white_balance_from_catalog,
         )
 
+        from astrostack.celestial.calib.gaia_bprp import resolve_object_radec_hint
+
         _lum = 0.299 * work_hwc[..., 0] + 0.587 * work_hwc[..., 1] \
             + 0.114 * work_hwc[..., 2]
-        _hint_radec = None
-        for _rk, _dk in (("CRVAL1", "CRVAL2"), ("RA", "DEC")):
-            if _rk in header and _dk in header:
-                try:
-                    _rv, _dv = float(header[_rk]), float(header[_dk])
-                    if (
-                        np.isfinite(_rv) and np.isfinite(_dv)
-                        and 0.0 <= _rv <= 360.0 and -90.0 <= _dv <= 90.0
-                    ):
-                        _hint_radec = (_rv, _dv)
-                        break
-                except (TypeError, ValueError):
-                    pass
+        _hint_radec = resolve_object_radec_hint(header)
         sol = pre_sol
         if sol is None:
             sol = (
@@ -1277,8 +1332,8 @@ def _run_auto_finish_inner(
                 # after pedestal subtraction (sky=0), keeping Alcyone noise
                 # conditioning intact and restoring true SPCC-V2 channel balance.
                 guided_cal = guided.copy()
-                guided_cal[..., 0] = guided_cal[..., 0] * np.float32(pre_spcc_gains[0])
-                guided_cal[..., 2] = guided_cal[..., 2] * np.float32(pre_spcc_gains[2])
+                for _c in range(3):
+                    guided_cal[..., _c] = guided_cal[..., _c] * np.float32(pre_spcc_gains[_c])
                 guided = guided_cal
                 wb_gains = pre_spcc_gains
                 n_white = pre_spcc_n
@@ -1334,6 +1389,57 @@ def _run_auto_finish_inner(
                             )
                         else:
                             log.warning("SPCC v2 unavailable, using Gaia/star WB: %s", pcc_exc)
+            if not spcc_done and not spcc_neutral:
+                if pre_bprp_gains is not None:
+                    guided_cal = guided.copy()
+                    for _c in range(3):
+                        guided_cal[..., _c] = guided_cal[..., _c] * np.float32(pre_bprp_gains[_c])
+                    guided = guided_cal
+                    wb_gains = pre_bprp_gains
+                    n_white = pre_bprp_n
+                    wb_method = "GAIA-BPRP"
+                    spcc_done = True
+                elif not pre_bprp_attempted:
+                    _xp_d2, _sens_p2, _fcurves2 = _spcc_assets_for_header(header)
+                    if _sens_p2 is not None:
+                        try:
+                            from astrostack.celestial.calib.gaia_bprp import (
+                                GaiaBprpParams,
+                                photometric_color_calibration_bprp,
+                                query_color_catalog_for_wcs,
+                            )
+
+                            _cat_q2 = query_color_catalog_for_wcs(
+                                wcs,
+                                guided.shape,
+                                cache_path=cache_path,
+                                siril_astro_path=_resolve_siril_astro_path(),
+                            )
+                            if _cat_q2 is not None:
+                                _cat_d2, _cat_src2 = _cat_q2
+                                _bprp_res = photometric_color_calibration_bprp(
+                                    guided,
+                                    wcs,
+                                    catalog_ra=_cat_d2["ra"],
+                                    catalog_dec=_cat_d2["dec"],
+                                    catalog_mag=_cat_d2["mag"],
+                                    catalog_teff=_cat_d2.get("teff_k"),
+                                    catalog_bprp=_cat_d2.get("bp_rp"),
+                                    sensor_profile=_sens_p2,
+                                    filter_curves=_fcurves2,
+                                    catalog_source=_cat_src2,
+                                    params=GaiaBprpParams(white_ref="teff:6500"),
+                                )
+                                guided = _bprp_res.rgb
+                                wb_gains = _bprp_res.gains
+                                n_white = int(
+                                    getattr(_bprp_res.provenance, "n_usable", _bprp_res.n_matches) or 0
+                                )
+                                wb_method = "GAIA-BPRP"
+                                spcc_done = True
+                        except Exception as _bprp_exc2:
+                            log.info("Auto-finish GAIA-BPRP unavailable (%s)", _bprp_exc2)
+
             if not spcc_done:
                 def _try_gaia_wb():
                     nonlocal guided, wb_gains, n_white, wb_method
@@ -1622,7 +1728,7 @@ def _run_auto_finish_inner(
             "SNR-adaptive Alcyone v10 high-SNR core relief factor",
         )
     if wb_method:
-        hdu.header["WBMETH"] = (str(wb_method), "White balance method (SPCC-V2/GAIA-WB/STAR-WB)")
+        hdu.header["WBMETH"] = (str(wb_method), "White balance method (SPCC-V2/GAIA-BPRP/GAIA-WB/STAR-WB)")
     hdu.header["FINCHAIN"] = (
         f"{chain_tag}+WB+SCNR{finish_scnr:g}",
         "Auto-finish chain",
@@ -1694,10 +1800,11 @@ def _run_auto_finish_inner(
     # (a gain nobody can read is a gain nobody can check).
     if wb_gains is not None:
         hdu.header["WBGAINR"] = (
-            float(wb_gains[0]), "Gaia white-balance gain R (G normalised to 1)")
-        hdu.header["WBGAING"] = (1.0, "Gaia white-balance gain G (reference)")
+            float(wb_gains[0]), "Gaia white-balance gain R")
+        hdu.header["WBGAING"] = (
+            float(wb_gains[1]), "Gaia white-balance gain G")
         hdu.header["WBGAINB"] = (
-            float(wb_gains[2]), "Gaia white-balance gain B (G normalised to 1)")
+            float(wb_gains[2]), "Gaia white-balance gain B")
         hdu.header["WBSTARS"] = (
             int(n_white or 0),
             "Gaia white stars sampled at SNAPPED positions (card 143)",
