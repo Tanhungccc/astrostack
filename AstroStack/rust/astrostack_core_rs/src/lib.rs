@@ -8,6 +8,7 @@
 
 use pyo3::prelude::*;
 
+pub mod finish;
 pub mod fits_meta;
 pub mod js;
 pub mod port;
@@ -174,5 +175,6 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     fits_meta::register_fits_meta_submodule(m)?;
     quality::register_quality_submodule(m)?;
     registration::register_registration_submodule(m)?;
+    finish::register_finish_submodule(m)?;
     Ok(())
 }

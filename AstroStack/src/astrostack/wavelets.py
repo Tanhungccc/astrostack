@@ -198,7 +198,19 @@ def snr_mask(
     lum = np.asarray(image, dtype=np.float32)
     if lum.ndim == 3:
         lum = (0.2126 * lum[..., 0] + 0.7152 * lum[..., 1] + 0.0722 * lum[..., 2])
-    med = float(np.nanmedian(lum[np.isfinite(lum)])) if np.isfinite(lum).any() else 0.0
+    _med = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+        if _rs is not None:
+            _m, _ = _rs.median_mad_f32_rs(np.ascontiguousarray(lum, dtype=np.float32))
+            if np.isfinite(_m):
+                _med = float(_m)
+    except Exception:
+        _med = None
+    if _med is None:
+        _med = float(np.nanmedian(lum[np.isfinite(lum)])) if np.isfinite(lum).any() else 0.0
+    med = _med
     snr = (np.nan_to_num(lum, nan=med) - med) / max(float(noise_sigma), 1e-9)
     m = np.clip((snr - low_snr) / max(high_snr - low_snr, 1e-9), 0.0, 1.0)
     import cv2

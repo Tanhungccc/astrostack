@@ -59,13 +59,29 @@ def _sky_pedestal(finite: np.ndarray, n_bins: int = 256) -> float:
     monotonically increasing, so the mode never sits in the bottom bin and
     the spike-skip never triggers.
     """
-    med = float(np.median(finite))
-    lower = finite[finite <= med]
-    if lower.size == 0:
-        return med
-    lo = float(np.min(lower))
-    if med - lo < 1e-6:
-        return float(np.median(lower))
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
+    fin_f32 = np.ascontiguousarray(finite, dtype=np.float32)
+    if _rs is not None:
+        med = float(_rs.median_mad_f32_rs(fin_f32)[0])
+        lower = fin_f32[fin_f32 <= med]
+        if lower.size == 0:
+            return med
+        lo = float(np.min(lower))
+        if med - lo < 1e-6:
+            return float(_rs.median_mad_f32_rs(np.ascontiguousarray(lower, dtype=np.float32))[0])
+    else:
+        med = float(np.median(finite))
+        lower = finite[finite <= med]
+        if lower.size == 0:
+            return med
+        lo = float(np.min(lower))
+        if med - lo < 1e-6:
+            return float(np.median(lower))
     hist, edges = np.histogram(lower, bins=n_bins, range=(lo, med))
     peak = int(np.argmax(hist))
     if peak == 0:
@@ -757,10 +773,22 @@ def chroma_denoise_mid(
         raise ValueError(f"strength must be in [0, 1], got {strength!r}.")
     if strength == 0.0:
         return img.copy()
-    R, G, B = img[..., 0], img[..., 1], img[..., 2]
-    Y = 0.299 * R + 0.587 * G + 0.114 * B
-    Cb = (B - Y) / 1.772
-    Cr = (R - Y) / 1.402
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
+
+    if _rs is not None:
+        img_c = _np.ascontiguousarray(img, dtype=_np.float32)
+        Y, Cb, Cr, finite = _rs.rgb_to_ycbcr_bt601_rs(img_c)
+    else:
+        R, G, B = img[..., 0], img[..., 1], img[..., 2]
+        Y = 0.299 * R + 0.587 * G + 0.114 * B
+        Cb = (B - Y) / 1.772
+        Cr = (R - Y) / 1.402
+        finite = _np.isfinite(Y)
 
     def _gauss(arr: np.ndarray, sig: float) -> np.ndarray:
         if sig <= 0.0:
@@ -775,53 +803,64 @@ def chroma_denoise_mid(
             return _ndi.gaussian_filter(arr, float(sig))
 
     # (3) the feathered SNR protect ramp
-    finite = _np.isfinite(Y)
-    y_fill = _np.where(finite, Y, 0.0).astype(_np.float32)
+    all_fin = bool(_np.all(finite))
+    y_fill = Y if all_fin else _np.where(finite, Y, 0.0).astype(_np.float32)
     y_smooth = _gauss(y_fill, 2.0)
-    ys = Y[finite]
-    sigma_global = (1.4826 * float(_np.median(_np.abs(ys - _np.median(ys))))
-                    if ys.size else 0.0)
-    # High-pass sky noise estimate so extended reflection/emission nebulae do
-    # not inflate sigma_y above the nebula halo itself (measured on NGC 7023:
-    # global sigma_Y = 32.6 ADU left the +28-45 ADU reflection halo unprotected).
     y_hp = y_fill - _gauss(y_fill, 8.0)
-    y_hp_fin = y_hp[finite]
-    sigma_hp = (1.4826 * float(_np.median(_np.abs(y_hp_fin - _np.median(y_hp_fin))))
-                if y_hp_fin.size else 0.0)
+    if _rs is not None:
+        _y_ref, _sig_g = _rs.median_mad_f32_rs(Y)
+        y_ref = float(_y_ref) if _np.isfinite(_y_ref) else 0.0
+        sigma_global = float(_sig_g) if _np.isfinite(_sig_g) else 0.0
+        _yhp_arg = y_hp if all_fin else _np.ascontiguousarray(_np.where(finite, y_hp, _np.nan), dtype=_np.float32)
+        _, _sig_hp = _rs.median_mad_f32_rs(_yhp_arg)
+        sigma_hp = float(_sig_hp) if _np.isfinite(_sig_hp) else 0.0
+    else:
+        ys = Y[finite]
+        y_ref = float(_np.median(ys)) if ys.size else 0.0
+        sigma_global = (1.4826 * float(_np.median(_np.abs(ys - _np.median(ys))))
+                        if ys.size else 0.0)
+        y_hp_fin = y_hp[finite]
+        sigma_hp = (1.4826 * float(_np.median(_np.abs(y_hp_fin - _np.median(y_hp_fin))))
+                    if y_hp_fin.size else 0.0)
     sigma_y = min(sigma_global, sigma_hp) if sigma_hp > 0 else sigma_global
     if sigma_y > 0:
-        # SNR against the SKY level, not the absolute Y: a pedestal (a
-        # 1200-ADU master) must not read as "everything is signal" -- that
-        # made the ramp protect 100 % of the frame and the filter a no-op
-        # (measured on the local_bayes master, card 149).
-        y_ref = float(_np.median(ys))
         ramp = ((y_smooth - y_ref) - snr_k * sigma_y) / max(
             feather_px * sigma_y, 1e-6)
         protect = _np.clip(ramp, 0.0, 1.0).astype(_np.float32)
     else:
         protect = _np.ones(Y.shape, dtype=_np.float32)
-    w = float(strength) * (1.0 - protect)
+    w = (float(strength) * (1.0 - protect)).astype(_np.float32)
 
-    # Normalized convolution over unprotected background pixels only: bright or
-    # saturated star cores (where protect -> 1, e.g. HD 200775 in NGC 7023)
-    # must NEVER bleed their chroma across sigma_px into the surrounding halo.
-    weight_map = _np.where(finite, 1.0 - protect, 0.0).astype(_np.float32)
+    weight_map = (1.0 - protect if all_fin else _np.where(finite, 1.0 - protect, 0.0)).astype(_np.float32)
+    cb_safe = Cb if all_fin else _np.where(finite, Cb, 0.0).astype(_np.float32)
+    cr_safe = Cr if all_fin else _np.where(finite, Cr, 0.0).astype(_np.float32)
 
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(max_workers=3) as _pool:
         _f_den = _pool.submit(_gauss, weight_map, sigma_px)
-        _f_cb = _pool.submit(_gauss, _np.where(finite, Cb, 0.0).astype(_np.float32) * weight_map, sigma_px)
-        _f_cr = _pool.submit(_gauss, _np.where(finite, Cr, 0.0).astype(_np.float32) * weight_map, sigma_px)
+        _f_cb = _pool.submit(_gauss, cb_safe * weight_map, sigma_px)
+        _f_cr = _pool.submit(_gauss, cr_safe * weight_map, sigma_px)
         denom = _f_den.result()
         _den_safe = _np.maximum(denom, 1e-6)
         _m = denom > 1e-6
-        Cb_low = _np.where(_m, _f_cb.result() / _den_safe, _np.where(finite, Cb, 0.0))
-        Cr_low = _np.where(_m, _f_cr.result() / _den_safe, _np.where(finite, Cr, 0.0))
-        Cb2 = (Cb * (1.0 - w) + Cb_low * w).astype(_np.float32)
-        Cr2 = (Cr * (1.0 - w) + Cr_low * w).astype(_np.float32)
+        Cb_low = _np.where(_m, _f_cb.result() / _den_safe, cb_safe).astype(_np.float32)
+        Cr_low = _np.where(_m, _f_cr.result() / _den_safe, cr_safe).astype(_np.float32)
 
-    # (2) Y-preserving inverse + residual push-back
+    if _rs is not None:
+        return _rs.ycbcr_blend_to_rgb_rs(
+            img_c,
+            Y,
+            _np.ascontiguousarray(cb_safe, dtype=_np.float32),
+            _np.ascontiguousarray(cr_safe, dtype=_np.float32),
+            _np.ascontiguousarray(Cb_low, dtype=_np.float32),
+            _np.ascontiguousarray(Cr_low, dtype=_np.float32),
+            _np.ascontiguousarray(w, dtype=_np.float32),
+            finite,
+        )
+
+    Cb2 = (Cb * (1.0 - w) + Cb_low * w).astype(_np.float32)
+    Cr2 = (Cr * (1.0 - w) + Cr_low * w).astype(_np.float32)
     R2 = Y + 1.402 * Cr2
     B2 = Y + 1.772 * Cb2
     G2 = (Y - 0.299 * R2 - 0.114 * B2) / 0.587
@@ -864,11 +903,22 @@ def denoise_nebula_chroma_fine(
     if (strength == 0.0 or sigma_px <= 0.0) and (transition_strength == 0.0 or transition_sigma_px <= 0.0):
         return img.copy()
 
-    R, G, B = img[..., 0], img[..., 1], img[..., 2]
-    Y = 0.299 * R + 0.587 * G + 0.114 * B
-    Cb = (B - Y) / 1.772
-    Cr = (R - Y) / 1.402
-    finite = _np.isfinite(Y)
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
+
+    if _rs is not None:
+        img_c = _np.ascontiguousarray(img, dtype=_np.float32)
+        Y, Cb, Cr, finite = _rs.rgb_to_ycbcr_bt601_rs(img_c)
+    else:
+        R, G, B = img[..., 0], img[..., 1], img[..., 2]
+        Y = 0.299 * R + 0.587 * G + 0.114 * B
+        Cb = (B - Y) / 1.772
+        Cr = (R - Y) / 1.402
+        finite = _np.isfinite(Y)
 
     if star_protect is None:
         from astrostack.ai.alcyone_v10 import compute_soft_star_protect_mask
@@ -877,7 +927,9 @@ def denoise_nebula_chroma_fine(
     else:
         star_a = _np.asarray(star_protect, dtype=_np.float32)
 
-    prot_w = _np.where(finite, _np.clip(1.0 - 1.5 * star_a, 0.0, 1.0), 0.0).astype(_np.float32)
+    all_fin = bool(_np.all(finite))
+    prot_base = _np.clip(1.0 - 1.5 * star_a, 0.0, 1.0).astype(_np.float32)
+    prot_w = prot_base if all_fin else _np.where(finite, prot_base, 0.0).astype(_np.float32)
 
     def _gauss(arr: np.ndarray, sig: float) -> np.ndarray:
         try:
@@ -887,44 +939,78 @@ def denoise_nebula_chroma_fine(
         except Exception:
             return _ndi.gaussian_filter(arr, float(sig))
 
-    cb_in = _np.where(finite, Cb, 0.0).astype(_np.float32)
-    cr_in = _np.where(finite, Cr, 0.0).astype(_np.float32)
-    Cb2, Cr2 = cb_in.copy(), cr_in.copy()
+    cb_in = Cb if all_fin else _np.where(finite, Cb, 0.0).astype(_np.float32)
+    cr_in = Cr if all_fin else _np.where(finite, Cr, 0.0).astype(_np.float32)
+    Cb2, Cr2 = cb_in, cr_in
+
+    from concurrent.futures import ThreadPoolExecutor
 
     # Stage 1: bridge the 2-5 sigma transition halo (~8-15 px chroma waves)
     # where chroma_denoise_mid (snr_k=2.0, feather_px=2.0) ramps down.
     if transition_strength > 0.0 and transition_sigma_px > 0.0 and finite.any():
-        y_fill = _np.where(finite, Y, 0.0).astype(_np.float32)
+        y_fill = Y if all_fin else _np.where(finite, Y, 0.0).astype(_np.float32)
         y_sm = _gauss(y_fill, 2.0)
-        ys = Y[finite]
-        sig_g = 1.4826 * float(_np.median(_np.abs(ys - _np.median(ys))))
         y_hp = y_fill - _gauss(y_fill, 8.0)
-        y_hp_fin = y_hp[finite]
-        sig_hp = 1.4826 * float(_np.median(_np.abs(y_hp_fin - _np.median(y_hp_fin))))
+        if _rs is not None:
+            _y_med, _sig_g = _rs.median_mad_f32_rs(Y)
+            y_med = float(_y_med) if _np.isfinite(_y_med) else 0.0
+            sig_g = float(_sig_g) if _np.isfinite(_sig_g) else 0.0
+            _yhp_arg = y_hp if all_fin else _np.ascontiguousarray(_np.where(finite, y_hp, _np.nan), dtype=_np.float32)
+            _, _sig_hp = _rs.median_mad_f32_rs(_yhp_arg)
+            sig_hp = float(_sig_hp) if _np.isfinite(_sig_hp) else 0.0
+        else:
+            ys = Y[finite]
+            y_med = float(_np.median(ys))
+            sig_g = 1.4826 * float(_np.median(_np.abs(ys - y_med)))
+            y_hp_fin = y_hp[finite]
+            sig_hp = 1.4826 * float(_np.median(_np.abs(y_hp_fin - _np.median(y_hp_fin))))
         sig_y = min(sig_g, sig_hp) if sig_hp > 0 else sig_g
         if sig_y > 0.0:
-            snr_map = (y_sm - float(_np.median(ys))) / max(sig_y, 1e-6)
+            snr_map = (y_sm - y_med) / max(sig_y, 1e-6)
             trans_w = _np.exp(-0.5 * ((snr_map - 3.2) / 1.8) ** 2).astype(_np.float32) * prot_w
             w_t = float(transition_strength) * trans_w
-            den_t = _gauss(prot_w, transition_sigma_px)
-            den_t_safe = _np.maximum(den_t, 1e-6)
-            ok_t = den_t > 1e-6
-            cb_t = _np.where(ok_t, _gauss(Cb2 * prot_w, transition_sigma_px) / den_t_safe, Cb2)
-            cr_t = _np.where(ok_t, _gauss(Cr2 * prot_w, transition_sigma_px) / den_t_safe, Cr2)
+            with ThreadPoolExecutor(max_workers=3) as _pool:
+                _f_dt = _pool.submit(_gauss, prot_w, transition_sigma_px)
+                _f_cbt = _pool.submit(_gauss, Cb2 * prot_w, transition_sigma_px)
+                _f_crt = _pool.submit(_gauss, Cr2 * prot_w, transition_sigma_px)
+                den_t = _f_dt.result()
+                den_t_safe = _np.maximum(den_t, 1e-6)
+                ok_t = den_t > 1e-6
+                cb_t = _np.where(ok_t, _f_cbt.result() / den_t_safe, Cb2)
+                cr_t = _np.where(ok_t, _f_crt.result() / den_t_safe, Cr2)
             Cb2 = (Cb2 * (1.0 - w_t) + cb_t * w_t).astype(_np.float32)
             Cr2 = (Cr2 * (1.0 - w_t) + cr_t * w_t).astype(_np.float32)
 
     # Stage 2: fine interior nebula speckle smooth (~3.5 px)
     if strength > 0.0 and sigma_px > 0.0:
-        w = float(strength) * prot_w
-        denom = _gauss(prot_w, sigma_px)
-        den_safe = _np.maximum(denom, 1e-6)
-        valid_conv = denom > 1e-6
-        cb_l = _np.where(valid_conv, _gauss(Cb2 * prot_w, sigma_px) / den_safe, Cb2)
-        cr_l = _np.where(valid_conv, _gauss(Cr2 * prot_w, sigma_px) / den_safe, Cr2)
-        Cb2 = (Cb2 * (1.0 - w) + cb_l * w).astype(_np.float32)
-        Cr2 = (Cr2 * (1.0 - w) + cr_l * w).astype(_np.float32)
+        w = (float(strength) * prot_w).astype(_np.float32)
+        with ThreadPoolExecutor(max_workers=3) as _pool:
+            _f_d2 = _pool.submit(_gauss, prot_w, sigma_px)
+            _f_cb2 = _pool.submit(_gauss, Cb2 * prot_w, sigma_px)
+            _f_cr2 = _pool.submit(_gauss, Cr2 * prot_w, sigma_px)
+            denom = _f_d2.result()
+            den_safe = _np.maximum(denom, 1e-6)
+            valid_conv = denom > 1e-6
+            cb_l = _np.where(valid_conv, _f_cb2.result() / den_safe, Cb2).astype(_np.float32)
+            cr_l = _np.where(valid_conv, _f_cr2.result() / den_safe, Cr2).astype(_np.float32)
+    else:
+        w = _np.zeros_like(Y, dtype=_np.float32)
+        cb_l, cr_l = Cb2, Cr2
 
+    if _rs is not None:
+        return _rs.ycbcr_blend_to_rgb_rs(
+            img_c,
+            Y,
+            _np.ascontiguousarray(Cb2, dtype=_np.float32),
+            _np.ascontiguousarray(Cr2, dtype=_np.float32),
+            _np.ascontiguousarray(cb_l, dtype=_np.float32),
+            _np.ascontiguousarray(cr_l, dtype=_np.float32),
+            _np.ascontiguousarray(w, dtype=_np.float32),
+            finite,
+        )
+
+    Cb2 = (Cb2 * (1.0 - w) + cb_l * w).astype(_np.float32)
+    Cr2 = (Cr2 * (1.0 - w) + cr_l * w).astype(_np.float32)
     R2 = Y + 1.402 * Cr2
     B2 = Y + 1.772 * Cb2
     G2 = (Y - 0.299 * R2 - 0.114 * B2) / 0.587
@@ -1124,46 +1210,64 @@ def auto_ghs_params(
     y0 = int(round(border_frac * h)) if h >= 24 else 0
     x0 = int(round(border_frac * w)) if w >= 24 else 0
     interior = lum[y0:max(y0 + 1, h - y0), x0:max(x0 + 1, w - x0)]
-    finite_int = interior[np.isfinite(interior)]
-    if finite_int.size < 16:
-        finite_int = lum[np.isfinite(lum)]
-
-    med0 = float(np.median(finite_int))
-    mad0 = 1.4826 * float(np.median(np.abs(finite_int - med0)))
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
+    finite_int = np.ascontiguousarray(interior, dtype=np.float32)
+    if _rs is not None:
+        if finite_int.size < 16 or int(np.isfinite(finite_int).sum()) < 16:
+            finite_int = np.ascontiguousarray(lum, dtype=np.float32)
+        med0, mad0 = _rs.median_mad_f32_rs(finite_int)
+        if not np.isfinite(med0):
+            finite_int = np.ascontiguousarray(lum, dtype=np.float32)
+            med0, mad0 = _rs.median_mad_f32_rs(finite_int)
+    else:
+        finite_int = interior[np.isfinite(interior)]
+        if finite_int.size < 16:
+            finite_int = lum[np.isfinite(lum)]
+        med0 = float(np.median(finite_int))
+        mad0 = 1.4826 * float(np.median(np.abs(finite_int - med0)))
     if mad0 > 0.0:
         sky_sample = finite_int[finite_int <= med0 + 2.5 * mad0]
         if sky_sample.size < 16:
-            sky_sample = finite_int
+            sky_sample = finite_int[np.isfinite(finite_int)] if _rs is not None else finite_int
     else:
-        sky_sample = finite_int
-    sky_med = float(np.median(sky_sample))
-    sky_sig = 1.4826 * float(np.median(np.abs(sky_sample - sky_med)))
-
-    p999 = float(np.percentile(finite_int, 99.9))
+        sky_sample = finite_int[np.isfinite(finite_int)] if _rs is not None else finite_int
+    if _rs is not None:
+        sky_med, sky_sig = _rs.median_mad_f32_rs(np.ascontiguousarray(sky_sample, dtype=np.float32))
+        p999 = float(_rs.percentile_f32_rs(finite_int, 99.9))
+    else:
+        sky_med = float(np.median(sky_sample))
+        sky_sig = 1.4826 * float(np.median(np.abs(sky_sample - sky_med)))
+        p999 = float(np.percentile(finite_int, 99.9))
     if sky_sig <= 1e-9 and p999 > sky_med + 1e-12:
         # Guard against zero-clipped sky inputs where >=50% of background pixels
         # sit pinned at sky_med: estimate noise sigma from the lower 60% of the
         # positive sky tail instead of collapsing eff_sig to 1e-3 * span.
         pos = finite_int[finite_int > sky_med + 1e-9]
         if pos.size >= 32:
-            cut = float(np.percentile(pos, 60.0))
+            cut = float(_rs.percentile_f32_rs(np.ascontiguousarray(pos, dtype=np.float32), 60.0)) if _rs is not None else float(np.percentile(pos, 60.0))
             sky_pos = pos[pos <= cut]
             if sky_pos.size >= 16:
-                med_pos = float(np.median(sky_pos))
-                sky_sig = max(
-                    (med_pos - sky_med) * 1.4826,
-                    1.4826 * float(np.median(np.abs(sky_pos - med_pos))),
-                )
+                if _rs is not None:
+                    med_pos, sig_pos = _rs.median_mad_f32_rs(np.ascontiguousarray(sky_pos, dtype=np.float32))
+                else:
+                    med_pos = float(np.median(sky_pos))
+                    sig_pos = 1.4826 * float(np.median(np.abs(sky_pos - med_pos)))
+                sky_sig = max((med_pos - sky_med) * 1.4826, sig_pos)
     if interior.shape[0] >= 3 and interior.shape[1] >= 3:
         import cv2
 
         clean_int = np.where(np.isfinite(interior), interior, sky_med).astype(np.float32)
         despiked = cv2.medianBlur(clean_int, 3)
-        p9985 = float(np.percentile(despiked, 99.85))
+        p9985 = float(_rs.percentile_f32_rs(np.ascontiguousarray(despiked, dtype=np.float32), 99.85)) if _rs is not None else float(np.percentile(despiked, 99.85))
     elif interior.size >= 9:
         clean_int = np.where(np.isfinite(interior), interior, sky_med)
         despiked = median_filter(clean_int, size=3)
-        p9985 = float(np.percentile(despiked, 99.85))
+        p9985 = float(_rs.percentile_f32_rs(np.ascontiguousarray(despiked, dtype=np.float32), 99.85)) if _rs is not None else float(np.percentile(despiked, 99.85))
     else:
         p9985 = p999
 
@@ -1188,7 +1292,8 @@ def auto_ghs_params(
             )
             ns_vals = clean_int_ns[~star_mask]
             if ns_vals.size >= 64:
-                ns_span = float(np.percentile(ns_vals, 99.9)) - sky_med
+                _p999_ns = float(_rs.percentile_f32_rs(np.ascontiguousarray(ns_vals, dtype=np.float32), 99.9)) if _rs is not None else float(np.percentile(ns_vals, 99.9))
+                ns_span = _p999_ns - sky_med
                 # Only engage when bright point stars push hi_raw >= 8x above the
                 # brightest non-star nebula/halo pixel (e.g. M45 = 38x), keeping
                 # high-DR nebulae like M42 (6.3x) & normal nebulae (NGC7293 2.5x) intact.
@@ -1328,13 +1433,6 @@ def auto_ghs_stretch(
         lum_safe = luminance(arr_safe)
 
     span = max(p.hi - p.lo, 1e-12)
-    x_lin = np.clip((lum_safe - p.lo) / span, 0.0, 1.0).astype(np.float32)
-    x_adj = np.power(x_lin, p.gamma, dtype=np.float32) if p.gamma > 1.001 else x_lin
-
-    y1 = _eval_curve_fast(
-        x_adj, lambda t: ghs_payne_curve(t, p.d1, p.sp1, p.b1, 0.0, p.hp)
-    )
-
     sig_for_mask = p.sky_sig if p.sky_sig > 1e-9 else max(span * 1e-3, 1e-6)
     damp = float(getattr(p, "high_snr_damp", 0.0)) if snr_adaptive else 0.0
     eff_contrast_d = float(contrast_d) * (1.0 - 0.65 * damp)
@@ -1350,6 +1448,46 @@ def auto_ghs_stretch(
         )
     else:
         mask = None
+
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
+    if _rs is not None and arr.ndim == 3:
+        _grid = np.linspace(0.0, 1.0, 65536, dtype=np.float32)
+        _lut1 = np.asarray(
+            ghs_payne_curve(_grid, p.d1, p.sp1, p.b1, 0.0, p.hp), dtype=np.float32
+        )
+        _lut2 = (
+            np.asarray(
+                ghs_payne_curve(_grid, eff_contrast_d, sp2, 1.5, 0.05, p.hp),
+                dtype=np.float32,
+            )
+            if (eff_contrast_d > 0.0 and mask is not None)
+            else None
+        )
+        out = _rs.auto_ghs_apply_rs(
+            np.ascontiguousarray(arr, dtype=np.float32),
+            _lut1,
+            _lut2,
+            None if mask is None else np.ascontiguousarray(mask, dtype=np.float32),
+            float(p.lo),
+            float(span),
+            float(p.gamma),
+            float(eff_contrast_d),
+            float(sat_boost),
+            float(p.sky_med),
+        )
+        return (out, p) if return_params else out
+
+    x_lin = np.clip((lum_safe - p.lo) / span, 0.0, 1.0).astype(np.float32)
+    x_adj = np.power(x_lin, p.gamma, dtype=np.float32) if p.gamma > 1.001 else x_lin
+
+    y1 = _eval_curve_fast(
+        x_adj, lambda t: ghs_payne_curve(t, p.d1, p.sp1, p.b1, 0.0, p.hp)
+    )
 
     if eff_contrast_d > 0.0 and mask is not None:
         y2 = _eval_curve_fast(

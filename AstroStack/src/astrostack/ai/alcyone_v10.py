@@ -51,6 +51,16 @@ class PreprocessStats:
 
 
 def _robust_mad(arr: np.ndarray) -> float:
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+        if _rs is not None:
+            _m, sig = _rs.median_mad_f32_rs(np.ascontiguousarray(arr, dtype=np.float32))
+            if np.isfinite(_m) and np.isfinite(sig):
+                return max(float(sig), 1e-3)
+            return 1.0
+    except Exception:
+        pass
     x = np.asarray(arr, dtype=np.float64).ravel()
     x = x[np.isfinite(x)]
     if x.size == 0:
@@ -90,15 +100,29 @@ def compute_soft_star_protect_mask(
     neither dark moats nor boundary rings form, while shot-noise peaks riding on
     bright nebula gas do not leak into the star mask.
     """
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
     fin = np.isfinite(lum_hw)
-    med = float(np.median(lum_hw[fin])) if fin.any() else 0.0
+    if _rs is not None:
+        _mf, _ = _rs.median_mad_f32_rs(np.ascontiguousarray(lum_hw, dtype=np.float32))
+        med = float(_mf) if np.isfinite(_mf) else 0.0
+    else:
+        med = float(np.median(lum_hw[fin])) if fin.any() else 0.0
     safe = np.where(fin, lum_hw, med).astype(np.float32)
 
     hp_psf = cv2.GaussianBlur(safe - _fast_median_bg15(safe), (0, 0), sigmaX=1.2)
     step = 2 if max(safe.shape) >= 1024 else 1
-    hp_sub = hp_psf[::step, ::step]
-    p70 = float(np.percentile(hp_sub, 70.0))
-    sig_psf = _robust_mad(hp_sub[hp_sub <= p70])
+    hp_sub = np.ascontiguousarray(hp_psf[::step, ::step], dtype=np.float32)
+    if _rs is not None:
+        p70 = float(_rs.percentile_f32_rs(hp_sub, 70.0))
+        sig_psf = _robust_mad(np.where(hp_sub <= p70, hp_sub, np.nan))
+    else:
+        p70 = float(np.percentile(hp_sub, 70.0))
+        sig_psf = _robust_mad(hp_sub[hp_sub <= p70])
 
     if local_snr_thr > 0.0:
         # Box-31 local MAD estimate blocks bright-nebula shot noise spikes from
@@ -129,9 +153,10 @@ def compute_soft_star_protect_mask(
         return np.zeros_like(safe, dtype=np.float32)
 
     core = keep[labels].astype(np.float32)
-    peaks = np.asarray(
-        ndimage.maximum(hp_psf, labels=labels, index=kept_ids), dtype=np.float32
-    ) / max(sig_psf, 1e-3)
+    peaks_all = np.full(n_lbl, -np.inf, dtype=np.float32)
+    _nz = raw_det > 0
+    np.maximum.at(peaks_all, labels[_nz], hp_psf[_nz])
+    peaks = (peaks_all[kept_ids] / max(sig_psf, 1e-3)).astype(np.float32)
     if peaks.ndim == 0:
         peaks = peaks.reshape(1)
 
@@ -182,29 +207,58 @@ def build_6ch_input(
     lum = (0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]).astype(np.float32)
 
     if stats is None:
+        _rs = None
+        try:
+            from astrostack_core_rs import get_finish_rust
+            _rs = get_finish_rust()
+        except Exception:
+            _rs = None
         step = 2 if max(h, w) >= 1024 else 1
         meds: list[float] = []
         sigs: list[float] = []
         for c in range(3):
-            ch_sub = arr[::step, ::step, c]
+            ch_sub = np.ascontiguousarray(arr[::step, ::step, c], dtype=np.float32)
             fin = np.isfinite(ch_sub)
-            ch_safe = np.where(fin, ch_sub, float(np.median(ch_sub[fin])) if fin.any() else 0.0)
-            vals = ch_safe[fin] if fin.any() else ch_safe.ravel()
-            p60 = float(np.percentile(vals, 60.0)) if vals.size else 0.0
-            sky_vals = vals[vals <= p60]
-            med_c = float(np.median(sky_vals)) if sky_vals.size else float(np.median(vals))
-            hp_c = ch_safe - _fast_median_5(ch_safe)
-            hp_sky = hp_c[fin & (ch_safe <= p60)]
-            meds.append(med_c)
-            sigs.append(_robust_mad(hp_sky if hp_sky.size > 0 else hp_c))
+            if _rs is not None:
+                _mc, _ = _rs.median_mad_f32_rs(ch_sub)
+                ch_fill = float(_mc) if np.isfinite(_mc) else 0.0
+                ch_safe = np.where(fin, ch_sub, ch_fill).astype(np.float32)
+                p60 = float(_rs.percentile_f32_rs(ch_sub, 60.0)) if fin.any() else 0.0
+                _ms, _ = _rs.median_mad_f32_rs(
+                    np.ascontiguousarray(np.where(fin & (ch_safe <= p60), ch_safe, np.nan), dtype=np.float32)
+                )
+                med_c = float(_ms) if np.isfinite(_ms) else ch_fill
+                hp_c = ch_safe - _fast_median_5(ch_safe)
+                hp_sky = np.where(fin & (ch_safe <= p60), hp_c, np.nan)
+                meds.append(med_c)
+                sigs.append(_robust_mad(hp_sky if np.isfinite(hp_sky).any() else hp_c))
+            else:
+                ch_safe = np.where(fin, ch_sub, float(np.median(ch_sub[fin])) if fin.any() else 0.0)
+                vals = ch_safe[fin] if fin.any() else ch_safe.ravel()
+                p60 = float(np.percentile(vals, 60.0)) if vals.size else 0.0
+                sky_vals = vals[vals <= p60]
+                med_c = float(np.median(sky_vals)) if sky_vals.size else float(np.median(vals))
+                hp_c = ch_safe - _fast_median_5(ch_safe)
+                hp_sky = hp_c[fin & (ch_safe <= p60)]
+                meds.append(med_c)
+                sigs.append(_robust_mad(hp_sky if hp_sky.size > 0 else hp_c))
 
-        lum_sub = lum[::step, ::step]
+        lum_sub = np.ascontiguousarray(lum[::step, ::step], dtype=np.float32)
         fin_l = np.isfinite(lum_sub)
-        lum_safe = np.where(fin_l, lum_sub, float(np.median(lum_sub[fin_l])) if fin_l.any() else 0.0)
-        hp_l = lum_safe - _fast_median_5(lum_safe)
-        p60_l = float(np.percentile(lum_safe[fin_l], 60.0)) if fin_l.any() else 0.0
-        hp_l_sky = hp_l[fin_l & (lum_safe <= p60_l)]
-        sig_l = _robust_mad(hp_l_sky if hp_l_sky.size > 0 else hp_l)
+        if _rs is not None:
+            _ml, _ = _rs.median_mad_f32_rs(lum_sub)
+            lum_fill = float(_ml) if np.isfinite(_ml) else 0.0
+            lum_safe = np.where(fin_l, lum_sub, lum_fill).astype(np.float32)
+            hp_l = lum_safe - _fast_median_5(lum_safe)
+            p60_l = float(_rs.percentile_f32_rs(lum_sub, 60.0)) if fin_l.any() else 0.0
+            hp_l_sky = np.where(fin_l & (lum_safe <= p60_l), hp_l, np.nan)
+            sig_l = _robust_mad(hp_l_sky if np.isfinite(hp_l_sky).any() else hp_l)
+        else:
+            lum_safe = np.where(fin_l, lum_sub, float(np.median(lum_sub[fin_l])) if fin_l.any() else 0.0)
+            hp_l = lum_safe - _fast_median_5(lum_safe)
+            p60_l = float(np.percentile(lum_safe[fin_l], 60.0)) if fin_l.any() else 0.0
+            hp_l_sky = hp_l[fin_l & (lum_safe <= p60_l)]
+            sig_l = _robust_mad(hp_l_sky if hp_l_sky.size > 0 else hp_l)
         stats = PreprocessStats(
             med_rgb=(meds[0], meds[1], meds[2]),
             sigma_rgb=(sigs[0], sigs[1], sigs[2]),

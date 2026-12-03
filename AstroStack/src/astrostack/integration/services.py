@@ -288,16 +288,30 @@ def stamp_noise_provenance(header, data, *, stage: str) -> None:
     import numpy as _np
 
     try:
+        _rs = None
+        try:
+            from astrostack_core_rs import get_finish_rust
+            _rs = get_finish_rust()
+        except Exception:
+            _rs = None
         planes = (data if (data.ndim == 3 and data.shape[0] == 3)
                   else _np.moveaxis(data, -1, 0) if data.ndim == 3
                   else data[None])
         for c in range(min(3, planes.shape[0])):
-            vals = planes[c][_np.isfinite(planes[c])]
-            if vals.size:
-                med = float(_np.median(vals))
-                sig = 1.4826 * float(_np.median(_np.abs(vals - med)))
-                header[f"NOISE{c + 1}"] = (
-                    sig, f"robust sigma of THIS data at {stage} (card 143)")
+            if _rs is not None:
+                _m, _sig = _rs.median_mad_f32_rs(
+                    _np.ascontiguousarray(planes[c], dtype=_np.float32)
+                )
+                if _np.isfinite(_m) and _np.isfinite(_sig):
+                    header[f"NOISE{c + 1}"] = (
+                        float(_sig), f"robust sigma of THIS data at {stage} (card 143)")
+            else:
+                vals = planes[c][_np.isfinite(planes[c])]
+                if vals.size:
+                    med = float(_np.median(vals))
+                    sig = 1.4826 * float(_np.median(_np.abs(vals - med)))
+                    header[f"NOISE{c + 1}"] = (
+                        sig, f"robust sigma of THIS data at {stage} (card 143)")
         header["NOISEAT"] = (
             stage, "NOISE* measured on the data in THIS file, not an earlier stage")
     except Exception as exc:
@@ -603,6 +617,49 @@ def _spcc_assets_for_header(header) -> tuple[str | None, str | None, Any]:
     )
 
 
+def _apply_preflat_2d_array(
+    arr: np.ndarray, log: logging.Logger
+) -> tuple[np.ndarray, bool]:
+    """In-memory pre-BE 2-D chromatic sky flattening when per-channel sky medians > 0."""
+    from astrostack.color_calib import flatten_chromatic_sky
+
+    arr_f = np.asarray(arr, dtype=np.float32)
+    if arr_f.ndim != 3:
+        return arr_f, False
+    ch_first = arr_f.shape[0] == 3 and arr_f.shape[-1] != 3
+    if not ch_first and arr_f.shape[-1] != 3:
+        return arr_f, False
+    hwc = np.moveaxis(arr_f, 0, -1) if ch_first else arr_f
+    work, bad = _finite_fill(hwc)
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
+    if _rs is not None:
+        ch_meds = [
+            float(_rs.median_mad_f32_rs(np.ascontiguousarray(work[..., c], dtype=np.float32))[0])
+            for c in range(3)
+        ]
+    else:
+        ch_meds = [float(np.median(work[..., c])) for c in range(3)]
+    if not all(np.isfinite(m) and m > 0.0 for m in ch_meds):
+        return arr_f, False
+    try:
+        flat_hwc, sky_info = flatten_chromatic_sky(work)
+        if not np.isfinite(flat_hwc).all():
+            return arr_f, False
+        if bad.any():
+            flat_hwc = np.where(bad, np.nan, flat_hwc).astype(np.float32)
+        out_arr = np.moveaxis(flat_hwc, -1, 0) if ch_first else flat_hwc
+        log.info("Auto-finish pre-BE Flat2D applied (%s)", sky_info)
+        return np.asarray(out_arr, dtype=np.float32), True
+    except Exception as exc:
+        log.warning("Auto-finish pre-BE Flat2D skipped (%s)", exc)
+        return arr_f, False
+
+
 def _apply_preflat_2d(
     tmp_dir: Path, be_input: Path, log: logging.Logger
 ) -> tuple[Path, bool]:
@@ -615,39 +672,17 @@ def _apply_preflat_2d(
     """
     from astropy.io import fits as _fits
 
-    from astrostack.color_calib import flatten_chromatic_sky
-
     with open_fits(be_input, memmap=False) as _hd:
         arr = np.asarray(_hd[0].data, dtype=np.float32)
         hdr = _hd[0].header.copy()
-    if arr.ndim != 3:
+    out_arr, applied = _apply_preflat_2d_array(arr, log)
+    if not applied:
         return be_input, False
-    ch_first = arr.shape[0] == 3 and arr.shape[-1] != 3
-    if not ch_first and arr.shape[-1] != 3:
-        return be_input, False
-    hwc = np.moveaxis(arr, 0, -1) if ch_first else arr
-    work, bad = _finite_fill(hwc)
-    ch_meds = [
-        float(np.median(work[..., c])) for c in range(3)
-    ]
-    if not all(np.isfinite(m) and m > 0.0 for m in ch_meds):
-        return be_input, False
-    try:
-        flat_hwc, sky_info = flatten_chromatic_sky(work)
-        if not np.isfinite(flat_hwc).all():
-            return be_input, False
-        if bad.any():
-            flat_hwc = np.where(bad, np.nan, flat_hwc).astype(np.float32)
-        out_arr = np.moveaxis(flat_hwc, -1, 0) if ch_first else flat_hwc
-        preflat_path = tmp_dir / "preflat.fits"
-        _fits.PrimaryHDU(
-            np.asarray(out_arr, dtype=np.float32), header=hdr
-        ).writeto(preflat_path, overwrite=True)
-        log.info("Auto-finish pre-BE Flat2D applied (%s)", sky_info)
-        return preflat_path, True
-    except Exception as exc:
-        log.warning("Auto-finish pre-BE Flat2D skipped (%s)", exc)
-        return be_input, False
+    preflat_path = tmp_dir / "preflat.fits"
+    _fits.PrimaryHDU(
+        np.asarray(out_arr, dtype=np.float32), header=hdr
+    ).writeto(preflat_path, overwrite=True)
+    return preflat_path, True
 
 
 def _resolve_siril_astro_path() -> Path | None:
@@ -806,6 +841,11 @@ def _run_auto_finish_inner(
     crop_info = None
     input_stack = Path(source_path) if source_path is not None else main_stack
     be_input = input_stack
+    _inmem_arr: np.ndarray | None = None
+    _inmem_hdr = None
+    _use_inmem_tiled = (finish_bg_model == "tiled") and bool(
+        getattr(process_background_and_noise, "_is_astrostack_native", False)
+    )
     if crop_edges:
         try:
             from astrostack.fits_meta import (
@@ -815,7 +855,7 @@ def _run_auto_finish_inner(
 
             with open_fits(input_stack, memmap=False) as _hd:
                 _arr = np.asarray(_hd[0].data, dtype=np.float32)
-                _hdr = _hd[0].header
+                _hdr = _hd[0].header.copy()
             _H, _W = int(_arr.shape[-2]), int(_arr.shape[-1])
             _has_explicit_crop = all(
                 k in _hdr for k in ("CROPTOP", "CROPBOT", "CROPLEFT", "CROPRIGHT")
@@ -877,11 +917,15 @@ def _run_auto_finish_inner(
                         _cur = _arr[_t : _H - _b, _l : _W - _r]
 
             if any((_l, _r, _t, _b)) and _cur.shape[-2] >= 1 and _cur.shape[-1] >= 1:
-                _cp = tmp_dir / "crop.fits"
-                _fits.PrimaryHDU(np.asarray(_cur, dtype=np.float32), header=_hdr).writeto(
-                    _cp, overwrite=True
-                )
-                be_input = _cp
+                if _use_inmem_tiled:
+                    _inmem_arr = np.ascontiguousarray(_cur, dtype=np.float32)
+                    _inmem_hdr = _hdr
+                else:
+                    _cp = tmp_dir / "crop.fits"
+                    _fits.PrimaryHDU(np.asarray(_cur, dtype=np.float32), header=_hdr).writeto(
+                        _cp, overwrite=True
+                    )
+                    be_input = _cp
                 crop_info = {
                     "left": _l,
                     "right": _r,
@@ -889,28 +933,41 @@ def _run_auto_finish_inner(
                     "bottom": _b,
                     "n_frames_transforms": _from_history,
                 }
+            elif _use_inmem_tiled:
+                _inmem_arr = _arr
+                _inmem_hdr = _hdr
         except Exception as exc:
             crop_info = {"error": f"{type(exc).__name__}: {exc}"}
             log.warning("finish crop skipped (%s) — running uncropped", exc)
 
-    # 1. Cụm A (B2_PreFlat2D_BestWB): 2-D chromatic sky flat BEFORE BE(tiled)
-    # whenever sky medians are positive, then tiled BE background subtraction.
-    be_input, preflat_applied = _apply_preflat_2d(tmp_dir, be_input, log)
+    if _use_inmem_tiled:
+        from astrostack.postprocess import apply_tiled_background_in_memory
 
-    # 2. Background surface removal.  Card 150 (user: BE upgrade, the #1
-    # aesthetic): the TILED model measured best on the noflat smartscope
-    # regime -- sky ring spread 0.274 ADU and centre-vs-ring -0.190 vs the
-    # QUAD's 1.421 / +2.091 (the QUAD INFLATED the nebula's outer halo by
-    # 1.2 ADU), with the halo preserved (+0.30).  A/B on the 20-frame Helix
-    # LP master (card 150).
-    process_background_and_noise(
-        be_input, be_tmp, tile_mb=256, denoise=False,
-        background_model=finish_bg_model,
-        background_tile=finish_bg_tile,
-    )
-    with open_fits(be_tmp, memmap=False) as hdus:
-        data = np.asarray(hdus[0].data, dtype=np.float32)
-        header = hdus[0].header.copy()
+        if _inmem_arr is None or _inmem_hdr is None:
+            with open_fits(be_input, memmap=False) as _hd:
+                _inmem_arr = np.asarray(_hd[0].data, dtype=np.float32)
+                _inmem_hdr = _hd[0].header.copy()
+        _inmem_arr, preflat_applied = _apply_preflat_2d_array(_inmem_arr, log)
+        data, header = apply_tiled_background_in_memory(
+            _inmem_arr,
+            _inmem_hdr,
+            background_tile=finish_bg_tile,
+        )
+        del _inmem_arr
+    else:
+        # 1. Cụm A (B2_PreFlat2D_BestWB): 2-D chromatic sky flat BEFORE BE
+        # whenever sky medians are positive, then BE background subtraction.
+        be_input, preflat_applied = _apply_preflat_2d(tmp_dir, be_input, log)
+
+        # 2. Background surface removal (Card 150).
+        process_background_and_noise(
+            be_input, be_tmp, tile_mb=256, denoise=False,
+            background_model=finish_bg_model,
+            background_tile=finish_bg_tile,
+        )
+        with open_fits(be_tmp, memmap=False) as hdus:
+            data = np.asarray(hdus[0].data, dtype=np.float32)
+            header = hdus[0].header.copy()
 
     # 4. Denoise: Noise2Astro N2V (ONNX, trained on the user's own
     # stack) when a model is installed; NL-means fallback.
@@ -1672,12 +1729,25 @@ def _run_auto_finish_inner(
     # Gaussian noise tail (Card 145) and 100 % of MTF/GHS stretch contrast.
     fin_ped = None
     if data.ndim == 3 and data.shape[2] == 3:
-        _lum_f = 0.299 * data[..., 0] + 0.587 * data[..., 1] + 0.114 * data[..., 2]
+        _rs_fin = None
+        try:
+            from astrostack_core_rs import get_finish_rust
+            _rs_fin = get_finish_rust()
+        except Exception:
+            _rs_fin = None
+        _lum_f = (0.299 * data[..., 0] + 0.587 * data[..., 1] + 0.114 * data[..., 2]).astype(np.float32)
         _fin_m = np.isfinite(_lum_f)
         if _fin_m.any():
-            _lum_vals = _lum_f[_fin_m]
-            _med_l = float(np.median(_lum_vals))
-            _sig_l = 1.4826 * float(np.median(np.abs(_lum_vals - _med_l)))
+            if _rs_fin is not None:
+                _med_l_r, _sig_l_r = _rs_fin.median_mad_f32_rs(
+                    np.ascontiguousarray(_lum_f, dtype=np.float32)
+                )
+                _med_l = float(_med_l_r) if np.isfinite(_med_l_r) else 0.0
+                _sig_l = float(_sig_l_r) if np.isfinite(_sig_l_r) else 0.0
+            else:
+                _lum_vals = _lum_f[_fin_m]
+                _med_l = float(np.median(_lum_vals))
+                _sig_l = 1.4826 * float(np.median(np.abs(_lum_vals - _med_l)))
             _orig_ped = (
                 float(np.mean(np.atleast_1d(np.asarray(neutralize_ped, dtype=float))))
                 if neutralize_ped is not None else 0.0
@@ -1689,7 +1759,16 @@ def _run_auto_finish_inner(
             _sky_band = _fin_m & (_lum_f <= _med_l)
             if int(_sky_band.sum()) >= 16:
                 for _ch in range(3):
-                    _ch_med = float(np.median(data[..., _ch][_sky_band]))
+                    if _rs_fin is not None:
+                        _ch_m, _ = _rs_fin.median_mad_f32_rs(
+                            np.ascontiguousarray(
+                                np.where(_sky_band, data[..., _ch], np.nan),
+                                dtype=np.float32,
+                            )
+                        )
+                        _ch_med = float(_ch_m) if np.isfinite(_ch_m) else float(np.median(data[..., _ch][_sky_band]))
+                    else:
+                        _ch_med = float(np.median(data[..., _ch][_sky_band]))
                     data[..., _ch] = np.where(
                         _fin_m,
                         data[..., _ch] + np.float32(fin_ped - _ch_med),

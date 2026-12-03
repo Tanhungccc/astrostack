@@ -382,22 +382,25 @@ def flatten_chromatic_sky(
 
     ys = np.linspace(0, height, tiles + 1).astype(int)
     xs = np.linspace(0, width, tiles + 1).astype(int)
+    fin_all = np.isfinite(img).all(axis=2) & (img > 0).all(axis=2)
+    lum_full = (
+        np.float32(0.299) * img[..., 0]
+        + np.float32(0.587) * img[..., 1]
+        + np.float32(0.114) * img[..., 2]
+    )
     sky = np.full((tiles, tiles, 3), np.nan, dtype=np.float64)
     for i in range(tiles):
+        y0, y1 = ys[i], ys[i + 1]
         for j in range(tiles):
-            block = img[ys[i]:ys[i + 1], xs[j]:xs[j + 1]].reshape(-1, 3)
-            finite = np.isfinite(block).all(axis=1) & (block > 0).all(axis=1)
-            if finite.sum() < 32:
+            x0, x1 = xs[j], xs[j + 1]
+            m_b = fin_all[y0:y1, x0:x1]
+            if int(m_b.sum()) < 32:
                 continue
-            sel = block[finite]
-            lum_pix = (0.299 * sel[:, 0] + 0.587 * sel[:, 1]
-                       + 0.114 * sel[:, 2])
+            sel = img[y0:y1, x0:x1][m_b]
+            lum_pix = lum_full[y0:y1, x0:x1][m_b]
             dark = sel[lum_pix <= float(np.median(lum_pix))]
             if dark.shape[0] < 16:
                 dark = sel
-            # the DARK HALF of the tile is sky, not nebulosity (the same
-            # trick _delta_e_sky uses) — a tile median over ALL pixels lets
-            # extended emission bend the per-channel field
             sky[i, j] = np.median(dark, axis=0)
     usable = np.isfinite(sky).all(axis=2)
     if usable.sum() < max(6, tiles):
@@ -415,9 +418,12 @@ def flatten_chromatic_sky(
     BASIS_T = np.stack([np.ones_like(TX), TX, TY, TX * TX, TY * TY, TX * TY],
                        axis=-1)  # (tiles, tiles, 6)
 
-    # Separable 1D pixel axes (avoids allocating (H, W, 6) float64 meshgrid)
-    py = (((np.arange(height, dtype=np.float64) + 0.5) / height) * 2.0 - 1.0)[:, None]
-    px = (((np.arange(width, dtype=np.float64) + 0.5) / width) * 2.0 - 1.0)[None, :]
+    # Separable 1D pixel axes in float32 (avoids allocating 64-bit planes)
+    py = (((np.arange(height, dtype=np.float32) + np.float32(0.5)) / np.float32(height)) * np.float32(2.0) - np.float32(1.0))[:, None]
+    px = (((np.arange(width, dtype=np.float32) + np.float32(0.5)) / np.float32(width)) * np.float32(2.0) - np.float32(1.0))[None, :]
+    px2 = px * px
+    py2 = py * py
+    pxpy = px * py
 
     def _field(ratio: np.ndarray):
         valid = usable & np.isfinite(ratio) & (ratio > 0)
@@ -425,16 +431,7 @@ def flatten_chromatic_sky(
             return np.ones((height, width), dtype=np.float32), float("nan"), 0
         A = BASIS_T[valid]
         yv = ratio[valid]
-        # Tukey-bisquare IRLS over the quadratic basis: extended nebulosity
-        # bends its tiles' sky ratios and a plain lstsq follows the bump
-        # (measured: a 3x-sky H-alpha blob cost 15-20 % of its own flux);
-        # bisquare downweights those tiles and keeps the smooth vignetting
-        # field.  (The luminance-half sky selection was tried first and is
-        # BIASED under the very vignetting being corrected — the dimmed
-        # edges ARE the "darker half", so the fit never saw the centre.)
         w = np.ones(yv.shape[0])
-        # start from the CONSTANT median, not from lstsq: a least-squares
-        # start bends toward a big nebula before the weights can react
         coef = np.zeros(A.shape[1])
         coef[0] = float(np.median(yv))
         for _ in range(12):
@@ -453,15 +450,15 @@ def flatten_chromatic_sky(
         kept = w > 0
         target = float(np.median(yv[kept])) if kept.any() else float("nan")
         field = (
-            coef[0]
-            + coef[1] * px
-            + coef[2] * py
-            + coef[3] * (px * px)
-            + coef[4] * (py * py)
-            + coef[5] * (px * py)
+            np.float32(coef[0])
+            + np.float32(coef[1]) * px
+            + np.float32(coef[2]) * py
+            + np.float32(coef[3]) * px2
+            + np.float32(coef[4]) * py2
+            + np.float32(coef[5]) * pxpy
         )
-        gain = np.clip(target / np.maximum(field, 1e-6), 1.0 / max_gain, max_gain)
-        return gain.astype(np.float32), target, int(kept.sum())
+        gain = np.clip(np.float32(target) / np.maximum(field, np.float32(1e-6)), np.float32(1.0 / max_gain), np.float32(max_gain))
+        return gain.astype(np.float32, copy=False), target, int(kept.sum())
 
     gain_r, target_r, kept_r = _field(ratio_r)
     gain_b, target_b, kept_b = _field(ratio_b)
@@ -501,6 +498,15 @@ def despike_isolated_impulses(
     arr = np.asarray(rgb, dtype=np.float32)
     if arr.ndim != 3 or arr.shape[2] != 3:
         raise ValueError(f"Expected RGB (H, W, 3), got {arr.shape}.")
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+        if _rs is not None:
+            return _rs.despike_isolated_impulses_rs(
+                np.ascontiguousarray(arr, dtype=np.float32), float(sigma_thr)
+            )
+    except Exception:
+        pass
     out = arr.copy()
     total_repaired = 0
     for c in range(3):
@@ -544,28 +550,66 @@ def _measure_rgb_channel_centroids(
     import cv2
 
     h, w, _ = hwc.shape
-    R = hwc[..., 0].astype(np.float64)
-    G = hwc[..., 1].astype(np.float64)
-    B = hwc[..., 2].astype(np.float64)
-    fin_g = np.isfinite(G)
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
+    G_f32 = np.ascontiguousarray(hwc[..., 1], dtype=np.float32)
+    fin_g = np.isfinite(G_f32)
     if int(fin_g.sum()) < 64:
         empty = np.empty((0, 2), dtype=np.float64)
         return (empty, empty, 0, empty) if return_xy else (empty, empty, 0)
-    fill_g = float(np.median(G[fin_g]))
-    g_safe = np.where(fin_g, G, fill_g).astype(np.float32)
+    if _rs is not None:
+        _fg_m, _ = _rs.median_mad_f32_rs(G_f32)
+        fill_g = float(_fg_m) if np.isfinite(_fg_m) else 0.0
+    else:
+        fill_g = float(np.median(G_f32[fin_g]))
+    g_safe = np.where(fin_g, G_f32, fill_g).astype(np.float32)
     small = cv2.resize(g_safe, (max(8, w // 4), max(8, h // 4)), interpolation=cv2.INTER_AREA)
     bg15 = cv2.resize(cv2.medianBlur(small, 3), (w, h), interpolation=cv2.INTER_LINEAR)
     hp = cv2.GaussianBlur(g_safe - bg15, (0, 0), sigmaX=1.2)
     step = 2 if max(h, w) >= 1024 else 1
-    hp_sub = hp[::step, ::step]
-    p75 = float(np.percentile(hp_sub, 75.0))
-    sky_hp = hp_sub[hp_sub <= p75]
-    sig = max(1.4826 * float(np.median(np.abs(sky_hp - np.median(sky_hp)))), 0.5)
+    hp_sub = np.ascontiguousarray(hp[::step, ::step], dtype=np.float32)
+    if _rs is not None:
+        p75 = float(_rs.percentile_f32_rs(hp_sub, 75.0))
+        sky_hp = np.ascontiguousarray(np.where(hp_sub <= p75, hp_sub, np.nan), dtype=np.float32)
+        _m_s, _sig_s = _rs.median_mad_f32_rs(sky_hp)
+        sig = max(float(_sig_s) if np.isfinite(_sig_s) else 0.0, 0.5)
+    else:
+        p75 = float(np.percentile(hp_sub, 75.0))
+        sky_hp = hp_sub[hp_sub <= p75]
+        sig = max(1.4826 * float(np.median(np.abs(sky_hp - np.median(sky_hp)))), 0.5)
     det = (hp > 15.0 * sig).astype(np.uint8)
     n_l, _, st, cen = cv2.connectedComponentsWithStats(det, 8)
     g_max = float(np.max(g_safe))
     sat_cut = 55000.0 if g_max > 20000.0 else float("inf")
 
+    if _rs is not None:
+        centers = [
+            (float(round(cen[i, 0])), float(round(cen[i, 1])))
+            for i in range(1, n_l)
+            if 4 <= int(st[i, cv2.CC_STAT_AREA]) <= 250
+        ]
+        if not centers:
+            empty = np.empty((0, 2), dtype=np.float64)
+            return (empty, empty, 0, empty) if return_xy else (empty, empty, 0)
+        centers_arr = np.asarray(centers, dtype=np.float64).reshape(-1, 2)
+        rg_a, bg_a, xy_a = _rs.measure_rgb_centroid_offsets_rs(
+            np.ascontiguousarray(hwc, dtype=np.float32), centers_arr, float(sat_cut)
+        )
+        rg_a = np.asarray(rg_a, dtype=np.float64)
+        bg_a = np.asarray(bg_a, dtype=np.float64)
+        xy_a = np.asarray(xy_a, dtype=np.float64)
+        n_used = int(rg_a.shape[0])
+        if return_xy:
+            return rg_a, bg_a, n_used, xy_a
+        return rg_a, bg_a, n_used
+
+    R = hwc[..., 0].astype(np.float64)
+    G = hwc[..., 1].astype(np.float64)
+    B = hwc[..., 2].astype(np.float64)
     rg_pts: list[tuple[float, float]] = []
     bg_pts: list[tuple[float, float]] = []
     xy_pts: list[tuple[float, float]] = []
@@ -735,6 +779,33 @@ def align_rgb_channels_subpixel(
         return arr.copy(), info
 
     def _median_star_radius(hwc: np.ndarray) -> float:
+        if xy_pts.shape[0] >= 4:
+            lum_r = (
+                0.2126 * hwc[..., 0] + 0.7152 * hwc[..., 1] + 0.0722 * hwc[..., 2]
+            ).astype(np.float32)
+            half = 5
+            fwhms: list[float] = []
+            step_s = max(1, xy_pts.shape[0] // 64)
+            yy_k, xx_k = np.mgrid[-half : half + 1, -half : half + 1].astype(np.float64)
+            rr_k2 = xx_k * xx_k + yy_k * yy_k
+            for sx, sy in xy_pts[::step_s][:64]:
+                xi, yi = int(round(float(sx))), int(round(float(sy)))
+                if xi < half or yi < half or xi + half >= w or yi + half >= h:
+                    continue
+                patch = lum_r[yi - half : yi + half + 1, xi - half : xi + half + 1]
+                if not np.isfinite(patch).all():
+                    continue
+                bg_p = float(np.percentile(patch, 20.0))
+                w_p = np.maximum(patch.astype(np.float64) - bg_p, 0.0)
+                s_p = float(w_p.sum())
+                if s_p <= 0.0:
+                    continue
+                mx_p = float((w_p * xx_k).sum() / s_p)
+                my_p = float((w_p * yy_k).sum() / s_p)
+                r2 = max(float((w_p * rr_k2).sum() / s_p) - mx_p * mx_p - my_p * my_p, 0.0)
+                fwhms.append(2.35482 * float(np.sqrt(0.5 * r2)))
+            if len(fwhms) >= 4:
+                return float(np.median(fwhms))
         try:
             from astrostack.qc.beauty_metrics import measure_master
             mm = measure_master(np.ascontiguousarray(np.moveaxis(hwc, 2, 0)))
@@ -819,42 +890,65 @@ def suppress_star_chromatic_fringe(
     if int(fin_all.sum()) < 64:
         return arr.copy(), 0
 
-    med_rgb = np.array(
-        [float(np.nanmedian(arr[..., c])) if np.isfinite(arr[..., c]).any() else 0.0 for c in range(3)],
-        dtype=np.float32,
-    )
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
+    if _rs is not None:
+        _med_c = [float(_rs.median_mad_f32_rs(np.ascontiguousarray(arr[..., c], dtype=np.float32))[0]) for c in range(3)]
+        med_rgb = np.array([m if np.isfinite(m) else 0.0 for m in _med_c], dtype=np.float32)
+    else:
+        med_rgb = np.array(
+            [float(np.nanmedian(arr[..., c])) if np.isfinite(arr[..., c]).any() else 0.0 for c in range(3)],
+            dtype=np.float32,
+        )
     safe = np.where(np.isfinite(arr), arr, med_rgb[None, None, :]).astype(np.float32)
+
+    from concurrent.futures import ThreadPoolExecutor
 
     # Local 8x-downsampled median sky+nebula surface per channel (~40 px kernel):
     # tracks nebular filaments while staying immune to 15-20 px bloated star aprons.
     bg_local = np.empty_like(safe)
     sh, sw = max(8, h // 8), max(8, w // 8)
-    for c in range(3):
+    def _bg_loc_ch(c: int) -> None:
         sm_c = cv2.resize(safe[..., c], (sw, sh), interpolation=cv2.INTER_AREA)
         bg_local[..., c] = cv2.resize(cv2.medianBlur(sm_c, 5), (w, h), interpolation=cv2.INTER_LINEAR)
+
+    with ThreadPoolExecutor(max_workers=3) as _pool:
+        list(_pool.map(_bg_loc_ch, range(3)))
 
     lum = (0.2126 * safe[..., 0] + 0.7152 * safe[..., 1] + 0.0722 * safe[..., 2]).astype(np.float32)
     bg_l = (0.2126 * bg_local[..., 0] + 0.7152 * bg_local[..., 1] + 0.0722 * bg_local[..., 2]).astype(np.float32)
     lum_s = np.maximum(lum - bg_l, 0.0).astype(np.float32)
-    hp_psf = cv2.GaussianBlur(lum_s, (0, 0), sigmaX=1.2)
+
+    def _branch_tight():
+        l_hp = np.maximum(lum - cv2.GaussianBlur(lum, (0, 0), sigmaX=4.5), 0.0).astype(np.float32)
+        h_t = cv2.GaussianBlur(l_hp, (0, 0), sigmaX=1.1)
+        ls_t = cv2.boxFilter(np.abs(h_t), -1, (31, 31), borderType=cv2.BORDER_REFLECT) * np.float32(1.4826 * 1.25)
+        return h_t, ls_t
+
+    with ThreadPoolExecutor(max_workers=2) as _pool:
+        _f_tight = _pool.submit(_branch_tight)
+        hp_psf = cv2.GaussianBlur(lum_s, (0, 0), sigmaX=1.2)
+        local_sig_raw = cv2.boxFilter(np.abs(hp_psf), -1, (31, 31), borderType=cv2.BORDER_REFLECT) * np.float32(1.4826 * 1.25)
+        hp_tight, lsig_tight_raw = _f_tight.result()
+
     step = 2 if max(h, w) >= 1024 else 1
-    hp_sub = hp_psf[::step, ::step]
-    p70 = float(np.percentile(hp_sub, 70.0))
-    sky_hp = hp_sub[hp_sub <= p70]
-    sig_psf = max(1.4826 * float(np.median(np.abs(sky_hp - np.median(sky_hp)))), 1e-3)
-    local_sig = np.maximum(
-        cv2.boxFilter(np.abs(hp_psf), -1, (31, 31), borderType=cv2.BORDER_REFLECT) * 1.4826 * 1.25,
-        sig_psf,
-    )
+    hp_sub = np.ascontiguousarray(hp_psf[::step, ::step], dtype=np.float32)
+    if _rs is not None:
+        p70 = float(_rs.percentile_f32_rs(hp_sub, 70.0))
+        sky_hp = np.ascontiguousarray(np.where(hp_sub <= p70, hp_sub, np.nan), dtype=np.float32)
+        _, _sp = _rs.median_mad_f32_rs(sky_hp)
+        sig_psf = max(float(_sp) if np.isfinite(_sp) else 0.0, 1e-3)
+    else:
+        p70 = float(np.percentile(hp_sub, 70.0))
+        sky_hp = hp_sub[hp_sub <= p70]
+        sig_psf = max(1.4826 * float(np.median(np.abs(sky_hp - np.median(sky_hp)))), 1e-3)
+    local_sig = np.maximum(local_sig_raw, sig_psf)
+    lsig_tight = np.maximum(lsig_tight_raw, sig_psf)
     det_bg = (hp_psf > 5.5 * sig_psf) & (hp_psf > 5.0 * local_sig)
-    # Union with tight 4.5 px DoG detector so embedded stars on bright steep H-alpha ridges
-    # are still detected even where nebula variance lifts local_sig.
-    lum_hp = np.maximum(lum - cv2.GaussianBlur(lum, (0, 0), sigmaX=4.5), 0.0).astype(np.float32)
-    hp_tight = cv2.GaussianBlur(lum_hp, (0, 0), sigmaX=1.1)
-    lsig_tight = np.maximum(
-        cv2.boxFilter(np.abs(hp_tight), -1, (31, 31), borderType=cv2.BORDER_REFLECT) * 1.4826 * 1.25,
-        sig_psf,
-    )
     det = (det_bg | ((hp_tight > 5.5 * sig_psf) & (hp_tight > 4.0 * lsig_tight))).astype(np.uint8)
     if not det.any():
         return arr.copy(), 0
@@ -863,37 +957,60 @@ def suppress_star_chromatic_fringe(
     sat_limit = 42000.0 if img_max > 20000.0 else float("inf")
     unsat = np.max(safe, axis=2) < sat_limit
 
-    # Tight FWHM core shield (<= 2.5 px for unsaturated stars, plus saturated plateaus)
     k13 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
-    loc_peak = cv2.dilate(lum_s, k13)
-    core_seed = ((det > 0) & ((lum_s > 0.28 * loc_peak) | (~unsat))).astype(np.float32)
-    core_prot = np.clip(cv2.GaussianBlur(core_seed, (0, 0), sigmaX=0.8) * 1.2, 0.0, 1.0)
-
-    # Wide star-skirt envelope (r ~ 4..12 px; wider for bright >25 sigma stars)
-    bright_det = (det > 0) & (lum_s > 25.0 * sig_psf)
     k17 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
     k23 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23))
-    halo_seed = cv2.dilate(det, k17).astype(np.float32)
-    if bright_det.any():
-        halo_seed = np.maximum(halo_seed, cv2.dilate(bright_det.astype(np.uint8), k23).astype(np.float32))
-    halo_mask = np.clip(cv2.GaussianBlur(halo_seed, (0, 0), sigmaX=2.8) * 1.65, 0.0, 1.0)
+    bright_det = (det > 0) & (lum_s > 25.0 * sig_psf)
+    with ThreadPoolExecutor(max_workers=3) as _pool:
+        _f_peak = _pool.submit(cv2.dilate, lum_s, k13)
+        _f_h17 = _pool.submit(cv2.dilate, det, k17)
+        _f_h23 = _pool.submit(cv2.dilate, bright_det.astype(np.uint8), k23) if bright_det.any() else None
+        loc_peak = _f_peak.result()
+        halo_seed = _f_h17.result().astype(np.float32)
+        if _f_h23 is not None:
+            halo_seed = np.maximum(halo_seed, _f_h23.result().astype(np.float32))
+
+    core_seed = ((det > 0) & ((lum_s > 0.28 * loc_peak) | (~unsat))).astype(np.float32)
+    with ThreadPoolExecutor(max_workers=2) as _pool:
+        _f_cp = _pool.submit(cv2.GaussianBlur, core_seed, (0, 0), 0.8)
+        _f_hm = _pool.submit(cv2.GaussianBlur, halo_seed, (0, 0), 2.8)
+        core_prot = np.clip(_f_cp.result() * 1.2, 0.0, 1.0)
+        halo_mask = np.clip(_f_hm.result() * 1.65, 0.0, 1.0)
     annulus_w = np.clip(halo_mask - 0.95 * core_prot, 0.0, 1.0).astype(np.float32)
 
-    sig_g = max(1.4826 * float(np.median(np.abs(safe[..., 1] - float(np.median(safe[..., 1]))))), sig_psf)
-    # Conservative star-excluded local sky/nebula floor: bridge outside star halos ONLY
-    # where genuine extended nebula exists (so star-tail wings on empty sky never leak in).
     sub_s = safe[::step, ::step]
-    sky_rgb = np.array([float(np.percentile(sub_s[..., c], 20.0)) for c in range(3)], dtype=np.float32)
+    if _rs is not None:
+        _, _sg_f = _rs.median_mad_f32_rs(np.ascontiguousarray(safe[..., 1], dtype=np.float32))
+        sig_g = max(float(_sg_f) if np.isfinite(_sg_f) else 0.0, sig_psf)
+        sky_rgb = np.array(
+            [
+                float(_rs.percentile_f32_rs(np.ascontiguousarray(sub_s[..., c], dtype=np.float32), 20.0))
+                for c in range(3)
+            ],
+            dtype=np.float32,
+        )
+    else:
+        sig_g = max(1.4826 * float(np.median(np.abs(safe[..., 1] - float(np.median(safe[..., 1]))))), sig_psf)
+        sky_rgb = np.array([float(np.percentile(sub_s[..., c], 20.0)) for c in range(3)], dtype=np.float32)
     bg_cons = bg_local.copy()
     has_neb_bg = np.max(bg_local - sky_rgb[None, None, :], axis=2) > 8.0 * sig_g
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _gblur(plane: np.ndarray, sx: float) -> np.ndarray:
+        return cv2.GaussianBlur(plane, (0, 0), sigmaX=sx)
+
     if has_neb_bg.any():
         w_neb = (fin_all & (halo_mask < 0.05)).astype(np.float32)
-        den_neb = cv2.GaussianBlur(w_neb, (0, 0), sigmaX=4.5)
-        has_neb = has_neb_bg & (den_neb > 1e-3)
-        for c in range(3):
-            num_neb = cv2.GaussianBlur(w_neb * safe[..., c], (0, 0), sigmaX=4.5)
-            neb_surf = np.where(has_neb, num_neb / np.maximum(den_neb, 1e-6), bg_local[..., c])
-            bg_cons[..., c] = np.where(has_neb_bg, np.maximum(bg_local[..., c], neb_surf), bg_local[..., c])
+        with ThreadPoolExecutor(max_workers=4) as _pool:
+            _f_dn = _pool.submit(_gblur, w_neb, 4.5)
+            _f_nc = [_pool.submit(_gblur, w_neb * safe[..., c], 4.5) for c in range(3)]
+            den_neb = _f_dn.result()
+            has_neb = has_neb_bg & (den_neb > 1e-3)
+            den_n_safe = np.maximum(den_neb, 1e-6)
+            for c in range(3):
+                num_neb = _f_nc[c].result()
+                neb_surf = np.where(has_neb, num_neb / den_n_safe, bg_local[..., c])
+                bg_cons[..., c] = np.where(has_neb_bg, np.maximum(bg_local[..., c], neb_surf), bg_local[..., c])
         # On convex bright red H-alpha ridges (e.g. M42 Trapezium), reconstruct the G
         # ridge hump outside tight star cores (5x5) and lift R by local neb_R/G.
         neb_ex_r = np.maximum(bg_cons[..., 0] - sky_rgb[0], 0.0)
@@ -902,8 +1019,11 @@ def suppress_star_chromatic_fringe(
         if in_red_neb.any():
             core_tight = cv2.dilate((core_seed > 0).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
             w_inner = (fin_all & (~core_tight)).astype(np.float32)
-            den_in = cv2.GaussianBlur(w_inner, (0, 0), sigmaX=1.6)
-            g_in = cv2.GaussianBlur(w_inner * safe[..., 1], (0, 0), sigmaX=1.6)
+            with ThreadPoolExecutor(max_workers=2) as _pool:
+                _f_di = _pool.submit(_gblur, w_inner, 1.6)
+                _f_gi = _pool.submit(_gblur, w_inner * safe[..., 1], 1.6)
+                den_in = _f_di.result()
+                g_in = _f_gi.result()
             g_ridge = np.where(den_in > 1e-3, g_in / np.maximum(den_in, 1e-6), bg_cons[..., 1])
             neb_rg = np.clip(neb_ex_r / np.maximum(neb_ex_g, sig_g), 1.0, 6.0)
             delta_neb_g = np.maximum(g_ridge - bg_cons[..., 1], 0.0)
@@ -917,13 +1037,19 @@ def suppress_star_chromatic_fringe(
     w_core = inner_core.astype(np.float32)
     w_shoulder = ((cv2.dilate(det, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0) & g_valid).astype(np.float32)
 
-    den_core = cv2.GaussianBlur(w_core * S[..., 1], (0, 0), sigmaX=5.5)
-    num_r_core = cv2.GaussianBlur(w_core * S[..., 0], (0, 0), sigmaX=5.5)
-    num_b_core = cv2.GaussianBlur(w_core * S[..., 2], (0, 0), sigmaX=5.5)
-
-    den_sh = cv2.GaussianBlur(w_shoulder * S[..., 1], (0, 0), sigmaX=7.0)
-    num_r_sh = cv2.GaussianBlur(w_shoulder * S[..., 0], (0, 0), sigmaX=7.0)
-    num_b_sh = cv2.GaussianBlur(w_shoulder * S[..., 2], (0, 0), sigmaX=7.0)
+    with ThreadPoolExecutor(max_workers=4) as _pool:
+        _f_dc = _pool.submit(_gblur, w_core * S[..., 1], 5.5)
+        _f_rc = _pool.submit(_gblur, w_core * S[..., 0], 5.5)
+        _f_bc = _pool.submit(_gblur, w_core * S[..., 2], 5.5)
+        _f_ds = _pool.submit(_gblur, w_shoulder * S[..., 1], 7.0)
+        _f_rs = _pool.submit(_gblur, w_shoulder * S[..., 0], 7.0)
+        _f_bs = _pool.submit(_gblur, w_shoulder * S[..., 2], 7.0)
+        den_core = _f_dc.result()
+        num_r_core = _f_rc.result()
+        num_b_core = _f_bc.result()
+        den_sh = _f_ds.result()
+        num_r_sh = _f_rs.result()
+        num_b_sh = _f_bs.result()
 
     use_core = den_core > 0.05 * np.maximum(den_sh, 1e-4)
     den_ref = np.where(use_core, den_core, den_sh)
@@ -934,6 +1060,23 @@ def suppress_star_chromatic_fringe(
     # never over-cut Red into a gray-green ring around the star skirt.
     rg_ref = np.where(has_ref, np.clip(num_r / np.maximum(den_ref, 1e-6), 0.92, 3.5), 1.0).astype(np.float32)
     bg_ref = np.where(has_ref, np.clip(num_b / np.maximum(den_ref, 1e-6), 0.35, 3.5), 1.0).astype(np.float32)
+
+    if _rs is not None:
+        min_abs_adj = 0.5 if img_max > 20.0 else 1e-4
+        ann_eff = np.where(has_ref, annulus_w, np.float32(0.0)).astype(np.float32)
+        return _rs.apply_fringe_clamp_rs(
+            np.ascontiguousarray(arr, dtype=np.float32),
+            np.ascontiguousarray(safe, dtype=np.float32),
+            np.ascontiguousarray(bg_cons, dtype=np.float32),
+            np.ascontiguousarray(rg_ref, dtype=np.float32),
+            np.ascontiguousarray(bg_ref, dtype=np.float32),
+            np.ascontiguousarray(ann_eff, dtype=np.float32),
+            float(sig_psf),
+            float(r_tol),
+            float(b_tol),
+            float(strength),
+            float(min_abs_adj),
+        )
 
     s_g_pos = np.maximum(S[..., 1], 0.0)
     active = (

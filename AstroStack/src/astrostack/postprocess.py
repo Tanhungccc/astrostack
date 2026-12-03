@@ -1135,12 +1135,30 @@ def extended_object_mask(image: np.ndarray, *, k: float = 2.0,
 
     img = np.asarray(image, dtype=np.float32)
     finite = np.isfinite(img)
-    vals = img[finite]
-    if vals.size == 0:
+    if not finite.any():
         return np.zeros(img.shape, dtype=bool)
-    vals_sub = vals[::4] if vals.size > 262_144 else vals
-    med = float(np.median(vals_sub))
-    rs_raw = 1.4826 * float(np.median(np.abs(vals_sub - med)))
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
+    if _rs is not None:
+        _all_fin = bool(np.all(finite))
+        if img.size > 262_144:
+            _probe = np.ascontiguousarray(
+                img.ravel()[::4] if _all_fin else img[finite][::4], dtype=np.float32
+            )
+        else:
+            _probe = np.ascontiguousarray(img, dtype=np.float32)
+        med_f, rs_raw_f = _rs.median_mad_f32_rs(_probe)
+        med = float(med_f) if np.isfinite(med_f) else 0.0
+        rs_raw = float(rs_raw_f) if np.isfinite(rs_raw_f) else 0.0
+    else:
+        vals = img[finite]
+        vals_sub = vals[::4] if vals.size > 262_144 else vals
+        med = float(np.median(vals_sub))
+        rs_raw = 1.4826 * float(np.median(np.abs(vals_sub - med)))
     if rs_raw <= 0:
         return np.zeros(img.shape, dtype=bool)
     filled = np.where(finite, img, med).astype(np.float32)
@@ -1193,26 +1211,52 @@ def extended_object_mask(image: np.ndarray, *, k: float = 2.0,
                 break
             sw = np.sqrt(wt)
             coef, *_ = np.linalg.lstsq(A * sw[:, None], zv * sw, rcond=None)
-        py = (np.arange(h, dtype=np.float64) / max(h - 1, 1) * 2.0 - 1.0)[:, None]
-        px = (np.arange(w, dtype=np.float64) / max(w - 1, 1) * 2.0 - 1.0)[None, :]
+        py = (np.arange(h, dtype=np.float32) / max(h - 1, 1) * np.float32(2.0) - np.float32(1.0))[:, None]
+        px = (np.arange(w, dtype=np.float32) / max(w - 1, 1) * np.float32(2.0) - np.float32(1.0))[None, :]
+        px2 = px * px
+        py2 = py * py
         base = (
-            coef[0] + coef[1] * px + coef[2] * py
-            + coef[3] * px * px + coef[4] * py * py + coef[5] * px * py
-            + coef[6] * (px ** 3) + coef[7] * (px * px) * py
-            + coef[8] * px * (py * py) + coef[9] * (py ** 3)
-        ).astype(np.float32)
+            np.float32(coef[0]) + np.float32(coef[1]) * px + np.float32(coef[2]) * py
+            + np.float32(coef[3]) * px2 + np.float32(coef[4]) * py2 + np.float32(coef[5]) * px * py
+            + np.float32(coef[6]) * (px2 * px) + np.float32(coef[7]) * px2 * py
+            + np.float32(coef[8]) * px * py2 + np.float32(coef[9]) * (py2 * py)
+        )
         resid = level - base
     else:
         resid = level - float(k) * 0.0 - med
-    rfin = resid[finite]
-    rfin_sub = rfin[::4] if rfin.size > 262_144 else rfin
-    rmed = float(np.median(rfin_sub))
-    rsky = rfin_sub[rfin_sub <= float(np.percentile(rfin_sub, 65))]
-    rs_sm = (
-        1.4826 * float(np.median(np.abs(rsky - float(np.median(rsky)))))
-        if rsky.size
-        else 0.0
-    )
+    if _rs is not None:
+        _all_fin = bool(np.all(finite))
+        if resid.size > 262_144:
+            _rprobe = np.ascontiguousarray(
+                resid.ravel()[::4] if _all_fin else resid[finite][::4],
+                dtype=np.float32,
+            )
+        else:
+            _rprobe = np.ascontiguousarray(
+                resid if _all_fin else np.where(finite, resid, np.nan),
+                dtype=np.float32,
+            )
+        rmed_f, _ = _rs.median_mad_f32_rs(_rprobe)
+        rmed = float(rmed_f) if np.isfinite(rmed_f) else 0.0
+        p65 = float(_rs.percentile_f32_rs(_rprobe, 65.0))
+        if np.isfinite(p65):
+            rsky = np.ascontiguousarray(
+                np.where(_rprobe <= p65, _rprobe, np.nan), dtype=np.float32
+            )
+            _, rs_sm_f = _rs.median_mad_f32_rs(rsky)
+            rs_sm = float(rs_sm_f) if np.isfinite(rs_sm_f) else 0.0
+        else:
+            rs_sm = 0.0
+    else:
+        rfin = resid[finite]
+        rfin_sub = rfin[::4] if rfin.size > 262_144 else rfin
+        rmed = float(np.median(rfin_sub))
+        rsky = rfin_sub[rfin_sub <= float(np.percentile(rfin_sub, 65))]
+        rs_sm = (
+            1.4826 * float(np.median(np.abs(rsky - float(np.median(rsky)))))
+            if rsky.size
+            else 0.0
+        )
     m = (resid > rmed + max(4.5 * rs_sm, 0.65 * rs_raw)) & finite
     if dilate and dilate > 1:
         k = int(dilate)
@@ -1223,6 +1267,93 @@ def extended_object_mask(image: np.ndarray, *, k: float = 2.0,
                 m, structure=np.ones((k, k), bool)
             )
     return m
+
+
+def apply_tiled_background_in_memory(
+    data: np.ndarray,
+    header=None,
+    *,
+    background_tile: int = 256,
+) -> tuple[np.ndarray, object | None]:
+    """In-memory equivalent of ``process_background_and_noise(..., background_model='tiled', denoise=False)``.
+
+    Removes the tiled 2-D sky surface per channel while preserving the median sky
+    level (Card 150 contract) and masking extended nebulosity via
+    ``extended_object_mask``. Avoids redundant FITS disk roundtrips in
+    ``run_auto_finish``.
+    """
+    from astrostack.background import tiled_background
+
+    arr = np.asarray(data, dtype=np.float32)
+    is_mono = arr.ndim == 2
+    if is_mono:
+        planes_in = arr[None, ...]
+    elif arr.ndim == 3 and arr.shape[0] == 3 and arr.shape[-1] != 3:
+        planes_in = arr
+    else:
+        raise StackError(
+            f"apply_tiled_background_in_memory expected (H,W) or (3,H,W), got {arr.shape}."
+        )
+
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
+
+    n_ch, h, w = planes_in.shape
+    out_planes = np.empty((n_ch, h, w), dtype=np.float32)
+    noise_sigmas: list[float] = [0.0] * n_ch
+
+    def _process_ch(ch: int) -> None:
+        plane = np.ascontiguousarray(planes_in[ch], dtype=np.float32)
+        if _rs is not None:
+            _pm, _ps = _rs.median_mad_f32_rs(plane)
+            noise_sigmas[ch] = float(_ps) if np.isfinite(_ps) else 0.0
+        else:
+            fin = plane[np.isfinite(plane)]
+            if fin.size:
+                _m = float(np.median(fin))
+                noise_sigmas[ch] = 1.4826 * float(np.median(np.abs(fin - _m)))
+            else:
+                noise_sigmas[ch] = 0.0
+        obj_mask = extended_object_mask(plane)
+        region_bg = tiled_background(
+            plane,
+            tile_size=int(background_tile),
+            sigma_clip=3.0,
+            mask=obj_mask,
+        )
+        if _rs is not None:
+            _bm, _ = _rs.median_mad_f32_rs(np.ascontiguousarray(region_bg, dtype=np.float32))
+            bg_med = float(_bm) if np.isfinite(_bm) else float(np.median(region_bg))
+        else:
+            bg_med = float(np.median(region_bg))
+        out_planes[ch] = (plane - (region_bg - bg_med)).astype(np.float32)
+
+    if n_ch > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=n_ch) as _pool:
+            list(_pool.map(_process_ch, range(n_ch)))
+    else:
+        _process_ch(0)
+
+    out_arr = out_planes[0] if is_mono else out_planes
+    out_hdr = header.copy() if header is not None else None
+    if out_hdr is not None:
+        for key in ("BSCALE", "BZERO", "BLANK", "CHECKSUM", "DATASUM"):
+            out_hdr.remove(key, ignore_missing=True, remove_all=True)
+        out_hdr["BGPROC"] = ("TILED", "Tiled background removed")
+        out_hdr["NOISEMTH"] = ("NONE", "Noise left untouched (denoise=False)")
+        out_hdr["GHSTMASK"] = ("NONE", "Ghost/scattered-light mask applied before background step")
+        out_hdr["TRNSMASK"] = ("NONE", "Transient (cosmic-ray/trail) mask applied before background step")
+        for idx, ns in enumerate(noise_sigmas, start=1):
+            out_hdr[f"BGX{idx}"] = (0.0, f"Channel {idx} tiled background")
+            out_hdr[f"BGY{idx}"] = (0.0, f"Channel {idx} tiled background")
+            out_hdr[f"NOISE{idx}"] = (float(ns), f"Channel {idx} noise sigma")
+    return out_arr, out_hdr
 
 
 def process_background_and_noise(
@@ -1868,3 +1999,6 @@ def process_background_and_noise(
         raise StackError(
             f"Could not post-process background/noise in {source}: {exc}"
         ) from exc
+
+
+process_background_and_noise._is_astrostack_native = True  # type: ignore[attr-defined]

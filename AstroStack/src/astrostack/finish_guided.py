@@ -688,19 +688,35 @@ def recurrence_map(lum: np.ndarray) -> tuple[np.ndarray, float]:
 
         bg_local = uniform_filter(L, 51, mode="nearest")
     dev = Ls - bg_local
-    fin = np.isfinite(dev)
-    vals = dev[fin]
-    if vals.size:
-        med_d = float(np.median(vals))
-        mad_d = 1.4826 * float(np.median(np.abs(vals - med_d)))
-        inliers = vals[np.abs(vals - med_d) <= 2.5 * max(mad_d, 1e-6)]
-        noise = (
-            1.4826 * float(np.median(np.abs(inliers - float(np.median(inliers)))))
-            if inliers.size
-            else max(mad_d, 1e-6)
-        )
+    _rs = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs = get_finish_rust()
+    except Exception:
+        _rs = None
+    if _rs is not None:
+        med_d, mad_d = _rs.median_mad_f32_rs(np.ascontiguousarray(dev, dtype=np.float32))
+        if np.isfinite(med_d):
+            thr_in = 2.5 * max(float(mad_d), 1e-6)
+            inl_arr = np.where(np.isfinite(dev) & (np.abs(dev - float(med_d)) <= thr_in), dev, np.nan)
+            _m_i, _s_i = _rs.median_mad_f32_rs(np.ascontiguousarray(inl_arr, dtype=np.float32))
+            noise = float(_s_i) if np.isfinite(_m_i) else max(float(mad_d), 1e-6)
+        else:
+            noise = 1.0
     else:
-        noise = 1.0
+        fin = np.isfinite(dev)
+        vals = dev[fin]
+        if vals.size:
+            med_d = float(np.median(vals))
+            mad_d = 1.4826 * float(np.median(np.abs(vals - med_d)))
+            inliers = vals[np.abs(vals - med_d) <= 2.5 * max(mad_d, 1e-6)]
+            noise = (
+                1.4826 * float(np.median(np.abs(inliers - float(np.median(inliers)))))
+                if inliers.size
+                else max(mad_d, 1e-6)
+            )
+        else:
+            noise = 1.0
     det = (dev > 2.8 * max(noise, 1e-6)).astype(np.float32)
     det = _gauss_2d(det, 2.0)
     return np.clip(det * 3.0, 0, 1).astype(np.float32), float(noise)
@@ -821,13 +837,25 @@ def guided_finish_pass(rgb: np.ndarray, protect: np.ndarray) -> np.ndarray:
     delta = np.zeros_like(L, dtype=np.float32)
     # 2-scale Starlet wavelet shrink (step 1 & step 2) outside `protect`:
     # cleans 1-2 px salt/pepper and 2-4 px Bayer grain without widening FWHM.
+    _rs_g = None
+    try:
+        from astrostack_core_rs import get_finish_rust
+        _rs_g = get_finish_rust()
+    except Exception:
+        _rs_g = None
     if int(inv.sum()) > 100:
         for step, k_thr, amount in ((1, 3.0, 0.70), (2, 2.3, 1.0)):
             c_next = _atrous_smooth_1d(c_cur, step)
             w = c_cur - c_next
-            wi = w[inv]
-            med_w = float(np.median(wi))
-            sig = 1.4826 * float(np.median(np.abs(wi - med_w)))
+            if _rs_g is not None:
+                _wm, _ws = _rs_g.median_mad_f32_rs(
+                    np.ascontiguousarray(np.where(inv, w, np.nan), dtype=np.float32)
+                )
+                sig = float(_ws) if np.isfinite(_ws) else 0.0
+            else:
+                wi = w[inv]
+                med_w = float(np.median(wi))
+                sig = 1.4826 * float(np.median(np.abs(wi - med_w)))
             shrink = np.sign(w) * np.maximum(np.abs(w) - k_thr * sig, 0.0)
             delta += np.float32(amount) * (shrink - w)
             c_cur = c_next
