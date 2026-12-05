@@ -75,8 +75,11 @@ class ServiceOptions:
     finish_denoiser: str = "alcyone"         # "alcyone" / "auto" / "onnx" / "nlmeans"
     finish_denoise_luma: bool = True
     finish_chroma_flatten: bool = True
-    export_format: str = "none"              # none / jpg / png / both
+    export_format: str = "none"              # none / jpg / png / tiff / both / fits
     export_saturation_boost: float = 1.15
+    nafnet_starless: bool = False          # AP-36c.1: NAFNet v3c.1 Dual-Range starless + Exact Unscreen
+    export_starless: bool = False          # AP-14: also write _starless companion file
+    nafnet_use_gpu: bool = True            # GPU preference forwarded to NAFNet ONNX Runtime
 
 
 @dataclass(frozen=True)
@@ -95,6 +98,7 @@ class ServiceResult:
     #: card 160: wall split of the post-stack services (local_bayes /
     #: auto_finish / exports) -- the phase-2 input.
     phase_wall_s: Any = None
+    starless_export_paths: tuple[Path, ...] = ()
 
     def as_dict(self) -> dict:
         return {
@@ -105,6 +109,7 @@ class ServiceResult:
             "deblend": self.deblend,
             "finish_path": str(self.finish_path) if self.finish_path else None,
             "export_paths": [str(p) for p in self.export_paths],
+            "starless_export_paths": [str(p) for p in self.starless_export_paths],
             "warnings": list(self.warnings),
         }
 
@@ -2322,32 +2327,103 @@ def apply_services(
                 print(f"astrostack: warning: {msg}", file=sys.stderr, flush=True)
 
     export_paths: list[Path] = []
+    starless_export_paths: list[Path] = []
     fmt = str(options.export_format or "none").lower()
-    if fmt in {"jpg", "png", "both"}:
+    use_nafnet = bool(getattr(options, "nafnet_starless", False))
+    want_starless_export = use_nafnet and bool(getattr(options, "export_starless", False))
+
+    if use_nafnet or fmt in {"jpg", "png", "tiff", "tif", "both"}:
         from astropy.io import fits
-        from astrostack.export import save_jpg_preview, save_png_preview
+        from astrostack.export import save_jpg_preview, save_png_preview, save_unit_image
 
         final = work
+        export_hdr = header
         if finish_path is not None and Path(finish_path).exists():
-            fin_arr = np.asarray(fits.getdata(finish_path), dtype=np.float32)
+            with fits.open(finish_path, memmap=False) as _fin_hdul:
+                fin_arr = np.asarray(_fin_hdul[0].data, dtype=np.float32)
+                export_hdr = _fin_hdul[0].header.copy()
             if fin_arr.ndim == 3 and fin_arr.shape[0] in (1, 3) and fin_arr.shape[-1] not in (1, 3):
                 fin_arr = np.moveaxis(fin_arr, 0, -1)
             final = fin_arr
-        if fmt in {"jpg", "both"}:
-            path = master.with_suffix(".jpg")
-            save_jpg_preview(
-                final, path,
-                stretch_method="auto_ghs",
-                saturation_boost=options.export_saturation_boost,
+
+        if use_nafnet:
+            from astrostack.ai.nafnet_starless import NAFNetStarlessSeparator
+
+            sep = NAFNetStarlessSeparator(
+                use_gpu=bool(getattr(options, "nafnet_use_gpu", True)),
+                use_tf32=0,
             )
-            export_paths.append(path)
-        if fmt in {"png", "both"}:
-            path = master.with_suffix(".png")
-            save_png_preview(
-                final, path,
-                saturation_boost=options.export_saturation_boost,
+            # NAFNet v3c.1 separation: recomposed_01 is the Exact Unscreen output;
+            # starless_01 / starless_lin hold the pre-recomposition repaired Starless layer.
+            dual_res = sep.separate_dual_range(
+                final,
+                tile=768,
+                overlap=32,
+                bright_repass=True,
+                starless_deep=True,
+                scnr_amount=float(options.finish_scnr),
             )
-            export_paths.append(path)
+            main_01 = np.nan_to_num(dual_res.recomposed_01, nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
+            sl_01 = np.nan_to_num(dual_res.starless_01, nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
+            sl_lin = dual_res.starless_lin
+
+            if fmt in {"jpg", "both"}:
+                p_main = master.with_suffix(".jpg")
+                save_unit_image(main_01, p_main, bit_depth=8)
+                export_paths.append(p_main)
+                if want_starless_export:
+                    p_sl = master.with_name(f"{master.stem}_starless.jpg")
+                    save_unit_image(sl_01, p_sl, bit_depth=8)
+                    export_paths.append(p_sl)
+                    starless_export_paths.append(p_sl)
+            if fmt in {"png", "both"}:
+                p_main = master.with_suffix(".png")
+                save_unit_image(main_01, p_main, bit_depth=16)
+                export_paths.append(p_main)
+                if want_starless_export:
+                    p_sl = master.with_name(f"{master.stem}_starless.png")
+                    save_unit_image(sl_01, p_sl, bit_depth=16)
+                    export_paths.append(p_sl)
+                    starless_export_paths.append(p_sl)
+            if fmt in {"tiff", "tif"}:
+                ext_t = ".tif" if fmt == "tif" else ".tiff"
+                p_main = master.with_suffix(ext_t)
+                save_unit_image(main_01, p_main, bit_depth=16)
+                export_paths.append(p_main)
+                if want_starless_export:
+                    p_sl = master.with_name(f"{master.stem}_starless{ext_t}")
+                    save_unit_image(sl_01, p_sl, bit_depth=16)
+                    export_paths.append(p_sl)
+                    starless_export_paths.append(p_sl)
+            if fmt in {"none", "fits"} and want_starless_export:
+                p_sl = master.with_name(f"{master.stem}_starless.fits")
+                save_unit_image(sl_lin, p_sl, fits_header=export_hdr)
+                export_paths.append(p_sl)
+                starless_export_paths.append(p_sl)
+        else:
+            if fmt in {"jpg", "both"}:
+                path = master.with_suffix(".jpg")
+                save_jpg_preview(
+                    final, path,
+                    stretch_method="auto_ghs",
+                    saturation_boost=options.export_saturation_boost,
+                )
+                export_paths.append(path)
+            if fmt in {"png", "both"}:
+                path = master.with_suffix(".png")
+                save_png_preview(
+                    final, path,
+                    saturation_boost=options.export_saturation_boost,
+                )
+                export_paths.append(path)
+            if fmt in {"tiff", "tif"}:
+                from astrostack.stretch import auto_ghs_stretch
+
+                ext_t = ".tif" if fmt == "tif" else ".tiff"
+                path = master.with_suffix(ext_t)
+                stretched_t = np.clip(auto_ghs_stretch(np.nan_to_num(final, nan=0.0), snr_adaptive=True), 0.0, 1.0)
+                save_unit_image(stretched_t, path, bit_depth=16)
+                export_paths.append(path)
 
     _ph.setdefault("local_bayes_s", 0.0)
     _ph["auto_finish_s"] = round(_time.perf_counter() - _t_svc_marker, 3)
@@ -2362,5 +2438,6 @@ def apply_services(
         deblend=deblend_info,
         finish_path=finish_path,
         export_paths=tuple(export_paths),
+        starless_export_paths=tuple(starless_export_paths),
         warnings=tuple(warnings),
     )

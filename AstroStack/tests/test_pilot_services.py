@@ -476,3 +476,127 @@ def test_apply_services_exports_finished_preview_not_raw_ampglow(tmp_path):
     # Finished background extraction removes the purple border ramp cleanly
     assert abs(float(jpg_arr[:, :, 0].mean()) - float(jpg_arr[:, :, 1].mean())) < 30.0
 
+
+def test_apply_services_starless_export_off_and_formats(tmp_path, monkeypatch):
+    """AP-14: export_starless=False writes no companion and leaves main image invariant;
+    export_starless=True writes _starless in 16-bit PNG/TIFF and 32-bit FITS with WCS."""
+    import cv2
+    from types import SimpleNamespace
+    import astrostack.ai.nafnet_starless as ns_mod
+
+    hwc = _sky_master(size=64)
+    # Write master with WCS header cards to verify header preservation in _starless.fits
+    hdr = fits.Header()
+    hdr["CTYPE1"] = "RA---TAN"
+    hdr["CTYPE2"] = "DEC--TAN"
+    hdr["CRVAL1"] = 83.8221
+    hdr["CRVAL2"] = -5.3911
+    master = tmp_path / "m42_master.fits"
+    fits.PrimaryHDU(hwc.astype(np.float32), header=hdr).writeto(
+        master, overwrite=True
+    )
+
+    h, w, _ = hwc.shape
+    recomposed = np.linspace(0.05, 0.90, h * w * 3, dtype=np.float32).reshape(h, w, 3)
+    starless_01 = np.linspace(0.02, 0.65, h * w * 3, dtype=np.float32).reshape(h, w, 3)
+    starless_lin = np.linspace(10.0, 420.0, h * w * 3, dtype=np.float32).reshape(h, w, 3)
+    starless_lin[0, 0, 0] = np.nan  # verify FITS export sanitizes non-finite pixels
+
+    calls = []
+
+    class FakeSeparator:
+        def __init__(self, use_gpu: bool = True, use_tf32: int = 0):
+            calls.append(("init", use_gpu, use_tf32))
+
+        def separate_dual_range(self, lin_rgb, **kwargs):
+            calls.append(("run", kwargs))
+            return SimpleNamespace(
+                starless_lin=starless_lin.copy(),
+                stars_lin=np.zeros_like(starless_lin),
+                starless_01=starless_01.copy(),
+                recomposed_01=recomposed.copy(),
+                deep_result=None,
+                repass_count=0,
+                used=True,
+                device="cpu",
+                timings_s={"total_s": 0.01},
+                repaired_stars=0,
+            )
+
+    monkeypatch.setattr(ns_mod, "NAFNetStarlessSeparator", FakeSeparator)
+
+    # 1) Default / nafnet_starless=False keeps NAFNet inactive even if export_starless=True
+    res_no_naf = apply_services(
+        master,
+        ServiceOptions(auto_finish=False, nafnet_starless=False, export_starless=True, export_format="png"),
+    )
+    assert calls == []
+    assert res_no_naf.starless_export_paths == ()
+    assert not master.with_name(f"{master.stem}_starless.png").exists()
+
+    # 2) NAFNet ON + export_starless=False -> only main PNG, no companion
+    res_off = apply_services(
+        master,
+        ServiceOptions(auto_finish=False, nafnet_starless=True, export_starless=False, export_format="png"),
+    )
+    assert len(calls) == 2
+    assert res_off.starless_export_paths == ()
+    assert res_off.export_paths == (master.with_suffix(".png"),)
+    assert not master.with_name(f"{master.stem}_starless.png").exists()
+    main_off_arr = cv2.imread(str(res_off.export_paths[0]), cv2.IMREAD_UNCHANGED)
+    assert main_off_arr is not None
+
+    # 3) NAFNet ON + export_starless=True across PNG (16-bit), TIFF (16-bit), FITS (32-bit + WCS)
+    res_png = apply_services(
+        master,
+        ServiceOptions(auto_finish=False, nafnet_starless=True, export_starless=True, export_format="png"),
+    )
+    sl_png = master.with_name(f"{master.stem}_starless.png")
+    assert res_png.starless_export_paths == (sl_png,)
+    assert sl_png.is_file()
+    # Main image must be bit-identical whether export_starless is False or True
+    assert np.array_equal(main_off_arr, cv2.imread(str(master.with_suffix(".png")), cv2.IMREAD_UNCHANGED))
+    sl_png_arr = cv2.imread(str(sl_png), cv2.IMREAD_UNCHANGED)
+    assert sl_png_arr.dtype == np.uint16
+    assert sl_png_arr.shape == (h, w, 3)
+
+    res_tiff = apply_services(
+        master,
+        ServiceOptions(auto_finish=False, nafnet_starless=True, export_starless=True, export_format="tiff"),
+    )
+    sl_tiff = master.with_name(f"{master.stem}_starless.tiff")
+    assert res_tiff.starless_export_paths == (sl_tiff,)
+    assert sl_tiff.is_file()
+    sl_tiff_arr = cv2.imread(str(sl_tiff), cv2.IMREAD_UNCHANGED)
+    assert sl_tiff_arr.dtype == np.uint16
+    assert sl_tiff_arr.shape == (h, w, 3)
+
+    res_fits = apply_services(
+        master,
+        ServiceOptions(auto_finish=False, nafnet_starless=True, export_starless=True, export_format="fits"),
+    )
+    sl_fits = master.with_name(f"{master.stem}_starless.fits")
+    assert res_fits.starless_export_paths == (sl_fits,)
+    assert sl_fits.is_file()
+    with fits.open(sl_fits) as hdul:
+        data = hdul[0].data
+        assert hdul[0].header.get("BITPIX") == -32
+        assert data.dtype.kind == "f" and data.dtype.itemsize == 4
+        assert data.shape == (3, h, w)
+        assert np.all(np.isfinite(data))
+        assert hdul[0].header.get("CTYPE1") == "RA---TAN"
+        assert pytest.approx(float(hdul[0].header.get("CRVAL1")), abs=1e-4) == 83.8221
+
+    # 4) export_format="both" writes BOTH _starless.jpg and _starless.png
+    res_both = apply_services(
+        master,
+        ServiceOptions(auto_finish=False, nafnet_starless=True, export_starless=True, export_format="both"),
+    )
+    sl_jpg = master.with_name(f"{master.stem}_starless.jpg")
+    sl_png_both = master.with_name(f"{master.stem}_starless.png")
+    assert res_both.starless_export_paths == (sl_jpg, sl_png_both)
+    assert sl_jpg.is_file() and sl_png_both.is_file()
+    assert master.with_suffix(".jpg").is_file() and master.with_suffix(".png").is_file()
+    sl_jpg_arr = cv2.imread(str(sl_jpg), cv2.IMREAD_UNCHANGED)
+    assert sl_jpg_arr is not None and sl_jpg_arr.shape == (h, w, 3) and sl_jpg_arr.dtype == np.uint8
+

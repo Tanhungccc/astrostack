@@ -30,6 +30,8 @@ DEFAULT_PANEL_CHOICES: dict[str, Any] = {
     "finish_denoiser": "alcyone",
     "palette": "auto",
     "use_gpu": True,
+    "nafnet_starless": False,
+    "export_starless": False,
 }
 
 

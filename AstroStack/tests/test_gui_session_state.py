@@ -336,5 +336,119 @@ def test_apply_ai_config_does_not_pin_and_done_prefers_finish_preview(tmp_path, 
     assert shown == [fin_path]
 
 
+def test_ap14_starless_export_checkbox_and_worker_wiring(tmp_path, qtbot, monkeypatch):
+    """AP-14: Export Starless checkbox disables when NAFNet Starless is OFF, syncs
+    SessionDocument, and forwards nafnet_starless/export_starless to ProcessWorker."""
+    pytest.importorskip("PySide6")
+    import astrostack.gui.main_window as mw
+
+    win = mw.AstroStackMainWindow()
+    qtbot.addWidget(win)
+    panel = win.processing
+
+    # Default state: both OFF and Export Starless disabled with tooltip
+    assert not panel.nafnet_starless_check.isChecked()
+    assert not panel.export_starless_check.isChecked()
+    assert not panel.export_starless_check.isEnabled()
+    assert panel.export_starless_check.text() == "Xuất kèm ảnh Starless"
+    assert "NAFNet" in panel.export_starless_check.toolTip()
+
+    # Turning NAFNet Starless ON unlocks Export Starless and updates SessionDocument
+    panel.nafnet_starless_check.setChecked(True)
+    assert panel.export_starless_check.isEnabled()
+    assert win.session_doc.choices["nafnet_starless"] is True
+
+    panel.export_starless_check.setChecked(True)
+    assert win.session_doc.choices["export_starless"] is True
+
+    # Turning NAFNet Starless back OFF re-disables Export Starless
+    panel.nafnet_starless_check.setChecked(False)
+    assert not panel.export_starless_check.isEnabled()
+    assert "NAFNet" in panel.export_starless_check.toolTip()
+
+    # Re-enable both and verify ProcessWorker receives the exact flags & passes to pilot.run
+    panel.nafnet_starless_check.setChecked(True)
+    panel.export_starless_check.setChecked(True)
+    panel.export_combo.setCurrentText("tiff")
+
+    RealWorker = mw.ProcessWorker
+    captured = {}
+
+    class DummyWorker:
+        def __init__(self, *args, **kwargs):
+            captured["worker_kwargs"] = kwargs
+            self.progress = SimpleNamespace(connect=lambda *_a, **_kw: None)
+            self.log_msg = SimpleNamespace(connect=lambda *_a, **_kw: None)
+            self.finished_ok = SimpleNamespace(connect=lambda *_a, **_kw: None)
+            self.failed = SimpleNamespace(connect=lambda *_a, **_kw: None)
+
+        def start(self):
+            captured["started"] = True
+
+        def isRunning(self):
+            return False
+
+    monkeypatch.setattr(mw, "ProcessWorker", DummyWorker)
+    monkeypatch.setattr(
+        mw.QFileDialog,
+        "getSaveFileName",
+        lambda *_a, **_kw: (str(tmp_path / "out.fits"), "FITS Files (*.fits)"),
+    )
+    win._files = [tmp_path / "f1.fits", tmp_path / "f2.fits"]
+    for p in win._files:
+        p.write_bytes(b"")
+    cfg = panel._collect()
+    win._start_processing(cfg)
+    assert captured.get("started") is True
+    assert captured["worker_kwargs"]["nafnet_starless"] is True
+    assert captured["worker_kwargs"]["export_starless"] is True
+    assert captured["worker_kwargs"]["export_format"] == "tiff"
+
+    # Also verify real ProcessWorker forwards both flags into pilot.run ServiceOptions
+    import astrostack.pilot.run as pilot_run_mod
+    seen_services = {}
+
+    def fake_pilot_run(*args, services=None, **kwargs):
+        seen_services["services"] = services
+        return SimpleNamespace(
+            frames_kept=2,
+            n_frames=2,
+            seconds=0.1,
+            audit=tmp_path / "out.plan.json",
+            summary=lambda: "ok",
+            plan_audit={},
+            plan=None,
+            regime={},
+            quality_gate=None,
+            outcome=None,
+            self_check=None,
+            services=SimpleNamespace(
+                finish_path=None, export_paths=(),
+                starless_export_paths=(tmp_path / "out_starless.tiff",),
+            ),
+        )
+
+    monkeypatch.setattr(pilot_run_mod, "run", fake_pilot_run)
+    worker = RealWorker(
+        files=win._files,
+        output=tmp_path / "out.fits",
+        mode="balanced",
+        quality_threshold=0.0,
+        stacking_method="mean",
+        registration_method="auto",
+        export_format="tiff",
+        nafnet_starless=True,
+        export_starless=True,
+    )
+    ok_res = []
+    worker.finished_ok.connect(ok_res.append)
+    worker.run()
+    assert seen_services["services"].nafnet_starless is True
+    assert seen_services["services"].export_starless is True
+    assert ok_res and ok_res[0].processed_count == 2
+    win._on_process_done(ok_res[0])
+    assert "out_starless.tiff" in win.log.text.toPlainText()
+
+
 
 

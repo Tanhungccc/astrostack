@@ -270,7 +270,72 @@ def save_png_preview(
     return output_path
 
 
-__all__ = ['stretch_to_8bit', 'save_jpg_preview', 'save_png_preview']
+def save_unit_image(
+    image: np.ndarray,
+    output_path: Path,
+    *,
+    bit_depth: int = 16,
+    jpeg_quality: int = 95,
+    fits_header=None,
+) -> Path:
+    """Atomically write an already-rendered image to 16-bit PNG/TIFF, JPG, or 32-bit FITS.
+
+    For PNG/TIFF/JPG, expects ``[0, 1]`` range (clamped, NaN/Inf zero-filled).
+    For FITS (``.fits``/``.fit``/``.fts``), preserves linear dynamic range, writes
+    32-bit float ``(C, H, W)`` / ``(H, W)`` with NaN/Inf sanitized, and carries over
+    basic FITS/WCS cards from ``fits_header`` when supplied.
+    """
+    import os
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.asarray(image, dtype=np.float32)
+    ch_first = arr.ndim == 3 and arr.shape[0] in (1, 3) and arr.shape[2] not in (1, 3)
+    hwc = np.moveaxis(arr, 0, -1) if ch_first else arr
+    if hwc.ndim == 3 and hwc.shape[2] == 1:
+        hwc = hwc[..., 0]
+    if hwc.ndim not in (2, 3) or (hwc.ndim == 3 and hwc.shape[2] != 3):
+        raise StackError(f"Unsupported image shape for export: {arr.shape}")
+
+    ext = out.suffix.lower()
+    if ext in {".fits", ".fit", ".fts"}:
+        from astropy.io import fits as _fits
+
+        fin = hwc[np.isfinite(hwc)]
+        hi_fill = float(np.max(fin)) if fin.size else 0.0
+        clean_hwc = np.nan_to_num(hwc, nan=0.0, posinf=hi_fill, neginf=0.0).astype(np.float32)
+        fits_data = np.moveaxis(clean_hwc, -1, 0) if clean_hwc.ndim == 3 else clean_hwc
+        hdr = fits_header.copy() if fits_header is not None else _fits.Header()
+        for k in ("SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "NAXIS3", "EXTEND", "BZERO", "BSCALE"):
+            if k in hdr:
+                del hdr[k]
+        tmp = out.with_name(f"{out.stem}.tmp{ext}")
+        _fits.PrimaryHDU(data=np.ascontiguousarray(fits_data, dtype=np.float32), header=hdr).writeto(
+            tmp, overwrite=True
+        )
+        os.replace(tmp, out)
+        return out
+
+    safe01 = np.clip(np.nan_to_num(hwc, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0).astype(np.float32)
+    if ext in {".png", ".tif", ".tiff"} and int(bit_depth) == 16:
+        enc_arr = np.round(safe01 * 65535.0).astype(np.uint16)
+    elif ext in {".jpg", ".jpeg", ".png", ".tif", ".tiff"}:
+        enc_arr = np.round(safe01 * 255.0).astype(np.uint8)
+    else:
+        raise StackError(f"Unsupported image export extension: {ext!r}")
+
+    bgr = cv2.cvtColor(enc_arr, cv2.COLOR_RGB2BGR) if enc_arr.ndim == 3 else enc_arr
+    params = [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)] if ext in {".jpg", ".jpeg"} else []
+    ok, buf = cv2.imencode(ext, bgr, params)
+    if not ok:
+        raise StackError(f"Failed to encode image ({ext}): {out}")
+    tmp = out.with_name(f"{out.stem}.tmp{ext}")
+    buf.tofile(str(tmp))
+    os.replace(tmp, out)
+    return out
+
+
+__all__ = ['stretch_to_8bit', 'save_jpg_preview', 'save_png_preview', 'save_unit_image']
 
 
 def photo_export(

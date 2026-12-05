@@ -333,6 +333,8 @@ class ProcessWorker(QThread):
         catalog_assisted_registration: bool = False,
         auto_finish: bool = True,
         finish_denoiser: str = "auto",
+        nafnet_starless: bool = False,
+        export_starless: bool = False,
         pinned: Optional[set] = None,
         parent=None,
     ):
@@ -353,6 +355,8 @@ class ProcessWorker(QThread):
         self._catalog_assisted_registration = catalog_assisted_registration
         self._auto_finish = auto_finish
         self._finish_denoiser = finish_denoiser
+        self._nafnet_starless = bool(nafnet_starless)
+        self._export_starless = bool(export_starless)
         self._pinned = set(pinned or ())
 
     def run(self):
@@ -461,6 +465,9 @@ class ProcessWorker(QThread):
                 auto_finish=bool(self._auto_finish),
                 finish_denoiser=str(self._finish_denoiser or "auto"),
                 export_format=str(self._export_format or "jpg"),
+                nafnet_starless=bool(self._nafnet_starless),
+                export_starless=bool(self._export_starless),
+                nafnet_use_gpu=bool(self._use_gpu),
             )
             result = pilot_run(
                 self._files, self._output,
@@ -1070,7 +1077,7 @@ class ProcessingPanel(QWidget):
         form.addRow("CFA override:", self.cfa_combo)
 
         self.export_combo = QComboBox()
-        self.export_combo.addItems(["jpg", "png", "both", "none"])
+        self.export_combo.addItems(["jpg", "png", "tiff", "both", "none"])
         form.addRow("Preview export:", self.export_combo)
 
         self.qthresh_spin = QDoubleSpinBox()
@@ -1141,6 +1148,19 @@ class ProcessingPanel(QWidget):
         self.drizzle_check = QCheckBox("Optional 2x Drizzle")
         adv_layout.addWidget(self.drizzle_check)
 
+        self.nafnet_starless_check = QCheckBox("✨ Tách sao NAFNet (Starless AI v3c)")
+        self.nafnet_starless_check.setChecked(False)
+        self.nafnet_starless_check.setToolTip(
+            "Chạy mô hình NAFNet Starless v3c + hoàn nguyên sao (giữ mặc định 1-click khi tắt)."
+        )
+        adv_layout.addWidget(self.nafnet_starless_check)
+
+        self.export_starless_check = QCheckBox("Xuất kèm ảnh Starless")
+        self.export_starless_check.setChecked(False)
+        self.export_starless_check.setStyleSheet("margin-left: 18px;")
+        adv_layout.addWidget(self.export_starless_check)
+        self._sync_starless_export_enabled()
+
         self.ai_check = QCheckBox("AI workflow suggestion")
         self.ai_check.setToolTip(
             "Before Process: run the local AI agent and show the suggested workflow."
@@ -1195,6 +1215,8 @@ class ProcessingPanel(QWidget):
             ),
             "palette": self.palette_combo.currentText(),
             "use_gpu": self.gpu_check.isChecked(),
+            "nafnet_starless": self.nafnet_starless_check.isChecked(),
+            "export_starless": self.export_starless_check.isChecked(),
         }
 
     def _on_expert_toggled(self, checked: bool):
@@ -1240,8 +1262,27 @@ class ProcessingPanel(QWidget):
             )
             self.palette_combo.setCurrentText(str(c["palette"]))
             self.drizzle_check.setChecked(bool(c["drizzle"]))
+            self.nafnet_starless_check.setChecked(bool(c.get("nafnet_starless", False)))
+            self.export_starless_check.setChecked(bool(c.get("export_starless", False)))
+            self._sync_starless_export_enabled()
         finally:
             self._syncing_from_doc = False
+
+    def _sync_starless_export_enabled(self) -> None:
+        enabled = bool(self.nafnet_starless_check.isChecked())
+        self.export_starless_check.setEnabled(enabled)
+        if enabled:
+            self.export_starless_check.setToolTip(
+                "Lưu thêm file *_starless theo đúng định dạng xuất đã chọn."
+            )
+        else:
+            self.export_starless_check.setToolTip(
+                "Cần bật chế độ Tách sao NAFNet (Starless AI v3c) để xuất kèm lớp Starless."
+            )
+
+    def _on_nafnet_starless_toggled(self, checked: bool) -> None:
+        self._sync_starless_export_enabled()
+        self._on_control_changed("nafnet_starless", bool(checked))
 
     def _on_control_changed(self, key: str, value):
         if self._syncing_from_doc:
@@ -1300,6 +1341,10 @@ class ProcessingPanel(QWidget):
         )
         self.drizzle_check.toggled.connect(
             lambda v: self._on_control_changed("drizzle", bool(v))
+        )
+        self.nafnet_starless_check.toggled.connect(self._on_nafnet_starless_toggled)
+        self.export_starless_check.toggled.connect(
+            lambda v: self._on_control_changed("export_starless", bool(v))
         )
 
     def _emit_run(self):
@@ -3047,6 +3092,8 @@ class AstroStackMainWindow(QMainWindow):
             ),
             auto_finish=bool(cfg.get("auto_finish", True)),
             finish_denoiser=str(cfg.get("finish_denoiser", "auto")),
+            nafnet_starless=bool(cfg.get("nafnet_starless", False)),
+            export_starless=bool(cfg.get("export_starless", False)),
             pinned=set(cfg.get("pinned", ())),
             parent=self,
         )
@@ -3084,6 +3131,11 @@ class AstroStackMainWindow(QMainWindow):
             + (f" (preview: {display_path.name})"
                if display_path and display_path != self._output_path else "")
         )
+        starless_paths = getattr(services, "starless_export_paths", ()) if services is not None else ()
+        if starless_paths:
+            self.log.append(
+                "Starless export: " + ", ".join(Path(p).name for p in starless_paths)
+            )
         if display_path and display_path.exists():
             self.preview.show_fits(display_path)
             QApplication.processEvents()

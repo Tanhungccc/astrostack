@@ -908,7 +908,7 @@ class NAFNetStarlessSeparator:
         resolved = resolve_nafnet_starless_model_path(model_path)
         if resolved is None:
             raise FileNotFoundError(
-                f"NAFNet starless ONNX model not found ({model_path or 'models/nafnet_starless_v3b.onnx'})"
+                f"NAFNet starless ONNX model not found ({model_path or 'models/nafnet_starless_v3c.onnx'})"
             )
         self.model_path = str(resolved)
         if use_gpu:
