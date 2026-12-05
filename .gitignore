@@ -52,3 +52,19 @@ reports/**/final_nodeconv/
 reports/**/inject_recover_demo/
 reports/**/falsif_v2_work/
 reports/**/__pycache__/
+
+# Work-in-progress / local scratch (not for commits)
+.zwork/
+test/
+
+# Reorganized local datasets, external tools, models, and archived labs
+datasets/
+tools/
+archive_lab/
+astro_models/
+
+# Audit/debug logs (local)
+_fs_*.log
+fs_*.log
+/audit*.log
+**/audit.jsonl
