@@ -226,9 +226,11 @@ def gamut_ceiling_wavelet_hdr(
     # Make sub-knee boost reach 0 cleanly at `residual == knee` (C0-continuous so no
     # contour step rings ever form around bright HDR cores such as M42 Huygens).
     knee = 62.0
+    res_above = np.maximum(residual, knee)
+    res_denom = np.maximum(1.0 + 1.25 * s_f * ((res_above - knee) / (100.0 - knee)), 1e-6)
     res_compressed = np.where(
         residual > knee,
-        knee + (residual - knee) / (1.0 + 1.25 * s_f * ((residual - knee) / (100.0 - knee))),
+        knee + (res_above - knee) / res_denom,
         residual * (1.0 + 0.12 * s_f * (1.0 - np.clip(residual / knee, 0.0, 1.0))),
     )
     detail_sum = np.zeros_like(L0, dtype=np.float32)

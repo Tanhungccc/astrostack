@@ -971,6 +971,327 @@ pub fn auto_ghs_apply_rs<'py>(
     Ok(out3.into_pyarray(py))
 }
 
+/// Build `(6, H, W)` Dual-Range tensor (3-ch `y_asinh` + 3-ch `y_hdr_log`) in a single parallel pass.
+pub fn build_6ch_dual_range_core(
+    lin_hwc: &[f32],
+    h: usize,
+    w: usize,
+    sky_rgb: [f32; 3],
+    scale_asinh: f32,
+    s_hdr: f32,
+    softness: f32,
+    sky_pedestal_norm: f32,
+    ceil_ref: f32,
+) -> Vec<f32> {
+    let hw = h * w;
+    let mut out = vec![0.0_f32; 6 * hw];
+    if hw == 0 || lin_hwc.len() < hw * 3 {
+        return out;
+    }
+
+    let scale_pos = scale_asinh.max(1e-6);
+    let k = softness.max(1e-3);
+    let asinh_denom = k.asinh();
+    let black = [
+        sky_rgb[0] - sky_pedestal_norm * scale_asinh,
+        sky_rgb[1] - sky_pedestal_norm * scale_asinh,
+        sky_rgb[2] - sky_pedestal_norm * scale_asinh,
+    ];
+    let ceil_eff = if ceil_ref > 0.0 {
+        ceil_ref
+    } else if scale_asinh > 0.0 && scale_asinh < 10.0 {
+        1.0
+    } else {
+        65535.0
+    };
+    let s_hdr_pos = s_hdr.max(1e-6);
+    let log_denom = (ceil_eff / s_hdr_pos).ln_1p().max(1e-6);
+
+    let (p0, rest) = out.split_at_mut(hw);
+    let (p1, rest) = rest.split_at_mut(hw);
+    let (p2, rest) = rest.split_at_mut(hw);
+    let (p3, rest) = rest.split_at_mut(hw);
+    let (p4, p5) = rest.split_at_mut(hw);
+
+    let row_len = w.max(1);
+    (
+        p0.par_chunks_mut(row_len),
+        p1.par_chunks_mut(row_len),
+        p2.par_chunks_mut(row_len),
+        p3.par_chunks_mut(row_len),
+        p4.par_chunks_mut(row_len),
+        p5.par_chunks_mut(row_len),
+        lin_hwc[..hw * 3].par_chunks(row_len * 3),
+    )
+        .into_par_iter()
+        .for_each(|(r0, r1, r2, r3, r4, r5, src)| {
+            let n = r0.len();
+            for x in 0..n {
+                let s_idx = x * 3;
+                let vr = src[s_idx];
+                let vg = src[s_idx + 1];
+                let vb = src[s_idx + 2];
+
+                if vr.is_finite() {
+                    let xn = ((vr - black[0]) / scale_pos).max(0.0);
+                    r0[x] = ((k * xn).asinh() / asinh_denom).clamp(0.0, 1.0);
+                    let ex = (vr - sky_rgb[0]).max(0.0);
+                    r3[x] = ((ex / s_hdr_pos).ln_1p() / log_denom).clamp(0.0, 1.0);
+                } else {
+                    r0[x] = vr;
+                    r3[x] = vr;
+                }
+
+                if vg.is_finite() {
+                    let xn = ((vg - black[1]) / scale_pos).max(0.0);
+                    r1[x] = ((k * xn).asinh() / asinh_denom).clamp(0.0, 1.0);
+                    let ex = (vg - sky_rgb[1]).max(0.0);
+                    r4[x] = ((ex / s_hdr_pos).ln_1p() / log_denom).clamp(0.0, 1.0);
+                } else {
+                    r1[x] = vg;
+                    r4[x] = vg;
+                }
+
+                if vb.is_finite() {
+                    let xn = ((vb - black[2]) / scale_pos).max(0.0);
+                    r2[x] = ((k * xn).asinh() / asinh_denom).clamp(0.0, 1.0);
+                    let ex = (vb - sky_rgb[2]).max(0.0);
+                    r5[x] = ((ex / s_hdr_pos).ln_1p() / log_denom).clamp(0.0, 1.0);
+                } else {
+                    r2[x] = vb;
+                    r5[x] = vb;
+                }
+            }
+        });
+
+    out
+}
+
+/// Fused parallel `Exact Unscreen` + `Screen(sl_st_deep, T_star)` recomposition.
+pub fn exact_unscreen_recompose_core(
+    orig_st_ref: &[f32],
+    sl_st_anchor: &[f32],
+    sl_st_deep: &[f32],
+    denom_floor: f32,
+) -> Vec<f32> {
+    let n = orig_st_ref
+        .len()
+        .min(sl_st_anchor.len())
+        .min(sl_st_deep.len());
+    let n3 = (n / 3) * 3;
+    let mut out = vec![0.0_f32; n3];
+    if n3 == 0 {
+        return out;
+    }
+    let floor_v = denom_floor.max(1e-4);
+    (
+        orig_st_ref[..n3].par_chunks(3),
+        sl_st_anchor[..n3].par_chunks(3),
+        sl_st_deep[..n3].par_chunks(3),
+        out.par_chunks_mut(3),
+    )
+        .into_par_iter()
+        .for_each(|(o, a, d, dst)| {
+            let fin_d = d[0].is_finite() && d[1].is_finite() && d[2].is_finite();
+            if !fin_d {
+                dst[0] = f32::NAN;
+                dst[1] = f32::NAN;
+                dst[2] = f32::NAN;
+                return;
+            }
+            let fin_oa = o[0].is_finite()
+                && o[1].is_finite()
+                && o[2].is_finite()
+                && a[0].is_finite()
+                && a[1].is_finite()
+                && a[2].is_finite();
+            for c in 0..3 {
+                let t_star = if fin_oa {
+                    let oc = o[c].clamp(0.0, 1.0);
+                    let ac = a[c].clamp(0.0, 1.0);
+                    let den = (1.0 - ac).max(floor_v);
+                    ((oc - ac) / den).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dc = d[c].clamp(0.0, 1.0);
+                dst[c] = (1.0 - (1.0 - dc) * (1.0 - t_star)).clamp(0.0, 1.0);
+            }
+        });
+    out
+}
+
+/// Fused parallel ``out = clamp((1 - w) * base + w * alt, 0, 1)`` for 2D weight mask ``w[y, x]``.
+pub fn masked_lerp_01_core(base: &[f32], alt: &[f32], mask: &[f32], h: usize, w: usize) -> Vec<f32> {
+    let n_px = h.saturating_mul(w);
+    let n3 = n_px.saturating_mul(3);
+    let mut out = vec![0.0_f32; n3];
+    if n_px == 0 || base.len() < n3 || alt.len() < n3 || mask.len() < n_px {
+        return out;
+    }
+    (
+        base[..n3].par_chunks(3),
+        alt[..n3].par_chunks(3),
+        mask[..n_px].par_iter(),
+        out.par_chunks_mut(3),
+    )
+        .into_par_iter()
+        .for_each(|(b, a, &wt, dst)| {
+            let wv = if wt.is_finite() { wt.clamp(0.0, 1.0) } else { 0.0 };
+            let inv = 1.0 - wv;
+            for c in 0..3 {
+                let bv = b[c];
+                let av = a[c];
+                dst[c] = if bv.is_finite() && av.is_finite() {
+                    (inv * bv + wv * av).clamp(0.0, 1.0)
+                } else {
+                    f32::NAN
+                };
+            }
+        });
+    out
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(signature = (lin_hwc, sky_rgb, scale_asinh, s_hdr, softness=24.0, sky_pedestal_norm=0.010, ceil_ref=0.0))]
+#[allow(clippy::too_many_arguments)]
+pub fn build_6ch_dual_range_rs<'py>(
+    py: Python<'py>,
+    lin_hwc: PyReadonlyArray3<'py, f32>,
+    sky_rgb: PyReadonlyArray1<'py, f32>,
+    scale_asinh: f32,
+    s_hdr: f32,
+    softness: f32,
+    sky_pedestal_norm: f32,
+    ceil_ref: f32,
+) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    let aa = lin_hwc.as_array();
+    let (h, w, c) = aa.dim();
+    if c != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err("Expected (H, W, 3)"));
+    }
+    let sky_arr = sky_rgb.as_array();
+    if sky_arr.len() != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err("sky_rgb must have 3 elements"));
+    }
+    let sky_v = [sky_arr[0], sky_arr[1], sky_arr[2]];
+    let lin_owned;
+    let lin_s = if let Some(s) = aa.as_slice() {
+        s
+    } else {
+        lin_owned = aa.iter().copied().collect::<Vec<f32>>();
+        &lin_owned
+    };
+    let out = py.detach(|| {
+        build_6ch_dual_range_core(
+            lin_s,
+            h,
+            w,
+            sky_v,
+            scale_asinh,
+            s_hdr,
+            softness,
+            sky_pedestal_norm,
+            ceil_ref,
+        )
+    });
+    let out3 = Array3::from_shape_vec((6, h, w), out)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok(out3.into_pyarray(py))
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(signature = (orig_st_ref, sl_st_anchor, sl_st_deep, denom_floor=0.05))]
+pub fn exact_unscreen_recompose_rs<'py>(
+    py: Python<'py>,
+    orig_st_ref: PyReadonlyArray3<'py, f32>,
+    sl_st_anchor: PyReadonlyArray3<'py, f32>,
+    sl_st_deep: PyReadonlyArray3<'py, f32>,
+    denom_floor: f32,
+) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    let oa = orig_st_ref.as_array();
+    let aa = sl_st_anchor.as_array();
+    let da = sl_st_deep.as_array();
+    let (h, w, c) = oa.dim();
+    if c != 3 || aa.dim() != (h, w, 3) || da.dim() != (h, w, 3) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Expected three matching (H, W, 3) arrays",
+        ));
+    }
+    let o_owned;
+    let o_s = if let Some(s) = oa.as_slice() {
+        s
+    } else {
+        o_owned = oa.iter().copied().collect::<Vec<f32>>();
+        &o_owned
+    };
+    let a_owned;
+    let a_s = if let Some(s) = aa.as_slice() {
+        s
+    } else {
+        a_owned = aa.iter().copied().collect::<Vec<f32>>();
+        &a_owned
+    };
+    let d_owned;
+    let d_s = if let Some(s) = da.as_slice() {
+        s
+    } else {
+        d_owned = da.iter().copied().collect::<Vec<f32>>();
+        &d_owned
+    };
+    let out = py.detach(|| exact_unscreen_recompose_core(o_s, a_s, d_s, denom_floor));
+    let out3 = Array3::from_shape_vec((h, w, 3), out)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok(out3.into_pyarray(py))
+}
+
+#[cfg(feature = "python-module")]
+#[pyfunction]
+#[pyo3(signature = (base01, alt01, mask2d))]
+pub fn masked_lerp_01_rs<'py>(
+    py: Python<'py>,
+    base01: PyReadonlyArray3<'py, f32>,
+    alt01: PyReadonlyArray3<'py, f32>,
+    mask2d: PyReadonlyArray2<'py, f32>,
+) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    let ba = base01.as_array();
+    let aa = alt01.as_array();
+    let ma = mask2d.as_array();
+    let (h, w, c) = ba.dim();
+    if c != 3 || aa.dim() != (h, w, 3) || ma.dim() != (h, w) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Expected base01/alt01 (H, W, 3) and mask2d (H, W)",
+        ));
+    }
+    let b_owned;
+    let b_s = if let Some(s) = ba.as_slice() {
+        s
+    } else {
+        b_owned = ba.iter().copied().collect::<Vec<f32>>();
+        &b_owned
+    };
+    let a_owned;
+    let a_s = if let Some(s) = aa.as_slice() {
+        s
+    } else {
+        a_owned = aa.iter().copied().collect::<Vec<f32>>();
+        &a_owned
+    };
+    let m_owned;
+    let m_s = if let Some(s) = ma.as_slice() {
+        s
+    } else {
+        m_owned = ma.iter().copied().collect::<Vec<f32>>();
+        &m_owned
+    };
+    let out = py.detach(|| masked_lerp_01_core(b_s, a_s, m_s, h, w));
+    let out3 = Array3::from_shape_vec((h, w, 3), out)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok(out3.into_pyarray(py))
+}
+
 #[cfg(feature = "python-module")]
 pub fn register_finish_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(parent.py(), "finish")?;
@@ -983,6 +1304,9 @@ pub fn register_finish_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(rgb_to_ycbcr_bt601_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(ycbcr_blend_to_rgb_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(auto_ghs_apply_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(build_6ch_dual_range_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(exact_unscreen_recompose_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(masked_lerp_01_rs, &sub)?)?;
     parent.add_submodule(&sub)?;
     Ok(())
 }
@@ -1033,5 +1357,33 @@ mod tests {
         assert_eq!((nty, ntx), (3, 3));
         assert!(valid.iter().all(|&v| v));
         assert!(grid.iter().all(|&g| (g - 100.0).abs() < 1e-9));
+    }
+
+    #[test]
+    fn test_dual_range_and_exact_unscreen_recompose_core() {
+        let lin = vec![100.0_f32, 200.0, 40000.0, f32::NAN, 100.0, 100.0];
+        let out6 = build_6ch_dual_range_core(&lin, 1, 2, [90.0, 90.0, 90.0], 1000.0, 250.0, 24.0, 0.010, 0.0);
+        assert_eq!(out6.len(), 12);
+        assert!(out6[1].is_nan());
+        assert!(out6[7].is_nan());
+        assert!(out6[4] > out6[0]); // vg > vr
+        assert!(out6[10] > 0.90);   // hdr channel strong at 40000
+
+        let orig = vec![0.8_f32, 0.6, 0.4, 0.2, 0.2, 0.2];
+        let anc = vec![0.4_f32, 0.3, 0.2, 0.2, 0.2, 0.2];
+        let deep = vec![0.5_f32, 0.4, 0.3, f32::NAN, 0.2, 0.2];
+        let rec = exact_unscreen_recompose_core(&orig, &anc, &deep, 0.05);
+        assert_eq!(rec.len(), 6);
+        // t_star[0] = (0.8 - 0.4) / 0.6 = 0.6667 -> 1 - 0.5 * 0.3333 = 0.8333
+        assert!((rec[0] - (1.0 - 0.5 * (1.0 - (0.8 - 0.4) / 0.6))).abs() < 1e-5);
+        assert!(rec[3].is_nan());
+
+        let base = vec![0.2_f32, 0.4, 0.6, f32::NAN, 0.2, 0.2];
+        let alt = vec![0.8_f32, 0.8, 0.8, 0.5, 0.5, 0.5];
+        let mask = vec![0.25_f32, 0.5];
+        let blended = masked_lerp_01_core(&base, &alt, &mask, 1, 2);
+        assert!((blended[0] - 0.35).abs() < 1e-6);
+        assert!((blended[1] - 0.50).abs() < 1e-6);
+        assert!(blended[3].is_nan());
     }
 }

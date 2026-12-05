@@ -459,7 +459,7 @@ class AlcyoneV10Denoiser:
 
         halo_r = int(max(0, halo))
         x6_pad = (
-            np.pad(x6, ((0, 0), (halo_r, halo_r), (halo_r, halo_r)), mode="reflect")
+            np.pad(x6, ((0, 0), (halo_r, halo_r), (halo_r, halo_r)), mode="edge")
             if halo_r > 0
             else x6
         )
@@ -510,7 +510,7 @@ class AlcyoneV10Denoiser:
                 pad_h = (8 - th % 8) % 8
                 pad_w = (8 - tw % 8) % 8
                 if pad_h or pad_w:
-                    patch = np.pad(patch, ((0, 0), (0, pad_h), (0, pad_w)), mode="reflect")
+                    patch = np.pad(patch, ((0, 0), (0, pad_h), (0, pad_w)), mode="edge")
                 buckets.setdefault((patch.shape[1], patch.shape[2]), []).append((y0, y1, x0, x1, patch))
 
         for items in buckets.values():

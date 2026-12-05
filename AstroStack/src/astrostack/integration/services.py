@@ -465,13 +465,39 @@ def _detect_legacy_edge_trim(
     if core_dx_fin.size < 64:
         return (0, 0, 0, 0)
     core_hf = float(np.median(core_dx_fin))
-    core_g = hwc[H // 4 : 3 * H // 4, W // 4 : 3 * W // 4, 1]
-    core_g_fin = core_g[np.isfinite(core_g)]
-    if core_g_fin.size < 64 or core_hf <= 1e-6:
+    if core_hf <= 1e-6:
         return (0, 0, 0, 0)
-    c_mad_g = float(1.4826 * np.median(np.abs(core_g_fin - np.median(core_g_fin))))
-    if c_mad_g <= 1e-6:
+    # Estimate pure star/nebula-free sky noise from bottom 35% of interior G + HF difference MAD
+    # so bright extended nebulae (e.g. M45, Helix) never mask real chromatic border wedges.
+    hf_sig = max(1.4826 * core_hf / 1.4142135, 1e-6)
+    int_g = hwc[H // 6 : 5 * H // 6, W // 6 : 5 * W // 6, 1]
+    int_fin = int_g[np.isfinite(int_g)]
+    if int_fin.size < 64:
         return (0, 0, 0, 0)
+    p35 = float(np.percentile(int_fin, 35.0))
+    sky_g_vals = int_fin[int_fin <= p35]
+    if sky_g_vals.size < 16:
+        sky_g_vals = int_fin
+    sky_mad_g = min(
+        1.4826 * float(np.median(np.abs(sky_g_vals - np.median(sky_g_vals)))) * 2.2,
+        hf_sig * 1.35,
+    )
+    c_mad_g = max(sky_mad_g, hf_sig, 1e-6)
+
+    def _strip_stats(
+        st: np.ndarray, sd: np.ndarray
+    ) -> tuple[float, float, float, float]:
+        l_s = 0.2126 * st[..., 0] + 0.7152 * st[..., 1] + 0.0722 * st[..., 2]
+        fin = np.isfinite(l_s)
+        if int(fin.sum()) < 32:
+            return (999.0, 0.0, 0.0, 0.0)
+        thr = float(np.percentile(l_s[fin], 50.0))
+        m = fin & (l_s <= thr)
+        hf_r = float(np.median(sd[m]) / core_hf)
+        g_m = float(np.median(st[..., 1][m]))
+        rg_m = float(np.median(st[..., 0][m] - st[..., 1][m]))
+        bg_m = float(np.median(st[..., 2][m] - st[..., 1][m]))
+        return (hf_r, g_m, rg_m, bg_m)
 
     step = 16
     trims: list[int] = []
@@ -482,37 +508,45 @@ def _detect_legacy_edge_trim(
         if n_steps < 3:
             trims.append(0)
             continue
-        strips: list[tuple[float, float, float, float]] = []
+        strips_full: list[tuple[float, float, float, float]] = []
+        strips_h1: list[tuple[float, float, float, float]] = []
+        strips_h2: list[tuple[float, float, float, float]] = []
         for k in range(n_steps + 1):
             off = k * step
             if edge == "top":
                 st, sd = hwc[off : off + step], dx[off : off + step]
+                mid = st.shape[1] // 2
+                s1, d1, s2, d2 = st[:, :mid], sd[:, :mid], st[:, mid:], sd[:, mid:]
             elif edge == "bot":
                 st, sd = hwc[H - off - step : H - off], dx[H - off - step : H - off]
+                mid = st.shape[1] // 2
+                s1, d1, s2, d2 = st[:, :mid], sd[:, :mid], st[:, mid:], sd[:, mid:]
             elif edge == "left":
                 st, sd = hwc[:, off : off + step], dx[:, off : off + step]
+                mid = st.shape[0] // 2
+                s1, d1, s2, d2 = st[:mid, :], sd[:mid, :], st[mid:, :], sd[mid:, :]
             else:
                 st, sd = hwc[:, W - off - step : W - off], dx[:, W - off - step : W - off]
-            l_s = 0.2126 * st[..., 0] + 0.7152 * st[..., 1] + 0.0722 * st[..., 2]
-            fin = np.isfinite(l_s)
-            if int(fin.sum()) < 32:
-                strips.append((999.0, 0.0, 0.0, 0.0))
-                continue
-            thr = float(np.percentile(l_s[fin], 60.0))
-            m = fin & (l_s <= thr)
-            hf_r = float(np.median(sd[m]) / core_hf)
-            g_m = float(np.median(st[..., 1][m]))
-            rg_m = float(np.median(st[..., 0][m] - st[..., 1][m]))
-            bg_m = float(np.median(st[..., 2][m] - st[..., 1][m]))
-            strips.append((hf_r, g_m, rg_m, bg_m))
-        _, anc_g, anc_rg, anc_bg = strips[-1]
+                mid = st.shape[0] // 2
+                s1, d1, s2, d2 = st[:mid, :], sd[:mid, :], st[mid:, :], sd[mid:, :]
+            strips_full.append(_strip_stats(st, sd))
+            strips_h1.append(_strip_stats(s1, d1))
+            strips_h2.append(_strip_stats(s2, d2))
+
         trim_k = 0
         for k in range(n_steps):
-            hf_r, g_m, rg_m, bg_m = strips[k]
-            noise_bad = hf_r > 1.18
-            flat_sky = abs(g_m - anc_g) <= 2.0 * c_mad_g
-            chroma_jump = max(abs(rg_m - anc_rg), abs(bg_m - anc_bg)) > 1.15 * c_mad_g
-            if noise_bad or (flat_sky and chroma_jump):
+            bad_any = False
+            for arr_s in (strips_full, strips_h1, strips_h2):
+                hf_r, g_m, rg_m, bg_m = arr_s[k]
+                _, anc_g, anc_rg, anc_bg = arr_s[-1]
+                noise_bad = hf_r > 1.18
+                g_rise = g_m - anc_g
+                flat_sky = (g_rise <= 2.5 * c_mad_g) and (abs(g_rise) <= 3.0 * c_mad_g)
+                chroma_jump = max(abs(rg_m - anc_rg), abs(bg_m - anc_bg)) > 0.72 * c_mad_g
+                if noise_bad or (flat_sky and chroma_jump):
+                    bad_any = True
+                    break
+            if bad_any:
                 trim_k = k + 1
             else:
                 break
