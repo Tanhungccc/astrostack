@@ -2,6 +2,15 @@
 
 Tài liệu ghi nhận các mốc thay đổi chính kể từ tag `single-layer-v1-clean` (`6acc356`).
 
+## [AP-40] — AI Scene/Regime Classifier (< 5 ms, Chronos Đ4) (2026-12-06)
+
+### Nổi bật (Release Highlights)
+- **Phân loại ngữ cảnh thiên thể siêu nhẹ trên RAM (`< 5 ms`, `0` lượt đọc đĩa thêm):** Đóng gói mô hình `ModelA-MLP16` ([ap40_regime_mlp16.json](src/astrostack/models/ap40_regime_mlp16.json), `492` tham số, `tau = 0.62`, `T = 2.70`, `d_lim = 3.20`) phân tách 4 nhóm `{HDR_CORE, REFLECTION_CLUSTER, FAINT_EMISSION_LP, COMPACT_GALAXY_STARFIELD}` kèm nhánh fallback bảo thủ `UNCERTAIN` khi `conf < tau`, sai lệch phân phối (`d_ood > d_lim`), `band in {"unknown", "mixed"}`, hoặc lỗi toàn vẹn tín hiệu/mono/`NaN > 50%`.
+- **Hạt nhân song trùng Rust/Python (`|Rust - Python| <= 2.38e-7`):** Triển khai `ap40_extract_and_infer_rs` trong `rust/astrostack_core_rs/src/finish.rs` (`#![deny(unsafe_code)]`, `rayon` + mạng chọn trung vị 5×5 8-lane SIMD Batcher + zero-copy `(3,H,W)`/`(H,W,3)`) cùng fallback thuần Python trong `src/astrostack/pilot/scene_classifier.py` (`3.25–3.53 ms` median / `3.71–3.97 ms` P95 trên 4K CPU).
+- **Điều phối có chọn lọc, tôn trọng pin người dùng & tách độc lập Wavelet HDR:** Nối qua `services.py`, `pilot/run.py`, `ai/agent.py`, `cli_advanced.py`, `gui/main_window.py` và `ai/nafnet_starless.py`; chỉ tự kích hoạt `NAFNet Starless v3c.1` cho `{HDR_CORE, REFLECTION_CLUSTER, FAINT_EMISSION_LP}`, giữ `COMPACT_GALAXY_STARFIELD` (`M 31`, `M 87`, `M 33`, `C 6`) tắt NAFNet mặc định và tách cổng `gamut_ceiling_wavelet_hdr(..., auto_only=True)` độc lập, giữ `UNCERTAIN` bit-identical với mặc định và ghi provenance `AP40CLS`/`AP40CONF`/`AP40MOD` + `plan.json`.
+
+---
+
 ## [AP-36c.1] — NAFNet Starless v3c-polish, Signal-Gated Deep Stretch & Rust Core (2026-12-05)
 
 ### Nổi bật (Release Highlights)

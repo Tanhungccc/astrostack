@@ -80,6 +80,9 @@ class ServiceOptions:
     nafnet_starless: bool = False          # AP-36c.1: NAFNet v3c.1 Dual-Range starless + Exact Unscreen
     export_starless: bool = False          # AP-14: also write _starless companion file
     nafnet_use_gpu: bool = True            # GPU preference forwarded to NAFNet ONNX Runtime
+    scene_regime_auto: bool = False        # AP-40: auto-route NAFNet/HDR/DeepStretch when unpinned
+    nafnet_starless_pinned: bool = False   # AP-40: user pin on nafnet_starless (never override)
+    scene_regime_info: Optional[dict[str, Any]] = None  # optional infer_regime dict (Chronos D4)
 
 
 @dataclass(frozen=True)
@@ -99,9 +102,11 @@ class ServiceResult:
     #: auto_finish / exports) -- the phase-2 input.
     phase_wall_s: Any = None
     starless_export_paths: tuple[Path, ...] = ()
+    scene_classification: Optional[dict] = None
+    nafnet_applied: bool = False
 
     def as_dict(self) -> dict:
-        return {
+        out = {
             "local_bayes": self.local_bayes,
             "palette": self.palette,
             "color_cal": self.color_cal,
@@ -112,6 +117,9 @@ class ServiceResult:
             "starless_export_paths": [str(p) for p in self.starless_export_paths],
             "warnings": list(self.warnings),
         }
+        if self.scene_classification is not None:
+            out["scene_classification"] = dict(self.scene_classification)
+        return out
 
 
 # ── shared array services (the RAM path calls these too) ─────────────────────
@@ -2329,8 +2337,64 @@ def apply_services(
     export_paths: list[Path] = []
     starless_export_paths: list[Path] = []
     fmt = str(options.export_format or "none").lower()
-    use_nafnet = bool(getattr(options, "nafnet_starless", False))
+    raw_nafnet = bool(getattr(options, "nafnet_starless", False))
+    scene_auto = bool(getattr(options, "scene_regime_auto", False))
+    nafnet_pinned = bool(getattr(options, "nafnet_starless_pinned", False))
+
+    # AP-40: Chronos-D4 single in-RAM classification on linear `work` (0 disk reads)
+    scene_info_dict: Optional[dict[str, Any]] = None
+    sc_obj = None
+    if is_rgb and (scene_auto or raw_nafnet or bool(options.auto_finish)):
+        try:
+            from astrostack.pilot.scene_classifier import ap40_header_cards, classify_scene
+
+            sc_obj = classify_scene(
+                work,
+                filt=str(header.get("FILTER") or ""),
+                regime=getattr(options, "scene_regime_info", None),
+            )
+            scene_info_dict = sc_obj.as_dict()
+            for hk, (hv, hc) in ap40_header_cards(sc_obj).items():
+                header[hk] = (hv, hc)
+        except Exception as _ap40_exc:
+            log.warning("AP-40 scene classification skipped (%s)", _ap40_exc)
+            scene_info_dict = {"error": f"{type(_ap40_exc).__name__}: {_ap40_exc}", "scene_class": "UNCERTAIN", "decided_by": "ap40:error-fallback"}
+
+    if scene_auto and not nafnet_pinned and sc_obj is not None:
+        use_nafnet = bool(sc_obj.enable_nafnet_starless)
+        wavelet_hdr_mode = str(sc_obj.wavelet_hdr_mode)
+        deep_delta_d_max: Optional[float] = float(sc_obj.deep_stretch_delta_d_max)
+        nafnet_decided_by = sc_obj.decided_by
+    else:
+        use_nafnet = raw_nafnet
+        wavelet_hdr_mode = "auto"
+        deep_delta_d_max = None
+        nafnet_decided_by = "user pin" if nafnet_pinned else ("explicit_option" if raw_nafnet else "default_off")
+
+    if not is_rgb and use_nafnet:
+        warnings.append("nafnet_starless skipped: mono master has no RGB planes")
+        use_nafnet = False
+
+    if scene_info_dict is not None:
+        scene_info_dict["nafnet_decided_by"] = nafnet_decided_by
+        scene_info_dict["nafnet_selected"] = bool(use_nafnet)
+        scene_info_dict["nafnet_applied"] = False
+        scene_info_dict["wavelet_hdr_engaged"] = False
+
     want_starless_export = use_nafnet and bool(getattr(options, "export_starless", False))
+    nafnet_applied = False
+
+    if finish_path is not None and Path(finish_path).exists() and sc_obj is not None:
+        try:
+            from astropy.io import fits as _fits_hdr
+            from astrostack.pilot.scene_classifier import ap40_header_cards
+
+            with _fits_hdr.open(finish_path, mode="update", memmap=False) as _fin_upd:
+                for hk, (hv, hc) in ap40_header_cards(sc_obj).items():
+                    _fin_upd[0].header[hk] = (hv, hc)
+                _fin_upd.flush()
+        except Exception as _hdr_exc:
+            log.debug("AP-40 header stamp on finish_path skipped: %s", _hdr_exc)
 
     if use_nafnet or fmt in {"jpg", "png", "tiff", "tif", "both"}:
         from astropy.io import fits
@@ -2362,7 +2426,12 @@ def apply_services(
                 bright_repass=True,
                 starless_deep=True,
                 scnr_amount=float(options.finish_scnr),
+                wavelet_hdr_mode=wavelet_hdr_mode,
+                deep_stretch_delta_d_max=deep_delta_d_max,
             )
+            nafnet_applied = True
+            if scene_info_dict is not None:
+                scene_info_dict["nafnet_applied"] = True
             main_01 = np.nan_to_num(dual_res.recomposed_01, nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
             sl_01 = np.nan_to_num(dual_res.starless_01, nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
             sl_lin = dual_res.starless_lin
@@ -2401,29 +2470,67 @@ def apply_services(
                 export_paths.append(p_sl)
                 starless_export_paths.append(p_sl)
         else:
-            if fmt in {"jpg", "both"}:
-                path = master.with_suffix(".jpg")
-                save_jpg_preview(
-                    final, path,
-                    stretch_method="auto_ghs",
-                    saturation_boost=options.export_saturation_boost,
-                )
-                export_paths.append(path)
-            if fmt in {"png", "both"}:
-                path = master.with_suffix(".png")
-                save_png_preview(
-                    final, path,
-                    saturation_boost=options.export_saturation_boost,
-                )
-                export_paths.append(path)
-            if fmt in {"tiff", "tif"}:
-                from astrostack.stretch import auto_ghs_stretch
+            # AP-40 decoupled Wavelet HDR (AP-36a): runs independently on luminous
+            # COMPACT_GALAXY_STARFIELD (e.g. M 31 core) when core reaches clip threshold,
+            # while UNCERTAIN keeps pixels bit-identical (max |Delta| == 0.0) to default.
+            hdr_01 = None
+            if (
+                scene_auto
+                and is_rgb
+                and sc_obj is not None
+                and sc_obj.scene_class == "COMPACT_GALAXY_STARFIELD"
+                and wavelet_hdr_mode == "auto"
+                and fmt in {"jpg", "png", "tiff", "tif", "both"}
+            ):
+                from astrostack.hdr_wavelet import gamut_ceiling_wavelet_hdr
+                from astrostack.stretch import auto_ghs_stretch, background_neutralization
 
-                ext_t = ".tif" if fmt == "tif" else ".tiff"
-                path = master.with_suffix(ext_t)
-                stretched_t = np.clip(auto_ghs_stretch(np.nan_to_num(final, nan=0.0), snr_adaptive=True), 0.0, 1.0)
-                save_unit_image(stretched_t, path, bit_depth=16)
-                export_paths.append(path)
+                fin_in, _ = background_neutralization(np.nan_to_num(final, nan=0.0).astype(np.float32), clip_negative=False)
+                stretched_cand = np.clip(auto_ghs_stretch(fin_in, snr_adaptive=True), 0.0, 1.0).astype(np.float32)
+                hdr_res = gamut_ceiling_wavelet_hdr(stretched_cand, auto_only=True)
+                if hdr_res.engaged:
+                    hdr_01 = np.clip(hdr_res.image, 0.0, 1.0).astype(np.float32)
+                    if scene_info_dict is not None:
+                        scene_info_dict["wavelet_hdr_engaged"] = True
+
+            if hdr_01 is not None:
+                if fmt in {"jpg", "both"}:
+                    path = master.with_suffix(".jpg")
+                    save_unit_image(hdr_01, path, bit_depth=8)
+                    export_paths.append(path)
+                if fmt in {"png", "both"}:
+                    path = master.with_suffix(".png")
+                    save_unit_image(hdr_01, path, bit_depth=8)
+                    export_paths.append(path)
+                if fmt in {"tiff", "tif"}:
+                    ext_t = ".tif" if fmt == "tif" else ".tiff"
+                    path = master.with_suffix(ext_t)
+                    save_unit_image(hdr_01, path, bit_depth=16)
+                    export_paths.append(path)
+            else:
+                if fmt in {"jpg", "both"}:
+                    path = master.with_suffix(".jpg")
+                    save_jpg_preview(
+                        final, path,
+                        stretch_method="auto_ghs",
+                        saturation_boost=options.export_saturation_boost,
+                    )
+                    export_paths.append(path)
+                if fmt in {"png", "both"}:
+                    path = master.with_suffix(".png")
+                    save_png_preview(
+                        final, path,
+                        saturation_boost=options.export_saturation_boost,
+                    )
+                    export_paths.append(path)
+                if fmt in {"tiff", "tif"}:
+                    from astrostack.stretch import auto_ghs_stretch
+
+                    ext_t = ".tif" if fmt == "tif" else ".tiff"
+                    path = master.with_suffix(ext_t)
+                    stretched_t = np.clip(auto_ghs_stretch(np.nan_to_num(final, nan=0.0), snr_adaptive=True), 0.0, 1.0)
+                    save_unit_image(stretched_t, path, bit_depth=16)
+                    export_paths.append(path)
 
     _ph.setdefault("local_bayes_s", 0.0)
     _ph["auto_finish_s"] = round(_time.perf_counter() - _t_svc_marker, 3)
@@ -2440,4 +2547,6 @@ def apply_services(
         export_paths=tuple(export_paths),
         starless_export_paths=tuple(starless_export_paths),
         warnings=tuple(warnings),
+        scene_classification=scene_info_dict,
+        nafnet_applied=nafnet_applied,
     )

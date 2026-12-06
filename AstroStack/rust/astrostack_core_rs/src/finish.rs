@@ -1292,6 +1292,1211 @@ pub fn masked_lerp_01_rs<'py>(
     Ok(out3.into_pyarray(py))
 }
 
+// ============================================================================
+// AP-40: AI Scene/Regime Classifier Feature Extraction & MLP16 Inference
+// ============================================================================
+
+#[inline]
+fn erf_f64(x: f64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    if ax <= 3.5 {
+        // Exact alternating series converges below 1e-16 within 45 terms for |x| <= 3.5
+        let x2 = ax * ax;
+        let mut term = ax;
+        let mut sum = term;
+        for n in 1..48 {
+            term *= -x2 / (n as f64);
+            let contrib = term / ((2 * n + 1) as f64);
+            sum += contrib;
+            if contrib.abs() <= 1e-16 * sum.abs() {
+                break;
+            }
+        }
+        sign * std::f64::consts::FRAC_2_SQRT_PI * sum
+    } else if ax >= 8.0 {
+        sign
+    } else {
+        // Modified Lentz continued fraction for erfc(ax): exp(-x^2)/sqrt(pi) * 1/(x + (1/2)/(x + (2/2)/(x + ...)))
+        let mut b = ax;
+        let mut c = 1.0e30_f64;
+        let mut d = 1.0 / b;
+        let mut h = d;
+        for k in 1..40 {
+            let a = (k as f64) * 0.5;
+            b = ax;
+            d = b + a * d;
+            if d.abs() < 1e-30 {
+                d = 1e-30;
+            }
+            c = b + a / c;
+            if c.abs() < 1e-30 {
+                c = 1e-30;
+            }
+            d = 1.0 / d;
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() <= 1e-15 {
+                break;
+            }
+        }
+        let erfc = (-ax * ax).exp() * (0.5 * std::f64::consts::FRAC_2_SQRT_PI) * h;
+        sign * (1.0 - erfc)
+    }
+}
+
+#[inline]
+fn kth_f32_inplace(vals: &mut [f32], k: usize) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    let kk = k.min(vals.len() - 1);
+    let (_, &mut val, _) = vals.select_nth_unstable_by(kk, cmp_finite_f32);
+    val
+}
+
+fn ap40_part_qs(vals: &mut [f32]) -> (f64, f64, f64, f64) {
+    let n = vals.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let k0 = n / 2;
+    let k1 = (n - 1).min((0.95 * (n as f64)) as usize).max(k0);
+    let k2 = (n - 1).min((0.999 * (n as f64)) as usize).max(k1);
+    let k3 = (n - 1).min((0.9999 * (n as f64)) as usize).max(k2);
+    let p0 = kth_f32_inplace(vals, k0) as f64;
+    let p1 = kth_f32_inplace(&mut vals[k0..], k1 - k0) as f64;
+    let p2 = kth_f32_inplace(&mut vals[k1..], k2 - k1) as f64;
+    let p3 = kth_f32_inplace(&mut vals[k2..], k3 - k2) as f64;
+    (p0, p1, p2, p3)
+}
+
+fn ap40_gauss_kernel_1d(sigma: f64) -> Vec<f32> {
+    let rad = (3.0 * sigma).ceil() as isize;
+    let len = (2 * rad + 1) as usize;
+    let mut k64 = Vec::with_capacity(len);
+    let mut sum = 0.0_f64;
+    for d in -rad..=rad {
+        let df = d as f64;
+        let v = (-0.5 * (df / sigma) * (df / sigma)).exp();
+        k64.push(v);
+        sum += v;
+    }
+    k64.into_iter().map(|v| (v / sum) as f32).collect()
+}
+
+fn ap40_gauss_sep_2d(img: &[f32], h: usize, w: usize, kernel: &[f32]) -> Vec<f32> {
+    let r = (kernel.len() - 1) / 2;
+    let chunk_rows = (h / 8).max(16);
+    let chunk = w * chunk_rows;
+    let mut tmp = vec![0.0_f32; h * w];
+    tmp.par_chunks_mut(chunk).enumerate().for_each(|(ci, out_block)| {
+        let y_start = ci * chunk_rows;
+        let rows = out_block.len() / w;
+        for ly in 0..rows {
+            let y = y_start + ly;
+            let row = &img[y * w..(y + 1) * w];
+            let out_row = &mut out_block[ly * w..(ly + 1) * w];
+            for (x, out_val) in out_row.iter_mut().enumerate() {
+                let mut acc = 0.0_f32;
+                for (ki, &kv) in kernel.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - r as isize)
+                        .clamp(0, (w - 1) as isize) as usize;
+                    acc += kv * row[sx];
+                }
+                *out_val = acc;
+            }
+        }
+    });
+    let mut out = vec![0.0_f32; h * w];
+    out.par_chunks_mut(chunk).enumerate().for_each(|(ci, out_block)| {
+        let y_start = ci * chunk_rows;
+        let rows = out_block.len() / w;
+        for ly in 0..rows {
+            let y = y_start + ly;
+            let out_row = &mut out_block[ly * w..(ly + 1) * w];
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let sy = (y as isize + ki as isize - r as isize)
+                    .clamp(0, (h - 1) as isize) as usize;
+                let src_row = &tmp[sy * w..(sy + 1) * w];
+                for (dst, &sv) in out_row.iter_mut().zip(src_row.iter()) {
+                    *dst += kv * sv;
+                }
+            }
+        }
+    });
+    out
+}
+
+const MED25_NET: [(usize, usize); 140] = [
+    (0,1), (2,3), (4,5), (6,7), (8,9), (10,11), (12,13), (14,15), (16,17), (18,19), (20,21), (22,23),
+    (0,2), (1,3), (4,6), (5,7), (8,10), (9,11), (12,14), (13,15), (16,18), (17,19), (20,22), (21,23),
+    (1,2), (5,6), (9,10), (13,14), (17,18), (21,22), (0,4), (1,5), (2,6), (3,7), (8,12), (9,13),
+    (10,14), (11,15), (16,20), (17,21), (18,22), (19,23), (2,4), (3,5), (10,12), (11,13), (18,20),
+    (19,21), (1,2), (3,4), (5,6), (9,10), (11,12), (13,14), (17,18), (19,20), (21,22), (0,8),
+    (1,9), (2,10), (3,11), (4,12), (5,13), (6,14), (7,15), (16,24), (4,8), (5,9), (6,10), (7,11),
+    (20,24), (2,4), (3,5), (6,8), (7,9), (10,12), (11,13), (18,20), (19,21), (22,24), (1,2),
+    (3,4), (5,6), (7,8), (9,10), (11,12), (13,14), (17,18), (19,20), (21,22), (23,24), (0,16),
+    (1,17), (2,18), (3,19), (4,20), (5,21), (6,22), (7,23), (8,24), (8,16), (9,17), (10,18),
+    (11,19), (12,20), (13,21), (14,22), (15,23), (4,8), (5,9), (6,10), (7,11), (12,16), (13,17),
+    (14,18), (15,19), (20,24), (2,4), (3,5), (6,8), (7,9), (10,12), (11,13), (14,16), (15,17),
+    (18,20), (19,21), (22,24), (1,2), (3,4), (5,6), (7,8), (9,10), (11,12), (13,14), (15,16),
+    (17,18), (19,20), (21,22), (23,24),
+];
+
+#[inline]
+fn fast_median_25(win: &mut [f32; 25]) -> f32 {
+    for &(i, j) in &MED25_NET {
+        let a = win[i];
+        let b = win[j];
+        win[i] = a.min(b);
+        win[j] = a.max(b);
+    }
+    win[12]
+}
+
+#[inline]
+fn fast_median_25_x8(mut win: [[f32; 8]; 25]) -> [f32; 8] {
+    for &(i, j) in &MED25_NET {
+        for l in 0..8 {
+            let a = win[i][l];
+            let b = win[j][l];
+            win[i][l] = a.min(b);
+            win[j][l] = a.max(b);
+        }
+    }
+    win[12]
+}
+
+fn ap40_median5x5_2d(img: &[f32], h: usize, w: usize) -> Vec<f32> {
+    let chunk_rows = (h / 8).max(16);
+    let chunk = w * chunk_rows;
+    let mut out = vec![0.0_f32; h * w];
+    let run_block = |(ci, out_block): (usize, &mut [f32])| {
+        let y_start = ci * chunk_rows;
+        let rows = out_block.len() / w;
+        for ly in 0..rows {
+            let y = y_start + ly;
+            let ys = [
+                (y as isize - 2).clamp(0, (h - 1) as isize) as usize,
+                (y as isize - 1).clamp(0, (h - 1) as isize) as usize,
+                y,
+                (y as isize + 1).clamp(0, (h - 1) as isize) as usize,
+                (y as isize + 2).clamp(0, (h - 1) as isize) as usize,
+            ];
+            let r0 = &img[ys[0] * w..(ys[0] + 1) * w];
+            let r1 = &img[ys[1] * w..(ys[1] + 1) * w];
+            let r2 = &img[ys[2] * w..(ys[2] + 1) * w];
+            let r3 = &img[ys[3] * w..(ys[3] + 1) * w];
+            let r4 = &img[ys[4] * w..(ys[4] + 1) * w];
+            let out_row = &mut out_block[ly * w..(ly + 1) * w];
+            let mut x = 0usize;
+            while x < 2 && x < w {
+                let xs = [
+                    (x as isize - 2).clamp(0, (w - 1) as isize) as usize,
+                    (x as isize - 1).clamp(0, (w - 1) as isize) as usize,
+                    x,
+                    (x + 1).min(w - 1),
+                    (x + 2).min(w - 1),
+                ];
+                let mut win = [0.0_f32; 25];
+                for (ri, row) in [r0, r1, r2, r3, r4].iter().enumerate() {
+                    for (xi, &xx) in xs.iter().enumerate() {
+                        win[ri * 5 + xi] = row[xx];
+                    }
+                }
+                out_row[x] = fast_median_25(&mut win);
+                x += 1;
+            }
+            while x >= 2 && x + 10 <= w {
+                let mut win8 = [[0.0_f32; 8]; 25];
+                for (ri, row) in [r0, r1, r2, r3, r4].iter().enumerate() {
+                    for dx in 0..5 {
+                        let base = x + dx - 2;
+                        let slot = &mut win8[ri * 5 + dx];
+                        slot.copy_from_slice(&row[base..base + 8]);
+                    }
+                }
+                let res = fast_median_25_x8(win8);
+                out_row[x..x + 8].copy_from_slice(&res);
+                x += 8;
+            }
+            while x < w {
+                let xs = [
+                    (x as isize - 2).clamp(0, (w - 1) as isize) as usize,
+                    (x as isize - 1).clamp(0, (w - 1) as isize) as usize,
+                    x,
+                    (x + 1).min(w - 1),
+                    (x + 2).min(w - 1),
+                ];
+                let mut win = [0.0_f32; 25];
+                for (ri, row) in [r0, r1, r2, r3, r4].iter().enumerate() {
+                    for (xi, &xx) in xs.iter().enumerate() {
+                        win[ri * 5 + xi] = row[xx];
+                    }
+                }
+                out_row[x] = fast_median_25(&mut win);
+                x += 1;
+            }
+        }
+    };
+    if h * w >= 20_000 {
+        out.par_chunks_mut(chunk).enumerate().for_each(run_block);
+    } else {
+        out.chunks_mut(chunk).enumerate().for_each(run_block);
+    }
+    out
+}
+
+fn ap40_box_area_2d(img: &[f32], sh: usize, sw: usize, th: usize, tw: usize) -> Vec<f32> {
+    let w1 = sw + 1;
+    let mut cs = vec![0.0_f64; (sh + 1) * w1];
+    for y in 0..sh {
+        let mut row_sum = 0.0_f64;
+        for x in 0..sw {
+            row_sum += img[y * sw + x] as f64;
+            cs[(y + 1) * w1 + (x + 1)] = cs[y * w1 + (x + 1)] + row_sum;
+        }
+    }
+    let mut out = vec![0.0_f32; th * tw];
+    for r in 0..th {
+        let y0 = (r * sh) / th;
+        let y1 = (((r + 1) * sh) / th).max(y0 + 1);
+        let dy = (y1 - y0) as f64;
+        for c in 0..tw {
+            let x0 = (c * sw) / tw;
+            let x1 = (((c + 1) * sw) / tw).max(x0 + 1);
+            let sum = cs[y1 * w1 + x1] - cs[y0 * w1 + x1] - cs[y1 * w1 + x0] + cs[y0 * w1 + x0];
+            out[r * tw + c] = (sum / (dy * ((x1 - x0) as f64))) as f32;
+        }
+    }
+    out
+}
+
+fn ap40_bilinear_2d(img: &[f32], sh: usize, sw: usize, th: usize, tw: usize) -> Vec<f32> {
+    let mut xs_idx0 = Vec::with_capacity(tw);
+    let mut xs_idx1 = Vec::with_capacity(tw);
+    let mut xs_w = Vec::with_capacity(tw);
+    for c in 0..tw {
+        let xf = (((c as f64) + 0.5) * (sw as f64) / (tw as f64) - 0.5)
+            .clamp(0.0, (sw - 1) as f64);
+        let x0 = xf.floor() as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        xs_idx0.push(x0);
+        xs_idx1.push(x1);
+        xs_w.push((xf - (x0 as f64)) as f32);
+    }
+    let mut out = vec![0.0_f32; th * tw];
+    for r in 0..th {
+        let yf = (((r as f64) + 0.5) * (sh as f64) / (th as f64) - 0.5)
+            .clamp(0.0, (sh - 1) as f64);
+        let y0 = yf.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = (yf - (y0 as f64)) as f32;
+        let r0 = &img[y0 * sw..(y0 + 1) * sw];
+        let r1 = &img[y1 * sw..(y1 + 1) * sw];
+        let o = &mut out[r * tw..(r + 1) * tw];
+        for c in 0..tw {
+            let wx = xs_w[c];
+            let x0 = xs_idx0[c];
+            let x1 = xs_idx1[c];
+            let v0 = (1.0 - wx) * r0[x0] + wx * r0[x1];
+            let v1 = (1.0 - wx) * r1[x0] + wx * r1[x1];
+            o[c] = (1.0 - wy) * v0 + wy * v1;
+        }
+    }
+    out
+}
+
+fn solve_6x6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> [f64; 6] {
+    for i in 0..6 {
+        let mut piv = i;
+        let mut max_v = a[i][i].abs();
+        for (r, row) in a.iter().enumerate().skip(i + 1) {
+            if row[i].abs() > max_v {
+                max_v = row[i].abs();
+                piv = r;
+            }
+        }
+        if piv != i {
+            a.swap(i, piv);
+            b.swap(i, piv);
+        }
+        let diag = if a[i][i].abs() > 1e-12 { a[i][i] } else { 1e-12 };
+        for r in (i + 1)..6 {
+            let f = a[r][i] / diag;
+            for c in i..6 {
+                a[r][c] -= f * a[i][c];
+            }
+            b[r] -= f * b[i];
+        }
+    }
+    let mut x = [0.0_f64; 6];
+    for i in (0..6).rev() {
+        let mut s = b[i];
+        for c in (i + 1)..6 {
+            s -= a[i][c] * x[c];
+        }
+        let diag = if a[i][i].abs() > 1e-12 { a[i][i] } else { 1e-12 };
+        x[i] = s / diag;
+    }
+    x
+}
+
+fn ap40_fast_poly_bg(lum: &[f32], th: usize, tw: usize) -> Vec<f32> {
+    const GW: usize = 40;
+    const GH: usize = 24;
+    let sm = ap40_box_area_2d(lum, th, tw, GH, GW);
+    let n = GW * GH;
+    let mut z: Vec<f64> = sm.iter().map(|&v| v as f64).collect();
+    let mut z_sort = z.clone();
+    let k1 = (0.65 * (n as f64)) as usize;
+    let (_, &mut q65, _) = z_sort.select_nth_unstable_by(k1, |a, b| a.total_cmp(b));
+
+    let mut poly_rows = Vec::with_capacity(n);
+    for yy in 0..GH {
+        let yn = ((yy as f64) - 12.0) / 12.0;
+        for xx in 0..GW {
+            let xn = ((xx as f64) - 20.0) / 20.0;
+            poly_rows.push([1.0, xn, yn, xn * xn, yn * yn, xn * yn]);
+        }
+    }
+
+    let fit_coef = |mask: &[bool]| -> Option<[f64; 6]> {
+        let mut count = 0usize;
+        let mut ata = [[0.0_f64; 6]; 6];
+        let mut atb = [0.0_f64; 6];
+        for idx in 0..n {
+            if mask[idx] {
+                count += 1;
+                let r = &poly_rows[idx];
+                let zi = z[idx];
+                for i in 0..6 {
+                    atb[i] += r[i] * zi;
+                    for j in 0..6 {
+                        ata[i][j] += r[i] * r[j];
+                    }
+                }
+            }
+        }
+        if count < 12 {
+            return None;
+        }
+        for (i, row) in ata.iter_mut().enumerate() {
+            row[i] += 1e-4;
+        }
+        Some(solve_6x6(ata, atb))
+    };
+
+    let mask1: Vec<bool> = z.iter().map(|&v| v <= q65).collect();
+    let Some(mut coef) = fit_coef(&mask1) else {
+        let med = fast_median_f64_inplace(&mut z) as f32;
+        return vec![med; th * tw];
+    };
+    let res: Vec<f64> = (0..n)
+        .map(|i| {
+            let r = &poly_rows[i];
+            let pred: f64 = (0..6).map(|k| r[k] * coef[k]).sum();
+            z[i] - pred
+        })
+        .collect();
+    let mut res_sort = res.clone();
+    let k2 = (0.75 * (n as f64)) as usize;
+    let (_, &mut q75, _) = res_sort.select_nth_unstable_by(k2, |a, b| a.total_cmp(b));
+    let mask2: Vec<bool> = res.iter().map(|&v| v <= q75).collect();
+    if let Some(c2) = fit_coef(&mask2) {
+        coef = c2;
+    }
+    let mut bg_sm = vec![0.0_f32; n];
+    for i in 0..n {
+        let r = &poly_rows[i];
+        let pred: f64 = (0..6).map(|k| r[k] * coef[k]).sum();
+        bg_sm[i] = pred as f32;
+    }
+    ap40_bilinear_2d(&bg_sm, GH, GW, th, tw)
+}
+
+fn ap40_cc8_largest_stats(mask: &[u8], h: usize, w: usize) -> (usize, usize, usize) {
+    let n = h * w;
+    let mut visited = vec![0u8; n];
+    let mut queue = Vec::with_capacity(256);
+    let mut best_area = 0usize;
+    let mut best_bw = 0usize;
+    let mut best_bh = 0usize;
+    for sy in 0..h {
+        for sx in 0..w {
+            let sidx = sy * w + sx;
+            if mask[sidx] == 0 || visited[sidx] != 0 {
+                continue;
+            }
+            visited[sidx] = 1;
+            queue.clear();
+            queue.push(sidx);
+            let mut head = 0usize;
+            let mut min_x = sx;
+            let mut max_x = sx;
+            let mut min_y = sy;
+            let mut max_y = sy;
+            while head < queue.len() {
+                let cur = queue[head];
+                head += 1;
+                let cy = cur / w;
+                let cx = cur % w;
+                min_x = min_x.min(cx);
+                max_x = max_x.max(cx);
+                min_y = min_y.min(cy);
+                max_y = max_y.max(cy);
+                for dy in -1_isize..=1 {
+                    let ny = cy as isize + dy;
+                    if ny < 0 || ny >= h as isize {
+                        continue;
+                    }
+                    let nyu = ny as usize;
+                    for dx in -1_isize..=1 {
+                        if dy == 0 && dx == 0 {
+                            continue;
+                        }
+                        let nx = cx as isize + dx;
+                        if nx < 0 || nx >= w as isize {
+                            continue;
+                        }
+                        let nidx = nyu * w + (nx as usize);
+                        if mask[nidx] != 0 && visited[nidx] == 0 {
+                            visited[nidx] = 1;
+                            queue.push(nidx);
+                        }
+                    }
+                }
+            }
+            let area = queue.len();
+            if area > best_area {
+                best_area = area;
+                best_bw = max_x - min_x + 1;
+                best_bh = max_y - min_y + 1;
+            }
+        }
+    }
+    (best_area, best_bw, best_bh)
+}
+
+#[inline]
+fn ap40_std_stride4(vals: &[f32]) -> f64 {
+    let mut cnt = 0usize;
+    let mut sum = 0.0_f64;
+    let mut sum2 = 0.0_f64;
+    for v in vals.iter().step_by(4) {
+        let vf = *v as f64;
+        sum += vf;
+        sum2 += vf * vf;
+        cnt += 1;
+    }
+    if cnt == 0 {
+        return 0.0;
+    }
+    let mean = sum / (cnt as f64);
+    (sum2 / (cnt as f64) - mean * mean).max(0.0).sqrt()
+}
+
+pub struct Ap40Output {
+    pub features: [f32; 26],
+    pub probs: [f32; 4],
+    pub d_ood: f64,
+    pub is_valid: bool,
+    pub snr_9999: f32,
+    pub star_pk: f32,
+    pub ch_diff: f32,
+    pub nan_frac: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ap40_extract_and_infer_core<F>(
+    h: usize,
+    w: usize,
+    pixel_at: F,
+    is_lp: f64,
+    is_bb: f64,
+    star_density: Option<f64>,
+    median_fwhm: f64,
+    scaler_med: &[f32; 26],
+    scaler_scale: &[f32; 26],
+    ws: &[f32; 4 * 26],
+    bs: &[f32; 4],
+    w1: &[f32; 16 * 26],
+    b1: &[f32; 16],
+    w2: &[f32; 4 * 16],
+    b2: &[f32; 4],
+    temperature: f64,
+) -> Ap40Output
+where
+    F: Fn(usize, usize) -> [f32; 3] + Sync,
+{
+    let y0 = if h >= 64 { (0.06_f64 * (h as f64)).round() as usize } else { 0 };
+    let x0 = if w >= 64 { (0.06_f64 * (w as f64)).round() as usize } else { 0 };
+    let y1 = (y0 + 1).max(h.saturating_sub(y0)).min(h);
+    let x1 = (x0 + 1).max(w.saturating_sub(x0)).min(w);
+    let ch = y1.saturating_sub(y0).max(1);
+    let cw = x1.saturating_sub(x0).max(1);
+    let max_dim = ch.max(cw);
+    let (th, tw) = if max_dim <= 280 {
+        (ch, cw)
+    } else {
+        let s = 280.0 / (max_dim as f64);
+        (
+            ((ch as f64 * s).round() as usize).max(16),
+            ((cw as f64 * s).round() as usize).max(16),
+        )
+    };
+    let ys: Vec<usize> = (0..th).map(|r| ((r * ch) / th).min(ch - 1)).collect();
+    let xs: Vec<usize> = (0..tw).map(|c| ((c * cw) / tw).min(cw - 1)).collect();
+
+    let mut thumb = vec![0.0_f32; th * tw * 3];
+    if ch >= 256 {
+        thumb
+            .par_chunks_mut(tw * 3)
+            .enumerate()
+            .for_each(|(r, row_out)| {
+                let sy = y0 + ys[r];
+                for c in 0..tw {
+                    let p = pixel_at(sy, x0 + xs[c]);
+                    row_out[c * 3] = p[0];
+                    row_out[c * 3 + 1] = p[1];
+                    row_out[c * 3 + 2] = p[2];
+                }
+            });
+    } else {
+        for (r, &yr) in ys.iter().enumerate() {
+            let sy = y0 + yr;
+            for (c, &xc) in xs.iter().enumerate() {
+                let p = pixel_at(sy, x0 + xc);
+                let base = (r * tw + c) * 3;
+                thumb[base] = p[0];
+                thumb[base + 1] = p[1];
+                thumb[base + 2] = p[2];
+            }
+        }
+    }
+
+    let n_px = th * tw;
+    let mut lum_raw = vec![0.0_f32; n_px];
+    let mut fin_vals = Vec::with_capacity(n_px);
+    let mut fin_mask = vec![true; n_px];
+    for i in 0..n_px {
+        let r = thumb[i * 3];
+        let g = thumb[i * 3 + 1];
+        let b = thumb[i * 3 + 2];
+        let l = 0.2126_f32 * r + 0.7152_f32 * g + 0.0722_f32 * b;
+        if l.is_finite() && r.is_finite() && g.is_finite() && b.is_finite() {
+            lum_raw[i] = l;
+            fin_vals.push(l);
+        } else {
+            fin_mask[i] = false;
+        }
+    }
+    let n_fin = fin_vals.len();
+    let nan_frac = 1.0_f64 - (n_fin as f64) / (n_px.max(1) as f64);
+    if nan_frac > 0.5 || n_fin == 0 {
+        let zero_out = [0.0_f32; 26];
+        let (probs, d_ood) = ap40_infer_mlp16(
+            &zero_out, scaler_med, scaler_scale, ws, bs, w1, b1, w2, b2, temperature,
+        );
+        return Ap40Output {
+            features: zero_out,
+            probs,
+            d_ood,
+            is_valid: false,
+            snr_9999: 0.0,
+            star_pk: 0.0,
+            ch_diff: 0.0,
+            nan_frac: nan_frac as f32,
+        };
+    }
+    if n_fin < n_px {
+        let med_ok = fast_median_f32_inplace(&mut fin_vals) as f32;
+        for i in 0..n_px {
+            if !fin_mask[i] {
+                thumb[i * 3] = med_ok;
+                thumb[i * 3 + 1] = med_ok;
+                thumb[i * 3 + 2] = med_ok;
+                lum_raw[i] = med_ok;
+            }
+        }
+    }
+
+    let mut max_rg = 0.0_f32;
+    let mut max_bg = 0.0_f32;
+    for r in (0..th).step_by(4) {
+        for c in (0..tw).step_by(4) {
+            let b = (r * tw + c) * 3;
+            max_rg = max_rg.max((thumb[b] - thumb[b + 1]).abs());
+            max_bg = max_bg.max((thumb[b + 2] - thumb[b + 1]).abs());
+        }
+    }
+    let ch_diff = (max_rg + max_bg) as f64;
+
+    let bg = ap40_fast_poly_bg(&lum_raw, th, tw);
+    let lum_flat: Vec<f32> = lum_raw.iter().zip(bg.iter()).map(|(&a, &b)| a - b).collect();
+
+    let k15 = ap40_gauss_kernel_1d(1.5);
+    let k35 = ap40_gauss_kernel_1d(3.5);
+    let k40 = ap40_gauss_kernel_1d(4.0);
+    let k50 = ap40_gauss_kernel_1d(5.0);
+
+    let q_w = (tw / 4).max(8);
+    let q_h = (th / 4).max(8);
+    let h_w = (tw / 2).max(8);
+    let h_h = (th / 2).max(8);
+
+    let ((g15, g35, g8), ((med_h, bg20), med_rgb_ch)) = rayon::join(
+        || {
+            let (g15, (g35, g8)) = rayon::join(
+                || ap40_gauss_sep_2d(&lum_flat, th, tw, &k15),
+                || {
+                    rayon::join(
+                        || ap40_gauss_sep_2d(&lum_flat, th, tw, &k35),
+                        || {
+                            let half_lum = ap40_box_area_2d(&lum_flat, th, tw, h_h, h_w);
+                            let half_blur = ap40_gauss_sep_2d(&half_lum, h_h, h_w, &k40);
+                            ap40_bilinear_2d(&half_blur, h_h, h_w, th, tw)
+                        },
+                    )
+                },
+            );
+            (g15, g35, g8)
+        },
+        || {
+            rayon::join(
+                || {
+                    let med_h = ap40_median5x5_2d(&lum_flat, th, tw);
+                    let med_q = ap40_box_area_2d(&med_h, th, tw, q_h, q_w);
+                    let med_q_blur = ap40_gauss_sep_2d(&med_q, q_h, q_w, &k50);
+                    let bg20 = ap40_bilinear_2d(&med_q_blur, q_h, q_w, th, tw);
+                    (med_h, bg20)
+                },
+                || {
+                    (0..3)
+                        .into_par_iter()
+                        .map(|c| {
+                            let ch_plane: Vec<f32> = (0..n_px).map(|i| thumb[i * 3 + c]).collect();
+                            let c_sm = ap40_box_area_2d(&ch_plane, th, tw, h_h, h_w);
+                            ap40_median5x5_2d(&c_sm, h_h, h_w)
+                        })
+                        .collect::<Vec<Vec<f32>>>()
+                },
+            )
+        },
+    );
+    let hp: Vec<f32> = lum_flat.iter().zip(g15.iter()).map(|(&a, &b)| a - b).collect();
+    let mut hp_sub: Vec<f32> = hp.iter().step_by(4).copied().collect();
+    let hp_k = hp_sub.len() / 2;
+    let hp_m = kth_f32_inplace(&mut hp_sub, hp_k);
+    let mut hp_dev: Vec<f32> = hp_sub.iter().map(|&v| (v - hp_m).abs()).collect();
+    let hp_dev_k = hp_dev.len() / 2;
+    let hp_mad = kth_f32_inplace(&mut hp_dev, hp_dev_k) as f64;
+    let sig_hp = (1.4826 * hp_mad).max(1e-9);
+
+    let hp_star: Vec<f32> = lum_flat.iter().zip(med_h.iter()).map(|(&a, &b)| a - b).collect();
+    let diff_bgsub: Vec<f32> = med_h.iter().zip(bg20.iter()).map(|(&a, &b)| a - b).collect();
+
+    let mut dh_sub: Vec<f32> = med_h.iter().step_by(4).copied().collect();
+    let (dh_m0, d_poly95, _, _) = ap40_part_qs(&mut dh_sub);
+    let half_dh = (dh_sub.len() / 2).max(1);
+    let dh_low = &dh_sub[..half_dh];
+    let sig_df = if dh_low.len() >= 16 {
+        let mean_low: f64 = dh_low.iter().map(|&v| v as f64).sum::<f64>() / (dh_low.len() as f64);
+        let mut dev_low: Vec<f32> = dh_low.iter().map(|&v| ((v as f64) - mean_low).abs() as f32).collect();
+        let dev_low_k = dev_low.len() / 2;
+        let m_low = kth_f32_inplace(&mut dev_low, dev_low_k) as f64;
+        (1.4826 * m_low).max(sig_hp * 0.25).max(1e-9)
+    } else {
+        (sig_hp * 0.35).max(sig_hp * 0.25).max(1e-9)
+    };
+
+    let mut lum_sub: Vec<f32> = lum_flat.iter().step_by(2).copied().collect();
+    let (b0_f, q95, q999, q9999) = ap40_part_qs(&mut lum_sub);
+    let snr_9999 = ((q9999 - b0_f) / sig_hp).max(0.0);
+    let snr_999 = ((q999 - b0_f) / sig_hp).max(0.0);
+    let tail_conc = (q999 - q95).max(0.0) / (q999 - b0_f).max(sig_hp);
+
+    let thr_6sig = (6.0 * sig_hp) as f32;
+    let n_star6 = hp_star.iter().filter(|&&v| v > thr_6sig).count();
+    let star_pk = (n_star6 as f64) / (n_px as f64);
+    let mut is_valid = (ch_diff > 1e-5) && (snr_9999 >= 30.0) && (star_pk >= 0.0006);
+    if (ch_diff > 1e-5) && !is_valid && ch.min(cw) >= 128 {
+        let mut g2_sample = Vec::new();
+        let mut g2max = f32::NEG_INFINITY;
+        for gy in (0..ch).step_by(2) {
+            let sy = y0 + gy;
+            let take_med_row = (gy / 2) % 4 == 0;
+            for gx in (0..cw).step_by(2) {
+                let g = pixel_at(sy, x0 + gx)[1];
+                if g.is_finite() {
+                    if g > g2max {
+                        g2max = g;
+                    }
+                    if take_med_row && ((gx / 2) % 4 == 0) {
+                        g2_sample.push(g);
+                    }
+                }
+            }
+        }
+        if !g2_sample.is_empty() && g2max.is_finite() {
+            let g2m = fast_median_f32_inplace(&mut g2_sample);
+            let gm = g2max as f64;
+            is_valid = (gm / g2m.abs().max(1e-6)) >= 2.2
+                || ((g2m.abs() < 50.0) && ((gm - g2m) / sig_hp) >= 35.0);
+        }
+    }
+
+    let mut d_sub: Vec<f32> = diff_bgsub.iter().step_by(2).copied().collect();
+    let (d0, dq95, dq999, dq9999) = ap40_part_qs(&mut d_sub);
+    let diff_9999 = ((dq9999 - d0) / sig_df).max(0.0);
+    let diff_999 = ((dq999 - d0) / sig_df).max(0.0);
+    let poly_d95 = (d_poly95 - dh_m0).max(0.0) / sig_df;
+    let diff_95 = (((dq95 - d0) / sig_df).max(0.0)).max(poly_d95);
+
+    let tot_pos = lum_flat.iter().map(|&v| v.max(0.0) as f64).sum::<f64>().max(1e-6);
+    let hp_pos = hp_star.iter().map(|&v| v.max(0.0) as f64).sum::<f64>();
+    let hp_flux_frac = (hp_pos / tot_pos).clamp(0.0, 1.0);
+
+    let d0_f32 = d0 as f32;
+    let sig_df_f32 = sig_df as f32;
+    let d_snr_map: Vec<f32> = diff_bgsub
+        .iter()
+        .map(|&v| (v - d0_f32).max(0.0) / sig_df_f32)
+        .collect();
+    let core_diff_20sig = (d_snr_map.iter().filter(|&&v| v >= 20.0).count() as f64) / (n_px as f64);
+    let cc_mask: Vec<u8> = d_snr_map.iter().map(|&v| u8::from(v >= 15.0)).collect();
+    let (max_area, bw_c, bh_c) = ap40_cc8_largest_stats(&cc_mask, th, tw);
+    let (largest_cc_frac, compactness) = if max_area > 0 {
+        (
+            (max_area as f64) / (n_px as f64),
+            (max_area as f64) / ((bw_c.max(1) * bh_c.max(1)) as f64),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let thr_8sig = (8.0 * sig_hp) as f32;
+    let n_star_peaks_pct =
+        ((hp_star.iter().filter(|&&v| v > thr_8sig).count() as f64) / (n_px as f64)) * 100.0;
+
+    let mut argmax_idx = 0usize;
+    let mut argmax_val = med_h[0];
+    for (idx, &v) in med_h.iter().enumerate() {
+        if v > argmax_val {
+            argmax_val = v;
+            argmax_idx = idx;
+        }
+    }
+    let py = argmax_idx / tw;
+    let px = argmax_idx % tw;
+    let rmax = ((0.40 * (th.min(tw) as f64)) as usize).max(4);
+    let mut rad_hist = vec![0.0_f64; rmax + 1];
+    let ry_lo = py.saturating_sub(rmax);
+    let ry_hi = (py + rmax + 1).min(th);
+    let rx_lo = px.saturating_sub(rmax);
+    let rx_hi = (px + rmax + 1).min(tw);
+    for ry in ry_lo..ry_hi {
+        let dy = (ry as f64) - (py as f64);
+        let dy2 = dy * dy;
+        let row = &diff_bgsub[ry * tw..(ry + 1) * tw];
+        for (rx, &val) in row.iter().enumerate().take(rx_hi).skip(rx_lo) {
+            let dx = (rx as f64) - (px as f64);
+            let rr = (dy2 + dx * dx).sqrt() as usize;
+            if rr <= rmax {
+                rad_hist[rr] += val.max(0.0) as f64;
+            }
+        }
+    }
+    let tot_r: f64 = rad_hist.iter().sum();
+    let radial_r20_r80 = if tot_r > 1e-9 {
+        let mut cs = 0.0_f64;
+        let t20 = 0.20 * tot_r;
+        let t80 = 0.80 * tot_r;
+        let mut r20 = rad_hist.len();
+        let mut r80 = rad_hist.len();
+        for (idx, &v) in rad_hist.iter().enumerate() {
+            cs += v;
+            if r20 == rad_hist.len() && cs >= t20 {
+                r20 = idx;
+            }
+            if r80 == rad_hist.len() && cs >= t80 {
+                r80 = idx;
+                break;
+            }
+        }
+        (r20 as f64) / (r80 as f64).max(1.0)
+    } else {
+        0.25
+    };
+
+    let g15_g35: Vec<f32> = g15.iter().zip(g35.iter()).map(|(&a, &b)| a - b).collect();
+    let g35_g8: Vec<f32> = g35.iter().zip(g8.iter()).map(|(&a, &b)| a - b).collect();
+    let g8_bg20: Vec<f32> = g8.iter().zip(bg20.iter()).map(|(&a, &b)| a - b).collect();
+    let dog_fine = ap40_std_stride4(&hp) / sig_hp;
+    let dog_mid = ap40_std_stride4(&g15_g35) / sig_hp;
+    let dog_broad = ap40_std_stride4(&g35_g8) / sig_hp;
+    let dog_mottle = ap40_std_stride4(&g8_bg20) / sig_hp;
+    let mid_to_broad = dog_mid / (dog_broad + dog_mottle).max(1e-6);
+
+    let active_diff_4 = (d_snr_map.iter().filter(|&&v| v >= 4.0).count() as f64) / (n_px as f64);
+    let thr_20sig = (20.0 * sig_hp) as f32;
+    let b0_f32 = b0_f as f32;
+    let active_star_20 =
+        (lum_flat.iter().filter(|&&v| (v - b0_f32) > thr_20sig).count() as f64) / (n_px as f64);
+    let nc = h_h * h_w;
+    let mut sky_rgb = [0.0_f32; 3];
+    for c in 0..3 {
+        let mut flat_c: Vec<f32> = med_rgb_ch[c].iter().step_by(2).copied().collect();
+        let qk = flat_c.len() / 4;
+        sky_rgb[c] = kth_f32_inplace(&mut flat_c, qk);
+    }
+
+    let mut pts_r3 = Vec::new();
+    let mut pts_g3 = Vec::new();
+    let mut pts_b3 = Vec::new();
+    let mut pts_r15 = Vec::new();
+    let mut pts_g15 = Vec::new();
+    let mut pts_b15 = Vec::new();
+    for ry in 0..h_h {
+        let sy = ry * 2;
+        if sy >= th {
+            break;
+        }
+        for rx in 0..h_w {
+            let sx = rx * 2;
+            if sx >= tw {
+                break;
+            }
+            let snr_c = d_snr_map[sy * tw + sx];
+            let idx_c = ry * h_w + rx;
+            if snr_c >= 1.5 {
+                let rr = med_rgb_ch[0][idx_c] - sky_rgb[0];
+                let gg = med_rgb_ch[1][idx_c] - sky_rgb[1];
+                let bb = med_rgb_ch[2][idx_c] - sky_rgb[2];
+                pts_r15.push(rr);
+                pts_g15.push(gg);
+                pts_b15.push(bb);
+                if snr_c >= 3.0 {
+                    pts_r3.push(rr);
+                    pts_g3.push(gg);
+                    pts_b3.push(bb);
+                }
+            }
+        }
+    }
+    let (rg_diff, bg_diff, rb_halo) = if pts_r3.len() >= 4 {
+        let r_m = fast_median_f32_inplace(&mut pts_r3);
+        let g_m = fast_median_f32_inplace(&mut pts_g3);
+        let b_m = fast_median_f32_inplace(&mut pts_b3);
+        (
+            (r_m / g_m.abs().max(sig_df)).clamp(-2.0, 6.0),
+            (b_m / g_m.abs().max(sig_df)).clamp(-2.0, 6.0),
+            (b_m - r_m) / (r_m.abs() + b_m.abs() + g_m.abs()).max(sig_df),
+        )
+    } else {
+        (1.0, 1.0, 0.0)
+    };
+    let rb_contrast = if pts_r15.len() >= 8 && pts_r3.len() >= 4 {
+        let r_a = fast_median_f32_inplace(&mut pts_r15);
+        let g_a = fast_median_f32_inplace(&mut pts_g15);
+        let b_a = fast_median_f32_inplace(&mut pts_b15);
+        let rb_base = (b_a - r_a) / (r_a.abs() + b_a.abs() + g_a.abs()).max(sig_df);
+        (rb_halo - rb_base).clamp(-2.0, 2.0)
+    } else {
+        rb_halo.clamp(-2.0, 2.0)
+    };
+
+    let sd_val = star_density.unwrap_or_else(|| {
+        let area_mpx = (((h * w) as f64) / 1.0e6).max(0.1);
+        (n_star6 as f64) / area_mpx
+    });
+
+    let raw_vec = [
+        snr_9999.ln_1p(),
+        snr_999.ln_1p(),
+        diff_9999.ln_1p(),
+        diff_999.ln_1p(),
+        diff_95.ln_1p(),
+        tail_conc,
+        hp_flux_frac,
+        core_diff_20sig,
+        largest_cc_frac,
+        n_star_peaks_pct,
+        compactness,
+        radial_r20_r80,
+        dog_fine.max(0.0).ln_1p(),
+        dog_mid.max(0.0).ln_1p(),
+        dog_broad.max(0.0).ln_1p(),
+        dog_mottle.max(0.0).ln_1p(),
+        mid_to_broad.clamp(0.0, 10.0),
+        active_diff_4,
+        active_star_20,
+        rg_diff,
+        bg_diff,
+        rb_contrast,
+        is_lp,
+        is_bb,
+        sd_val.max(0.0).ln_1p(),
+        median_fwhm.max(0.0).ln_1p(),
+    ];
+    let mut features = [0.0_f32; 26];
+    for i in 0..26 {
+        let v = raw_vec[i];
+        features[i] = if v.is_nan() {
+            0.0
+        } else if v.is_infinite() {
+            if v.is_sign_positive() { 10.0 } else { -10.0 }
+        } else {
+            v as f32
+        };
+    }
+
+    let (probs, d_ood) = ap40_infer_mlp16(
+        &features, scaler_med, scaler_scale, ws, bs, w1, b1, w2, b2, temperature,
+    );
+    let _ = nc;
+    Ap40Output {
+        features,
+        probs,
+        d_ood,
+        is_valid,
+        snr_9999: snr_9999 as f32,
+        star_pk: star_pk as f32,
+        ch_diff: ch_diff as f32,
+        nan_frac: nan_frac as f32,
+    }
+}
+
+pub fn ap40_infer_mlp16(
+    features: &[f32; 26],
+    scaler_med: &[f32; 26],
+    scaler_scale: &[f32; 26],
+    ws: &[f32; 4 * 26],
+    bs: &[f32; 4],
+    w1: &[f32; 16 * 26],
+    b1: &[f32; 16],
+    w2: &[f32; 4 * 16],
+    b2: &[f32; 4],
+    temperature: f64,
+) -> ([f32; 4], f64) {
+    let mut x = [0.0_f64; 26];
+    let mut d_sum = 0.0_f64;
+    for i in 0..26 {
+        let s = if scaler_scale[i].abs() > 1e-12 {
+            scaler_scale[i] as f64
+        } else {
+            1e-12
+        };
+        let xi = (((features[i] as f64) - (scaler_med[i] as f64)) / s).clamp(-8.0, 8.0);
+        x[i] = xi;
+        d_sum += xi * xi;
+    }
+    let d_ood = (d_sum / 26.0).sqrt();
+
+    let mut hidden = [0.0_f64; 16];
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    for j in 0..16 {
+        let mut h = b1[j] as f64;
+        let row = &w1[j * 26..(j + 1) * 26];
+        for i in 0..26 {
+            h += (row[i] as f64) * x[i];
+        }
+        hidden[j] = 0.5 * h * (1.0 + erf_f64(h * inv_sqrt2));
+    }
+
+    let mut logits = [0.0_f64; 4];
+    for c in 0..4 {
+        let mut s_val = bs[c] as f64;
+        let s_row = &ws[c * 26..(c + 1) * 26];
+        for i in 0..26 {
+            s_val += (s_row[i] as f64) * x[i];
+        }
+        let mut d_val = b2[c] as f64;
+        let d_row = &w2[c * 16..(c + 1) * 16];
+        for j in 0..16 {
+            d_val += (d_row[j] as f64) * hidden[j];
+        }
+        logits[c] = (s_val + 0.5 * d_val) / temperature.max(1e-6);
+    }
+
+    let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut exps = [0.0_f64; 4];
+    let mut sum_e = 0.0_f64;
+    for c in 0..4 {
+        let e = (logits[c] - max_l).exp();
+        exps[c] = e;
+        sum_e += e;
+    }
+    let mut probs = [0.0_f32; 4];
+    for c in 0..4 {
+        probs[c] = (exps[c] / sum_e) as f32;
+    }
+    (probs, d_ood)
+}
+
+#[cfg(feature = "python-module")]
+type Ap40InferPyResult = (Vec<f32>, Vec<f32>, f64, bool, f32, f32, f32, f32);
+
+#[cfg(feature = "python-module")]
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn ap40_extract_and_infer_rs<'py>(
+    py: Python<'py>,
+    hwc: PyReadonlyArray3<'py, f32>,
+    is_lp: f64,
+    is_bb: f64,
+    star_density: f64,
+    median_fwhm: f64,
+    scaler_med: PyReadonlyArray1<'py, f32>,
+    scaler_scale: PyReadonlyArray1<'py, f32>,
+    ws_flat: PyReadonlyArray1<'py, f32>,
+    bs4: PyReadonlyArray1<'py, f32>,
+    w1_flat: PyReadonlyArray1<'py, f32>,
+    b1_16: PyReadonlyArray1<'py, f32>,
+    w2_flat: PyReadonlyArray1<'py, f32>,
+    b2_4: PyReadonlyArray1<'py, f32>,
+    temperature: f64,
+) -> PyResult<Ap40InferPyResult> {
+    let arr = hwc.as_array();
+    let (d0, d1, d2) = arr.dim();
+    let is_chw_layout = d0 == 3 && d2 != 3;
+    let (h_img, w_img) = if is_chw_layout { (d1, d2) } else { (d0, d1) };
+    if !(d2 == 3 || is_chw_layout) || h_img == 0 || w_img == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "ap40_extract_and_infer_rs expects (H, W, 3) or (3, H, W) non-empty array, got ({d0}, {d1}, {d2})"
+        )));
+    }
+    fn to_fixed<const N: usize>(a: PyReadonlyArray1<'_, f32>, name: &str) -> PyResult<[f32; N]> {
+        let v = a.as_array();
+        if v.len() != N {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{name} expected length {N}, got {}",
+                v.len()
+            )));
+        }
+        let mut out = [0.0_f32; N];
+        for (dst, &src) in out.iter_mut().zip(v.iter()) {
+            *dst = src;
+        }
+        Ok(out)
+    }
+    let s_med = to_fixed::<26>(scaler_med, "scaler_med")?;
+    let s_scale = to_fixed::<26>(scaler_scale, "scaler_scale")?;
+    let ws = to_fixed::<{ 4 * 26 }>(ws_flat, "ws_flat")?;
+    let bs = to_fixed::<4>(bs4, "bs4")?;
+    let w1 = to_fixed::<{ 16 * 26 }>(w1_flat, "w1_flat")?;
+    let b1 = to_fixed::<16>(b1_16, "b1_16")?;
+    let w2 = to_fixed::<{ 4 * 16 }>(w2_flat, "w2_flat")?;
+    let b2 = to_fixed::<4>(b2_4, "b2_4")?;
+    let sd_opt = if star_density.is_finite() && star_density >= 0.0 {
+        Some(star_density)
+    } else {
+        None
+    };
+
+    let res = py.detach(|| {
+        if let Some(slice) = arr.as_slice() {
+            if is_chw_layout {
+                let plane = h_img * w_img;
+                ap40_extract_and_infer_core(
+                    h_img,
+                    w_img,
+                    |y, x| {
+                        let off = y * w_img + x;
+                        [slice[off], slice[plane + off], slice[2 * plane + off]]
+                    },
+                    is_lp,
+                    is_bb,
+                    sd_opt,
+                    median_fwhm,
+                    &s_med,
+                    &s_scale,
+                    &ws,
+                    &bs,
+                    &w1,
+                    &b1,
+                    &w2,
+                    &b2,
+                    temperature,
+                )
+            } else {
+                ap40_extract_and_infer_core(
+                    h_img,
+                    w_img,
+                    |y, x| {
+                        let idx = (y * w_img + x) * 3;
+                        [slice[idx], slice[idx + 1], slice[idx + 2]]
+                    },
+                    is_lp,
+                    is_bb,
+                    sd_opt,
+                    median_fwhm,
+                    &s_med,
+                    &s_scale,
+                    &ws,
+                    &bs,
+                    &w1,
+                    &b1,
+                    &w2,
+                    &b2,
+                    temperature,
+                )
+            }
+        } else if is_chw_layout {
+            ap40_extract_and_infer_core(
+                h_img,
+                w_img,
+                |y, x| [arr[[0, y, x]], arr[[1, y, x]], arr[[2, y, x]]],
+                is_lp,
+                is_bb,
+                sd_opt,
+                median_fwhm,
+                &s_med,
+                &s_scale,
+                &ws,
+                &bs,
+                &w1,
+                &b1,
+                &w2,
+                &b2,
+                temperature,
+            )
+        } else {
+            ap40_extract_and_infer_core(
+                h_img,
+                w_img,
+                |y, x| [arr[[y, x, 0]], arr[[y, x, 1]], arr[[y, x, 2]]],
+                is_lp,
+                is_bb,
+                sd_opt,
+                median_fwhm,
+                &s_med,
+                &s_scale,
+                &ws,
+                &bs,
+                &w1,
+                &b1,
+                &w2,
+                &b2,
+                temperature,
+            )
+        }
+    });
+    Ok((
+        res.features.to_vec(),
+        res.probs.to_vec(),
+        res.d_ood,
+        res.is_valid,
+        res.snr_9999,
+        res.star_pk,
+        res.ch_diff,
+        res.nan_frac,
+    ))
+}
+
 #[cfg(feature = "python-module")]
 pub fn register_finish_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(parent.py(), "finish")?;
@@ -1307,6 +2512,7 @@ pub fn register_finish_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     sub.add_function(wrap_pyfunction!(build_6ch_dual_range_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(exact_unscreen_recompose_rs, &sub)?)?;
     sub.add_function(wrap_pyfunction!(masked_lerp_01_rs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ap40_extract_and_infer_rs, &sub)?)?;
     parent.add_submodule(&sub)?;
     Ok(())
 }
@@ -1385,5 +2591,44 @@ mod tests {
         assert!((blended[0] - 0.35).abs() < 1e-6);
         assert!((blended[1] - 0.50).abs() < 1e-6);
         assert!(blended[3].is_nan());
+    }
+
+    #[test]
+    fn test_ap40_extract_and_infer_erf_and_ood_core() {
+        assert!((erf_f64(0.0)).abs() < 1e-12);
+        assert!((erf_f64(1.0) - 0.8427007929497149).abs() < 1e-10);
+        assert!((erf_f64(-4.0) + 0.9999999845827421).abs() < 1e-10);
+
+        let h = 128usize;
+        let w = 160usize;
+        let med = [0.0_f32; 26];
+        let scale = [1.0_f32; 26];
+        let ws = [0.0_f32; 4 * 26];
+        let bs = [0.0_f32; 4];
+        let w1 = [0.0_f32; 16 * 26];
+        let b1 = [0.0_f32; 16];
+        let w2 = [0.0_f32; 4 * 16];
+        let b2 = [0.0_f32; 4];
+
+        // Mono flat image must fail integrity OOD check
+        let mono_out = ap40_extract_and_infer_core(
+            h, w, |_, _| [100.0, 100.0, 100.0], 0.0, 1.0, None, 3.5,
+            &med, &scale, &ws, &bs, &w1, &b1, &w2, &b2, 2.7,
+        );
+        assert!(!mono_out.is_valid);
+        for p in mono_out.probs {
+            assert!((p - 0.25).abs() < 1e-5);
+        }
+        // Verify fast_median_25 matches kth_f32_inplace(12) bit-for-bit on pseudo-random 25-element slice
+        let mut a = [0.0_f32; 25];
+        let mut s = 1234567_u64;
+        for v in &mut a {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = ((s >> 32) as f32) * 1e-5;
+        }
+        let mut b = a;
+        let m_net = fast_median_25(&mut a);
+        let m_kth = kth_f32_inplace(&mut b, 12);
+        assert_eq!(m_net.to_bits(), m_kth.to_bits());
     }
 }

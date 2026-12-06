@@ -1629,7 +1629,16 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             }
         except Exception:
             _io_by_phase = {}
-        services_result = apply_services(out, services,
+        _svc_in = services
+        if (
+            isinstance(regime_info, dict)
+            and "error" not in regime_info
+            and getattr(services, "scene_regime_info", None) is None
+        ):
+            from dataclasses import replace as _dc_replace_svc
+
+            _svc_in = _dc_replace_svc(services, scene_regime_info=dict(regime_info))
+        services_result = apply_services(out, _svc_in,
                                          stage_trace=stage_trace)
     if on_self_check not in ("raise", "record"):
         raise ValueError(
@@ -1979,8 +1988,53 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                         "Gaia WB (guided pass, WBSTARS>0)")
             except Exception:
                 pass
+        _sc = getattr(services_result, "scene_classification", None)
+        if isinstance(_sc, dict) and _sc.get("scene_class"):
+            plan_audit["scene_regime"] = {
+                "value": _sc.get("scene_class"),
+                "raw_class": _sc.get("raw_class"),
+                "confidence": _sc.get("confidence"),
+                "d_ood": _sc.get("d_ood"),
+                "decided_by": _sc.get("nafnet_decided_by") or _sc.get("decided_by"),
+                "applied": bool(_sc.get("nafnet_applied")),
+                "nafnet_selected": bool(_sc.get("nafnet_selected")),
+                "wavelet_hdr_engaged": bool(_sc.get("wavelet_hdr_engaged", False)),
+                "model_version": _sc.get("model_version"),
+            }
+            if not dry_run and "error" not in _sc:
+                try:
+                    from astropy.io import fits as _fits_ap40
+
+                    with _fits_ap40.open(out, mode="update", memmap=False) as _hd_ap40:
+                        _hd_ap40[0].header["AP40CLS"] = (
+                            str(_sc["scene_class"])[:68],
+                            "AP-40 scene regime classification",
+                        )
+                        _hd_ap40[0].header["AP40CONF"] = (
+                            round(float(_sc.get("confidence") or 0.0), 4),
+                            "AP-40 calibrated top-class probability",
+                        )
+                        _hd_ap40[0].header["AP40MOD"] = (
+                            str(_sc.get("model_version") or "ap40_mlp16_v1")[:68],
+                            "AP-40 scene classifier model version",
+                        )
+                        _hd_ap40.flush()
+                except Exception:
+                    pass
 
     left_out_by = _collect_left_out_by(quality_gate_info, frames, out)
+    _sc_lo = getattr(services_result, "scene_classification", None)
+    if (
+        isinstance(_sc_lo, dict)
+        and _sc_lo.get("nafnet_selected")
+        and not _sc_lo.get("nafnet_applied")
+    ):
+        left_out_by.append({
+            "stage": "nafnet_starless",
+            "reason": "selected_not_applied",
+            "decided_by": _sc_lo.get("nafnet_decided_by") or _sc_lo.get("decided_by"),
+            "left_out_by": "services:nafnet_skipped_or_unavailable",
+        })
     res = RunResult(plan=plan, master=out, audit=audit_path_for(out),
                     kwargs=kwargs, n_frames=len(frames), seconds=seconds,
                     engine_facts=facts, services=services_result,

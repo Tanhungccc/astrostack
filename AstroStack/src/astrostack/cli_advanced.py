@@ -497,6 +497,7 @@ def cmd_stack(args):
         local_bayes_strict=bool(getattr(args, "local_bayes", False)) is False,
         export_format=args.export,
         export_saturation_boost=args.saturation_boost,
+        scene_regime_auto=not bool(args.no_auto_config),
     )
 
     def progress(msg, frac):

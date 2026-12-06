@@ -1071,6 +1071,8 @@ class NAFNetStarlessSeparator:
         bright_repass: bool = True,
         starless_deep: bool = False,
         scnr_amount: float = 0.6,
+        wavelet_hdr_mode: str = "auto",
+        deep_stretch_delta_d_max: float | None = None,
     ) -> DualRangeSeparateResult:
         """Execute full AP-36b v3b Dual-Range separation, Anchor/Deep GHS, and Exact Unscreen."""
         from astrostack.hdr_wavelet import gamut_ceiling_wavelet_hdr
@@ -1116,15 +1118,25 @@ class NAFNetStarlessSeparator:
         sl_anchor_01 = np.clip(auto_ghs_stretch(sl_scnr, params=pre_anchor, snr_adaptive=True), 0.0, 1.0).astype(np.float32)
 
         t2 = time.perf_counter()
-        deep_res = (
-            stretch_starless_deep(sl_scnr, pre_anchor, anchor_01_cache=sl_anchor_01) if starless_deep else None
-        )
+        if starless_deep:
+            deep_kw = {}
+            if deep_stretch_delta_d_max is not None:
+                deep_kw["delta_d_max"] = float(deep_stretch_delta_d_max)
+            deep_res = stretch_starless_deep(
+                sl_scnr, pre_anchor, anchor_01_cache=sl_anchor_01, **deep_kw
+            )
+        else:
+            deep_res = None
         deep_s = float(time.perf_counter() - t2) if starless_deep else 0.0
         sl_base_01 = deep_res.image if deep_res is not None else sl_anchor_01
 
         t3 = time.perf_counter()
-        orig_hdr = gamut_ceiling_wavelet_hdr(auto_ghs_stretch(pre_safe, params=pre_anchor, snr_adaptive=True), auto_only=True)
-        orig_st_ref = np.clip(orig_hdr.image, 0.0, 1.0).astype(np.float32)
+        _stretched_ref = auto_ghs_stretch(pre_safe, params=pre_anchor, snr_adaptive=True)
+        if str(wavelet_hdr_mode or "auto").strip().lower() == "off":
+            orig_st_ref = np.clip(_stretched_ref, 0.0, 1.0).astype(np.float32)
+        else:
+            orig_hdr = gamut_ceiling_wavelet_hdr(_stretched_ref, auto_only=True)
+            orig_st_ref = np.clip(orig_hdr.image, 0.0, 1.0).astype(np.float32)
         recomposed_01 = exact_unscreen_recompose(orig_st_ref, sl_anchor_01, sl_base_01, denom_floor=0.05)
         recompose_s = float(time.perf_counter() - t3)
 

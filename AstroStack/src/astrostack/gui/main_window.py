@@ -460,6 +460,7 @@ class ProcessWorker(QThread):
                 if self._narrowband_palette in ("SHO", "HOO", "FORAXX")
                 else None
             )
+            _naf_pin = ("nafnet_starless" in self._pinned) or bool(self._nafnet_starless)
             services = ServiceOptions(
                 palette=palette,
                 auto_finish=bool(self._auto_finish),
@@ -468,6 +469,8 @@ class ProcessWorker(QThread):
                 nafnet_starless=bool(self._nafnet_starless),
                 export_starless=bool(self._export_starless),
                 nafnet_use_gpu=bool(self._use_gpu),
+                scene_regime_auto=not _naf_pin,
+                nafnet_starless_pinned=_naf_pin,
             )
             result = pilot_run(
                 self._files, self._output,
