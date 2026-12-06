@@ -501,6 +501,7 @@ def cmd_stack(args):
         scene_regime_auto=not bool(args.no_auto_config),
         spatial_deconv=bool(_sp_arg) if _sp_arg is not None else False,
         spatial_deconv_pinned=(_sp_arg is not None) or bool(args.no_auto_config),
+        spatial_deconv_use_gpu=bool(getattr(args, "gpu", True)),
     )
 
     def progress(msg, frac):

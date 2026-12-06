@@ -2,6 +2,19 @@
 
 Tài liệu ghi nhận các mốc thay đổi chính kể từ tag `single-layer-v1-clean` (`6acc356`).
 
+## [AP-41b] — CuPy GPU RawKernel Accelerator cho Spatially-Varying PSF Deconvolution (<3s 4K) (2026-12-06)
+
+### Nổi bật (Release Highlights)
+- **Đường tăng tốc CuPy GPU không biên dịch NVRTC theo shape (`src/astrostack/ai/spatial_deconv_gpu.py`):** Triển khai 6 pure-C `cp.RawKernel` biên dịch sẵn (`gaussian_h_f32`/`gaussian_v_f32`, `dilate_offs_f32`, `dilate_box_h_f32`/`dilate_box_v_f32`, `pack_sky_cells_f32`, `check_active_tiles_u8`, `tv_rl_update_fused_f32`), gom nhóm OLA theo `(fft_h, fft_w)`, tái sử dụng lát `(tile, ch)` còn hoạt động (`plan_cache` 24 slot, `batch_tiles <= 6`), giải phóng pool sạch qua `free_cupy_pools()` sau mỗi lượt.
+- **Tích hợp & Fallback an toàn (`spatial_deconv.py`, `services.py`, `pilot/run.py`, `cli_advanced.py`, `gui/main_window.py`):** Tham số `use_gpu: bool = True` + cờ `ASTROSTACK_DISABLE_GPU=1`, tự fallback tường minh về Rust CPU (`deconv.rs`) khi thiếu CuPy/lỗi CUDA/`OutOfMemoryError` kèm provenance (`AP41BKND`, `fallback_reason`, `peak_vram_mb`).
+- **Hiệu năng 4K, VRAM & Parity trên 7 Master thật (`RTX 5060 Laptop` + `NAFNet CUDA EP`):**
+  - `M 87` (`SINGLE_LAYER`): **`1.828 s`** (`ola = 0.65 s`, cold `1.90 s` vs Rust CPU `6.201 s`), VRAM `1213.4 MB`, parity `5.02e-6`.
+  - `SPLIT_LAYER` 4K: **`M 42` `2.621 s`** (CPU `11.095 s`, VRAM `1276.2 MB`, parity `8.69e-6`), **`M 45` `2.474 s`** (CPU `10.576 s`, VRAM `1291.4 MB`, parity `1.80e-6`), **`C34_LP` warm đơn lẻ `2.895 s`** / quét chuỗi 7 master **`3.194 s`** (CPU `13.997 s`, VRAM `1331.0 MB`, parity `7.41e-6`), **`NGC 7023` `1.155 s`** (`601.1 MB`, parity `2.55e-6`).
+  - `M 31` (`SKIP_NYQUIST`, `0.585 s`) & `NGC 7293` (`SKIP_UNCERTAIN`, `0.100 s`): `bit_identical = True`, `RingIndex [10k..52k] == 0` (`7/7` master), `seam = 0.00000 ADU`, `|dFWHM_RG| <= 0.128 px`, `pcc_drift <= 0.0167 mag`, `0` rò rỉ VRAM CuPy sau lượt kết thúc.
+  - Pytest (`tests/test_ap41_spatial_deconv.py`): `9 passed, 0 failed`; toàn bộ 6 bộ hồi quy mục tiêu: `56 passed, 0 failed`.
+
+---
+
 ## [AP-41] — Spatially-Varying PSF Field & Layer-Aware OLA Deconvolution (Rust CPU + Production) (2026-12-06)
 
 ### Nổi bật (Release Highlights)

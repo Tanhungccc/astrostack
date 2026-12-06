@@ -358,3 +358,138 @@ def test_cli_and_gui_session_wiring(tmp_path: Path, qtbot, monkeypatch: pytest.M
     assert ok_res
     assert seen_services["services"].spatial_deconv is True
     assert seen_services["services"].spatial_deconv_pinned is True
+
+
+def test_gpu_vs_rust_parity_single_and_split_with_nan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AP-41b CuPy GPU matches Rust CPU within <= 1e-4 peak-norm & bit-identical NaN mask."""
+    from astrostack.ai.spatial_deconv_gpu import gpu_deconv_available
+
+    ok_gpu, reason = gpu_deconv_available(use_gpu=True)
+    if not ok_gpu:
+        pytest.skip(f"CUDA GPU unavailable: {reason}")
+
+    monkeypatch.setenv("ASTROSTACK_DISABLE_RUST", "0")
+    monkeypatch.delenv("ASTROSTACK_DISABLE_GPU", raising=False)
+
+    img = _make_moffat_field(
+        h=320, w=320, center_fwhm=3.6, corner_fwhm=4.8, corner_ab=1.45,
+        amp=14000.0, bright_star_amp=22000.0, seed=31, add_nan_border=True,
+    )
+    # 1) SINGLE_LAYER parity
+    r_cpu = sd.deconvolve_spatially_varying(img, scene_class="COMPACT_GALAXY_STARFIELD", measure_after=True, use_gpu=False)
+    r_gpu = sd.deconvolve_spatially_varying(img, scene_class="COMPACT_GALAXY_STARFIELD", measure_after=True, use_gpu=True)
+    assert r_cpu.backend == "rust" and r_cpu.ap41_mode == "SINGLE_LAYER"
+    assert r_gpu.backend == "cupy" and r_gpu.ap41_mode == "SINGLE_LAYER"
+    assert r_gpu.peak_vram_mb <= 1536.0
+    assert np.array_equal(np.isnan(r_cpu.image), np.isnan(r_gpu.image))
+    pk = max(float(np.nanmax(r_cpu.image)), 1.0)
+    max_rel = float(np.nanmax(np.abs(r_gpu.image - r_cpu.image))) / pk
+    assert max_rel <= 1e-4, f"AP-41b GPU SINGLE_LAYER parity drift: {max_rel:.3e}"
+
+    # 2) SPLIT_LAYER parity (with NaN mask + synthetic starless/stars separation)
+    sl = np.full_like(img, 1200.0)
+    sl[:4, :12, :] = np.nan
+    sl[14:17, 20:24, 1] = np.nan
+    st = np.where(np.isfinite(img) & np.isfinite(sl), img - sl, np.nan)
+    rs_cpu = sd.deconvolve_spatially_varying(
+        img, scene_class="HDR_CORE", starless_lin=sl, stars_lin=st, measure_after=True, use_gpu=False,
+    )
+    rs_gpu = sd.deconvolve_spatially_varying(
+        img, scene_class="HDR_CORE", starless_lin=sl, stars_lin=st, measure_after=True, use_gpu=True,
+    )
+    assert rs_cpu.backend == "rust" and rs_cpu.ap41_mode == "SPLIT_LAYER"
+    assert rs_gpu.backend == "cupy" and rs_gpu.ap41_mode == "SPLIT_LAYER"
+    assert rs_gpu.peak_vram_mb <= 1536.0
+    assert np.array_equal(np.isnan(rs_cpu.image), np.isnan(rs_gpu.image))
+    assert np.array_equal(np.isnan(rs_cpu.starless_image), np.isnan(rs_gpu.starless_image))
+    rel_lin = float(np.nanmax(np.abs(rs_gpu.image - rs_cpu.image))) / pk
+    rel_sl = float(np.nanmax(np.abs(rs_gpu.starless_image - rs_cpu.starless_image))) / pk
+    assert rel_lin <= 1e-4, f"AP-41b GPU SPLIT_LAYER parity drift: {rel_lin:.3e}"
+    assert rel_sl <= 1e-4, f"AP-41b GPU SPLIT_LAYER starless parity drift: {rel_sl:.3e}"
+
+
+def test_gpu_disable_flag_and_oom_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """use_gpu=False, ASTROSTACK_DISABLE_GPU=1, and CUDA OutOfMemoryError fall back loudly to Rust CPU."""
+    import astrostack.ai.spatial_deconv_gpu as sg
+
+    monkeypatch.setenv("ASTROSTACK_DISABLE_RUST", "0")
+    img = _make_moffat_field(h=280, w=280, center_fwhm=3.6, corner_fwhm=4.6, corner_ab=1.40, add_nan_border=False)
+    ref_cpu = sd.deconvolve_spatially_varying(img, scene_class="COMPACT_GALAXY_STARFIELD", use_gpu=False)
+    assert ref_cpu.backend == "rust"
+
+    # 1) ASTROSTACK_DISABLE_GPU=1
+    monkeypatch.setenv("ASTROSTACK_DISABLE_GPU", "1")
+    r_env = sd.deconvolve_spatially_varying(img, scene_class="COMPACT_GALAXY_STARFIELD", use_gpu=True)
+    assert r_env.backend == "rust"
+    assert "ASTROSTACK_DISABLE_GPU" in r_env.fallback_reason
+    np.testing.assert_allclose(r_env.image, ref_cpu.image, rtol=1e-5, atol=1e-3)
+
+    # 2) Simulated CuPy OutOfMemoryError during SINGLE_LAYER & SPLIT_LAYER -> loud fallback to Rust CPU
+    monkeypatch.delenv("ASTROSTACK_DISABLE_GPU", raising=False)
+    cupy = pytest.importorskip("cupy")
+    monkeypatch.setattr(sg, "gpu_deconv_available", lambda use_gpu=True: (True, ""))
+
+    def _raise_oom(*_a, **_kw):
+        raise cupy.cuda.memory.OutOfMemoryError(1024, 1024)
+
+    monkeypatch.setattr(sg, "deconvolve_single_layer_gpu", _raise_oom)
+    r_oom = sd.deconvolve_spatially_varying(img, scene_class="COMPACT_GALAXY_STARFIELD", use_gpu=True)
+    assert r_oom.backend == "rust"
+    assert "OutOfMemoryError" in r_oom.fallback_reason
+    np.testing.assert_allclose(r_oom.image, ref_cpu.image, rtol=1e-5, atol=1e-3)
+
+    sl = np.full_like(img, 1200.0)
+    st = img - sl
+    ref_split = sd.deconvolve_spatially_varying(img, scene_class="REFLECTION_CLUSTER", starless_lin=sl, stars_lin=st, use_gpu=False)
+    monkeypatch.setattr(sg, "deconvolve_split_layer_gpu", _raise_oom)
+    r_oom_sp = sd.deconvolve_spatially_varying(
+        img, scene_class="REFLECTION_CLUSTER", starless_lin=sl, stars_lin=st, use_gpu=True,
+    )
+    assert r_oom_sp.backend == "rust"
+    assert "OutOfMemoryError" in r_oom_sp.fallback_reason
+    np.testing.assert_allclose(r_oom_sp.image, ref_split.image, rtol=1e-5, atol=1e-3)
+
+
+def test_sequential_nafnet_cuda_and_ap41_cupy_vram_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sequential NAFNet CUDA EP -> AP-41b CuPy -> second run releases CuPy pools without VRAM leak."""
+    from astrostack.ai.nafnet_starless import NAFNetStarlessSeparator
+    from astrostack.ai.spatial_deconv_gpu import gpu_deconv_available
+
+    ok_gpu, reason = gpu_deconv_available(use_gpu=True)
+    if not ok_gpu:
+        pytest.skip(f"CUDA GPU unavailable: {reason}")
+
+    import cupy as cp
+
+    monkeypatch.setenv("ASTROSTACK_DISABLE_RUST", "0")
+    monkeypatch.delenv("ASTROSTACK_DISABLE_GPU", raising=False)
+
+    img = _make_moffat_field(h=320, w=320, center_fwhm=3.6, corner_fwhm=4.6, corner_ab=1.40, add_nan_border=False)
+    try:
+        sep = NAFNetStarlessSeparator(use_gpu=True)
+    except Exception as exc:
+        pytest.skip(f"NAFNet ONNX model unavailable: {exc}")
+    if not str(sep.device).lower().startswith("cuda"):
+        pytest.skip(f"NAFNet ONNX CUDA EP inactive (device={sep.device})")
+
+    # Pass 1: NAFNet CUDA EP -> AP-41b CuPy
+    sr1 = sep.separate_dual_range(img)
+    free_after_naf, _ = cp.cuda.runtime.memGetInfo()
+    r1 = sd.deconvolve_spatially_varying(
+        img, scene_class="FAINT_EMISSION_LP", starless_lin=sr1.starless_lin, stars_lin=sr1.stars_lin, use_gpu=True,
+    )
+    pool = cp.get_default_memory_pool()
+    assert pool.used_bytes() == 0
+    assert r1.backend == "cupy"
+    assert r1.peak_vram_mb <= 1536.0
+
+    # Pass 2: verify no leak / stability on subsequent GPU invocation
+    free_before_2, _ = cp.cuda.runtime.memGetInfo()
+    r2 = sd.deconvolve_spatially_varying(
+        img, scene_class="FAINT_EMISSION_LP", starless_lin=sr1.starless_lin, stars_lin=sr1.stars_lin, use_gpu=True,
+    )
+    free_after_2, _ = cp.cuda.runtime.memGetInfo()
+    assert r2.backend == "cupy"
+    assert pool.used_bytes() == 0
+    assert (free_before_2 - free_after_2) <= 64 * 1024 * 1024
+

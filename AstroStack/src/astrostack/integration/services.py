@@ -84,6 +84,7 @@ class ServiceOptions:
     nafnet_starless_pinned: bool = False   # AP-40: user pin on nafnet_starless (never override)
     spatial_deconv: bool = False           # AP-41: spatially-varying PSF field OLA deconvolution
     spatial_deconv_pinned: bool = False    # AP-41: user pin on spatial_deconv (never override)
+    spatial_deconv_use_gpu: bool = True    # AP-41b: batched CuPy GPU acceleration when available
     scene_regime_info: Optional[dict[str, Any]] = None  # optional infer_regime dict (Chronos D4)
 
 
@@ -2450,6 +2451,7 @@ def apply_services(
                         starless_lin=sl_arg,
                         stars_lin=st_arg,
                         measure_after=True,
+                        use_gpu=bool(getattr(options, "spatial_deconv_use_gpu", getattr(options, "nafnet_use_gpu", True))),
                     )
                     ap41_holder.append(dres)
                     if dres.ap41_mode.startswith("SKIP") or dres.starless_image is None:
@@ -2527,6 +2529,7 @@ def apply_services(
                     final,
                     scene_class=sc_cls_for_ap41,
                     measure_after=True,
+                    use_gpu=bool(getattr(options, "spatial_deconv_use_gpu", getattr(options, "nafnet_use_gpu", True))),
                 )
                 ap41_holder.append(dres)
                 if not dres.ap41_mode.startswith("SKIP"):

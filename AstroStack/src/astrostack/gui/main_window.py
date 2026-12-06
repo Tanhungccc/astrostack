@@ -476,6 +476,7 @@ class ProcessWorker(QThread):
                 nafnet_starless_pinned=_naf_pin,
                 spatial_deconv=bool(self._spatial_deconv),
                 spatial_deconv_pinned=_sp_pin,
+                spatial_deconv_use_gpu=bool(self._use_gpu),
             )
             result = pilot_run(
                 self._files, self._output,

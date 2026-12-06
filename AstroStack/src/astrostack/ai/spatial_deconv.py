@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import logging
 import math
 import time
 from typing import Any, Optional
@@ -21,6 +22,8 @@ from scipy.optimize import least_squares
 from astrostack.deconvolution.rl_deconv import tv_weighting
 from astrostack.quality.psf import compute_fwhm_moffat, fit_moffat_psf
 from astrostack.quality.star_detection import detect_and_refine_stars, extract_star_image
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -116,6 +119,10 @@ class SpatialDeconvResult:
     ola_s: float
     lum_field: Optional[SpatialPSFField] = None
     rgb_fields: Optional[tuple[SpatialPSFField, SpatialPSFField, SpatialPSFField]] = None
+    prep_s: float = 0.0
+    measure_after_s: float = 0.0
+    peak_vram_mb: float = 0.0
+    fallback_reason: str = ""
 
     def as_audit_dict(self) -> dict[str, Any]:
         return {
@@ -132,7 +139,11 @@ class SpatialDeconvResult:
             "backend": self.backend,
             "elapsed_s": round(float(self.elapsed_s), 3),
             "psf_s": round(float(self.psf_s), 3),
+            "prep_s": round(float(self.prep_s), 3),
             "ola_s": round(float(self.ola_s), 3),
+            "measure_after_s": round(float(self.measure_after_s), 3),
+            "peak_vram_mb": round(float(self.peak_vram_mb), 1),
+            "fallback_reason": self.fallback_reason,
         }
 
     def as_dict(self) -> dict[str, Any]:
@@ -143,6 +154,7 @@ def ap41_header_cards(res: SpatialDeconvResult) -> dict[str, tuple[Any, str]]:
     """Standard FITS header provenance cards for AP-41 deconvolution."""
     return {
         "AP41MODE": (str(res.ap41_mode)[:68], "AP-41 spatial PSF deconv execution mode"),
+        "AP41BKND": (str(res.backend)[:68], "AP-41 execution backend (cupy/rust/python)"),
         "AP41FWHI": (round(float(res.fwhm_in_corners), 3), "AP-41 corner mean FWHM before deconv (px)"),
         "AP41FWHO": (round(float(res.fwhm_out_corners), 3), "AP-41 corner mean FWHM after deconv (px)"),
         "AP41ABRN": (round(float(res.ab_reduction_pct), 1), "AP-41 corner ellipticity reduction pct"),
@@ -1023,12 +1035,15 @@ def deconvolve_spatially_varying(
     starless_lin: Optional[np.ndarray] = None,
     stars_lin: Optional[np.ndarray] = None,
     measure_after: bool = False,
+    use_gpu: bool = True,
 ) -> SpatialDeconvResult:
     """Layer-aware AP-41 spatial PSF deconvolution on linear RAM image.
 
     - Preserves original layout ((H, W, 3) or (3, H, W)) and finite/NaN borders.
     - When ``starless_lin`` and ``stars_lin`` are supplied, executes ``SPLIT_LAYER``.
     - Otherwise executes ``SINGLE_LAYER`` Sky-Isolated OLA.
+    - Uses batched CuPy GPU acceleration when available and ``use_gpu=True``,
+      falling back loudly to Rust CPU (or Python) on GPU disable/absence/OOM.
     - Never touches disk (Chronos D4 == 0 extra disk reads).
     """
     t0 = time.perf_counter()
@@ -1101,28 +1116,30 @@ def deconvolve_spatially_varying(
 
     iters_rgb = compute_adaptive_rgb_iters(rgb_flds)
     ola_s = 0.0
+    prep_s = 0.0
+    peak_vram_mb = 0.0
+    fallback_reason = ""
     backend_used = lum_fld.backend
     sl_out_final: Optional[np.ndarray] = None
+    lin_dec: Optional[np.ndarray] = None
+    ap41_mode = "SINGLE_LAYER"
+
+    from astrostack.ai.spatial_deconv_gpu import (
+        deconvolve_single_layer_gpu,
+        deconvolve_split_layer_gpu,
+        gpu_deconv_available,
+    )
+
+    gpu_ok, gpu_why = gpu_deconv_available(use_gpu=bool(use_gpu))
+    if not gpu_ok and not use_gpu:
+        fallback_reason = gpu_why
+    elif not gpu_ok:
+        fallback_reason = gpu_why
 
     if starless_lin is not None and stars_lin is not None:
         sl_arr = np.asarray(starless_lin, dtype=np.float32)
         sl_ch_first = sl_arr.ndim == 3 and sl_arr.shape[0] == 3 and sl_arr.shape[2] != 3
         sl_hwc = np.moveaxis(sl_arr, 0, -1) if sl_ch_first else sl_arr
-
-        st_diff = np.where(fin[..., None], hwc - sl_hwc, np.nan).astype(np.float32)
-        stars_pos = np.where(fin[..., None], np.maximum(st_diff, 0.0), np.nan).astype(np.float32)
-        stars_neg = np.where(fin[..., None], np.minimum(st_diff, 0.0), 0.0).astype(np.float32)
-
-        sky_2d, sig_sky = estimate_sky_and_noise(sl_hwc)
-        max_raw_v = float(np.nanmax(hwc[fin]))
-        sat_ref_raw = (0.95 * max_raw_v if max_raw_v >= 40000.0 else 65535.0) if max_raw_v > 100.0 else max(1.0, float(np.nanpercentile(hwc[fin], 99.999)))
-        raw_sat = (np.max(np.nan_to_num(hwc, nan=0.0), axis=2) >= 0.82 * sat_ref_raw).astype(np.uint8)
-        if np.any(raw_sat):
-            raw_halo = cv2.dilate(raw_sat, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
-            sat_prot_2d = cv2.GaussianBlur(raw_halo.astype(np.float32), (21, 21), sigmaX=4.5, borderType=cv2.BORDER_REPLICATE)
-        else:
-            sat_prot_2d = None
-
         cfg_stars = OLAConfig(
             mode="target_psf", target_c=0.80, fwhm_floor=2.02,
             tile=384, overlap=48, pad=24, iterations=14, iters_per_ch=iters_rgb,
@@ -1130,27 +1147,6 @@ def deconvolve_spatially_varying(
             snr_gate_lo=1.8, snr_gate_hi=4.5, snr_dilate_ksize=11, snr_blur_sigma=2.3,
             sat_frac_ref=0.85, bright_damp=True, wavelet_grain_snr_hi=14.0,
         )
-        stars_dec, info_st, b_st = _deconvolve_spatial_ola(
-            stars_pos, lum_fld, cfg_stars,
-            is_stars_only=True, protect_mask_2d=sat_prot_2d,
-            sky_bg_override=np.zeros_like(sky_2d), sig_sky_override=sig_sky,
-            per_channel_fields=rgb_flds,
-        )
-
-        sat_ref_sl = 65535.0 if max_raw_v > 100.0 else max(1.0, float(np.nanpercentile(hwc[fin], 99.999)))
-        sl_rel = np.maximum(np.nan_to_num(sl_hwc, nan=0.0) - sky_2d, 0.0)
-        sl_lum = 0.2126 * sl_rel[..., 0] + 0.7152 * sl_rel[..., 1] + 0.0722 * sl_rel[..., 2]
-        protect_2d = None
-        if scene_class == "HDR_CORE":
-            core_thr = max(0.35 * sat_ref_sl, float(np.percentile(sl_lum, 99.6)))
-            pm = np.clip((sl_lum - 0.65 * core_thr) / max(0.35 * core_thr, 1e-6), 0.0, 1.0).astype(np.float32)
-            protect_2d = cv2.GaussianBlur(pm, (15, 15), sigmaX=4.0, borderType=cv2.BORDER_REPLICATE)
-        elif scene_class == "REFLECTION_CLUSTER":
-            halo_thr = max(0.06 * sat_ref_sl, float(np.percentile(sl_lum, 99.0)))
-            pm = np.clip((sl_lum - 0.5 * halo_thr) / max(0.5 * halo_thr, 1e-6), 0.0, 1.0).astype(np.float32)
-            pm = cv2.dilate(pm, np.ones((15, 15), np.uint8))
-            protect_2d = cv2.GaussianBlur(pm, (21, 21), sigmaX=6.0, borderType=cv2.BORDER_REPLICATE)
-
         cfg_sl = OLAConfig(
             mode="target_psf", target_c=0.84, fwhm_floor=2.15,
             tile=384, overlap=48, pad=24, iterations=5, iters_per_ch=(5, 5, 5),
@@ -1159,23 +1155,77 @@ def deconvolve_spatially_varying(
             sat_frac_ref=0.85, bright_damp=False, wavelet_grain_snr_hi=45.0,
             wavelet_grain_ksize=5, wavelet_grain_sigma=1.25,
         )
-        sl_dec, info_sl, _ = _deconvolve_spatial_ola(
-            sl_hwc, lum_fld, cfg_sl,
-            is_stars_only=False, protect_mask_2d=protect_2d,
-            sky_bg_override=sky_2d, sig_sky_override=sig_sky,
-            per_channel_fields=rgb_flds,
-        )
+        if gpu_ok:
+            try:
+                lin_dec, sl_dec, info_g = deconvolve_split_layer_gpu(
+                    hwc, sl_hwc, lum_fld, rgb_flds, cfg_stars, cfg_sl, scene_class=scene_class
+                )
+                ola_s = float(info_g.get("ola_s", 0.0))
+                prep_s = float(info_g.get("prep_s", 0.0))
+                peak_vram_mb = float(info_g.get("peak_vram_mb", 0.0))
+                backend_used = "cupy"
+                ap41_mode = "SPLIT_LAYER"
+                sl_out_final = np.moveaxis(sl_dec, -1, 0) if sl_ch_first else sl_dec
+            except Exception as _gpu_exc:
+                log.warning("AP-41b CuPy GPU SPLIT_LAYER fallback to CPU (%s: %s)", type(_gpu_exc).__name__, _gpu_exc)
+                fallback_reason = f"gpu_fallback:{type(_gpu_exc).__name__}"
+                lin_dec = None
 
-        lin_dec = np.where(fin[..., None], sl_dec + stars_dec + stars_neg, np.nan).astype(np.float32)
-        if max_raw_v > 100.0:
-            hi_m = fin[..., None] & (lin_dec > np.float32(55000.0))
-            if np.any(hi_m):
-                lin_dec[hi_m] = np.float32(55000.0) + np.float32(9500.0) * np.tanh((lin_dec[hi_m] - np.float32(55000.0)) / np.float32(9500.0))
+        if lin_dec is None:
+            t_cpu0 = time.perf_counter()
+            st_diff = np.where(fin[..., None], hwc - sl_hwc, np.nan).astype(np.float32)
+            stars_pos = np.where(fin[..., None], np.maximum(st_diff, 0.0), np.nan).astype(np.float32)
+            stars_neg = np.where(fin[..., None], np.minimum(st_diff, 0.0), 0.0).astype(np.float32)
 
-        ola_s = float(info_st.get("ola_s", 0.0)) + float(info_sl.get("ola_s", 0.0))
-        backend_used = b_st
-        ap41_mode = "SPLIT_LAYER"
-        sl_out_final = np.moveaxis(sl_dec, -1, 0) if sl_ch_first else sl_dec
+            sky_2d, sig_sky = estimate_sky_and_noise(sl_hwc)
+            max_raw_v = float(np.nanmax(hwc[fin]))
+            sat_ref_raw = (0.95 * max_raw_v if max_raw_v >= 40000.0 else 65535.0) if max_raw_v > 100.0 else max(1.0, float(np.nanpercentile(hwc[fin], 99.999)))
+            raw_sat = (np.max(np.nan_to_num(hwc, nan=0.0), axis=2) >= 0.82 * sat_ref_raw).astype(np.uint8)
+            if np.any(raw_sat):
+                raw_halo = cv2.dilate(raw_sat, _ellipse_kernel(17))
+                sat_prot_2d = cv2.GaussianBlur(raw_halo.astype(np.float32), (21, 21), sigmaX=4.5, borderType=cv2.BORDER_REPLICATE)
+            else:
+                sat_prot_2d = None
+
+            stars_dec, info_st, b_st = _deconvolve_spatial_ola(
+                stars_pos, lum_fld, cfg_stars,
+                is_stars_only=True, protect_mask_2d=sat_prot_2d,
+                sky_bg_override=np.zeros_like(sky_2d), sig_sky_override=sig_sky,
+                per_channel_fields=rgb_flds,
+            )
+
+            sat_ref_sl = 65535.0 if max_raw_v > 100.0 else max(1.0, float(np.nanpercentile(hwc[fin], 99.999)))
+            sl_rel = np.maximum(np.nan_to_num(sl_hwc, nan=0.0) - sky_2d, 0.0)
+            sl_lum = 0.2126 * sl_rel[..., 0] + 0.7152 * sl_rel[..., 1] + 0.0722 * sl_rel[..., 2]
+            protect_2d = None
+            if scene_class == "HDR_CORE":
+                core_thr = max(0.35 * sat_ref_sl, float(np.percentile(sl_lum, 99.6)))
+                pm = np.clip((sl_lum - 0.65 * core_thr) / max(0.35 * core_thr, 1e-6), 0.0, 1.0).astype(np.float32)
+                protect_2d = cv2.GaussianBlur(pm, (15, 15), sigmaX=4.0, borderType=cv2.BORDER_REPLICATE)
+            elif scene_class == "REFLECTION_CLUSTER":
+                halo_thr = max(0.06 * sat_ref_sl, float(np.percentile(sl_lum, 99.0)))
+                pm = np.clip((sl_lum - 0.5 * halo_thr) / max(0.5 * halo_thr, 1e-6), 0.0, 1.0).astype(np.float32)
+                pm = cv2.dilate(pm, np.ones((15, 15), np.uint8))
+                protect_2d = cv2.GaussianBlur(pm, (21, 21), sigmaX=6.0, borderType=cv2.BORDER_REPLICATE)
+
+            sl_dec, info_sl, _ = _deconvolve_spatial_ola(
+                sl_hwc, lum_fld, cfg_sl,
+                is_stars_only=False, protect_mask_2d=protect_2d,
+                sky_bg_override=sky_2d, sig_sky_override=sig_sky,
+                per_channel_fields=rgb_flds,
+            )
+
+            lin_dec = np.where(fin[..., None], sl_dec + stars_dec + stars_neg, np.nan).astype(np.float32)
+            if max_raw_v > 100.0:
+                hi_m = fin[..., None] & (lin_dec > np.float32(55000.0))
+                if np.any(hi_m):
+                    lin_dec[hi_m] = np.float32(55000.0) + np.float32(9500.0) * np.tanh((lin_dec[hi_m] - np.float32(55000.0)) / np.float32(9500.0))
+
+            ola_s = float(info_st.get("ola_s", 0.0)) + float(info_sl.get("ola_s", 0.0))
+            prep_s = max(0.0, float(time.perf_counter() - t_cpu0) - ola_s)
+            backend_used = b_st
+            ap41_mode = "SPLIT_LAYER"
+            sl_out_final = np.moveaxis(sl_dec, -1, 0) if sl_ch_first else sl_dec
     else:
         cfg_single = OLAConfig(
             mode="target_psf", target_c=0.80, fwhm_floor=2.02,
@@ -1185,16 +1235,35 @@ def deconvolve_spatially_varying(
             sat_frac_ref=0.85, bright_damp=True, wavelet_grain_snr_hi=35.0,
             wavelet_grain_ksize=5, wavelet_grain_sigma=1.1,
         )
-        lin_dec, info_s, backend_used = _deconvolve_spatial_ola(
-            hwc, lum_fld, cfg_single, is_stars_only=False, per_channel_fields=rgb_flds,
-        )
-        ola_s = float(info_s.get("ola_s", 0.0))
-        ap41_mode = "SINGLE_LAYER"
+        if gpu_ok:
+            try:
+                lin_dec, info_g = deconvolve_single_layer_gpu(hwc, lum_fld, rgb_flds, cfg_single)
+                ola_s = float(info_g.get("ola_s", 0.0))
+                prep_s = float(info_g.get("prep_s", 0.0))
+                peak_vram_mb = float(info_g.get("peak_vram_mb", 0.0))
+                backend_used = "cupy"
+                ap41_mode = "SINGLE_LAYER"
+            except Exception as _gpu_exc:
+                log.warning("AP-41b CuPy GPU SINGLE_LAYER fallback to CPU (%s: %s)", type(_gpu_exc).__name__, _gpu_exc)
+                fallback_reason = f"gpu_fallback:{type(_gpu_exc).__name__}"
+                lin_dec = None
+
+        if lin_dec is None:
+            t_cpu0 = time.perf_counter()
+            lin_dec, info_s, backend_used = _deconvolve_spatial_ola(
+                hwc, lum_fld, cfg_single, is_stars_only=False, per_channel_fields=rgb_flds,
+            )
+            ola_s = float(info_s.get("ola_s", 0.0))
+            prep_s = max(0.0, float(time.perf_counter() - t_cpu0) - ola_s)
+            ap41_mode = "SINGLE_LAYER"
 
     f_out_c, f_out_corn, ab_out_corn = lum_fld.fwhm_center, lum_fld.fwhm_corners_mean, lum_fld.ab_corners_mean
     ab_red_pct = 0.0
+    measure_after_s = 0.0
     if measure_after:
+        t_ma0 = time.perf_counter()
         out_fld = estimate_psf_field_poly2(lin_dec, beta_max=10.0)
+        measure_after_s = float(time.perf_counter() - t_ma0)
         if out_fld.fallback_mode != "skip_no_psf":
             f_out_c = out_fld.fwhm_center
             f_out_corn = out_fld.fwhm_corners_mean
@@ -1221,4 +1290,8 @@ def deconvolve_spatially_varying(
         ola_s=ola_s,
         lum_field=lum_fld,
         rgb_fields=rgb_flds,
+        prep_s=prep_s,
+        measure_after_s=measure_after_s,
+        peak_vram_mb=peak_vram_mb,
+        fallback_reason=fallback_reason,
     )

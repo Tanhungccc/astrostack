@@ -21,7 +21,7 @@ nguon:
 
 # Research Card 168 — AP-41: Spatially-Varying / AI PSF Deconvolution (Gọt sao 4 góc & Phục hồi chi tiết tinh vân)
 
-- **Ngày:** 2026-12-06 · **Trạng thái:** **Giai đoạn 1 (Lab AP-41.1) ĐÃ CHỐT (`72/72` sao `n_ring=0`, `|dFWHM_RG| <= 0.134 px`) → Đang triển khai Giai đoạn 2 (Rust CPU + Production)**
+- **Ngày:** 2026-12-06 · **Trạng thái:** **Hoàn tất AP-41 (Rust CPU) & AP-41b (CuPy GPU `<3s 4K`, parity `<= 8.69e-6`, VRAM `<= 1.33 GB`, `0` Gibbs ring trên 7 master thật)**
 - **Roadmap:** **AP-41** *(đổi mã từ `AP-39` cũ để tránh trùng với Rust `finish.rs`)* · **Phụ thuộc đã có:** `AP-36c.1` (`nafnet_starless.py` tách lớp `stars_only` / `starless`), `AP-40` (`pilot/scene_classifier.py`, commit `c290735`), hạ tầng PSF trong `quality/` + `rust/astrostack_core_rs/src/quality.rs` + `celestial/calib/psf_photometry.py`.
 - **Nguyên tắc bất biến (Canon + Coding Doctrine):** Không AI nào sinh sợi hay nhân giả không có trong tín hiệu gốc (`G2` forward-consistency & `SNR` gate). Tuân thủ **Chronos Đ4** (0 lượt đọc đĩa thêm — tái dùng bản đồ sao & ảnh tuyến tính đang nằm trong RAM) và **Doctrine §10** (**CPU trước — GPU sau**).
 
@@ -221,6 +221,22 @@ Mọi thay đổi ở Giai đoạn 1–2 **BẮT BUỘC** vượt qua đủ 5 c�
 - **Cập nhật định nghĩa chuẩn hóa G2 `fwd_RMSE`:** Khi đánh giá trên thân sao sáng (`y - sky` lớn), sai số kỳ vọng chi phối bởi nhiễu shot-noise Poisson tỷ lệ $\sqrt{(y_p - b_p)/g_{\text{eff}}}$ chứ không phải hằng số $\sigma_{\text{sky}}$; do đó cổng kiểm định production dùng:
   $$\text{fwd\_RMSE}_{\text{Poisson}} = \sqrt{\frac{1}{|M|} \sum_{p \in M} \frac{((\hat{x} * K_{\text{rel}})_p - y_p)^2}{\sigma_{\text{sky}}^2 + \max(y_p - b_p, 0) / g_{\text{eff}}}}$$
   đồng thời vẫn tách ghi riêng `fwd_rmse_active` (ngoài vùng bảo vệ bão hòa / `BrightDamp`) và `fwd_rmse_all`.
+
+### 8.3 Đối chiếu Giai đoạn 3 (AP-41b CuPy GPU vs Rust CPU) trên 7 Master thật (2026-12-06)
+
+Lõi CuPy GPU ([spatial_deconv_gpu.py](../../src/astrostack/ai/spatial_deconv_gpu.py)) dùng 6 pure-C `cp.RawKernel` (`pack_sky_cells_f32`, `check_active_tiles_u8`, `gaussian_h/v_f32`, `dilate_offs_f32`, `dilate_box_h/v_f32`, `tv_rl_update_fused_f32`), gom nhóm `(fft_h, fft_w)`, chỉ chạy FFT trên lát `(tile, ch)` đang hoạt động và giải phóng pool ngay sau khi hoàn tất (`RTX 5060 Laptop 8 GB`, đi liền sau `NAFNet CUDA EP`, `ASTROSTACK_DISABLE_RUST=0`):
+
+| Master | Scene (`AP-40`) | Mode (`AP-41`) | Rust CPU (`s`) | CuPy GPU (`s` warm / cold) | Breakdown GPU (`psf / prep / ola / ma`) | VRAM Peak (`MB`) | Parity `max\|G-C\|/pk` (NaN) | `Ring [10k..52k]` (`n/ring/max`) | `Seam` (`ADU`) | `\|dFWHM_RG\|` (`px`) | `PCC` (`mag`) |
+|---|---|---|---:|---:|---|---:|---:|:---:|---:|---:|---:|
+| **`M 42`** | `HDR_CORE` | `SPLIT_LAYER` | 11.095 | **2.621** *(cold 4.02)* | `0.49 / 0.41 / 1.25 / 0.34` | 1276.2 | `8.69e-06` (`True`) | `4 / 0 / 0.00σ` | `0.00000` | `0.128` | `0.0049` |
+| **`M 45`** | `REFLECTION_CLUSTER` | `SPLIT_LAYER` | 10.576 | **2.474** *(cold 2.61)* | `0.48 / 0.44 / 1.01 / 0.38` | 1291.4 | `1.80e-06` (`True`) | `20 / 0 / 0.89σ` | `0.00000` | `0.037` | `0.0028` |
+| **`M 31`** | `COMPACT_GALAXY_STARFIELD` | `SKIP_NYQUIST` | 0.610 | **0.585** *(cold 0.59)* | `0.49 / 0.00 / 0.00 / 0.00` | 0.0 | `0.00e+00` (`True`) | `bit_eq=True` | `0.00000` | `0.000` | `0.0000` |
+| **`M 87`** | `COMPACT_GALAXY_STARFIELD` | `SINGLE_LAYER` | 6.201 | **1.828** *(cold 1.90)* | `0.51 / 0.16 / 0.65 / 0.37` | 1213.4 | `5.02e-06` (`True`) | `7 / 0 / 0.12σ` | `0.00000` | `0.043` | `0.0167` |
+| **`NGC 7293`** | `UNCERTAIN` | `SKIP_UNCERTAIN` | 0.097 | **0.100** *(cold 0.10)* | `0.00 / 0.00 / 0.00 / 0.00` | 0.0 | `0.00e+00` (`True`) | `bit_eq=True` | `0.00000` | `0.000` | `0.0000` |
+| **`C34_LP`** | `FAINT_EMISSION_LP` | `SPLIT_LAYER` | 13.997 | **2.90** *(warm đơn lẻ)* / **3.194** *(quét chuỗi, cold 3.31)* | `0.60 / 0.49 / 1.33 / 0.57` | 1331.0 | `7.41e-06` (`True`) | `8 / 0 / 0.00σ` | `0.00000` | `0.041` | `0.0061` |
+| **`NGC 7023`** | `REFLECTION_CLUSTER` | `SPLIT_LAYER` | 2.898 | **1.155** *(cold 1.21)* | `0.22 / 0.12 / 0.63 / 0.11` | 601.1 | `2.55e-06` (`True`) | `12 / 0 / 0.00σ` | `0.00000` | `0.084` | `0.0037` |
+
+- **Khóa fallback & VRAM:** `use_gpu=False`, `ASTROSTACK_DISABLE_GPU=1` và `OutOfMemoryError` giả lập đều rơi tường minh về Rust CPU (`AP41BKND=rust`); CuPy `pool.used_bytes() == 0` sau mỗi lượt, VRAM phụ đỉnh `<= 1.33 GB` (`1331.0 MB <= 1.5 GB`).
 
 ---
 
