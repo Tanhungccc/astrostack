@@ -33,6 +33,7 @@ ground truth.
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -340,14 +341,18 @@ def _cuda_usable_or_skip() -> None:
 
 
 def _gpu_idle() -> tuple[bool, str]:
-    """(idle, reason): compute apps empty and utilization < 5%."""
+    """(idle, reason): no *other* compute apps and utilization < 5%."""
+    own_pid = str(os.getpid())
     try:
         apps = subprocess.run(
             ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory",
              "--format=csv,noheader"],
             capture_output=True, text=True, timeout=15,
         )
-        compute = [line.strip() for line in apps.stdout.splitlines() if line.strip()]
+        compute = [
+            line.strip() for line in apps.stdout.splitlines()
+            if line.strip() and line.strip().split(",")[0].strip() != own_pid
+        ]
         if compute:
             return False, f"GPU compute processes active: {compute}"
         util = subprocess.run(
