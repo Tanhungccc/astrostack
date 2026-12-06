@@ -8,6 +8,7 @@
 
 use pyo3::prelude::*;
 
+pub mod deconv;
 pub mod finish;
 pub mod fits_meta;
 pub mod js;
@@ -176,5 +177,6 @@ fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     quality::register_quality_submodule(m)?;
     registration::register_registration_submodule(m)?;
     finish::register_finish_submodule(m)?;
+    deconv::register_deconv_submodule(m)?;
     Ok(())
 }

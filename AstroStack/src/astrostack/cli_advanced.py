@@ -484,6 +484,7 @@ def cmd_stack(args):
     elif args.palette != "none":
         palette_arg = args.palette.upper()
 
+    _sp_arg = getattr(args, "spatial_deconv", None)
     services = ServiceOptions(
         palette=palette_arg,
         color_calibrate=bool(args.color_cal),
@@ -498,6 +499,8 @@ def cmd_stack(args):
         export_format=args.export,
         export_saturation_boost=args.saturation_boost,
         scene_regime_auto=not bool(args.no_auto_config),
+        spatial_deconv=bool(_sp_arg) if _sp_arg is not None else False,
+        spatial_deconv_pinned=(_sp_arg is not None) or bool(args.no_auto_config),
     )
 
     def progress(msg, frac):
@@ -931,8 +934,7 @@ def cmd_spcc(args):
     print(f"SPCC applied ({res.method}, {res.n_matches} matches) -> {out}")
     return 0
 
-def main(argv=None):
-    _optimize_threads()
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="astrostack-adv",
         description="AstroStack advanced processing commands",
@@ -1029,6 +1031,12 @@ def main(argv=None):
                         "kernel, beta=4.765); default: measured from the "
                         "stack via quality/psf Moffat fits — if no star is "
                         "measurable the run raises deconv_no_psf")
+    p.add_argument("--spatial-deconv", dest="spatial_deconv", action="store_true",
+                   default=None,
+                   help="Force ON AP-41 spatially-varying Poly2+Ridge PSF OLA "
+                        "deconvolution (auto-routed by AP-40 regime when omitted)")
+    p.add_argument("--no-spatial-deconv", dest="spatial_deconv", action="store_false",
+                   help="Disable AP-41 spatially-varying deconvolution even in autopilot mode")
     # Card 35 (C35) background-extraction options — all OFF by default
     # (--bg-model poly = today's behaviour: no extra post-stack pass).
     p.add_argument("--bg-model", choices=["poly", "rbf"], default="poly",
@@ -1117,6 +1125,12 @@ def main(argv=None):
     p.add_argument("--overwrite", action="store_true")
     p.set_defaults(func=cmd_combine)
 
+    return parser
+
+
+def main(argv=None):
+    _optimize_threads()
+    parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)
 

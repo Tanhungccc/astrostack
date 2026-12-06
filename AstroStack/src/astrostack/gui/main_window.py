@@ -335,6 +335,7 @@ class ProcessWorker(QThread):
         finish_denoiser: str = "auto",
         nafnet_starless: bool = False,
         export_starless: bool = False,
+        spatial_deconv: bool = False,
         pinned: Optional[set] = None,
         parent=None,
     ):
@@ -357,6 +358,7 @@ class ProcessWorker(QThread):
         self._finish_denoiser = finish_denoiser
         self._nafnet_starless = bool(nafnet_starless)
         self._export_starless = bool(export_starless)
+        self._spatial_deconv = bool(spatial_deconv)
         self._pinned = set(pinned or ())
 
     def run(self):
@@ -461,6 +463,7 @@ class ProcessWorker(QThread):
                 else None
             )
             _naf_pin = ("nafnet_starless" in self._pinned) or bool(self._nafnet_starless)
+            _sp_pin = ("spatial_deconv" in self._pinned) or bool(self._spatial_deconv)
             services = ServiceOptions(
                 palette=palette,
                 auto_finish=bool(self._auto_finish),
@@ -471,6 +474,8 @@ class ProcessWorker(QThread):
                 nafnet_use_gpu=bool(self._use_gpu),
                 scene_regime_auto=not _naf_pin,
                 nafnet_starless_pinned=_naf_pin,
+                spatial_deconv=bool(self._spatial_deconv),
+                spatial_deconv_pinned=_sp_pin,
             )
             result = pilot_run(
                 self._files, self._output,
@@ -1164,6 +1169,14 @@ class ProcessingPanel(QWidget):
         adv_layout.addWidget(self.export_starless_check)
         self._sync_starless_export_enabled()
 
+        self.spatial_deconv_check = QCheckBox("Khử chập PSF 4 góc (AP-41)")
+        self.spatial_deconv_check.setChecked(False)
+        self.spatial_deconv_check.setToolTip(
+            "Gọt tròn sao 4 góc và phục hồi chi tiết theo bản đồ PSF không gian Poly2+Ridge "
+            "(khi không tích pin tay, AP-40 Autopilot sẽ tự định tuyến theo chế độ cảnh)."
+        )
+        adv_layout.addWidget(self.spatial_deconv_check)
+
         self.ai_check = QCheckBox("AI workflow suggestion")
         self.ai_check.setToolTip(
             "Before Process: run the local AI agent and show the suggested workflow."
@@ -1220,6 +1233,7 @@ class ProcessingPanel(QWidget):
             "use_gpu": self.gpu_check.isChecked(),
             "nafnet_starless": self.nafnet_starless_check.isChecked(),
             "export_starless": self.export_starless_check.isChecked(),
+            "spatial_deconv": self.spatial_deconv_check.isChecked(),
         }
 
     def _on_expert_toggled(self, checked: bool):
@@ -1267,6 +1281,7 @@ class ProcessingPanel(QWidget):
             self.drizzle_check.setChecked(bool(c["drizzle"]))
             self.nafnet_starless_check.setChecked(bool(c.get("nafnet_starless", False)))
             self.export_starless_check.setChecked(bool(c.get("export_starless", False)))
+            self.spatial_deconv_check.setChecked(bool(c.get("spatial_deconv", False)))
             self._sync_starless_export_enabled()
         finally:
             self._syncing_from_doc = False
@@ -1348,6 +1363,9 @@ class ProcessingPanel(QWidget):
         self.nafnet_starless_check.toggled.connect(self._on_nafnet_starless_toggled)
         self.export_starless_check.toggled.connect(
             lambda v: self._on_control_changed("export_starless", bool(v))
+        )
+        self.spatial_deconv_check.toggled.connect(
+            lambda v: self._on_control_changed("spatial_deconv", bool(v))
         )
 
     def _emit_run(self):
@@ -3097,6 +3115,7 @@ class AstroStackMainWindow(QMainWindow):
             finish_denoiser=str(cfg.get("finish_denoiser", "auto")),
             nafnet_starless=bool(cfg.get("nafnet_starless", False)),
             export_starless=bool(cfg.get("export_starless", False)),
+            spatial_deconv=bool(cfg.get("spatial_deconv", False)),
             pinned=set(cfg.get("pinned", ())),
             parent=self,
         )

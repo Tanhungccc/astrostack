@@ -32,6 +32,7 @@ DEFAULT_PANEL_CHOICES: dict[str, Any] = {
     "use_gpu": True,
     "nafnet_starless": False,
     "export_starless": False,
+    "spatial_deconv": False,
 }
 
 

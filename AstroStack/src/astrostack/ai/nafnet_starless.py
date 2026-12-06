@@ -1073,6 +1073,7 @@ class NAFNetStarlessSeparator:
         scnr_amount: float = 0.6,
         wavelet_hdr_mode: str = "auto",
         deep_stretch_delta_d_max: float | None = None,
+        post_separation_fn: Optional[Callable[[np.ndarray, np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]]] = None,
     ) -> DualRangeSeparateResult:
         """Execute full AP-36b v3b Dual-Range separation, Anchor/Deep GHS, and Exact Unscreen."""
         from astrostack.hdr_wavelet import gamut_ceiling_wavelet_hdr
@@ -1106,6 +1107,12 @@ class NAFNetStarlessSeparator:
         sl_lin, n_repaired = radial_chroma_clamped_core_repair(sl_lin, hwc)
         if n_repaired > 0:
             st_lin = np.where(np.isfinite(hwc), hwc - sl_lin, np.nan).astype(np.float32)
+
+        t_post0 = time.perf_counter()
+        if post_separation_fn is not None:
+            hwc, sl_lin, st_lin, post_meta = post_separation_fn(hwc, sl_lin, st_lin)
+            self.last_meta["post_separation"] = dict(post_meta or {})
+        post_sep_s = float(time.perf_counter() - t_post0) if post_separation_fn is not None else 0.0
 
         fin_pre = np.isfinite(hwc).all(axis=2)
         sky_rgb = np.array(
@@ -1159,7 +1166,8 @@ class NAFNetStarlessSeparator:
                 "repass_s": round(repass_s, 4),
                 "starless_deep_ghs_s": round(deep_s, 4),
                 "recompose_s": round(recompose_s, 4),
-                "total_s": round(prep_6ch_s + onnx_main_s + repass_s + deep_s + recompose_s, 4),
+                "post_separation_s": round(post_sep_s, 4),
+                "total_s": round(prep_6ch_s + onnx_main_s + repass_s + post_sep_s + deep_s + recompose_s, 4),
             },
             repaired_stars=int(n_repaired),
         )

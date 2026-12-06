@@ -1096,6 +1096,8 @@ class AstroStackAgent:
                 local_bayes_strict=False,
                 export_format="jpg",
                 scene_regime_auto=True,
+                spatial_deconv=False,
+                spatial_deconv_pinned=False,
             )
             result = pilot_run(
                 light_files,

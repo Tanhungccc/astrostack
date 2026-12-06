@@ -144,12 +144,15 @@ fits_meta = _native.fits_meta
 quality = _native.quality
 registration = _native.registration
 finish = getattr(_native, "finish", None)
+deconv = getattr(_native, "deconv", None)
 _sys.modules.setdefault(__name__ + ".wcs", wcs)
 _sys.modules.setdefault(__name__ + ".fits_meta", fits_meta)
 _sys.modules.setdefault(__name__ + ".quality", quality)
 _sys.modules.setdefault(__name__ + ".registration", registration)
 if finish is not None:
     _sys.modules.setdefault(__name__ + ".finish", finish)
+if deconv is not None:
+    _sys.modules.setdefault(__name__ + ".deconv", deconv)
 
 
 def get_finish_rust():
@@ -165,6 +168,19 @@ def get_finish_rust():
     return finish
 
 
+def get_deconv_rust():
+    """Return compiled `astrostack_core_rs.deconv` module unless disabled via env."""
+    import os
+
+    if os.environ.get("ASTROSTACK_DISABLE_RUST", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return None
+    return deconv
+
+
 __all__ = [
     'decoy_poisson_wcs_check',
     'compute_effective_focal_length_mm',
@@ -173,5 +189,7 @@ __all__ = [
     'quality',
     'registration',
     'finish',
+    'deconv',
     'get_finish_rust',
+    'get_deconv_rust',
 ]

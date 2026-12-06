@@ -82,6 +82,8 @@ class ServiceOptions:
     nafnet_use_gpu: bool = True            # GPU preference forwarded to NAFNet ONNX Runtime
     scene_regime_auto: bool = False        # AP-40: auto-route NAFNet/HDR/DeepStretch when unpinned
     nafnet_starless_pinned: bool = False   # AP-40: user pin on nafnet_starless (never override)
+    spatial_deconv: bool = False           # AP-41: spatially-varying PSF field OLA deconvolution
+    spatial_deconv_pinned: bool = False    # AP-41: user pin on spatial_deconv (never override)
     scene_regime_info: Optional[dict[str, Any]] = None  # optional infer_regime dict (Chronos D4)
 
 
@@ -104,6 +106,8 @@ class ServiceResult:
     starless_export_paths: tuple[Path, ...] = ()
     scene_classification: Optional[dict] = None
     nafnet_applied: bool = False
+    spatial_deconv: Optional[dict] = None
+    spatial_deconv_applied: bool = False
 
     def as_dict(self) -> dict:
         out = {
@@ -119,6 +123,8 @@ class ServiceResult:
         }
         if self.scene_classification is not None:
             out["scene_classification"] = dict(self.scene_classification)
+        if self.spatial_deconv is not None:
+            out["spatial_deconv"] = dict(self.spatial_deconv)
         return out
 
 
@@ -2340,11 +2346,13 @@ def apply_services(
     raw_nafnet = bool(getattr(options, "nafnet_starless", False))
     scene_auto = bool(getattr(options, "scene_regime_auto", False))
     nafnet_pinned = bool(getattr(options, "nafnet_starless_pinned", False))
+    raw_spatial = bool(getattr(options, "spatial_deconv", False))
+    spatial_pinned = bool(getattr(options, "spatial_deconv_pinned", False))
 
     # AP-40: Chronos-D4 single in-RAM classification on linear `work` (0 disk reads)
     scene_info_dict: Optional[dict[str, Any]] = None
     sc_obj = None
-    if is_rgb and (scene_auto or raw_nafnet or bool(options.auto_finish)):
+    if is_rgb and (scene_auto or raw_nafnet or raw_spatial or bool(options.auto_finish)):
         try:
             from astrostack.pilot.scene_classifier import ap40_header_cards, classify_scene
 
@@ -2371,9 +2379,19 @@ def apply_services(
         deep_delta_d_max = None
         nafnet_decided_by = "user pin" if nafnet_pinned else ("explicit_option" if raw_nafnet else "default_off")
 
+    if scene_auto and not spatial_pinned and sc_obj is not None:
+        use_spatial_deconv = str(sc_obj.scene_class) != "UNCERTAIN"
+        spatial_decided_by = sc_obj.decided_by
+    else:
+        use_spatial_deconv = raw_spatial
+        spatial_decided_by = "user pin" if spatial_pinned else ("explicit_option" if raw_spatial else "default_off")
+
     if not is_rgb and use_nafnet:
         warnings.append("nafnet_starless skipped: mono master has no RGB planes")
         use_nafnet = False
+    if not is_rgb and use_spatial_deconv:
+        warnings.append("spatial_deconv skipped: mono master has no RGB planes")
+        use_spatial_deconv = False
 
     if scene_info_dict is not None:
         scene_info_dict["nafnet_decided_by"] = nafnet_decided_by
@@ -2383,6 +2401,10 @@ def apply_services(
 
     want_starless_export = use_nafnet and bool(getattr(options, "export_starless", False))
     nafnet_applied = False
+    spatial_deconv_applied = False
+    spatial_deconv_info: Optional[dict[str, Any]] = None
+    ap41_holder: list[Any] = []
+    sc_cls_for_ap41 = str(sc_obj.scene_class) if sc_obj is not None else None
 
     if finish_path is not None and Path(finish_path).exists() and sc_obj is not None:
         try:
@@ -2396,7 +2418,7 @@ def apply_services(
         except Exception as _hdr_exc:
             log.debug("AP-40 header stamp on finish_path skipped: %s", _hdr_exc)
 
-    if use_nafnet or fmt in {"jpg", "png", "tiff", "tif", "both"}:
+    if use_nafnet or use_spatial_deconv or fmt in {"jpg", "png", "tiff", "tif", "both"}:
         from astropy.io import fits
         from astrostack.export import save_jpg_preview, save_png_preview, save_unit_image
 
@@ -2417,6 +2439,27 @@ def apply_services(
                 use_gpu=bool(getattr(options, "nafnet_use_gpu", True)),
                 use_tf32=0,
             )
+            post_fn = None
+            if use_spatial_deconv:
+                from astrostack.ai.spatial_deconv import deconvolve_spatially_varying
+
+                def _ap41_post_sep(hwc_arg: np.ndarray, sl_arg: np.ndarray, st_arg: np.ndarray):
+                    dres = deconvolve_spatially_varying(
+                        hwc_arg,
+                        scene_class=sc_cls_for_ap41,
+                        starless_lin=sl_arg,
+                        stars_lin=st_arg,
+                        measure_after=True,
+                    )
+                    ap41_holder.append(dres)
+                    if dres.ap41_mode.startswith("SKIP") or dres.starless_image is None:
+                        return hwc_arg, sl_arg, st_arg, {"ap41_mode": dres.ap41_mode}
+                    fin_arg = np.isfinite(dres.image).all(axis=2, keepdims=True)
+                    st_new = np.where(fin_arg, dres.image - dres.starless_image, np.nan).astype(np.float32)
+                    return dres.image, dres.starless_image, st_new, {"ap41_mode": dres.ap41_mode}
+
+                post_fn = _ap41_post_sep
+
             # NAFNet v3c.1 separation: recomposed_01 is the Exact Unscreen output;
             # starless_01 / starless_lin hold the pre-recomposition repaired Starless layer.
             dual_res = sep.separate_dual_range(
@@ -2428,10 +2471,17 @@ def apply_services(
                 scnr_amount=float(options.finish_scnr),
                 wavelet_hdr_mode=wavelet_hdr_mode,
                 deep_stretch_delta_d_max=deep_delta_d_max,
+                post_separation_fn=post_fn,
             )
             nafnet_applied = True
             if scene_info_dict is not None:
                 scene_info_dict["nafnet_applied"] = True
+            if ap41_holder:
+                from astrostack.ai.spatial_deconv import ap41_header_cards
+
+                for hk, (hv, hc) in ap41_header_cards(ap41_holder[0]).items():
+                    export_hdr[hk] = (hv, hc)
+                    header[hk] = (hv, hc)
             main_01 = np.nan_to_num(dual_res.recomposed_01, nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
             sl_01 = np.nan_to_num(dual_res.starless_01, nan=0.0, posinf=1.0, neginf=0.0).astype(np.float32)
             sl_lin = dual_res.starless_lin
@@ -2470,6 +2520,21 @@ def apply_services(
                 export_paths.append(p_sl)
                 starless_export_paths.append(p_sl)
         else:
+            if use_spatial_deconv and is_rgb:
+                from astrostack.ai.spatial_deconv import ap41_header_cards, deconvolve_spatially_varying
+
+                dres = deconvolve_spatially_varying(
+                    final,
+                    scene_class=sc_cls_for_ap41,
+                    measure_after=True,
+                )
+                ap41_holder.append(dres)
+                if not dres.ap41_mode.startswith("SKIP"):
+                    final = dres.image
+                for hk, (hv, hc) in ap41_header_cards(dres).items():
+                    export_hdr[hk] = (hv, hc)
+                    header[hk] = (hv, hc)
+
             # AP-40 decoupled Wavelet HDR (AP-36a): runs independently on luminous
             # COMPACT_GALAXY_STARFIELD (e.g. M 31 core) when core reaches clip threshold,
             # while UNCERTAIN keeps pixels bit-identical (max |Delta| == 0.0) to default.
@@ -2532,6 +2597,37 @@ def apply_services(
                     save_unit_image(stretched_t, path, bit_depth=16)
                     export_paths.append(path)
 
+    if ap41_holder:
+        dres0 = ap41_holder[0]
+        spatial_deconv_applied = not str(dres0.ap41_mode).startswith("SKIP")
+        spatial_deconv_info = {
+            **dres0.as_dict(),
+            "selected": bool(use_spatial_deconv),
+            "applied": bool(spatial_deconv_applied),
+            "decided_by": spatial_decided_by,
+        }
+        try:
+            from astropy.io import fits as _fits_ap41
+            from astrostack.ai.spatial_deconv import ap41_header_cards
+
+            cards_41 = ap41_header_cards(dres0)
+            for _tgt_path in (master, finish_path):
+                if _tgt_path is not None and Path(_tgt_path).exists():
+                    with _fits_ap41.open(_tgt_path, mode="update", memmap=False) as _hd_upd:
+                        for hk, (hv, hc) in cards_41.items():
+                            _hd_upd[0].header[hk] = (hv, hc)
+                        _hd_upd.flush()
+        except Exception as _ap41_hdr_exc:
+            log.debug("AP-41 header stamp skipped: %s", _ap41_hdr_exc)
+    elif use_spatial_deconv or raw_spatial or scene_auto:
+        spatial_deconv_info = {
+            "ap41_mode": "SKIP_UNCERTAIN" if (sc_obj is not None and str(sc_obj.scene_class) == "UNCERTAIN") else "SKIP",
+            "skip_reason": "uncertain_regime" if (sc_obj is not None and str(sc_obj.scene_class) == "UNCERTAIN") else ("disabled_by_pin" if spatial_pinned else "not_run"),
+            "selected": bool(use_spatial_deconv),
+            "applied": False,
+            "decided_by": spatial_decided_by,
+        }
+
     _ph.setdefault("local_bayes_s", 0.0)
     _ph["auto_finish_s"] = round(_time.perf_counter() - _t_svc_marker, 3)
     _ph["exports_s"] = 0.0
@@ -2549,4 +2645,6 @@ def apply_services(
         warnings=tuple(warnings),
         scene_classification=scene_info_dict,
         nafnet_applied=nafnet_applied,
+        spatial_deconv=spatial_deconv_info,
+        spatial_deconv_applied=spatial_deconv_applied,
     )

@@ -2022,6 +2022,26 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
                 except Exception:
                     pass
 
+        _ap41 = getattr(services_result, "spatial_deconv", None)
+        if isinstance(_ap41, dict) and _ap41.get("ap41_mode"):
+            plan_audit["spatial_deconv"] = {
+                "value": _ap41.get("ap41_mode"),
+                "backend": _ap41.get("backend"),
+                "psf_mode": _ap41.get("psf_mode"),
+                "skip_reason": _ap41.get("skip_reason"),
+                "fwhm_in_center": _ap41.get("fwhm_in_center"),
+                "fwhm_in_corners": _ap41.get("fwhm_in_corners"),
+                "ab_in_corners": _ap41.get("ab_in_corners"),
+                "fwhm_out_center": _ap41.get("fwhm_out_center"),
+                "fwhm_out_corners": _ap41.get("fwhm_out_corners"),
+                "ab_out_corners": _ap41.get("ab_out_corners"),
+                "ab_reduction_pct": _ap41.get("ab_reduction_pct"),
+                "elapsed_s": _ap41.get("elapsed_s"),
+                "decided_by": _ap41.get("decided_by"),
+                "selected": bool(_ap41.get("selected")),
+                "applied": bool(_ap41.get("applied")),
+            }
+
     left_out_by = _collect_left_out_by(quality_gate_info, frames, out)
     _sc_lo = getattr(services_result, "scene_classification", None)
     if (
@@ -2034,6 +2054,18 @@ def run(inputs: Any, output: Any, *, plan: Plan | None = None,
             "reason": "selected_not_applied",
             "decided_by": _sc_lo.get("nafnet_decided_by") or _sc_lo.get("decided_by"),
             "left_out_by": "services:nafnet_skipped_or_unavailable",
+        })
+    _ap41_lo = getattr(services_result, "spatial_deconv", None)
+    if (
+        isinstance(_ap41_lo, dict)
+        and _ap41_lo.get("selected")
+        and not _ap41_lo.get("applied")
+    ):
+        left_out_by.append({
+            "stage": "spatial_deconv",
+            "reason": str(_ap41_lo.get("skip_reason") or "selected_not_applied"),
+            "decided_by": _ap41_lo.get("decided_by"),
+            "left_out_by": f"services:{_ap41_lo.get('ap41_mode', 'SKIP')}",
         })
     res = RunResult(plan=plan, master=out, audit=audit_path_for(out),
                     kwargs=kwargs, n_frames=len(frames), seconds=seconds,

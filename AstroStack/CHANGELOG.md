@@ -2,6 +2,20 @@
 
 Tài liệu ghi nhận các mốc thay đổi chính kể từ tag `single-layer-v1-clean` (`6acc356`).
 
+## [AP-41] — Spatially-Varying PSF Field & Layer-Aware OLA Deconvolution (Rust CPU + Production) (2026-12-06)
+
+### Nổi bật (Release Highlights)
+- **Lõi Rust CPU tốc độ cao (`#![deny(unsafe_code)]`, `rust/astrostack_core_rs/src/deconv.rs`):** Port trọn vẹn 2 chặng nóng sang Rust song song hóa `rayon` + `rustfft` + `transpose`: (1) đo bản đồ PSF `3×3 Poly2+Ridge` + Moffat soft-L1 IRLS (`psf_s = 0.53–0.81 s` trên ảnh 4K `3840×2160`, kẹp biên thiếu góc `obs_hi = max * 1.06`), và (2) OLA Target-PSF Wavelet-RL có cache plan FFT 2D, streaming TV-RL tại chỗ và `BrightDamp 100..900×σ` + `w_sig_3` + lịch lặp theo excess từng kênh `iters_rgb` (Rust ON 4K: **`SINGLE_LAYER` `ap41_s = 6.40 s`** [`ola_s = 4.38 s` trên `M 87`], **`SPLIT_LAYER` `ap41_s = 10.3–17.0 s`** [`ola_s = 5.58–9.73 s` trên `C34_LP`/`M 42`/`M 45`, gồm 2 lượt OLA sao + starless, tiền/hậu lọc hình thái 2 pass và `measure_after`]; parity `<= 2.42e-6` so với fallback Python).
+- **Kiến trúc Layer-Aware `B-Core` & Cổng an toàn (`src/astrostack/ai/spatial_deconv.py`):** Chạy `SPLIT_LAYER` (nối tuyến tính qua hook `post_separation_fn` trong `NAFNetStarlessSeparator.separate_dual_range` trước GHS/DeepStretch/ExactUnscreen) cho `HDR_CORE`, `REFLECTION_CLUSTER`, `FAINT_EMISSION_LP`, và `SINGLE_LAYER` Sky-Isolated cho `COMPACT_GALAXY_STARFIELD`. Tự động bỏ qua an toàn với nhánh `SKIP_NYQUIST` (`G <= 2.15 & corner <= 2.30` hoặc `min(G,B) <= 1.85`), `SKIP_UNCERTAIN`, `SKIP_NO_PSF`, bảo toàn sàn `>= 1.80 px` và bảo toàn nguyên vẹn mask `NaN` rìa dither.
+- **Tích hợp Production & Provenance (`0` lượt đọc đĩa thêm Chronos Đ4):** Nối vào `integration/services.py`, `pilot/run.py` (`plan_audit["spatial_deconv"]`, `left_out_by`, stamp FITS `AP41MODE`/`AP41FWHI`/`AP41FWHO`/`AP41ABRN`/`AP41SKIP`), `ai/agent.py`, `cli_advanced.py` (`--spatial-deconv` / `--no-spatial-deconv`), và GUI `main_window.py` + `session_state.py` (checkbox *"Khử chập PSF 4 góc (AP-41)"*, tôn trọng user pin và giữ mặc định OFF khi `scene_regime_auto=False`).
+
+### Kiểm định & E2E 7 Master Thật
+- `cargo clippy --offline -- -D warnings`: `0` cảnh báo | `cargo test --offline --no-default-features`: `28 passed, 0 failed`.
+- `pytest` (7 bộ hồi quy, `QT_QPA_PLATFORM=offscreen ASTROSTACK_DISABLE_RUST=0`): `80 passed, 0 failed, 0 skipped`.
+- E2E 4K thật (`M 42`, `M 45`, `M 31`, `M 87`, `NGC 7293`, `C34_LP`, `NGC 7023`): `0/51` sao trung-sáng `[10k..52k]` bị Gibbs ring (`ring_idx_max <= 0.89`), `seam_excess = 0.00000 ADU`, `|dFWHM_RG| <= 0.134 px`, `pcc_drift <= 0.0167 mag`, `fwd_RMSE_Poisson = 0.769–1.735`, giảm độ dẹt 4 góc `38.2%–63.7%` trên các mục tiêu kích hoạt (`M 31` `SKIP_NYQUIST`, `NGC 7293` `SKIP_UNCERTAIN`).
+
+---
+
 ## [AP-40] — AI Scene/Regime Classifier (< 5 ms, Chronos Đ4) (2026-12-06)
 
 ### Nổi bật (Release Highlights)
