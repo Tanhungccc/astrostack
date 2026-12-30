@@ -1,0 +1,1034 @@
+{
+  "new_file_max_loc": 400,
+  "scan_roots": [
+    "src",
+    "rust/astrostack_core_rs/src"
+  ],
+  "totals": {
+    "files": 204,
+    "loc": 112049,
+    "except_exception": 502
+  },
+  "files": {
+    "src/astrostack/__init__.py": {
+      "loc": 17,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/agent.py": {
+      "loc": 1174,
+      "except_exception": 9,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/alcyone.py": {
+      "loc": 222,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/alcyone_v10.py": {
+      "loc": 560,
+      "except_exception": 9,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/battery_report.py": {
+      "loc": 154,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/local_bayes.py": {
+      "loc": 370,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/local_bayes_gpu.py": {
+      "loc": 130,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/model_manager.py": {
+      "loc": 304,
+      "except_exception": 3,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/n2v.py": {
+      "loc": 183,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/nafnet_starless.py": {
+      "loc": 1261,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/onnx_denoise.py": {
+      "loc": 381,
+      "except_exception": 4,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/real_holdout.py": {
+      "loc": 311,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/spatial_deconv.py": {
+      "loc": 1297,
+      "except_exception": 4,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/spatial_deconv_gpu.py": {
+      "loc": 1358,
+      "except_exception": 6,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/synth_noise.py": {
+      "loc": 320,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/ai/train_guard.py": {
+      "loc": 206,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/algorithms/fast_kernels.py": {
+      "loc": 850,
+      "except_exception": 2,
+      "bare_except": 0
+    },
+    "src/astrostack/algorithms/statistics.py": {
+      "loc": 234,
+      "except_exception": 5,
+      "bare_except": 0
+    },
+    "src/astrostack/annotation.py": {
+      "loc": 198,
+      "except_exception": 9,
+      "bare_except": 0
+    },
+    "src/astrostack/artifacts/__init__.py": {
+      "loc": 15,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/artifacts/deepghost.py": {
+      "loc": 80,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/artifacts/transient.py": {
+      "loc": 104,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/atomic_memmap.py": {
+      "loc": 135,
+      "except_exception": 5,
+      "bare_except": 0
+    },
+    "src/astrostack/auto_optimize.py": {
+      "loc": 763,
+      "except_exception": 2,
+      "bare_except": 0
+    },
+    "src/astrostack/backends.py": {
+      "loc": 1802,
+      "except_exception": 5,
+      "bare_except": 0
+    },
+    "src/astrostack/background.py": {
+      "loc": 1095,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/calibration.py": {
+      "loc": 469,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/calibration_library.py": {
+      "loc": 163,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/__init__.py": {
+      "loc": 29,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/astrometry_net.py": {
+      "loc": 153,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/calib/__init__.py": {
+      "loc": 1,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/calib/auto_pcc.py": {
+      "loc": 239,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/calib/gaia_bprp.py": {
+      "loc": 521,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/calib/pcc_v2.py": {
+      "loc": 384,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/calib/psf_photometry.py": {
+      "loc": 350,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/calib/star_integrity.py": {
+      "loc": 138,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/calib/synphot.py": {
+      "loc": 271,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/catalog_provider.py": {
+      "loc": 865,
+      "except_exception": 13,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/catalogs/__init__.py": {
+      "loc": 17,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/catalogs/gaia_patch.py": {
+      "loc": 448,
+      "except_exception": 3,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/catalogs/loader.py": {
+      "loc": 347,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/catalogs/openngc_importer.py": {
+      "loc": 109,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/catalogs/query.py": {
+      "loc": 333,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/catalogs/siril_pack.py": {
+      "loc": 572,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/pcc.py": {
+      "loc": 151,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/plate_solving/__init__.py": {
+      "loc": 155,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/plate_solving/memmap_index.py": {
+      "loc": 618,
+      "except_exception": 2,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/plate_solving/quads.py": {
+      "loc": 271,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/plate_solving/solver.py": {
+      "loc": 694,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/plate_solving/triangle.py": {
+      "loc": 437,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/plate_solving/triangle_match.py": {
+      "loc": 733,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/storage.py": {
+      "loc": 48,
+      "except_exception": 2,
+      "bare_except": 0
+    },
+    "src/astrostack/celestial/wcs_check.py": {
+      "loc": 313,
+      "except_exception": 3,
+      "bare_except": 0
+    },
+    "src/astrostack/cfa.py": {
+      "loc": 877,
+      "except_exception": 4,
+      "bare_except": 0
+    },
+    "src/astrostack/cli.py": {
+      "loc": 2275,
+      "except_exception": 5,
+      "bare_except": 0
+    },
+    "src/astrostack/cli_advanced.py": {
+      "loc": 1140,
+      "except_exception": 9,
+      "bare_except": 0
+    },
+    "src/astrostack/color_calib.py": {
+      "loc": 1113,
+      "except_exception": 5,
+      "bare_except": 0
+    },
+    "src/astrostack/cosmetic.py": {
+      "loc": 1199,
+      "except_exception": 10,
+      "bare_except": 0
+    },
+    "src/astrostack/deblending/__init__.py": {
+      "loc": 4,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/deblending/pais.py": {
+      "loc": 65,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/deconvolution/__init__.py": {
+      "loc": 28,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/deconvolution/rl_deconv.py": {
+      "loc": 759,
+      "except_exception": 3,
+      "bare_except": 0
+    },
+    "src/astrostack/deconvolution/wiener.py": {
+      "loc": 119,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/denoise/__init__.py": {
+      "loc": 12,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/denoise/bm3d.py": {
+      "loc": 101,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/denoise/lucky_imaging.py": {
+      "loc": 28,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/denoise/star_mask.py": {
+      "loc": 96,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/detection/__init__.py": {
+      "loc": 4,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/detection/source_extraction.py": {
+      "loc": 58,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/device.py": {
+      "loc": 391,
+      "except_exception": 13,
+      "bare_except": 0
+    },
+    "src/astrostack/errors.py": {
+      "loc": 36,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/export.py": {
+      "loc": 490,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/faint_detection.py": {
+      "loc": 262,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/finish_guided.py": {
+      "loc": 873,
+      "except_exception": 7,
+      "bare_except": 0
+    },
+    "src/astrostack/fits_io.py": {
+      "loc": 761,
+      "except_exception": 4,
+      "bare_except": 0
+    },
+    "src/astrostack/fits_meta.py": {
+      "loc": 574,
+      "except_exception": 4,
+      "bare_except": 0
+    },
+    "src/astrostack/fits_stack.py": {
+      "loc": 10404,
+      "except_exception": 45,
+      "bare_except": 0
+    },
+    "src/astrostack/gpu/__init__.py": {
+      "loc": 694,
+      "except_exception": 11,
+      "bare_except": 0
+    },
+    "src/astrostack/gpu/cosmetic_kernels.py": {
+      "loc": 273,
+      "except_exception": 2,
+      "bare_except": 0
+    },
+    "src/astrostack/gpu/debayer_gpu.py": {
+      "loc": 108,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/gpu/kernel_verify.py": {
+      "loc": 220,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/gpu/quality_gpu.py": {
+      "loc": 393,
+      "except_exception": 5,
+      "bare_except": 0
+    },
+    "src/astrostack/gpu/registration_gpu.py": {
+      "loc": 1070,
+      "except_exception": 3,
+      "bare_except": 0
+    },
+    "src/astrostack/gpu/select_kernels.py": {
+      "loc": 364,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/gpu/stacking_gpu.py": {
+      "loc": 172,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/gpu/staging.py": {
+      "loc": 124,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/gpu/warp_kernels.py": {
+      "loc": 439,
+      "except_exception": 2,
+      "bare_except": 0
+    },
+    "src/astrostack/guards.py": {
+      "loc": 327,
+      "except_exception": 6,
+      "bare_except": 0
+    },
+    "src/astrostack/gui/ai_tweaks.py": {
+      "loc": 148,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/gui/main_window.py": {
+      "loc": 3408,
+      "except_exception": 40,
+      "bare_except": 0
+    },
+    "src/astrostack/gui/post_worker.py": {
+      "loc": 132,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/gui/rules_panel.py": {
+      "loc": 149,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/gui/session_state.py": {
+      "loc": 384,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/gui/settings_dialog.py": {
+      "loc": 66,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/gui/workflow_panel.py": {
+      "loc": 71,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/hdr_wavelet.py": {
+      "loc": 282,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/integration/__init__.py": {
+      "loc": 27,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/integration/pipeline.py": {
+      "loc": 2177,
+      "except_exception": 25,
+      "bare_except": 0
+    },
+    "src/astrostack/integration/services.py": {
+      "loc": 2653,
+      "except_exception": 41,
+      "bare_except": 0
+    },
+    "src/astrostack/narrowband.py": {
+      "loc": 221,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/perf/__init__.py": {
+      "loc": 64,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/perf/capability.py": {
+      "loc": 326,
+      "except_exception": 13,
+      "bare_except": 0
+    },
+    "src/astrostack/perf/cost_model.py": {
+      "loc": 179,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/perf/microbench.py": {
+      "loc": 285,
+      "except_exception": 6,
+      "bare_except": 0
+    },
+    "src/astrostack/perf/planner.py": {
+      "loc": 176,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/perf/policy.py": {
+      "loc": 186,
+      "except_exception": 2,
+      "bare_except": 0
+    },
+    "src/astrostack/perf/registry.py": {
+      "loc": 371,
+      "except_exception": 2,
+      "bare_except": 0
+    },
+    "src/astrostack/photometric_calib.py": {
+      "loc": 998,
+      "except_exception": 12,
+      "bare_except": 0
+    },
+    "src/astrostack/photometry.py": {
+      "loc": 367,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/pilot/__init__.py": {
+      "loc": 20,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/pilot/estimate.py": {
+      "loc": 452,
+      "except_exception": 6,
+      "bare_except": 0
+    },
+    "src/astrostack/pilot/plan.py": {
+      "loc": 754,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/pilot/regime.py": {
+      "loc": 515,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/pilot/run.py": {
+      "loc": 2096,
+      "except_exception": 31,
+      "bare_except": 0
+    },
+    "src/astrostack/pilot/scene_classifier.py": {
+      "loc": 619,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/pipeline.py": {
+      "loc": 360,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/plate_solve.py": {
+      "loc": 110,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/postprocess.py": {
+      "loc": 2004,
+      "except_exception": 7,
+      "bare_except": 0
+    },
+    "src/astrostack/preview.py": {
+      "loc": 1011,
+      "except_exception": 6,
+      "bare_except": 0
+    },
+    "src/astrostack/qc/__init__.py": {
+      "loc": 17,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/qc/beauty_metrics.py": {
+      "loc": 459,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/qc/self_check.py": {
+      "loc": 339,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/qc/stage_trace.py": {
+      "loc": 198,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/__init__.py": {
+      "loc": 107,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/aberration.py": {
+      "loc": 73,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/analyzer.py": {
+      "loc": 425,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/auto_exclusion.py": {
+      "loc": 562,
+      "except_exception": 3,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/dark_optimization.py": {
+      "loc": 222,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/eccentricity.py": {
+      "loc": 53,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/fwhm.py": {
+      "loc": 282,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/optics_qa.py": {
+      "loc": 201,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/psf.py": {
+      "loc": 319,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/quality_score.py": {
+      "loc": 770,
+      "except_exception": 3,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/satellite.py": {
+      "loc": 298,
+      "except_exception": 2,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/star_detection.py": {
+      "loc": 675,
+      "except_exception": 4,
+      "bare_except": 0
+    },
+    "src/astrostack/quality/tilt.py": {
+      "loc": 81,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/quality_eval/__init__.py": {
+      "loc": 4,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/quality_eval/patch_mae.py": {
+      "loc": 49,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/raw_frame_pool.py": {
+      "loc": 563,
+      "except_exception": 8,
+      "bare_except": 0
+    },
+    "src/astrostack/rcd.py": {
+      "loc": 190,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/registration/__init__.py": {
+      "loc": 39,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/registration/distortion.py": {
+      "loc": 271,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/registration/homography.py": {
+      "loc": 262,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/registration/lattice.py": {
+      "loc": 371,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/registration/model.py": {
+      "loc": 392,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/registration/phase.py": {
+      "loc": 1223,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/registration/pipeline.py": {
+      "loc": 1011,
+      "except_exception": 5,
+      "bare_except": 0
+    },
+    "src/astrostack/registration/star_alignment.py": {
+      "loc": 712,
+      "except_exception": 3,
+      "bare_except": 0
+    },
+    "src/astrostack/registration/support.py": {
+      "loc": 666,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/registration/wcs_bootstrap.py": {
+      "loc": 368,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/repair.py": {
+      "loc": 347,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/representation.py": {
+      "loc": 130,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/sentinel.py": {
+      "loc": 1931,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/__init__.py": {
+      "loc": 70,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/drizzle.py": {
+      "loc": 946,
+      "except_exception": 4,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/drizzle_core.py": {
+      "loc": 406,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/drizzle_core_gpu.py": {
+      "loc": 418,
+      "except_exception": 4,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/drizzle_core_numba.py": {
+      "loc": 335,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/drizzle_io.py": {
+      "loc": 312,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/drizzle_rgb.py": {
+      "loc": 86,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/drizzle_v2_stack.py": {
+      "loc": 483,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/fused_gpu.py": {
+      "loc": 1985,
+      "except_exception": 3,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/linear_fit_rejection.py": {
+      "loc": 69,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/median.py": {
+      "loc": 205,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/mosaic.py": {
+      "loc": 216,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/pipeline.py": {
+      "loc": 674,
+      "except_exception": 3,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/sigma_rejection.py": {
+      "loc": 277,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/weighted.py": {
+      "loc": 217,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stacking/winsorized.py": {
+      "loc": 79,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/star_recovery.py": {
+      "loc": 1881,
+      "except_exception": 3,
+      "bare_except": 0
+    },
+    "src/astrostack/star_removal.py": {
+      "loc": 368,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/astrostack/stats_memo.py": {
+      "loc": 140,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/astrostack/stretch.py": {
+      "loc": 1578,
+      "except_exception": 7,
+      "bare_except": 0
+    },
+    "src/astrostack/wavelets.py": {
+      "loc": 278,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/zephyr/__init__.py": {
+      "loc": 64,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/zephyr/__main__.py": {
+      "loc": 8,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/zephyr/bench.py": {
+      "loc": 258,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/zephyr/blot.py": {
+      "loc": 215,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/zephyr/blot_numba.py": {
+      "loc": 212,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/zephyr/cli.py": {
+      "loc": 247,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/zephyr/competitors.py": {
+      "loc": 216,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/zephyr/drizzle.py": {
+      "loc": 1032,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/zephyr/drizzle_numba.py": {
+      "loc": 148,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/zephyr/fits.py": {
+      "loc": 295,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/zephyr/geometry.py": {
+      "loc": 137,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/zephyr/post.py": {
+      "loc": 418,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/zephyr/psf_qa.py": {
+      "loc": 588,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/zephyr/rivals.py": {
+      "loc": 96,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "src/zephyr/steering.py": {
+      "loc": 411,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/zephyr/types.py": {
+      "loc": 435,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/zephyr/weno.py": {
+      "loc": 510,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "src/zephyr/weno_numba.py": {
+      "loc": 225,
+      "except_exception": 1,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/deconv.rs": {
+      "loc": 2969,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/finish.rs": {
+      "loc": 2634,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/fits_meta.rs": {
+      "loc": 243,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/js.rs": {
+      "loc": 487,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/lib.rs": {
+      "loc": 182,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/port.rs": {
+      "loc": 113,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/pyconv.rs": {
+      "loc": 568,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/pynum.rs": {
+      "loc": 144,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/quality.rs": {
+      "loc": 2392,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/registration.rs": {
+      "loc": 725,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/star_detect.rs": {
+      "loc": 707,
+      "except_exception": 0,
+      "bare_except": 0
+    },
+    "rust/astrostack_core_rs/src/wcs.rs": {
+      "loc": 1920,
+      "except_exception": 0,
+      "bare_except": 0
+    }
+  }
+}

@@ -1,0 +1,525 @@
+{
+  "M 42": {
+    "scene": "HDR_CORE",
+    "mode": "SPLIT_LAYER",
+    "g1": {
+      "n": 25,
+      "in_worst": -3.85,
+      "worst": -3.85,
+      "p10": -3.54,
+      "med": -2.94,
+      "delta_worst": 0.0
+    },
+    "ring_gate": {
+      "n_med_bright": 4,
+      "ring_idx_max": 0.0,
+      "ring_idx_p90": 0.0,
+      "n_ringing": 0,
+      "core_chroma_med_mag": 0.211
+    },
+    "g2": {
+      "fwd_rmse_active": 7.531,
+      "fwd_rmse_all": 12.076,
+      "sky_deltas_pct": {
+        "C": 0.4,
+        "TL": -0.08,
+        "TR": -0.15,
+        "BL": -0.14,
+        "BR": -0.16
+      },
+      "max_abs_sky_delta_pct": 0.4,
+      "seam_excess_adu": 0.0
+    },
+    "g3": {
+      "center_in": 4.61294378057202,
+      "center_out": 3.3576121683392834,
+      "corners_fwhm_in": 6.0012833303765225,
+      "corners_fwhm_out": 4.066561339522639,
+      "corners_ab_in": 1.1495170051227577,
+      "corners_ab_out": 1.1046618367986298,
+      "ab_red_pct": 30.0,
+      "spread_red_pct": 48.9,
+      "min_cell_fwhm": 3.3576121683392834
+    },
+    "g4": {
+      "core_ret": 0.9998,
+      "fwhm_rgb_out": [
+        3.2,
+        3.21,
+        3.19
+      ],
+      "dfwhm_rg": 0.011,
+      "pcc_drift_mag": 0.0044,
+      "clip99_base_pct": 0.00094,
+      "clip99_dec_pct": 0.00129,
+      "max_u16": 58328.5
+    },
+    "timings": {
+      "ap40_ms": 26.289,
+      "psf_s": 12.414,
+      "nafnet_s": 7.918,
+      "ola_stars_s": 85.6587,
+      "ola_starless_s": 12.4784,
+      "total_ap41_s": 110.551
+    }
+  },
+  "M 45": {
+    "scene": "REFLECTION_CLUSTER",
+    "mode": "SPLIT_LAYER",
+    "g1": {
+      "n": 25,
+      "in_worst": -2.52,
+      "worst": -2.59,
+      "p10": -2.07,
+      "med": -1.4,
+      "delta_worst": -0.06
+    },
+    "ring_gate": {
+      "n_med_bright": 20,
+      "ring_idx_max": 0.99,
+      "ring_idx_p90": 0.0,
+      "n_ringing": 0,
+      "core_chroma_med_mag": 0.184
+    },
+    "g2": {
+      "fwd_rmse_active": 17.822,
+      "fwd_rmse_all": 53.558,
+      "sky_deltas_pct": {
+        "C": -0.52,
+        "TL": -0.84,
+        "TR": -0.67,
+        "BL": -0.7,
+        "BR": -0.59
+      },
+      "max_abs_sky_delta_pct": 0.84,
+      "seam_excess_adu": 0.0
+    },
+    "g3": {
+      "center_in": 2.945923248605719,
+      "center_out": 2.4233277059715497,
+      "corners_fwhm_in": 3.300431265827795,
+      "corners_fwhm_out": 2.313607098069653,
+      "corners_ab_in": 1.1082605898848061,
+      "corners_ab_out": 1.0791008473818016,
+      "ab_red_pct": 26.9,
+      "spread_red_pct": 69.0,
+      "min_cell_fwhm": 2.1086682238973546
+    },
+    "g4": {
+      "core_ret": 0.9943,
+      "fwhm_rgb_out": [
+        2.57,
+        2.48,
+        2.51
+      ],
+      "dfwhm_rg": 0.095,
+      "pcc_drift_mag": 0.0026,
+      "clip99_base_pct": 0.01976,
+      "clip99_dec_pct": 0.02131,
+      "max_u16": 62821.9
+    },
+    "timings": {
+      "ap40_ms": 2.9,
+      "psf_s": 18.868,
+      "nafnet_s": 12.114,
+      "ola_stars_s": 80.8177,
+      "ola_starless_s": 21.7503,
+      "total_ap41_s": 121.436
+    }
+  },
+  "M 31": {
+    "scene": "COMPACT_GALAXY_STARFIELD",
+    "mode": "SKIP_NYQUIST",
+    "bit_identical": true,
+    "m_in": {
+      "cells": {
+        "(0, 0)": [
+          2.0042900371196497,
+          1.0776188834755869,
+          25
+        ],
+        "(0, 1)": [
+          1.9741605693397555,
+          1.0881432443414762,
+          25
+        ],
+        "(0, 2)": [
+          2.1373304995522524,
+          1.0906665891359777,
+          25
+        ],
+        "(1, 0)": [
+          2.0718006730146903,
+          1.0612975949518546,
+          25
+        ],
+        "(1, 1)": [
+          2.07200128213458,
+          1.0728762145147777,
+          25
+        ],
+        "(1, 2)": [
+          2.1688909805052727,
+          1.078205649190383,
+          25
+        ],
+        "(2, 0)": [
+          2.114297427999449,
+          1.0696302399147626,
+          25
+        ],
+        "(2, 1)": [
+          2.1727136779714615,
+          1.042765959991147,
+          25
+        ],
+        "(2, 2)": [
+          2.295967462942584,
+          1.0528023233606016,
+          25
+        ]
+      },
+      "center_fwhm": 2.07200128213458,
+      "center_ab": 1.0728762145147777,
+      "corners_fwhm_mean": 2.137971356903484,
+      "corners_ab_mean": 1.0726795089717323,
+      "min_cell_fwhm": 1.9741605693397555
+    },
+    "g4": {
+      "core_ret": 1.0,
+      "fwhm_rgb_out": [
+        2.09,
+        2.09,
+        1.78
+      ],
+      "dfwhm_rg": 0.0,
+      "pcc_drift_mag": 0.0,
+      "clip99_base_pct": 0.00088,
+      "clip99_dec_pct": 0.00088,
+      "max_u16": 1.0
+    },
+    "timings": {
+      "ap40_ms": 2.929,
+      "psf_s": 13.585,
+      "total_ap41_s": 13.585
+    }
+  },
+  "M 87": {
+    "scene": "COMPACT_GALAXY_STARFIELD",
+    "mode": "SINGLE_LAYER",
+    "g1": {
+      "n": 25,
+      "in_worst": -2.99,
+      "worst": -4.33,
+      "p10": -3.31,
+      "med": -2.47,
+      "delta_worst": -1.34
+    },
+    "ring_gate": {
+      "n_med_bright": 7,
+      "ring_idx_max": 0.0,
+      "ring_idx_p90": 0.0,
+      "n_ringing": 0,
+      "core_chroma_med_mag": 0.21
+    },
+    "g2": {
+      "fwd_rmse_active": 3.791,
+      "fwd_rmse_all": 3.791,
+      "sky_deltas_pct": {
+        "C": 0.14,
+        "TL": 0.16,
+        "TR": 0.28,
+        "BL": 0.1,
+        "BR": 0.38
+      },
+      "max_abs_sky_delta_pct": 0.38,
+      "seam_excess_adu": 0.0
+    },
+    "g3": {
+      "center_in": 2.70707900135249,
+      "center_out": 2.0472283973707825,
+      "corners_fwhm_in": 3.0341248493610635,
+      "corners_fwhm_out": 2.276936497600678,
+      "corners_ab_in": 1.2113929714384273,
+      "corners_ab_out": 1.0935629162417135,
+      "ab_red_pct": 55.7,
+      "spread_red_pct": 29.8,
+      "min_cell_fwhm": 2.013436215938595
+    },
+    "g4": {
+      "core_ret": 1.0006,
+      "fwhm_rgb_out": [
+        1.95,
+        1.95,
+        2.0
+      ],
+      "dfwhm_rg": 0.005,
+      "pcc_drift_mag": 0.0137,
+      "clip99_base_pct": 0.00139,
+      "clip99_dec_pct": 0.00221,
+      "max_u16": 47070.5
+    },
+    "timings": {
+      "ap40_ms": 3.079,
+      "psf_s": 16.156,
+      "ola_single_s": 76.0902,
+      "sky_bg_s": 0.863,
+      "total_ap41_s": 92.246
+    }
+  },
+  "NGC 7293": {
+    "scene": "FAINT_EMISSION_LP",
+    "mode": "SPLIT_LAYER",
+    "g1": {
+      "n": 25,
+      "in_worst": -3.85,
+      "worst": -3.83,
+      "p10": -3.46,
+      "med": -2.68,
+      "delta_worst": 0.02
+    },
+    "ring_gate": {
+      "n_med_bright": 1,
+      "ring_idx_max": 0.0,
+      "ring_idx_p90": 0.0,
+      "n_ringing": 0,
+      "core_chroma_med_mag": 0.218
+    },
+    "g2": {
+      "fwd_rmse_active": 2.037,
+      "fwd_rmse_all": 2.037,
+      "sky_deltas_pct": {
+        "C": -0.04,
+        "TL": -0.12,
+        "TR": -0.16,
+        "BL": -0.02,
+        "BR": 0.04
+      },
+      "max_abs_sky_delta_pct": 0.16,
+      "seam_excess_adu": 0.0
+    },
+    "g3": {
+      "center_in": 2.590836628048424,
+      "center_out": 2.0101754880300273,
+      "corners_fwhm_in": 2.809643338579685,
+      "corners_fwhm_out": 2.0681681659281193,
+      "corners_ab_in": 1.0958960495235024,
+      "corners_ab_out": 1.088422302779445,
+      "ab_red_pct": 7.8,
+      "spread_red_pct": 73.5,
+      "min_cell_fwhm": 1.8960912853116638
+    },
+    "g4": {
+      "core_ret": 1.0003,
+      "fwhm_rgb_out": [
+        1.97,
+        2.0,
+        2.05
+      ],
+      "dfwhm_rg": 0.029,
+      "pcc_drift_mag": 0.0089,
+      "clip99_base_pct": 0.00068,
+      "clip99_dec_pct": 0.00124,
+      "max_u16": 19546.9
+    },
+    "timings": {
+      "ap40_ms": 3.64,
+      "psf_s": 16.284,
+      "nafnet_s": 9.477,
+      "ola_stars_s": 68.4049,
+      "ola_starless_s": 9.6291,
+      "total_ap41_s": 94.318
+    }
+  },
+  "C34_LP": {
+    "scene": "FAINT_EMISSION_LP",
+    "mode": "SPLIT_LAYER",
+    "g1": {
+      "n": 25,
+      "in_worst": -4.06,
+      "worst": -4.06,
+      "p10": -3.33,
+      "med": -2.79,
+      "delta_worst": 0.0
+    },
+    "ring_gate": {
+      "n_med_bright": 8,
+      "ring_idx_max": 0.0,
+      "ring_idx_p90": 0.0,
+      "n_ringing": 0,
+      "core_chroma_med_mag": 0.206
+    },
+    "g2": {
+      "fwd_rmse_active": 2.554,
+      "fwd_rmse_all": 11.796,
+      "sky_deltas_pct": {
+        "C": -0.37,
+        "TL": -0.59,
+        "TR": -0.41,
+        "BL": -0.12,
+        "BR": -0.32
+      },
+      "max_abs_sky_delta_pct": 0.59,
+      "seam_excess_adu": 0.0
+    },
+    "g3": {
+      "center_in": 3.044817114613524,
+      "center_out": 2.210450698599945,
+      "corners_fwhm_in": 3.6605791378108252,
+      "corners_fwhm_out": 2.3648106540531515,
+      "corners_ab_in": 1.1049230185051413,
+      "corners_ab_out": 1.083268552515344,
+      "ab_red_pct": 20.6,
+      "spread_red_pct": 74.9,
+      "min_cell_fwhm": 2.210450698599945
+    },
+    "g4": {
+      "core_ret": 0.9943,
+      "fwhm_rgb_out": [
+        2.05,
+        2.09,
+        2.11
+      ],
+      "dfwhm_rg": 0.04,
+      "pcc_drift_mag": 0.0071,
+      "clip99_base_pct": 0.00111,
+      "clip99_dec_pct": 0.00147,
+      "max_u16": 62612.1
+    },
+    "timings": {
+      "ap40_ms": 2.763,
+      "psf_s": 16.352,
+      "nafnet_s": 7.22,
+      "ola_stars_s": 71.1206,
+      "ola_starless_s": 8.2231,
+      "total_ap41_s": 95.696
+    }
+  },
+  "NGC 7023": {
+    "scene": "REFLECTION_CLUSTER",
+    "mode": "SPLIT_LAYER",
+    "g1": {
+      "n": 25,
+      "in_worst": -3.95,
+      "worst": -3.94,
+      "p10": -3.54,
+      "med": -2.74,
+      "delta_worst": 0.01
+    },
+    "ring_gate": {
+      "n_med_bright": 12,
+      "ring_idx_max": 0.0,
+      "ring_idx_p90": 0.0,
+      "n_ringing": 0,
+      "core_chroma_med_mag": 0.187
+    },
+    "g2": {
+      "fwd_rmse_active": 6.404,
+      "fwd_rmse_all": 25.992,
+      "sky_deltas_pct": {
+        "C": -0.13,
+        "TL": -1.17,
+        "TR": -0.38,
+        "BL": -0.81,
+        "BR": -0.36
+      },
+      "max_abs_sky_delta_pct": 1.17,
+      "seam_excess_adu": 0.0
+    },
+    "g3": {
+      "center_in": 3.5923945416636296,
+      "center_out": 2.6955646878626416,
+      "corners_fwhm_in": 3.52200533460955,
+      "corners_fwhm_out": 2.7428219831941973,
+      "corners_ab_in": 1.0995586358242229,
+      "corners_ab_out": 1.0713812871181843,
+      "ab_red_pct": 28.3,
+      "spread_red_pct": 32.9,
+      "min_cell_fwhm": 2.60079159439173
+    },
+    "g4": {
+      "core_ret": 0.9707,
+      "fwhm_rgb_out": [
+        3.09,
+        2.98,
+        2.75
+      ],
+      "dfwhm_rg": 0.116,
+      "pcc_drift_mag": 0.0041,
+      "clip99_base_pct": 0.00452,
+      "clip99_dec_pct": 0.00492,
+      "max_u16": 63411.1
+    },
+    "timings": {
+      "ap40_ms": 3.072,
+      "psf_s": 11.169,
+      "nafnet_s": 2.42,
+      "ola_stars_s": 16.4236,
+      "ola_starless_s": 5.531,
+      "total_ap41_s": 33.123
+    }
+  },
+  "M 33": {
+    "scene": "COMPACT_GALAXY_STARFIELD",
+    "mode": "SINGLE_LAYER",
+    "g1": {
+      "n": 25,
+      "in_worst": -3.5,
+      "worst": -4.22,
+      "p10": -3.49,
+      "med": -2.37,
+      "delta_worst": -0.72
+    },
+    "ring_gate": {
+      "n_med_bright": 20,
+      "ring_idx_max": 0.89,
+      "ring_idx_p90": 0.0,
+      "n_ringing": 0,
+      "core_chroma_med_mag": 0.218
+    },
+    "g2": {
+      "fwd_rmse_active": 10.088,
+      "fwd_rmse_all": 23.028,
+      "sky_deltas_pct": {
+        "C": 0.28,
+        "TL": 2.84,
+        "TR": 0.55,
+        "BL": 4.12,
+        "BR": -0.03
+      },
+      "max_abs_sky_delta_pct": 4.12,
+      "seam_excess_adu": 0.0
+    },
+    "g3": {
+      "center_in": 2.8352925016145147,
+      "center_out": 2.2846591928553757,
+      "corners_fwhm_in": 2.978282551104372,
+      "corners_fwhm_out": 2.283851037509067,
+      "corners_ab_in": 1.0470774242935432,
+      "corners_ab_out": 1.0588260972472465,
+      "ab_red_pct": -25.0,
+      "spread_red_pct": 99.4,
+      "min_cell_fwhm": 2.2111444434574246
+    },
+    "g4": {
+      "core_ret": 1.0003,
+      "fwhm_rgb_out": [
+        2.3,
+        2.16,
+        2.32
+      ],
+      "dfwhm_rg": 0.134,
+      "pcc_drift_mag": 0.0047,
+      "clip99_base_pct": 0.00076,
+      "clip99_dec_pct": 0.0011,
+      "max_u16": 64497.3
+    },
+    "timings": {
+      "ap40_ms": 3.37,
+      "psf_s": 17.177,
+      "ola_single_s": 87.7025,
+      "sky_bg_s": 0.7482,
+      "total_ap41_s": 104.879
+    }
+  }
+}

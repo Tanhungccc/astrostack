@@ -4,39 +4,20 @@
     "type": "split",
     "children": [
       {
-        "id": "7f09ca5dc1ecee5f",
+        "id": "4b726d5c3179c48d",
         "type": "tabs",
         "children": [
           {
-            "id": "e8c107c3c2c51087",
+            "id": "47597f7d522cea76",
             "type": "leaf",
             "state": {
-              "type": "markdown",
-              "state": {
-                "file": "Welcome.md",
-                "mode": "source",
-                "source": false
-              },
-              "icon": "lucide-file",
-              "title": "Welcome"
-            }
-          },
-          {
-            "id": "2e4fcf0110b68ada",
-            "type": "leaf",
-            "state": {
-              "type": "markdown",
-              "state": {
-                "file": "00_Index/AstroStack Brain.md",
-                "mode": "source",
-                "source": false
-              },
-              "icon": "lucide-file",
-              "title": "AstroStack Brain"
+              "type": "graph",
+              "state": {},
+              "icon": "lucide-git-fork",
+              "title": "Graph view"
             }
           }
-        ],
-        "currentTab": 1
+        ]
       }
     ],
     "direction": "vertical"
@@ -56,7 +37,7 @@
               "type": "file-explorer",
               "state": {
                 "sortOrder": "alphabetical",
-                "autoReveal": false,
+                "autoReveal": true,
                 "showSearch": false,
                 "searchQuery": ""
               },
@@ -70,7 +51,7 @@
             "state": {
               "type": "search",
               "state": {
-                "query": "welcom",
+                "query": "alcyone",
                 "matchingCase": false,
                 "explainSearch": false,
                 "collapseAll": false,
@@ -94,8 +75,7 @@
               "title": "Bookmarks"
             }
           }
-        ],
-        "currentTab": 1
+        ]
       }
     ],
     "direction": "horizontal",
@@ -204,44 +184,45 @@
       "bases:Create new base": false
     }
   },
-  "active": "2e4fcf0110b68ada",
+  "active": "47597f7d522cea76",
   "lastOpenFiles": [
-    "60_Research/Kiểm kê thuật toán và kế hoạch vượt Siril.md",
-    "file:D:/tapcode/AstroStack/reports/acceptance_825/XCHECK_STARS.md",
-    "file:D:/Users/LENOVO/Downloads/Hệ Thống Lý Thuyết Toán Học Hiện Đại Và Kiến Trúc Thuật Toán Tối Ưu Thay Thế Lanczos-4 Trong Tái Cấu Trúc Ảnh Thiên Văn.md",
-    "_Templates/Quy tắc AI đọc vault.md",
-    "30_Algorithms/Bản đồ thuật toán.md",
-    "2026-11-12.md",
-    "Untitled 3.canvas",
+    "Untitled.canvas",
+    "Untitled 1.canvas",
+    "Untitled 1.base",
     "Untitled 2.canvas",
-    "50_Lessons/Bẫy CUB và reduce của CuPy.md",
-    "20_Modules/celestial.md",
-    "00_Index/Canon — Đã chốt.md",
-    "40_Operations/Dữ liệu thật và quy trình kiểm chứng.md",
-    "40_Operations/Telemetry và chẩn đoán.md",
-    "00_Index/AstroStack Brain.md",
-    "60_Research/Chương trình ảnh đẹp 2026-11.md",
+    "2026-11-26.md",
+    "Untitled",
+    "70_Daily/2026-11-16.md",
+    "file:D:/VN research/wiki/03-Vat-ly-va-Baseline.md",
+    "Untitled.base",
+    "file:D:/Radio Telescope/pulsar observation/docs/03_do_duoc_gi_tu_pulsar.md",
+    "file:D:/Radio Telescope/pulsar observation/README.md",
+    "file:D:/Radio Telescope/radio research/01_fundamentals_single_dish_rtp37.md",
+    "file:D:/Radio Telescope/pulsar observation/docs/pulsar_observation_flow/30_Science/B0329+54 — mẫu kiểm chứng.md",
+    "file:D:/VN research/wiki/00-Index.md",
+    "file:D:/VN research/nguon-du-lieu-mo-va-huong-de-tai-RF-thien-van.md",
+    "file:D:/VN research/wiki/02-Nguon-du-lieu/NOAA-SWPC-OMNI.md",
+    "file:D:/VN research/wiki/02-Nguon-du-lieu/Madrigal-TEC-ROTI.md",
+    "file:D:/VN research/wiki/02-Nguon-du-lieu/COSMIC-2-S4.md",
+    "file:D:/VN research/wiki/01-Muc-tieu-va-Lo-trinh.md",
+    "file:D:/VN research/wiki/04-Nhat-ky-Thuc-nghiem.md",
+    "file:D:/VN research/wiki/06-Dashboard-va-Van-hanh.md",
+    "file:D:/VN research/wiki/05-Quyet-dinh-Ky-thuat.md",
+    "file:D:/Radio Telescope/radio research/README.md",
+    "file:D:/tapcode/AstroStack/reports/research_20261113/Hệ Thống Lý Thuyết Toán Học Hiện Đại Và Kiến Trúc Thuật Toán Tối Ưu Thay Thế Lanczos-4 Trong Tái Cấu Trúc Ảnh Thiên Văn.md",
+    "70_Daily/2026-11-17.md",
+    "00_Index/Phương pháp của dự án.md",
+    "00_Index/Roadmap — Autopilot tới ảnh đẹp hơn Siril.md",
     "60_Research/Chương trình 2026-11.md",
-    "50_Lessons/Đo flux sao.md",
-    "10_Architecture/Kiến trúc tổng thể.md",
-    "2026-11-11.md",
-    "60_Research/Bản đồ báo cáo và research.md",
-    "20_Modules/ai.md",
-    "_Templates/Module card.md",
-    "_Templates/Algorithm card.md",
-    "Welcome.md",
+    "Alcyone.md",
+    "Chạy test.md",
+    "50_Lessons/Nợ kỹ thuật và rủi ro.md",
     "AstroStack Brain.canvas",
+    "Untitled 3.canvas",
     "_Templates",
-    "60_Research/Lịch sử và tiến trình.md",
     "60_Research",
-    "40_Operations/Bản đồ vận hành.md",
-    "20_Modules/Bản đồ module.md",
-    "50_Lessons/Ôn tập nhanh.md",
     "50_Lessons",
     "40_Operations",
-    "30_Algorithms",
-    "Untitled 1.canvas",
-    "Untitled.canvas",
-    "Untitled.base"
+    "30_Algorithms"
   ]
 }

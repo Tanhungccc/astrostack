@@ -1,0 +1,5165 @@
+{
+  "l1x_catalog": {
+    "xp_dir": "D:\\tapcode\\AstroStack\\data\\catalogs\\siril",
+    "chunks_present": [
+      0,
+      2,
+      15,
+      16,
+      18,
+      45,
+      47
+    ],
+    "astro_monolith_exists": true,
+    "targets": {
+      "m42": {
+        "ra": 83.755,
+        "dec": -5.489,
+        "n_rows": 0
+      },
+      "c34": {
+        "ra": 311.586,
+        "dec": 30.693,
+        "n_rows": 0
+      },
+      "m87": {
+        "ra": 187.634,
+        "dec": 12.23,
+        "n_rows": 0
+      },
+      "m45": {
+        "ra": 56.75,
+        "dec": 24.117,
+        "n_rows": 3111
+      },
+      "ngc7293": {
+        "ra": 337.411,
+        "dec": -20.837,
+        "n_rows": 1751
+      }
+    }
+  },
+  "masters": [
+    {
+      "key": "m42",
+      "label": "M 42",
+      "headers": {
+        "raw_shape": [
+          3840,
+          2160,
+          3
+        ],
+        "crop_box": [
+          315,
+          3716,
+          253,
+          2022
+        ],
+        "crop_margins_px": {
+          "top": 315,
+          "bot": 124,
+          "left": 253,
+          "right": 138
+        },
+        "FINCHAIN": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+GAIA-BPRP+CHROMA+CHROMADN+STARFRINGE+WB+SCNR0.6",
+        "WBMETH": "GAIA-BPRP",
+        "PREFLAT": true,
+        "FINPED": 57.83243204752604,
+        "AUTOCROP": "",
+        "FILTER_raw": "LP",
+        "WCS_raw": false,
+        "AP40": "HDR_CORE",
+        "AP41": "SPLIT_LAYER"
+      },
+      "ghs_raw_vs_fin": {
+        "raw_sky_sig": 5.51378,
+        "raw_d1": 1.129,
+        "fin_sky_sig": 0.98313,
+        "fin_d1": 4.101,
+        "fin_high_snr_damp": 0.0,
+        "fin_gamma": 1.0
+      },
+      "nafnet_deep": {
+        "sky_med": 58.35968,
+        "sky_sig": 0.98108,
+        "lo": 55.61266,
+        "hi": 422.73773,
+        "d1": 2.8258,
+        "b1": 2.0,
+        "sp1": 0.007483,
+        "gamma": 1.0,
+        "hp": 0.76,
+        "core_snr": 320.83,
+        "dr_hi": 371.41,
+        "high_snr_damp": 0.0
+      },
+      "nafnet_deep_details": {
+        "b0": 58.3241,
+        "sig_sky": 0.97719,
+        "sig_mottle": 0.2858,
+        "sig_eff": 1.21054,
+        "snr_faint": 78.36,
+        "delta_d": 1.5893,
+        "delta_d_local": 0.0,
+        "final_d1": 4.4152,
+        "sigma_out": 0.02
+      },
+      "m45_halo": null,
+      "stages": [
+        {
+          "stage": "raw_uncropped",
+          "shape": [
+            3840,
+            2160,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1148.054321,
+            1155.573853,
+            1152.793945
+          ],
+          "sky_std_hi_norm_pct": 0.40388,
+          "mottle_lo_lum_norm_pct": 0.19581,
+          "mottle_lo_chroma_norm_pct": 0.26383,
+          "delta_e_sky": 0.6378,
+          "bg_gradient_pct": 0.407,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                1.9962,
+                1.3487,
+                2.2625
+              ],
+              "chroma_diff_pct": 0.9138
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                3.6094,
+                2.2912,
+                4.4865
+              ],
+              "chroma_diff_pct": 2.1953
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                1.3578,
+                0.8148,
+                1.6994
+              ],
+              "chroma_diff_pct": 0.8846
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.5886,
+                0.2883,
+                0.7632
+              ],
+              "chroma_diff_pct": 0.4749
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "raw_cropped",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1147.286377,
+            1155.146851,
+            1151.802856
+          ],
+          "sky_std_hi_norm_pct": 0.32481,
+          "mottle_lo_lum_norm_pct": 0.17552,
+          "mottle_lo_chroma_norm_pct": 0.21759,
+          "delta_e_sky": 0.7558,
+          "bg_gradient_pct": 0.4269,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.8847,
+                0.6416,
+                1.0828
+              ],
+              "chroma_diff_pct": 0.4412
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                1.8054,
+                1.1119,
+                2.1952
+              ],
+              "chroma_diff_pct": 1.0833
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.3508,
+                0.1418,
+                0.4828
+              ],
+              "chroma_diff_pct": 0.341
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.4366,
+                0.2682,
+                0.6141
+              ],
+              "chroma_diff_pct": 0.3459
+            }
+          },
+          "neb_excess_rgb": [
+            26.0647,
+            19.2262,
+            23.62866
+          ],
+          "neb_rg_bg": [
+            1.356,
+            1.229
+          ]
+        },
+        {
+          "stage": "after_preflat2d",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1148.145508,
+            1155.142822,
+            1153.219482
+          ],
+          "sky_std_hi_norm_pct": 0.32473,
+          "mottle_lo_lum_norm_pct": 0.16687,
+          "mottle_lo_chroma_norm_pct": 0.19464,
+          "delta_e_sky": 0.6869,
+          "bg_gradient_pct": 0.4269,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.6321,
+                0.6409,
+                0.5724
+              ],
+              "chroma_diff_pct": 0.0685
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                1.8422,
+                1.112,
+                2.1521
+              ],
+              "chroma_diff_pct": 1.0401
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.3325,
+                0.1416,
+                0.4145
+              ],
+              "chroma_diff_pct": 0.2729
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.2805,
+                0.2682,
+                0.3012
+              ],
+              "chroma_diff_pct": 0.033
+            }
+          },
+          "neb_excess_rgb": [
+            25.37769,
+            19.69348,
+            20.92529
+          ],
+          "neb_rg_bg": [
+            1.289,
+            1.063
+          ]
+        },
+        {
+          "stage": "background_extract",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1151.593872,
+            1156.815186,
+            1156.917236
+          ],
+          "sky_std_hi_norm_pct": 0.32618,
+          "mottle_lo_lum_norm_pct": 0.01717,
+          "mottle_lo_chroma_norm_pct": 0.14177,
+          "delta_e_sky": 0.5586,
+          "bg_gradient_pct": 0.0225,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0102,
+                -0.0464,
+                0.0847
+              ],
+              "chroma_diff_pct": 0.1311
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.2184,
+                0.3416,
+                0.622
+              ],
+              "chroma_diff_pct": 0.2804
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0358,
+                -0.0504,
+                0.0135
+              ],
+              "chroma_diff_pct": 0.0639
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0341,
+                -0.0737,
+                -0.0007
+              ],
+              "chroma_diff_pct": 0.073
+            }
+          },
+          "neb_excess_rgb": [
+            40.02039,
+            20.80127,
+            20.00183
+          ],
+          "neb_rg_bg": [
+            1.924,
+            0.962
+          ],
+          "note": "Flat2D+BE(tiled)"
+        },
+        {
+          "stage": "denoise",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1152.205566,
+            1158.754761,
+            1157.269775
+          ],
+          "sky_std_hi_norm_pct": 0.09248,
+          "mottle_lo_lum_norm_pct": 0.01697,
+          "mottle_lo_chroma_norm_pct": 0.08958,
+          "delta_e_sky": 0.573,
+          "bg_gradient_pct": 0.0079,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0344,
+                0.0088,
+                0.0492
+              ],
+              "chroma_diff_pct": 0.0404
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.2662,
+                0.2775,
+                0.4967
+              ],
+              "chroma_diff_pct": 0.2192
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0136,
+                -0.0073,
+                0.011
+              ],
+              "chroma_diff_pct": 0.0183
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0044,
+                -0.0155,
+                0.0055
+              ],
+              "chroma_diff_pct": 0.021
+            }
+          },
+          "neb_excess_rgb": [
+            10.75989,
+            7.51355,
+            8.54041
+          ],
+          "neb_rg_bg": [
+            1.432,
+            1.137
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10"
+        },
+        {
+          "stage": "neutralize",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.636475,
+            -0.610107,
+            -0.469238
+          ],
+          "sky_std_hi_norm_pct": 0.09248,
+          "mottle_lo_lum_norm_pct": 0.01697,
+          "mottle_lo_chroma_norm_pct": 0.08958,
+          "delta_e_sky": 49.886,
+          "bg_gradient_pct": 23.1281,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0344,
+                0.0088,
+                0.0492
+              ],
+              "chroma_diff_pct": 0.0404
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.2662,
+                0.2775,
+                0.4967
+              ],
+              "chroma_diff_pct": 0.2192
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0136,
+                -0.0073,
+                0.0109
+              ],
+              "chroma_diff_pct": 0.0182
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0044,
+                -0.0155,
+                0.0054
+              ],
+              "chroma_diff_pct": 0.0209
+            }
+          },
+          "neb_excess_rgb": [
+            11.39526,
+            7.79584,
+            8.99811
+          ],
+          "neb_rg_bg": [
+            1.462,
+            1.154
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10"
+        },
+        {
+          "stage": "guided",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.663862,
+            -0.404724,
+            -0.515461
+          ],
+          "sky_std_hi_norm_pct": 0.05508,
+          "mottle_lo_lum_norm_pct": 0.01695,
+          "mottle_lo_chroma_norm_pct": 0.08917,
+          "delta_e_sky": 53.1353,
+          "bg_gradient_pct": 27.4443,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0336,
+                0.0123,
+                0.0332
+              ],
+              "chroma_diff_pct": 0.0213
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.2871,
+                0.2586,
+                0.4518
+              ],
+              "chroma_diff_pct": 0.1932
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0098,
+                -0.0022,
+                0.0061
+              ],
+              "chroma_diff_pct": 0.0083
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0045,
+                -0.0086,
+                0.003
+              ],
+              "chroma_diff_pct": 0.0116
+            }
+          },
+          "neb_excess_rgb": [
+            7.25779,
+            4.73255,
+            5.26486
+          ],
+          "neb_rg_bg": [
+            1.534,
+            1.112
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+GAIA-BPRP"
+        },
+        {
+          "stage": "scnr",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.683815,
+            -0.496362,
+            -0.527548
+          ],
+          "sky_std_hi_norm_pct": 0.05476,
+          "mottle_lo_lum_norm_pct": 0.01779,
+          "mottle_lo_chroma_norm_pct": 0.07127,
+          "delta_e_sky": 48.4439,
+          "bg_gradient_pct": 40.6817,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0339,
+                0.0151,
+                0.0329
+              ],
+              "chroma_diff_pct": 0.0188
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.2864,
+                0.2692,
+                0.4497
+              ],
+              "chroma_diff_pct": 0.1805
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0099,
+                -0.0003,
+                0.0055
+              ],
+              "chroma_diff_pct": 0.0096
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.006,
+                -0.0049,
+                0.0025
+              ],
+              "chroma_diff_pct": 0.0074
+            }
+          },
+          "neb_excess_rgb": [
+            7.2047,
+            4.71973,
+            5.24577
+          ],
+          "neb_rg_bg": [
+            1.527,
+            1.111
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+GAIA-BPRP"
+        },
+        {
+          "stage": "chroma_flatten",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.450556,
+            -0.49441,
+            -0.485601
+          ],
+          "sky_std_hi_norm_pct": 0.05491,
+          "mottle_lo_lum_norm_pct": 0.01802,
+          "mottle_lo_chroma_norm_pct": 0.064,
+          "delta_e_sky": 52.2819,
+          "bg_gradient_pct": 39.286,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0339,
+                0.0155,
+                0.0206
+              ],
+              "chroma_diff_pct": 0.0184
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.3082,
+                0.2693,
+                0.468
+              ],
+              "chroma_diff_pct": 0.1987
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0097,
+                -0.0005,
+                0.0039
+              ],
+              "chroma_diff_pct": 0.0092
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0032,
+                -0.0044,
+                -0.0041
+              ],
+              "chroma_diff_pct": 0.0012
+            }
+          },
+          "neb_excess_rgb": [
+            6.99532,
+            4.66847,
+            5.37437
+          ],
+          "neb_rg_bg": [
+            1.498,
+            1.151
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+GAIA-BPRP+CHROMA+CHROMADN"
+        },
+        {
+          "stage": "finish",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            57.779034,
+            57.78191,
+            57.785233
+          ],
+          "sky_std_hi_norm_pct": 0.0553,
+          "mottle_lo_lum_norm_pct": 0.01815,
+          "mottle_lo_chroma_norm_pct": 0.06443,
+          "delta_e_sky": 0.3199,
+          "bg_gradient_pct": 0.1628,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0342,
+                0.0156,
+                0.0207
+              ],
+              "chroma_diff_pct": 0.0186
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.3099,
+                0.2709,
+                0.4709
+              ],
+              "chroma_diff_pct": 0.2
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0098,
+                -0.0005,
+                0.004
+              ],
+              "chroma_diff_pct": 0.0093
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0032,
+                -0.0045,
+                -0.0041
+              ],
+              "chroma_diff_pct": 0.0013
+            }
+          },
+          "neb_excess_rgb": [
+            6.88689,
+            4.68316,
+            5.35163
+          ],
+          "neb_rg_bg": [
+            1.471,
+            1.143
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+GAIA-BPRP+CHROMA+CHROMADN+STARFRINGE"
+        },
+        {
+          "stage": "starless_deep_01",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.033621,
+            0.033107,
+            0.033714
+          ],
+          "sky_std_hi_norm_pct": 0.70214,
+          "mottle_lo_lum_norm_pct": 0.25088,
+          "mottle_lo_chroma_norm_pct": 0.76702,
+          "delta_e_sky": 6.9215,
+          "bg_gradient_pct": 2.9132,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.4432,
+                0.2351,
+                0.2722
+              ],
+              "chroma_diff_pct": 0.2081
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                4.1154,
+                3.6564,
+                6.2164
+              ],
+              "chroma_diff_pct": 2.56
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.133,
+                0.0104,
+                0.0433
+              ],
+              "chroma_diff_pct": 0.1434
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.035,
+                -0.0376,
+                -0.0477
+              ],
+              "chroma_diff_pct": 0.0101
+            }
+          },
+          "neb_excess_rgb": [
+            0.09166,
+            0.06387,
+            0.07402
+          ],
+          "neb_rg_bg": [
+            1.435,
+            1.159
+          ],
+          "bg_p20_01": 0.03216,
+          "bg_med_01": 0.04633,
+          "black_lt_001_pct": 1.7069,
+          "black_zero_pct": 0.5633,
+          "clip99_pct": 0.0
+        },
+        {
+          "stage": "recomposed_01",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.036482,
+            0.036407,
+            0.036621
+          ],
+          "sky_std_hi_norm_pct": 0.70445,
+          "mottle_lo_lum_norm_pct": 0.26058,
+          "mottle_lo_chroma_norm_pct": 0.80014,
+          "delta_e_sky": 5.7662,
+          "bg_gradient_pct": 2.9518,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.4729,
+                0.241,
+                0.2915
+              ],
+              "chroma_diff_pct": 0.2319
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                4.274,
+                3.8059,
+                6.2989
+              ],
+              "chroma_diff_pct": 2.493
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.1149,
+                0.0115,
+                0.0549
+              ],
+              "chroma_diff_pct": 0.1264
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0338,
+                -0.0459,
+                -0.0437
+              ],
+              "chroma_diff_pct": 0.0121
+            }
+          },
+          "neb_excess_rgb": [
+            0.10909,
+            0.07525,
+            0.0874
+          ],
+          "neb_rg_bg": [
+            1.45,
+            1.161
+          ],
+          "bg_p20_01": 0.03531,
+          "bg_med_01": 0.04985,
+          "black_lt_001_pct": 1.2,
+          "black_zero_pct": 0.0,
+          "clip99_pct": 0.02482
+        },
+        {
+          "stage": "final_exported_01",
+          "shape": [
+            3401,
+            1769,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.035294,
+            0.035294,
+            0.035294
+          ],
+          "sky_std_hi_norm_pct": 0.82224,
+          "mottle_lo_lum_norm_pct": 0.27263,
+          "mottle_lo_chroma_norm_pct": 0.83236,
+          "delta_e_sky": 6.5058,
+          "bg_gradient_pct": 3.6458,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.3922,
+                0.0,
+                0.3922
+              ],
+              "chroma_diff_pct": 0.3922
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                4.3137,
+                3.9216,
+                6.2745
+              ],
+              "chroma_diff_pct": 2.3529
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "chroma_diff_pct": 0.0
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "chroma_diff_pct": 0.0
+            }
+          },
+          "neb_excess_rgb": [
+            0.12941,
+            0.08627,
+            0.09804
+          ],
+          "neb_rg_bg": [
+            1.5,
+            1.136
+          ],
+          "bg_p20_01": 0.03363,
+          "bg_med_01": 0.04791,
+          "black_lt_001_pct": 1.5452,
+          "black_zero_pct": 0.5347,
+          "clip99_pct": 0.02684
+        }
+      ]
+    },
+    {
+      "key": "m45",
+      "label": "M 45",
+      "headers": {
+        "raw_shape": [
+          3840,
+          2160,
+          3
+        ],
+        "crop_box": [
+          291,
+          3498,
+          187,
+          2028
+        ],
+        "crop_margins_px": {
+          "top": 291,
+          "bot": 342,
+          "left": 187,
+          "right": 132
+        },
+        "FINCHAIN": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+SPCC-V2+CHROMA+CHROMADN+STARFRINGE+WB+SCNR0.6",
+        "WBMETH": "SPCC-V2",
+        "PREFLAT": true,
+        "FINPED": 69.31468505859375,
+        "AUTOCROP": "",
+        "FILTER_raw": "IRCUT",
+        "WCS_raw": true,
+        "AP40": "REFLECTION_CLUSTER",
+        "AP41": "SPLIT_LAYER"
+      },
+      "ghs_raw_vs_fin": {
+        "raw_sky_sig": 7.22967,
+        "raw_d1": 0.989,
+        "fin_sky_sig": 1.01365,
+        "fin_d1": 1.005,
+        "fin_high_snr_damp": 0.0,
+        "fin_gamma": 1.0
+      },
+      "nafnet_deep": {
+        "sky_med": 69.7906,
+        "sky_sig": 0.99999,
+        "lo": 67.40669,
+        "hi": 232.95633,
+        "d1": 1.0048,
+        "b1": 2.0,
+        "sp1": 0.0144,
+        "gamma": 1.0,
+        "hp": 0.76,
+        "core_snr": 643.98,
+        "dr_hi": 163.17,
+        "high_snr_damp": 0.0
+      },
+      "nafnet_deep_details": {
+        "b0": 69.73067,
+        "sig_sky": 0.96344,
+        "sig_mottle": 0.27925,
+        "sig_eff": 1.1898,
+        "snr_faint": 19.29,
+        "delta_d": 0.4508,
+        "delta_d_local": 0.0,
+        "final_d1": 1.4555,
+        "sigma_out": 0.02
+      },
+      "m45_halo": {
+        "raw_cropped": {
+          "skirt_excess": [
+            56.94775,
+            39.89014,
+            75.67029
+          ],
+          "skirt_rg_bg": [
+            1.428,
+            1.897
+          ],
+          "core_excess": [
+            25882.92651,
+            19178.55835,
+            24533.8739
+          ]
+        },
+        "fin_hwc": {
+          "skirt_excess": [
+            29.4458,
+            30.04488,
+            66.88885
+          ],
+          "skirt_rg_bg": [
+            0.98,
+            2.226
+          ],
+          "core_excess": [
+            15644.04115,
+            16144.91898,
+            23230.86578
+          ]
+        },
+        "final_01": {
+          "skirt_excess": [
+            0.36863,
+            0.38824,
+            0.81176
+          ],
+          "skirt_rg_bg": [
+            0.949,
+            2.091
+          ],
+          "core_excess": [
+            0.95294,
+            0.95294,
+            0.95294
+          ]
+        }
+      },
+      "stages": [
+        {
+          "stage": "raw_uncropped",
+          "shape": [
+            3840,
+            2160,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1326.634644,
+            1332.583374,
+            1480.567749
+          ],
+          "sky_std_hi_norm_pct": 0.14212,
+          "mottle_lo_lum_norm_pct": 0.06252,
+          "mottle_lo_chroma_norm_pct": 0.07628,
+          "delta_e_sky": 13.1001,
+          "bg_gradient_pct": 0.4497,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.5569,
+                0.3516,
+                0.5547
+              ],
+              "chroma_diff_pct": 0.2053
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.4191,
+                0.0018,
+                -0.2965
+              ],
+              "chroma_diff_pct": 0.4173
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.1088,
+                -0.3637,
+                -1.1616
+              ],
+              "chroma_diff_pct": 0.7979
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.2586,
+                0.2111,
+                0.5421
+              ],
+              "chroma_diff_pct": 0.331
+            }
+          },
+          "neb_excess_rgb": [
+            41.43323,
+            30.77466,
+            43.41687
+          ],
+          "neb_rg_bg": [
+            1.346,
+            1.411
+          ]
+        },
+        {
+          "stage": "raw_cropped",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1326.459717,
+            1332.635864,
+            1480.619751
+          ],
+          "sky_std_hi_norm_pct": 0.10517,
+          "mottle_lo_lum_norm_pct": 0.05028,
+          "mottle_lo_chroma_norm_pct": 0.05836,
+          "delta_e_sky": 12.9121,
+          "bg_gradient_pct": 0.4533,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.2604,
+                0.1664,
+                0.3468
+              ],
+              "chroma_diff_pct": 0.1804
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0182,
+                -0.0744,
+                -0.0518
+              ],
+              "chroma_diff_pct": 0.0562
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.1116,
+                0.0458,
+                0.1577
+              ],
+              "chroma_diff_pct": 0.1119
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.0391,
+                -0.0118,
+                0.0
+              ],
+              "chroma_diff_pct": 0.0509
+            }
+          },
+          "neb_excess_rgb": [
+            52.08411,
+            36.1991,
+            47.06177
+          ],
+          "neb_rg_bg": [
+            1.439,
+            1.3
+          ]
+        },
+        {
+          "stage": "after_preflat2d",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1327.225098,
+            1332.626831,
+            1482.929565
+          ],
+          "sky_std_hi_norm_pct": 0.10524,
+          "mottle_lo_lum_norm_pct": 0.04697,
+          "mottle_lo_chroma_norm_pct": 0.04139,
+          "delta_e_sky": 13.1935,
+          "bg_gradient_pct": 0.4533,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.1918,
+                0.1662,
+                0.2276
+              ],
+              "chroma_diff_pct": 0.0614
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.0096,
+                -0.0744,
+                0.0222
+              ],
+              "chroma_diff_pct": 0.0966
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.0953,
+                0.0458,
+                0.1086
+              ],
+              "chroma_diff_pct": 0.0628
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0032,
+                -0.0117,
+                0.0085
+              ],
+              "chroma_diff_pct": 0.0202
+            }
+          },
+          "neb_excess_rgb": [
+            52.86255,
+            37.37756,
+            46.79334
+          ],
+          "neb_rg_bg": [
+            1.414,
+            1.252
+          ]
+        },
+        {
+          "stage": "background_extract",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1330.012939,
+            1334.362305,
+            1486.727051
+          ],
+          "sky_std_hi_norm_pct": 0.10522,
+          "mottle_lo_lum_norm_pct": 0.00476,
+          "mottle_lo_chroma_norm_pct": 0.03113,
+          "delta_e_sky": 13.2154,
+          "bg_gradient_pct": 0.0136,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0302,
+                0.0071,
+                0.0406
+              ],
+              "chroma_diff_pct": 0.0335
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.0104,
+                -0.0141,
+                0.0073
+              ],
+              "chroma_diff_pct": 0.0245
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.0342,
+                0.0021,
+                0.0339
+              ],
+              "chroma_diff_pct": 0.0321
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0123,
+                -0.0208,
+                -0.0064
+              ],
+              "chroma_diff_pct": 0.0144
+            }
+          },
+          "neb_excess_rgb": [
+            59.62939,
+            40.81372,
+            49.39783
+          ],
+          "neb_rg_bg": [
+            1.461,
+            1.21
+          ],
+          "note": "Flat2D+BE(tiled)"
+        },
+        {
+          "stage": "denoise",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1331.526123,
+            1337.599243,
+            1487.437744
+          ],
+          "sky_std_hi_norm_pct": 0.02175,
+          "mottle_lo_lum_norm_pct": 0.00442,
+          "mottle_lo_chroma_norm_pct": 0.01382,
+          "delta_e_sky": 13.3124,
+          "bg_gradient_pct": 0.0122,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0394,
+                0.0231,
+                0.0369
+              ],
+              "chroma_diff_pct": 0.0163
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.0198,
+                0.0065,
+                0.018
+              ],
+              "chroma_diff_pct": 0.0133
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.0435,
+                0.022,
+                0.043
+              ],
+              "chroma_diff_pct": 0.0215
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0032,
+                -0.0033,
+                -0.0002
+              ],
+              "chroma_diff_pct": 0.0031
+            }
+          },
+          "neb_excess_rgb": [
+            11.52332,
+            8.92151,
+            11.78613
+          ],
+          "neb_rg_bg": [
+            1.292,
+            1.321
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10"
+        },
+        {
+          "stage": "neutralize",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.906128,
+            -0.712158,
+            -0.700073
+          ],
+          "sky_std_hi_norm_pct": 0.02175,
+          "mottle_lo_lum_norm_pct": 0.00442,
+          "mottle_lo_chroma_norm_pct": 0.01382,
+          "delta_e_sky": 31.4528,
+          "bg_gradient_pct": 36.8471,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0394,
+                0.0231,
+                0.0369
+              ],
+              "chroma_diff_pct": 0.0163
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.0198,
+                0.0065,
+                0.018
+              ],
+              "chroma_diff_pct": 0.0133
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.0435,
+                0.022,
+                0.043
+              ],
+              "chroma_diff_pct": 0.0215
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0032,
+                -0.0033,
+                -0.0002
+              ],
+              "chroma_diff_pct": 0.0031
+            }
+          },
+          "neb_excess_rgb": [
+            11.53613,
+            8.93066,
+            11.79993
+          ],
+          "neb_rg_bg": [
+            1.292,
+            1.321
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10"
+        },
+        {
+          "stage": "guided",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.465093,
+            -0.45312,
+            -0.742327
+          ],
+          "sky_std_hi_norm_pct": 0.01444,
+          "mottle_lo_lum_norm_pct": 0.00454,
+          "mottle_lo_chroma_norm_pct": 0.01493,
+          "delta_e_sky": 14.2794,
+          "bg_gradient_pct": 33.5012,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0312,
+                0.025,
+                0.0422
+              ],
+              "chroma_diff_pct": 0.0172
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.0165,
+                0.0077,
+                0.0201
+              ],
+              "chroma_diff_pct": 0.0124
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.0346,
+                0.0242,
+                0.0503
+              ],
+              "chroma_diff_pct": 0.0261
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0018,
+                -0.0022,
+                -0.0007
+              ],
+              "chroma_diff_pct": 0.0015
+            }
+          },
+          "neb_excess_rgb": [
+            5.40737,
+            5.42202,
+            8.51911
+          ],
+          "neb_rg_bg": [
+            0.997,
+            1.571
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+SPCC-V2"
+        },
+        {
+          "stage": "scnr",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.469428,
+            -0.512642,
+            -0.749134
+          ],
+          "sky_std_hi_norm_pct": 0.01416,
+          "mottle_lo_lum_norm_pct": 0.00462,
+          "mottle_lo_chroma_norm_pct": 0.01246,
+          "delta_e_sky": 15.1713,
+          "bg_gradient_pct": 40.8979,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.031,
+                0.0259,
+                0.0419
+              ],
+              "chroma_diff_pct": 0.016
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.0164,
+                0.0089,
+                0.02
+              ],
+              "chroma_diff_pct": 0.0111
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.0346,
+                0.0256,
+                0.05
+              ],
+              "chroma_diff_pct": 0.0244
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0019,
+                -0.0019,
+                -0.0008
+              ],
+              "chroma_diff_pct": 0.0011
+            }
+          },
+          "neb_excess_rgb": [
+            5.28992,
+            5.34004,
+            8.32008
+          ],
+          "neb_rg_bg": [
+            0.991,
+            1.558
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+SPCC-V2"
+        },
+        {
+          "stage": "chroma_flatten",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.435059,
+            -0.498822,
+            -0.495194
+          ],
+          "sky_std_hi_norm_pct": 0.01307,
+          "mottle_lo_lum_norm_pct": 0.00462,
+          "mottle_lo_chroma_norm_pct": 0.01128,
+          "delta_e_sky": 18.4022,
+          "bg_gradient_pct": 40.8401,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0289,
+                0.0266,
+                0.0427
+              ],
+              "chroma_diff_pct": 0.0161
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.0135,
+                0.0098,
+                0.0207
+              ],
+              "chroma_diff_pct": 0.0109
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.0353,
+                0.0267,
+                0.0545
+              ],
+              "chroma_diff_pct": 0.0278
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0038,
+                -0.0016,
+                -0.0018
+              ],
+              "chroma_diff_pct": 0.0022
+            }
+          },
+          "neb_excess_rgb": [
+            5.15894,
+            4.90553,
+            7.57974
+          ],
+          "neb_rg_bg": [
+            1.052,
+            1.545
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+SPCC-V2+CHROMA+CHROMADN"
+        },
+        {
+          "stage": "finish",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            69.192352,
+            69.192406,
+            69.156235
+          ],
+          "sky_std_hi_norm_pct": 0.01357,
+          "mottle_lo_lum_norm_pct": 0.00479,
+          "mottle_lo_chroma_norm_pct": 0.01158,
+          "delta_e_sky": 0.7719,
+          "bg_gradient_pct": 0.1985,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0301,
+                0.0276,
+                0.0444
+              ],
+              "chroma_diff_pct": 0.0168
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.014,
+                0.0102,
+                0.0215
+              ],
+              "chroma_diff_pct": 0.0113
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.0366,
+                0.0277,
+                0.0566
+              ],
+              "chroma_diff_pct": 0.0289
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.004,
+                -0.0017,
+                -0.0018
+              ],
+              "chroma_diff_pct": 0.0023
+            }
+          },
+          "neb_excess_rgb": [
+            4.86349,
+            4.98556,
+            7.14711
+          ],
+          "neb_rg_bg": [
+            0.976,
+            1.434
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+SPCC-V2+CHROMA+CHROMADN+STARFRINGE"
+        },
+        {
+          "stage": "starless_deep_01",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.027874,
+            0.027553,
+            0.027314
+          ],
+          "sky_std_hi_norm_pct": 0.7285,
+          "mottle_lo_lum_norm_pct": 0.27722,
+          "mottle_lo_chroma_norm_pct": 0.58977,
+          "delta_e_sky": 7.3201,
+          "bg_gradient_pct": 5.6694,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                1.7887,
+                1.6758,
+                2.6047
+              ],
+              "chroma_diff_pct": 0.9289
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.8407,
+                0.6589,
+                1.2663
+              ],
+              "chroma_diff_pct": 0.6074
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                2.1624,
+                1.6853,
+                3.3139
+              ],
+              "chroma_diff_pct": 1.6286
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.2018,
+                -0.071,
+                -0.0781
+              ],
+              "chroma_diff_pct": 0.1308
+            }
+          },
+          "neb_excess_rgb": [
+            0.0617,
+            0.06251,
+            0.09523
+          ],
+          "neb_rg_bg": [
+            0.987,
+            1.523
+          ],
+          "bg_p20_01": 0.02638,
+          "bg_med_01": 0.04079,
+          "black_lt_001_pct": 2.9998,
+          "black_zero_pct": 1.005,
+          "clip99_pct": 0.0
+        },
+        {
+          "stage": "recomposed_01",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.028631,
+            0.028639,
+            0.02806
+          ],
+          "sky_std_hi_norm_pct": 0.76664,
+          "mottle_lo_lum_norm_pct": 0.28003,
+          "mottle_lo_chroma_norm_pct": 0.63858,
+          "delta_e_sky": 4.29,
+          "bg_gradient_pct": 5.8543,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                1.7645,
+                1.6322,
+                2.5875
+              ],
+              "chroma_diff_pct": 0.9553
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.8221,
+                0.61,
+                1.2483
+              ],
+              "chroma_diff_pct": 0.6383
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                2.1452,
+                1.6368,
+                3.297
+              ],
+              "chroma_diff_pct": 1.6602
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.2177,
+                -0.0908,
+                -0.0944
+              ],
+              "chroma_diff_pct": 0.1269
+            }
+          },
+          "neb_excess_rgb": [
+            0.07327,
+            0.07615,
+            0.10915
+          ],
+          "neb_rg_bg": [
+            0.962,
+            1.433
+          ],
+          "bg_p20_01": 0.02734,
+          "bg_med_01": 0.04232,
+          "black_lt_001_pct": 2.6191,
+          "black_zero_pct": 0.8201,
+          "clip99_pct": 0.04493
+        },
+        {
+          "stage": "final_exported_01",
+          "shape": [
+            3207,
+            1841,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.027451,
+            0.027451,
+            0.027451
+          ],
+          "sky_std_hi_norm_pct": 0.82224,
+          "mottle_lo_lum_norm_pct": 0.29088,
+          "mottle_lo_chroma_norm_pct": 0.65298,
+          "delta_e_sky": 4.6605,
+          "bg_gradient_pct": 5.4167,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                1.5686,
+                1.5686,
+                2.3529
+              ],
+              "chroma_diff_pct": 0.7843
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.7843,
+                0.3922,
+                1.1765
+              ],
+              "chroma_diff_pct": 0.7843
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                1.9608,
+                1.5686,
+                3.1373
+              ],
+              "chroma_diff_pct": 1.5687
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.3922,
+                -0.0,
+                -0.3922
+              ],
+              "chroma_diff_pct": 0.3922
+            }
+          },
+          "neb_excess_rgb": [
+            0.07451,
+            0.07843,
+            0.11373
+          ],
+          "neb_rg_bg": [
+            0.95,
+            1.45
+          ],
+          "bg_p20_01": 0.02576,
+          "bg_med_01": 0.04033,
+          "black_lt_001_pct": 3.2136,
+          "black_zero_pct": 1.0001,
+          "clip99_pct": 0.05976
+        }
+      ]
+    },
+    {
+      "key": "ngc7293",
+      "label": "NGC 7293 (LP)",
+      "headers": {
+        "raw_shape": [
+          3840,
+          2160,
+          3
+        ],
+        "crop_box": [
+          344,
+          3192,
+          274,
+          1882
+        ],
+        "crop_margins_px": {
+          "top": 344,
+          "bot": 648,
+          "left": 274,
+          "right": 278
+        },
+        "FINCHAIN": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+SPCC-V2+CHROMA+CHROMADN+STARFRINGE+WB+SCNR0.6",
+        "WBMETH": "SPCC-V2",
+        "PREFLAT": true,
+        "FINPED": 57.706077067057294,
+        "AUTOCROP": "",
+        "FILTER_raw": "",
+        "WCS_raw": true,
+        "AP40": "FAINT_EMISSION_LP",
+        "AP41": "SPLIT_LAYER"
+      },
+      "ghs_raw_vs_fin": {
+        "raw_sky_sig": 3.16301,
+        "raw_d1": 0.973,
+        "fin_sky_sig": 0.75595,
+        "fin_d1": 1.027,
+        "fin_high_snr_damp": 0.289,
+        "fin_gamma": 1.445
+      },
+      "nafnet_deep": {
+        "sky_med": 58.1365,
+        "sky_sig": 0.75485,
+        "lo": 56.60883,
+        "hi": 85.8341,
+        "d1": 0.9805,
+        "b1": 1.9675,
+        "sp1": 0.014244,
+        "gamma": 1.4405,
+        "hp": 0.93,
+        "core_snr": 18.91,
+        "dr_hi": 36.69,
+        "high_snr_damp": 0.0433
+      },
+      "nafnet_deep_details": {
+        "b0": 58.08722,
+        "sig_sky": 0.73541,
+        "sig_mottle": 0.18795,
+        "sig_eff": 0.87269,
+        "snr_faint": 10.49,
+        "delta_d": 0.0,
+        "delta_d_local": 0.52,
+        "final_d1": 0.9805,
+        "sigma_out": 0.02615
+      },
+      "m45_halo": null,
+      "stages": [
+        {
+          "stage": "raw_uncropped",
+          "shape": [
+            3840,
+            2160,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1146.366577,
+            1154.762695,
+            1154.608521
+          ],
+          "sky_std_hi_norm_pct": 1.99278,
+          "mottle_lo_lum_norm_pct": 0.80121,
+          "mottle_lo_chroma_norm_pct": 1.42549,
+          "delta_e_sky": 0.6056,
+          "bg_gradient_pct": 0.3126,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                12.3697,
+                8.283,
+                13.4571
+              ],
+              "chroma_diff_pct": 5.1741
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                25.6137,
+                16.8534,
+                30.7415
+              ],
+              "chroma_diff_pct": 13.8881
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                9.0514,
+                5.3955,
+                11.1779
+              ],
+              "chroma_diff_pct": 5.7824
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                7.1166,
+                4.6136,
+                7.5933
+              ],
+              "chroma_diff_pct": 2.9797
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "raw_cropped",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1146.133911,
+            1154.538818,
+            1154.341431
+          ],
+          "sky_std_hi_norm_pct": 2.31349,
+          "mottle_lo_lum_norm_pct": 0.83936,
+          "mottle_lo_chroma_norm_pct": 1.59646,
+          "delta_e_sky": 0.691,
+          "bg_gradient_pct": 0.3984,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                6.8584,
+                5.1754,
+                8.5275
+              ],
+              "chroma_diff_pct": 3.3521
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -1.7387,
+                -1.4678,
+                -1.6634
+              ],
+              "chroma_diff_pct": 0.2709
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                2.5523,
+                1.1552,
+                3.2104
+              ],
+              "chroma_diff_pct": 2.0552
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                3.5151,
+                2.4136,
+                3.9539
+              ],
+              "chroma_diff_pct": 1.5403
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "after_preflat2d",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1146.698242,
+            1154.532959,
+            1155.307007
+          ],
+          "sky_std_hi_norm_pct": 2.32164,
+          "mottle_lo_lum_norm_pct": 0.72501,
+          "mottle_lo_chroma_norm_pct": 1.43806,
+          "delta_e_sky": 0.6309,
+          "bg_gradient_pct": 0.3984,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                5.046,
+                5.1961,
+                5.0985
+              ],
+              "chroma_diff_pct": 0.1501
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.0212,
+                -1.4658,
+                0.5216
+              ],
+              "chroma_diff_pct": 1.9874
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                2.605,
+                1.1592,
+                2.9961
+              ],
+              "chroma_diff_pct": 1.8369
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                2.2349,
+                2.4268,
+                2.0212
+              ],
+              "chroma_diff_pct": 0.4056
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "background_extract",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1147.616821,
+            1155.01001,
+            1156.476685
+          ],
+          "sky_std_hi_norm_pct": 2.38064,
+          "mottle_lo_lum_norm_pct": 0.14792,
+          "mottle_lo_chroma_norm_pct": 1.32849,
+          "delta_e_sky": 0.6315,
+          "bg_gradient_pct": 0.0074,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                1.709,
+                1.281,
+                2.099
+              ],
+              "chroma_diff_pct": 0.818
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.2351,
+                0.2178,
+                0.7953
+              ],
+              "chroma_diff_pct": 0.5775
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                1.9061,
+                0.9607,
+                2.023
+              ],
+              "chroma_diff_pct": 1.0623
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.1114,
+                0.0117,
+                0.4091
+              ],
+              "chroma_diff_pct": 0.3974
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null,
+          "note": "Flat2D+BE(tiled)"
+        },
+        {
+          "stage": "denoise",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1147.987183,
+            1156.029541,
+            1156.677734
+          ],
+          "sky_std_hi_norm_pct": 1.02444,
+          "mottle_lo_lum_norm_pct": 0.14697,
+          "mottle_lo_chroma_norm_pct": 0.95925,
+          "delta_e_sky": 0.6374,
+          "bg_gradient_pct": 0.0091,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                1.8195,
+                1.4938,
+                1.9762
+              ],
+              "chroma_diff_pct": 0.4824
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.3264,
+                0.2669,
+                0.5853
+              ],
+              "chroma_diff_pct": 0.3184
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                2.0443,
+                1.2287,
+                2.0562
+              ],
+              "chroma_diff_pct": 0.8275
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.2003,
+                0.143,
+                0.3066
+              ],
+              "chroma_diff_pct": 0.1636
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null,
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10"
+        },
+        {
+          "stage": "neutralize",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.480347,
+            -0.790649,
+            -0.399292
+          ],
+          "sky_std_hi_norm_pct": 1.02444,
+          "mottle_lo_lum_norm_pct": 0.14697,
+          "mottle_lo_chroma_norm_pct": 0.95925,
+          "delta_e_sky": 64.9967,
+          "bg_gradient_pct": 132.1857,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                1.8196,
+                1.4938,
+                1.9764
+              ],
+              "chroma_diff_pct": 0.4826
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.3264,
+                0.2669,
+                0.5855
+              ],
+              "chroma_diff_pct": 0.3186
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                2.0443,
+                1.2287,
+                2.0564
+              ],
+              "chroma_diff_pct": 0.8277
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.2003,
+                0.1429,
+                0.3068
+              ],
+              "chroma_diff_pct": 0.1639
+            }
+          },
+          "neb_excess_rgb": [
+            6.55176,
+            5.39416,
+            5.01501
+          ],
+          "neb_rg_bg": [
+            1.215,
+            0.93
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10"
+        },
+        {
+          "stage": "guided",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.470084,
+            -0.611653,
+            -0.573493
+          ],
+          "sky_std_hi_norm_pct": 0.65575,
+          "mottle_lo_lum_norm_pct": 0.14983,
+          "mottle_lo_chroma_norm_pct": 0.93481,
+          "delta_e_sky": 59.3038,
+          "bg_gradient_pct": 128.4646,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                1.6362,
+                1.5577,
+                1.7744
+              ],
+              "chroma_diff_pct": 0.2167
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.2958,
+                0.2569,
+                0.5302
+              ],
+              "chroma_diff_pct": 0.2733
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                1.8713,
+                1.2791,
+                1.8929
+              ],
+              "chroma_diff_pct": 0.6138
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.1833,
+                0.1685,
+                0.2459
+              ],
+              "chroma_diff_pct": 0.0774
+            }
+          },
+          "neb_excess_rgb": [
+            3.21485,
+            3.24254,
+            3.23763
+          ],
+          "neb_rg_bg": [
+            0.991,
+            0.998
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+SPCC-V2"
+        },
+        {
+          "stage": "scnr",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.49166,
+            -0.649232,
+            -0.589157
+          ],
+          "sky_std_hi_norm_pct": 0.64406,
+          "mottle_lo_lum_norm_pct": 0.14855,
+          "mottle_lo_chroma_norm_pct": 0.84026,
+          "delta_e_sky": 73.9423,
+          "bg_gradient_pct": 391.298,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                1.6347,
+                1.558,
+                1.7487
+              ],
+              "chroma_diff_pct": 0.1907
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.2847,
+                0.2479,
+                0.4827
+              ],
+              "chroma_diff_pct": 0.2348
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                1.8722,
+                1.3203,
+                1.889
+              ],
+              "chroma_diff_pct": 0.5687
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.1908,
+                0.1877,
+                0.2465
+              ],
+              "chroma_diff_pct": 0.0588
+            }
+          },
+          "neb_excess_rgb": [
+            3.24844,
+            3.15121,
+            3.27444
+          ],
+          "neb_rg_bg": [
+            1.031,
+            1.039
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+SPCC-V2"
+        },
+        {
+          "stage": "chroma_flatten",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.593285,
+            -0.614285,
+            -0.651374
+          ],
+          "sky_std_hi_norm_pct": 0.6113,
+          "mottle_lo_lum_norm_pct": 0.14807,
+          "mottle_lo_chroma_norm_pct": 0.71996,
+          "delta_e_sky": 67.5105,
+          "bg_gradient_pct": 373.2782,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                1.7563,
+                1.5694,
+                1.8756
+              ],
+              "chroma_diff_pct": 0.3062
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.2519,
+                0.2537,
+                0.4676
+              ],
+              "chroma_diff_pct": 0.2139
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                2.1478,
+                1.3597,
+                2.0597
+              ],
+              "chroma_diff_pct": 0.7881
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.1685,
+                0.1958,
+                0.1745
+              ],
+              "chroma_diff_pct": 0.0273
+            }
+          },
+          "neb_excess_rgb": [
+            3.23728,
+            2.87113,
+            3.26477
+          ],
+          "neb_rg_bg": [
+            1.128,
+            1.137
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+SPCC-V2+CHROMA+CHROMADN"
+        },
+        {
+          "stage": "finish",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            57.578743,
+            57.5984,
+            57.581646
+          ],
+          "sky_std_hi_norm_pct": 0.62886,
+          "mottle_lo_lum_norm_pct": 0.15232,
+          "mottle_lo_chroma_norm_pct": 0.73808,
+          "delta_e_sky": 0.2778,
+          "bg_gradient_pct": 0.1908,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                1.8069,
+                1.6141,
+                1.9292
+              ],
+              "chroma_diff_pct": 0.3151
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.2592,
+                0.2612,
+                0.4819
+              ],
+              "chroma_diff_pct": 0.2207
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                2.2096,
+                1.3988,
+                2.1181
+              ],
+              "chroma_diff_pct": 0.8108
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.1734,
+                0.2014,
+                0.1801
+              ],
+              "chroma_diff_pct": 0.028
+            }
+          },
+          "neb_excess_rgb": [
+            3.18209,
+            2.86462,
+            3.19912
+          ],
+          "neb_rg_bg": [
+            1.111,
+            1.117
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+SPCC-V2+CHROMA+CHROMADN+STARFRINGE"
+        },
+        {
+          "stage": "starless_deep_01",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.015644,
+            0.015479,
+            0.015633
+          ],
+          "sky_std_hi_norm_pct": 1.11124,
+          "mottle_lo_lum_norm_pct": 0.28876,
+          "mottle_lo_chroma_norm_pct": 0.79684,
+          "delta_e_sky": 9.5478,
+          "bg_gradient_pct": 12.3254,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                3.6432,
+                3.3621,
+                3.8535
+              ],
+              "chroma_diff_pct": 0.4914
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.4351,
+                0.4103,
+                0.7112
+              ],
+              "chroma_diff_pct": 0.3009
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                4.2759,
+                3.0114,
+                4.1206
+              ],
+              "chroma_diff_pct": 1.2645
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.3049,
+                0.3504,
+                0.3116
+              ],
+              "chroma_diff_pct": 0.0455
+            }
+          },
+          "neb_excess_rgb": [
+            0.08162,
+            0.07393,
+            0.08181
+          ],
+          "neb_rg_bg": [
+            1.104,
+            1.107
+          ],
+          "bg_p20_01": 0.01425,
+          "bg_med_01": 0.03116,
+          "black_lt_001_pct": 12.4631,
+          "black_zero_pct": 2.3317,
+          "clip99_pct": 0.0
+        },
+        {
+          "stage": "recomposed_01",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.016457,
+            0.016814,
+            0.016412
+          ],
+          "sky_std_hi_norm_pct": 1.18112,
+          "mottle_lo_lum_norm_pct": 0.29376,
+          "mottle_lo_chroma_norm_pct": 0.90407,
+          "delta_e_sky": 7.8286,
+          "bg_gradient_pct": 10.9472,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                3.6736,
+                3.3554,
+                3.897
+              ],
+              "chroma_diff_pct": 0.5416
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.4581,
+                0.4674,
+                0.7411
+              ],
+              "chroma_diff_pct": 0.2737
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                4.2841,
+                2.9664,
+                4.1333
+              ],
+              "chroma_diff_pct": 1.3177
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.3048,
+                0.3372,
+                0.3114
+              ],
+              "chroma_diff_pct": 0.0324
+            }
+          },
+          "neb_excess_rgb": [
+            0.0898,
+            0.08241,
+            0.08956
+          ],
+          "neb_rg_bg": [
+            1.09,
+            1.087
+          ],
+          "bg_p20_01": 0.01541,
+          "bg_med_01": 0.03308,
+          "black_lt_001_pct": 11.2985,
+          "black_zero_pct": 2.0438,
+          "clip99_pct": 0.00124
+        },
+        {
+          "stage": "final_exported_01",
+          "shape": [
+            2848,
+            1608,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.015686,
+            0.015686,
+            0.015686
+          ],
+          "sky_std_hi_norm_pct": 1.23336,
+          "mottle_lo_lum_norm_pct": 0.2966,
+          "mottle_lo_chroma_norm_pct": 0.90155,
+          "delta_e_sky": 8.1782,
+          "bg_gradient_pct": 11.849,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                3.5294,
+                3.1373,
+                3.9216
+              ],
+              "chroma_diff_pct": 0.7843
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.3922,
+                0.3922,
+                0.7843
+              ],
+              "chroma_diff_pct": 0.3921
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                4.3138,
+                2.7451,
+                3.9216
+              ],
+              "chroma_diff_pct": 1.5687
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.3922,
+                0.3922,
+                0.3922
+              ],
+              "chroma_diff_pct": 0.0
+            }
+          },
+          "neb_excess_rgb": [
+            0.0902,
+            0.08235,
+            0.0902
+          ],
+          "neb_rg_bg": [
+            1.095,
+            1.095
+          ],
+          "bg_p20_01": 0.0137,
+          "bg_med_01": 0.03111,
+          "black_lt_001_pct": 13.4834,
+          "black_zero_pct": 3.7951,
+          "clip99_pct": 0.00282
+        }
+      ]
+    },
+    {
+      "key": "m87",
+      "label": "M 87",
+      "headers": {
+        "raw_shape": [
+          3840,
+          2160,
+          3
+        ],
+        "crop_box": [
+          426,
+          3738,
+          388,
+          1930
+        ],
+        "crop_margins_px": {
+          "top": 426,
+          "bot": 102,
+          "left": 388,
+          "right": 230
+        },
+        "FINCHAIN": "Flat2D+BE(tiled)+ALCYONE-V10+GAIA-BPRP+CHROMA+CHROMADN+STARFRINGE+WB+SCNR0.6",
+        "WBMETH": "GAIA-BPRP",
+        "PREFLAT": true,
+        "FINPED": 76.65001627604167,
+        "AUTOCROP": "",
+        "FILTER_raw": "IRCUT",
+        "WCS_raw": true,
+        "AP40": "COMPACT_GALAXY_STARFIELD",
+        "AP41": "SINGLE_LAYER"
+      },
+      "ghs_raw_vs_fin": {
+        "raw_sky_sig": 8.86628,
+        "raw_d1": 0.973,
+        "fin_sky_sig": 0.90905,
+        "fin_d1": 1.035,
+        "fin_high_snr_damp": 0.329,
+        "fin_gamma": 1.446
+      },
+      "nafnet_deep": null,
+      "nafnet_deep_details": null,
+      "m45_halo": null,
+      "stages": [
+        {
+          "stage": "raw_uncropped",
+          "shape": [
+            3840,
+            2160,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1550.022339,
+            1498.61438,
+            1530.901855
+          ],
+          "sky_std_hi_norm_pct": 1.62709,
+          "mottle_lo_lum_norm_pct": 1.20393,
+          "mottle_lo_chroma_norm_pct": 1.69837,
+          "delta_e_sky": 4.1272,
+          "bg_gradient_pct": 0.8684,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                16.9361,
+                9.8347,
+                11.7045
+              ],
+              "chroma_diff_pct": 7.1014
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                7.207,
+                2.248,
+                10.6947
+              ],
+              "chroma_diff_pct": 8.4467
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                8.9711,
+                3.8499,
+                5.0554
+              ],
+              "chroma_diff_pct": 5.1212
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                2.0061,
+                0.8907,
+                2.345
+              ],
+              "chroma_diff_pct": 1.4543
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "raw_cropped",
+          "shape": [
+            3312,
+            1542,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1547.387329,
+            1496.980469,
+            1529.303101
+          ],
+          "sky_std_hi_norm_pct": 1.61004,
+          "mottle_lo_lum_norm_pct": 1.09572,
+          "mottle_lo_chroma_norm_pct": 1.45159,
+          "delta_e_sky": 4.0335,
+          "bg_gradient_pct": 0.7228,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                12.2527,
+                7.5286,
+                8.7134
+              ],
+              "chroma_diff_pct": 4.7241
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                7.0564,
+                2.902,
+                8.8889
+              ],
+              "chroma_diff_pct": 5.9869
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                3.1841,
+                1.0277,
+                0.3444
+              ],
+              "chroma_diff_pct": 2.1564
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                4.2816,
+                3.6232,
+                5.368
+              ],
+              "chroma_diff_pct": 1.7448
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "after_preflat2d",
+          "shape": [
+            3312,
+            1542,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1549.971191,
+            1496.976929,
+            1529.808594
+          ],
+          "sky_std_hi_norm_pct": 1.6143,
+          "mottle_lo_lum_norm_pct": 1.0733,
+          "mottle_lo_chroma_norm_pct": 1.14574,
+          "delta_e_sky": 4.1454,
+          "bg_gradient_pct": 0.7228,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                7.9256,
+                7.545,
+                7.9061
+              ],
+              "chroma_diff_pct": 0.3806
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                6.9892,
+                2.9101,
+                7.8011
+              ],
+              "chroma_diff_pct": 4.891
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                1.5476,
+                1.0281,
+                1.8492
+              ],
+              "chroma_diff_pct": 0.8211
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                4.0435,
+                3.634,
+                3.6345
+              ],
+              "chroma_diff_pct": 0.4095
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "background_extract",
+          "shape": [
+            3312,
+            1542,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1555.422363,
+            1499.873169,
+            1536.451904
+          ],
+          "sky_std_hi_norm_pct": 1.65265,
+          "mottle_lo_lum_norm_pct": 0.09783,
+          "mottle_lo_chroma_norm_pct": 0.81374,
+          "delta_e_sky": 4.2865,
+          "bg_gradient_pct": 0.0202,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.7891,
+                0.6387,
+                0.9091
+              ],
+              "chroma_diff_pct": 0.2704
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                4.0316,
+                2.2738,
+                5.3135
+              ],
+              "chroma_diff_pct": 3.0397
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.2513,
+                0.2638,
+                0.642
+              ],
+              "chroma_diff_pct": 0.3782
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.8988,
+                0.8179,
+                0.8221
+              ],
+              "chroma_diff_pct": 0.0809
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null,
+          "note": "Flat2D+BE(tiled)"
+        },
+        {
+          "stage": "denoise",
+          "shape": [
+            3312,
+            1542,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1556.697266,
+            1502.412476,
+            1536.964844
+          ],
+          "sky_std_hi_norm_pct": 0.3388,
+          "mottle_lo_lum_norm_pct": 0.09813,
+          "mottle_lo_chroma_norm_pct": 0.48012,
+          "delta_e_sky": 4.2517,
+          "bg_gradient_pct": 0.0112,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.7734,
+                0.7163,
+                0.8794
+              ],
+              "chroma_diff_pct": 0.1631
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                4.142,
+                2.5628,
+                5.1986
+              ],
+              "chroma_diff_pct": 2.6358
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.298,
+                0.3061,
+                0.4818
+              ],
+              "chroma_diff_pct": 0.1757
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.9276,
+                0.834,
+                0.9218
+              ],
+              "chroma_diff_pct": 0.0936
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null,
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10"
+        },
+        {
+          "stage": "neutralize",
+          "shape": [
+            3312,
+            1542,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -1.16272,
+            -0.874878,
+            -0.888916
+          ],
+          "sky_std_hi_norm_pct": 0.3388,
+          "mottle_lo_lum_norm_pct": 0.09813,
+          "mottle_lo_chroma_norm_pct": 0.48012,
+          "delta_e_sky": 52.3634,
+          "bg_gradient_pct": 71.3865,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.7735,
+                0.7162,
+                0.8794
+              ],
+              "chroma_diff_pct": 0.1632
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                4.1421,
+                2.5628,
+                5.1986
+              ],
+              "chroma_diff_pct": 2.6358
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.2981,
+                0.306,
+                0.4818
+              ],
+              "chroma_diff_pct": 0.1758
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.9278,
+                0.834,
+                0.9218
+              ],
+              "chroma_diff_pct": 0.0938
+            }
+          },
+          "neb_excess_rgb": [
+            6.61877,
+            4.9162,
+            5.59753
+          ],
+          "neb_rg_bg": [
+            1.346,
+            1.139
+          ],
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10"
+        },
+        {
+          "stage": "guided",
+          "shape": [
+            3312,
+            1542,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.682006,
+            -0.686314,
+            -0.956126
+          ],
+          "sky_std_hi_norm_pct": 0.2259,
+          "mottle_lo_lum_norm_pct": 0.10227,
+          "mottle_lo_chroma_norm_pct": 0.49229,
+          "delta_e_sky": 42.1755,
+          "bg_gradient_pct": 64.041,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.5848,
+                0.7924,
+                1.0242
+              ],
+              "chroma_diff_pct": 0.2318
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                3.1806,
+                2.76,
+                6.1155
+              ],
+              "chroma_diff_pct": 3.3555
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.2214,
+                0.3299,
+                0.5829
+              ],
+              "chroma_diff_pct": 0.253
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.7031,
+                0.9007,
+                1.0563
+              ],
+              "chroma_diff_pct": 0.1976
+            }
+          },
+          "neb_excess_rgb": [
+            2.89825,
+            3.16336,
+            4.08961
+          ],
+          "neb_rg_bg": [
+            0.916,
+            1.293
+          ],
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10+GAIA-BPRP"
+        },
+        {
+          "stage": "scnr",
+          "shape": [
+            3312,
+            1542,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.695008,
+            -0.753093,
+            -0.968461
+          ],
+          "sky_std_hi_norm_pct": 0.2182,
+          "mottle_lo_lum_norm_pct": 0.09862,
+          "mottle_lo_chroma_norm_pct": 0.43728,
+          "delta_e_sky": 37.091,
+          "bg_gradient_pct": 101.3575,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.5921,
+                0.7956,
+                1.0167
+              ],
+              "chroma_diff_pct": 0.2211
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                3.1872,
+                2.7986,
+                6.1208
+              ],
+              "chroma_diff_pct": 3.3222
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.2273,
+                0.337,
+                0.5766
+              ],
+              "chroma_diff_pct": 0.2396
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.7028,
+                0.8791,
+                1.0378
+              ],
+              "chroma_diff_pct": 0.1763
+            }
+          },
+          "neb_excess_rgb": [
+            2.87573,
+            3.06263,
+            4.0509
+          ],
+          "neb_rg_bg": [
+            0.939,
+            1.323
+          ],
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10+GAIA-BPRP"
+        },
+        {
+          "stage": "chroma_flatten",
+          "shape": [
+            3312,
+            1542,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.709793,
+            -0.728979,
+            -0.72234
+          ],
+          "sky_std_hi_norm_pct": 0.20161,
+          "mottle_lo_lum_norm_pct": 0.10011,
+          "mottle_lo_chroma_norm_pct": 0.3793,
+          "delta_e_sky": 40.7539,
+          "bg_gradient_pct": 93.849,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.7099,
+                0.8018,
+                0.9732
+              ],
+              "chroma_diff_pct": 0.1714
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                3.1785,
+                2.7978,
+                5.9989
+              ],
+              "chroma_diff_pct": 3.2011
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.2336,
+                0.342,
+                0.4529
+              ],
+              "chroma_diff_pct": 0.1109
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.6797,
+                0.8799,
+                0.9836
+              ],
+              "chroma_diff_pct": 0.2002
+            }
+          },
+          "neb_excess_rgb": [
+            2.8726,
+            2.83982,
+            3.47606
+          ],
+          "neb_rg_bg": [
+            1.012,
+            1.224
+          ],
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10+GAIA-BPRP+CHROMA+CHROMADN"
+        },
+        {
+          "stage": "finish",
+          "shape": [
+            3312,
+            1542,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            76.479515,
+            76.46315,
+            76.436852
+          ],
+          "sky_std_hi_norm_pct": 0.20633,
+          "mottle_lo_lum_norm_pct": 0.10238,
+          "mottle_lo_chroma_norm_pct": 0.38801,
+          "delta_e_sky": 0.2417,
+          "bg_gradient_pct": 0.1634,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.7266,
+                0.8206,
+                0.9966
+              ],
+              "chroma_diff_pct": 0.176
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                3.2524,
+                2.8635,
+                6.1387
+              ],
+              "chroma_diff_pct": 3.2752
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.2391,
+                0.35,
+                0.4634
+              ],
+              "chroma_diff_pct": 0.1134
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.6957,
+                0.9005,
+                1.0062
+              ],
+              "chroma_diff_pct": 0.2048
+            }
+          },
+          "neb_excess_rgb": [
+            2.84357,
+            2.84476,
+            3.40567
+          ],
+          "neb_rg_bg": [
+            1.0,
+            1.197
+          ],
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10+GAIA-BPRP+CHROMA+CHROMADN+STARFRINGE"
+        },
+        {
+          "stage": "final_exported_01",
+          "shape": [
+            3312,
+            1542,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.015686,
+            0.015686,
+            0.015686
+          ],
+          "sky_std_hi_norm_pct": 0.82224,
+          "mottle_lo_lum_norm_pct": 0.39006,
+          "mottle_lo_chroma_norm_pct": 0.9691,
+          "delta_e_sky": 10.003,
+          "bg_gradient_pct": 10.7639,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                3.1373,
+                3.5294,
+                3.9216
+              ],
+              "chroma_diff_pct": 0.3922
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                18.4314,
+                16.4706,
+                34.902
+              ],
+              "chroma_diff_pct": 18.4314
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                1.1765,
+                1.5687,
+                1.5687
+              ],
+              "chroma_diff_pct": 0.3922
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                3.1373,
+                3.9216,
+                4.3138
+              ],
+              "chroma_diff_pct": 0.7843
+            }
+          },
+          "neb_excess_rgb": [
+            0.07059,
+            0.07451,
+            0.08235
+          ],
+          "neb_rg_bg": [
+            0.947,
+            1.105
+          ],
+          "bg_p20_01": 0.01542,
+          "bg_med_01": 0.03249,
+          "black_lt_001_pct": 10.0669,
+          "black_zero_pct": 2.6928,
+          "clip99_pct": 0.00278
+        }
+      ]
+    },
+    {
+      "key": "c34",
+      "label": "C34_LP",
+      "headers": {
+        "raw_shape": [
+          3840,
+          2160,
+          3
+        ],
+        "crop_box": [
+          960,
+          2880,
+          428,
+          1820
+        ],
+        "crop_margins_px": {
+          "top": 960,
+          "bot": 960,
+          "left": 428,
+          "right": 340
+        },
+        "FINCHAIN": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+GAIA-BPRP+CHROMA+CHROMADN+STARFRINGE+WB+SCNR0.6",
+        "WBMETH": "GAIA-BPRP",
+        "PREFLAT": true,
+        "FINPED": 64.23577067057292,
+        "AUTOCROP": "",
+        "FILTER_raw": "LP",
+        "WCS_raw": false,
+        "AP40": "FAINT_EMISSION_LP",
+        "AP41": "SPLIT_LAYER"
+      },
+      "ghs_raw_vs_fin": {
+        "raw_sky_sig": 5.73367,
+        "raw_d1": 0.973,
+        "fin_sky_sig": 0.93114,
+        "fin_d1": 0.983,
+        "fin_high_snr_damp": 0.0,
+        "fin_gamma": 1.029
+      },
+      "nafnet_deep": {
+        "sky_med": 64.75565,
+        "sky_sig": 0.91797,
+        "lo": 62.84542,
+        "hi": 178.01424,
+        "d1": 1.008,
+        "b1": 1.8897,
+        "sp1": 0.01387,
+        "gamma": 1.0436,
+        "hp": 0.8573,
+        "core_snr": 87.49,
+        "dr_hi": 123.38,
+        "high_snr_damp": 0.1471
+      },
+      "nafnet_deep_details": {
+        "b0": 64.71466,
+        "sig_sky": 0.88149,
+        "sig_mottle": 0.29416,
+        "sig_eff": 1.14797,
+        "snr_faint": 7.35,
+        "delta_d": 0.0313,
+        "delta_d_local": 0.503,
+        "final_d1": 1.0392,
+        "sigma_out": 0.02
+      },
+      "m45_halo": null,
+      "stages": [
+        {
+          "stage": "raw_uncropped",
+          "shape": [
+            3840,
+            2160,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1277.198486,
+            1280.350708,
+            1283.285278
+          ],
+          "sky_std_hi_norm_pct": 1.20559,
+          "mottle_lo_lum_norm_pct": 0.37922,
+          "mottle_lo_chroma_norm_pct": 0.62307,
+          "delta_e_sky": 0.2516,
+          "bg_gradient_pct": 0.6698,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                4.748,
+                1.5969,
+                4.9502
+              ],
+              "chroma_diff_pct": 3.3533
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                18.5846,
+                8.3348,
+                13.0577
+              ],
+              "chroma_diff_pct": 10.2498
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                0.1747,
+                -0.1421,
+                0.5713
+              ],
+              "chroma_diff_pct": 0.7134
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                2.2994,
+                0.9247,
+                1.6919
+              ],
+              "chroma_diff_pct": 1.3747
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "raw_cropped",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1277.900635,
+            1280.712769,
+            1282.961304
+          ],
+          "sky_std_hi_norm_pct": 1.25948,
+          "mottle_lo_lum_norm_pct": 0.4164,
+          "mottle_lo_chroma_norm_pct": 0.59378,
+          "delta_e_sky": 0.2105,
+          "bg_gradient_pct": 0.3741,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -1.4806,
+                -0.8419,
+                -0.5026
+              ],
+              "chroma_diff_pct": 0.6387
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                1.0965,
+                0.2642,
+                0.8759
+              ],
+              "chroma_diff_pct": 0.8323
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -2.0007,
+                -0.9933,
+                -1.0628
+              ],
+              "chroma_diff_pct": 1.0074
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                1.434,
+                0.5272,
+                1.3588
+              ],
+              "chroma_diff_pct": 0.9068
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "after_preflat2d",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1279.016479,
+            1280.698364,
+            1283.598267
+          ],
+          "sky_std_hi_norm_pct": 1.25823,
+          "mottle_lo_lum_norm_pct": 0.34824,
+          "mottle_lo_chroma_norm_pct": 0.42213,
+          "delta_e_sky": 0.1031,
+          "bg_gradient_pct": 0.3741,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.6518,
+                -0.8362,
+                -0.5836
+              ],
+              "chroma_diff_pct": 0.2526
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.586,
+                0.2684,
+                0.6205
+              ],
+              "chroma_diff_pct": 0.3521
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.6519,
+                -0.9941,
+                -0.7164
+              ],
+              "chroma_diff_pct": 0.3422
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.2122,
+                0.5316,
+                0.7541
+              ],
+              "chroma_diff_pct": 0.3194
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "background_extract",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1279.74939,
+            1281.36145,
+            1284.846436
+          ],
+          "sky_std_hi_norm_pct": 1.26002,
+          "mottle_lo_lum_norm_pct": 0.04582,
+          "mottle_lo_chroma_norm_pct": 0.27975,
+          "delta_e_sky": 0.0892,
+          "bg_gradient_pct": 0.0102,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.1528,
+                -0.1552,
+                -0.0526
+              ],
+              "chroma_diff_pct": 0.1026
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0626,
+                -0.1863,
+                -0.0096
+              ],
+              "chroma_diff_pct": 0.1767
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.1452,
+                -0.1377,
+                0.0339
+              ],
+              "chroma_diff_pct": 0.1716
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0422,
+                -0.1758,
+                -0.0339
+              ],
+              "chroma_diff_pct": 0.1419
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null,
+          "note": "Flat2D+BE(tiled)"
+        },
+        {
+          "stage": "denoise",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            1282.289795,
+            1284.215942,
+            1285.350464
+          ],
+          "sky_std_hi_norm_pct": 0.26703,
+          "mottle_lo_lum_norm_pct": 0.04205,
+          "mottle_lo_chroma_norm_pct": 0.11483,
+          "delta_e_sky": 0.1251,
+          "bg_gradient_pct": 0.0095,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.0558,
+                -0.0377,
+                -0.0182
+              ],
+              "chroma_diff_pct": 0.0195
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0287,
+                -0.0333,
+                -0.0093
+              ],
+              "chroma_diff_pct": 0.024
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0194,
+                -0.0254,
+                0.0172
+              ],
+              "chroma_diff_pct": 0.0426
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.015,
+                -0.0415,
+                -0.0135
+              ],
+              "chroma_diff_pct": 0.028
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null,
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10"
+        },
+        {
+          "stage": "neutralize",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -1.071411,
+            -0.540161,
+            -0.678589
+          ],
+          "sky_std_hi_norm_pct": 0.26703,
+          "mottle_lo_lum_norm_pct": 0.04181,
+          "mottle_lo_chroma_norm_pct": 0.11507,
+          "delta_e_sky": 57.9963,
+          "bg_gradient_pct": 39.485,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.0557,
+                -0.0377,
+                -0.0182
+              ],
+              "chroma_diff_pct": 0.0195
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0287,
+                -0.0334,
+                -0.0093
+              ],
+              "chroma_diff_pct": 0.0241
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0194,
+                -0.0254,
+                0.0172
+              ],
+              "chroma_diff_pct": 0.0426
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0149,
+                -0.0415,
+                -0.0135
+              ],
+              "chroma_diff_pct": 0.028
+            }
+          },
+          "neb_excess_rgb": [
+            12.58679,
+            6.57007,
+            5.87048
+          ],
+          "neb_rg_bg": [
+            1.916,
+            0.894
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10"
+        },
+        {
+          "stage": "guided",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.483139,
+            -0.380772,
+            -0.68883
+          ],
+          "sky_std_hi_norm_pct": 0.19285,
+          "mottle_lo_lum_norm_pct": 0.04328,
+          "mottle_lo_chroma_norm_pct": 0.12704,
+          "delta_e_sky": 47.9116,
+          "bg_gradient_pct": 39.7597,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.0276,
+                -0.0301,
+                -0.025
+              ],
+              "chroma_diff_pct": 0.0051
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0102,
+                -0.0278,
+                -0.0091
+              ],
+              "chroma_diff_pct": 0.0187
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0047,
+                -0.0219,
+                0.0071
+              ],
+              "chroma_diff_pct": 0.029
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.0032,
+                -0.0343,
+                -0.0144
+              ],
+              "chroma_diff_pct": 0.0375
+            }
+          },
+          "neb_excess_rgb": [
+            6.28457,
+            4.77617,
+            4.6096
+          ],
+          "neb_rg_bg": [
+            1.316,
+            0.965
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+GAIA-BPRP"
+        },
+        {
+          "stage": "scnr",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.490661,
+            -0.451014,
+            -0.689147
+          ],
+          "sky_std_hi_norm_pct": 0.18499,
+          "mottle_lo_lum_norm_pct": 0.04484,
+          "mottle_lo_chroma_norm_pct": 0.09384,
+          "delta_e_sky": 45.4276,
+          "bg_gradient_pct": 55.4017,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.0305,
+                -0.0317,
+                -0.0249
+              ],
+              "chroma_diff_pct": 0.0068
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0102,
+                -0.0234,
+                -0.0091
+              ],
+              "chroma_diff_pct": 0.0143
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0062,
+                -0.0177,
+                0.0054
+              ],
+              "chroma_diff_pct": 0.0231
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                0.0029,
+                -0.0289,
+                -0.0143
+              ],
+              "chroma_diff_pct": 0.0318
+            }
+          },
+          "neb_excess_rgb": [
+            6.03384,
+            4.59367,
+            4.45515
+          ],
+          "neb_rg_bg": [
+            1.314,
+            0.97
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+GAIA-BPRP"
+        },
+        {
+          "stage": "chroma_flatten",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.346867,
+            -0.435559,
+            -0.466203
+          ],
+          "sky_std_hi_norm_pct": 0.16643,
+          "mottle_lo_lum_norm_pct": 0.04527,
+          "mottle_lo_chroma_norm_pct": 0.08003,
+          "delta_e_sky": 32.8476,
+          "bg_gradient_pct": 56.5947,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.0591,
+                -0.0337,
+                -0.0427
+              ],
+              "chroma_diff_pct": 0.0254
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0204,
+                -0.0261,
+                -0.0018
+              ],
+              "chroma_diff_pct": 0.0243
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0212,
+                -0.0158,
+                -0.0091
+              ],
+              "chroma_diff_pct": 0.0067
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0013,
+                -0.0313,
+                -0.0157
+              ],
+              "chroma_diff_pct": 0.03
+            }
+          },
+          "neb_excess_rgb": [
+            5.24198,
+            4.12438,
+            4.04998
+          ],
+          "neb_rg_bg": [
+            1.271,
+            0.982
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+GAIA-BPRP+CHROMA+CHROMADN"
+        },
+        {
+          "stage": "finish",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            64.167511,
+            64.17363,
+            64.165382
+          ],
+          "sky_std_hi_norm_pct": 0.16934,
+          "mottle_lo_lum_norm_pct": 0.046,
+          "mottle_lo_chroma_norm_pct": 0.0808,
+          "delta_e_sky": 0.2693,
+          "bg_gradient_pct": 0.2192,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.0601,
+                -0.0342,
+                -0.0432
+              ],
+              "chroma_diff_pct": 0.0259
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0207,
+                -0.0273,
+                -0.0018
+              ],
+              "chroma_diff_pct": 0.0255
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0216,
+                -0.0161,
+                -0.009
+              ],
+              "chroma_diff_pct": 0.0071
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0013,
+                -0.032,
+                -0.0158
+              ],
+              "chroma_diff_pct": 0.0307
+            }
+          },
+          "neb_excess_rgb": [
+            4.96161,
+            4.18906,
+            3.87824
+          ],
+          "neb_rg_bg": [
+            1.184,
+            0.926
+          ],
+          "note": "Flat2D+BE(tiled)+RGBALN+ALCYONE-V10+GAIA-BPRP+CHROMA+CHROMADN+STARFRINGE"
+        },
+        {
+          "stage": "starless_deep_01",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.019832,
+            0.019846,
+            0.019997
+          ],
+          "sky_std_hi_norm_pct": 0.73641,
+          "mottle_lo_lum_norm_pct": 0.20628,
+          "mottle_lo_chroma_norm_pct": 0.31979,
+          "delta_e_sky": 3.7008,
+          "bg_gradient_pct": 6.668,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.2509,
+                -0.1655,
+                -0.1799
+              ],
+              "chroma_diff_pct": 0.0854
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0825,
+                -0.101,
+                -0.0038
+              ],
+              "chroma_diff_pct": 0.0972
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0611,
+                -0.0548,
+                -0.0107
+              ],
+              "chroma_diff_pct": 0.0441
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0242,
+                -0.146,
+                -0.0827
+              ],
+              "chroma_diff_pct": 0.1218
+            }
+          },
+          "neb_excess_rgb": [
+            0.05886,
+            0.05026,
+            0.04906
+          ],
+          "neb_rg_bg": [
+            1.171,
+            0.976
+          ],
+          "bg_p20_01": 0.0187,
+          "bg_med_01": 0.03144,
+          "black_lt_001_pct": 7.4709,
+          "black_zero_pct": 1.8872,
+          "clip99_pct": 0.0
+        },
+        {
+          "stage": "recomposed_01",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.020627,
+            0.020819,
+            0.020649
+          ],
+          "sky_std_hi_norm_pct": 0.78819,
+          "mottle_lo_lum_norm_pct": 0.21826,
+          "mottle_lo_chroma_norm_pct": 0.35744,
+          "delta_e_sky": 6.1998,
+          "bg_gradient_pct": 7.722,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.2721,
+                -0.1626,
+                -0.1982
+              ],
+              "chroma_diff_pct": 0.1095
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0917,
+                -0.122,
+                -0.0117
+              ],
+              "chroma_diff_pct": 0.1103
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0878,
+                -0.0696,
+                -0.0347
+              ],
+              "chroma_diff_pct": 0.0349
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0096,
+                -0.1464,
+                -0.0761
+              ],
+              "chroma_diff_pct": 0.1368
+            }
+          },
+          "neb_excess_rgb": [
+            0.07704,
+            0.06822,
+            0.06224
+          ],
+          "neb_rg_bg": [
+            1.129,
+            0.912
+          ],
+          "bg_p20_01": 0.01956,
+          "bg_med_01": 0.03299,
+          "black_lt_001_pct": 6.8019,
+          "black_zero_pct": 1.6798,
+          "clip99_pct": 0.00217
+        },
+        {
+          "stage": "final_exported_01",
+          "shape": [
+            1920,
+            1392,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.019608,
+            0.019608,
+            0.019608
+          ],
+          "sky_std_hi_norm_pct": 0.82224,
+          "mottle_lo_lum_norm_pct": 0.22658,
+          "mottle_lo_chroma_norm_pct": 0.41795,
+          "delta_e_sky": 6.5844,
+          "bg_gradient_pct": 7.5521,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.3922,
+                -0.3922,
+                -0.3922
+              ],
+              "chroma_diff_pct": 0.0
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0,
+                -0.0,
+                -0.0
+              ],
+              "chroma_diff_pct": 0.0
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.0,
+                -0.0,
+                -0.0
+              ],
+              "chroma_diff_pct": 0.0
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0,
+                -0.0,
+                -0.0
+              ],
+              "chroma_diff_pct": 0.0
+            }
+          },
+          "neb_excess_rgb": [
+            0.07843,
+            0.07059,
+            0.06274
+          ],
+          "neb_rg_bg": [
+            1.111,
+            0.889
+          ],
+          "bg_p20_01": 0.01794,
+          "bg_med_01": 0.03137,
+          "black_lt_001_pct": 8.3709,
+          "black_zero_pct": 2.4182,
+          "clip99_pct": 0.00352
+        }
+      ]
+    },
+    {
+      "key": "ngc7023",
+      "label": "NGC 7023",
+      "headers": {
+        "raw_shape": [
+          1920,
+          1080,
+          3
+        ],
+        "crop_box": [
+          126,
+          1791,
+          137,
+          937
+        ],
+        "crop_margins_px": {
+          "top": 126,
+          "bot": 129,
+          "left": 137,
+          "right": 143
+        },
+        "FINCHAIN": "Flat2D+BE(tiled)+ALCYONE-V10+STARWB+CHROMA+CHROMADN+STARFRINGE+WB+SCNR0.6",
+        "WBMETH": "STAR-WB",
+        "PREFLAT": true,
+        "FINPED": 167.59736328125,
+        "AUTOCROP": "",
+        "FILTER_raw": "",
+        "WCS_raw": false,
+        "AP40": "REFLECTION_CLUSTER",
+        "AP41": "SPLIT_LAYER"
+      },
+      "ghs_raw_vs_fin": {
+        "raw_sky_sig": 7.60737,
+        "raw_d1": 1.199,
+        "fin_sky_sig": 3.29899,
+        "fin_d1": 0.994,
+        "fin_high_snr_damp": 0.0,
+        "fin_gamma": 1.0
+      },
+      "nafnet_deep": {
+        "sky_med": 169.56052,
+        "sky_sig": 3.2535,
+        "lo": 162.99235,
+        "hi": 619.11568,
+        "d1": 0.9925,
+        "b1": 2.0,
+        "sp1": 0.0144,
+        "gamma": 1.0,
+        "hp": 0.8024,
+        "core_snr": 158.68,
+        "dr_hi": 138.18,
+        "high_snr_damp": 0.0
+      },
+      "nafnet_deep_details": {
+        "b0": 169.33246,
+        "sig_sky": 3.00979,
+        "sig_mottle": 0.62589,
+        "sig_eff": 3.39222,
+        "snr_faint": 17.28,
+        "delta_d": 0.3652,
+        "delta_d_local": 0.0,
+        "final_d1": 1.3576,
+        "sigma_out": 0.02
+      },
+      "m45_halo": null,
+      "stages": [
+        {
+          "stage": "raw_uncropped",
+          "shape": [
+            1920,
+            1080,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            3099.303955,
+            4071.513428,
+            2873.738281
+          ],
+          "sky_std_hi_norm_pct": 0.27521,
+          "mottle_lo_lum_norm_pct": 0.08782,
+          "mottle_lo_chroma_norm_pct": 0.18158,
+          "delta_e_sky": 44.3147,
+          "bg_gradient_pct": 0.079,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.2204,
+                -0.1108,
+                0.5141
+              ],
+              "chroma_diff_pct": 0.6249
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.1384,
+                -0.0933,
+                -0.2573
+              ],
+              "chroma_diff_pct": 0.2317
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.2216,
+                -0.2385,
+                -0.3624
+              ],
+              "chroma_diff_pct": 0.1239
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.1054,
+                -0.3132,
+                -0.0292
+              ],
+              "chroma_diff_pct": 0.284
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "raw_cropped",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            3101.037598,
+            4073.522217,
+            2875.385742
+          ],
+          "sky_std_hi_norm_pct": 0.30591,
+          "mottle_lo_lum_norm_pct": 0.1078,
+          "mottle_lo_chroma_norm_pct": 0.18197,
+          "delta_e_sky": 44.3041,
+          "bg_gradient_pct": 0.1271,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                -0.2907,
+                -0.1417,
+                0.0838
+              ],
+              "chroma_diff_pct": 0.2255
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.1754,
+                0.0693,
+                -0.1649
+              ],
+              "chroma_diff_pct": 0.2342
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.307,
+                -0.484,
+                -0.2707
+              ],
+              "chroma_diff_pct": 0.2133
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.208,
+                -0.3183,
+                -0.1766
+              ],
+              "chroma_diff_pct": 0.1417
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "after_preflat2d",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            3102.150146,
+            4073.522217,
+            2874.79248
+          ],
+          "sky_std_hi_norm_pct": 0.30581,
+          "mottle_lo_lum_norm_pct": 0.10536,
+          "mottle_lo_chroma_norm_pct": 0.06644,
+          "delta_e_sky": 44.3143,
+          "bg_gradient_pct": 0.1271,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.008,
+                -0.1417,
+                -0.1325
+              ],
+              "chroma_diff_pct": 0.1497
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                0.0411,
+                0.0693,
+                0.1071
+              ],
+              "chroma_diff_pct": 0.0378
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.2804,
+                -0.484,
+                -0.2981
+              ],
+              "chroma_diff_pct": 0.2036
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.1782,
+                -0.3183,
+                -0.1514
+              ],
+              "chroma_diff_pct": 0.1669
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null
+        },
+        {
+          "stage": "background_extract",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            3102.66748,
+            4073.767334,
+            2875.237061
+          ],
+          "sky_std_hi_norm_pct": 0.30618,
+          "mottle_lo_lum_norm_pct": 0.05095,
+          "mottle_lo_chroma_norm_pct": 0.10086,
+          "delta_e_sky": 44.3179,
+          "bg_gradient_pct": 0.0515,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0296,
+                -0.0803,
+                -0.0212
+              ],
+              "chroma_diff_pct": 0.1099
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.1054,
+                -0.1755,
+                -0.0105
+              ],
+              "chroma_diff_pct": 0.165
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.1886,
+                -0.3202,
+                -0.2035
+              ],
+              "chroma_diff_pct": 0.1316
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0767,
+                -0.1368,
+                -0.0137
+              ],
+              "chroma_diff_pct": 0.1231
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null,
+          "note": "Flat2D+BE(tiled)"
+        },
+        {
+          "stage": "denoise",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            3102.595703,
+            4076.330566,
+            2875.356689
+          ],
+          "sky_std_hi_norm_pct": 0.06223,
+          "mottle_lo_lum_norm_pct": 0.05193,
+          "mottle_lo_chroma_norm_pct": 0.07244,
+          "delta_e_sky": 44.3143,
+          "bg_gradient_pct": 0.0553,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0243,
+                -0.0234,
+                -0.0118
+              ],
+              "chroma_diff_pct": 0.0477
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0975,
+                -0.1206,
+                -0.0639
+              ],
+              "chroma_diff_pct": 0.0567
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.1868,
+                -0.3034,
+                -0.185
+              ],
+              "chroma_diff_pct": 0.1184
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0359,
+                -0.0438,
+                -0.016
+              ],
+              "chroma_diff_pct": 0.0278
+            }
+          },
+          "neb_excess_rgb": null,
+          "neb_rg_bg": null,
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10"
+        },
+        {
+          "stage": "neutralize",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.208984,
+            -0.930664,
+            -0.419189
+          ],
+          "sky_std_hi_norm_pct": 0.06223,
+          "mottle_lo_lum_norm_pct": 0.05193,
+          "mottle_lo_chroma_norm_pct": 0.07244,
+          "delta_e_sky": 55.3247,
+          "bg_gradient_pct": 250.9011,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0243,
+                -0.0234,
+                -0.0118
+              ],
+              "chroma_diff_pct": 0.0477
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0975,
+                -0.1206,
+                -0.0639
+              ],
+              "chroma_diff_pct": 0.0567
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.1868,
+                -0.3034,
+                -0.185
+              ],
+              "chroma_diff_pct": 0.1184
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0359,
+                -0.0438,
+                -0.016
+              ],
+              "chroma_diff_pct": 0.0278
+            }
+          },
+          "neb_excess_rgb": [
+            9.56592,
+            12.77417,
+            8.14526
+          ],
+          "neb_rg_bg": [
+            0.749,
+            0.638
+          ],
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10"
+        },
+        {
+          "stage": "guided",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.615371,
+            -0.93042,
+            -1.478336
+          ],
+          "sky_std_hi_norm_pct": 0.05744,
+          "mottle_lo_lum_norm_pct": 0.05123,
+          "mottle_lo_chroma_norm_pct": 0.07428,
+          "delta_e_sky": 23.2163,
+          "bg_gradient_pct": 250.9011,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0243,
+                -0.0216,
+                -0.0245
+              ],
+              "chroma_diff_pct": 0.0459
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0982,
+                -0.1113,
+                -0.1243
+              ],
+              "chroma_diff_pct": 0.0131
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.1881,
+                -0.2801,
+                -0.3575
+              ],
+              "chroma_diff_pct": 0.092
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0361,
+                -0.0404,
+                -0.0346
+              ],
+              "chroma_diff_pct": 0.0058
+            }
+          },
+          "neb_excess_rgb": [
+            10.18219,
+            12.44629,
+            16.55692
+          ],
+          "neb_rg_bg": [
+            0.818,
+            1.33
+          ],
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10+STARWB"
+        },
+        {
+          "stage": "scnr",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.632681,
+            -1.029541,
+            -1.505403
+          ],
+          "sky_std_hi_norm_pct": 0.05356,
+          "mottle_lo_lum_norm_pct": 0.051,
+          "mottle_lo_chroma_norm_pct": 0.07065,
+          "delta_e_sky": 23.9876,
+          "bg_gradient_pct": 303.2396,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0229,
+                -0.0182,
+                -0.0245
+              ],
+              "chroma_diff_pct": 0.0411
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.0986,
+                -0.1099,
+                -0.1246
+              ],
+              "chroma_diff_pct": 0.0147
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.1884,
+                -0.2762,
+                -0.3564
+              ],
+              "chroma_diff_pct": 0.0878
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0386,
+                -0.0389,
+                -0.0369
+              ],
+              "chroma_diff_pct": 0.002
+            }
+          },
+          "neb_excess_rgb": [
+            10.01068,
+            12.07397,
+            16.20506
+          ],
+          "neb_rg_bg": [
+            0.829,
+            1.342
+          ],
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10+STARWB"
+        },
+        {
+          "stage": "chroma_flatten",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            -0.75451,
+            -0.978186,
+            -1.058836
+          ],
+          "sky_std_hi_norm_pct": 0.04413,
+          "mottle_lo_lum_norm_pct": 0.05053,
+          "mottle_lo_chroma_norm_pct": 0.06755,
+          "delta_e_sky": 19.4586,
+          "bg_gradient_pct": 316.2846,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.032,
+                -0.0176,
+                -0.0264
+              ],
+              "chroma_diff_pct": 0.0496
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.1107,
+                -0.1101,
+                -0.1099
+              ],
+              "chroma_diff_pct": 0.0006
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.1782,
+                -0.2749,
+                -0.3124
+              ],
+              "chroma_diff_pct": 0.0967
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.045,
+                -0.0376,
+                -0.0314
+              ],
+              "chroma_diff_pct": 0.0074
+            }
+          },
+          "neb_excess_rgb": [
+            9.45323,
+            11.0798,
+            14.38335
+          ],
+          "neb_rg_bg": [
+            0.853,
+            1.298
+          ],
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10+STARWB+CHROMA+CHROMADN"
+        },
+        {
+          "stage": "finish",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            167.920822,
+            167.929077,
+            167.933426
+          ],
+          "sky_std_hi_norm_pct": 0.04503,
+          "mottle_lo_lum_norm_pct": 0.05156,
+          "mottle_lo_chroma_norm_pct": 0.06875,
+          "delta_e_sky": 0.3325,
+          "bg_gradient_pct": 1.3059,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.0329,
+                -0.0179,
+                -0.0267
+              ],
+              "chroma_diff_pct": 0.0508
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -0.1127,
+                -0.1124,
+                -0.112
+              ],
+              "chroma_diff_pct": 0.0004
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -0.1821,
+                -0.2805,
+                -0.3191
+              ],
+              "chroma_diff_pct": 0.0984
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.0457,
+                -0.0384,
+                -0.0315
+              ],
+              "chroma_diff_pct": 0.0073
+            }
+          },
+          "neb_excess_rgb": [
+            9.3523,
+            11.12427,
+            13.97166
+          ],
+          "neb_rg_bg": [
+            0.841,
+            1.256
+          ],
+          "note": "Flat2D+BE(tiled)+ALCYONE-V10+STARWB+CHROMA+CHROMADN+STARFRINGE"
+        },
+        {
+          "stage": "starless_deep_01",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.026879,
+            0.027,
+            0.027026
+          ],
+          "sky_std_hi_norm_pct": 0.39769,
+          "mottle_lo_lum_norm_pct": 0.53189,
+          "mottle_lo_chroma_norm_pct": 0.63049,
+          "delta_e_sky": 6.181,
+          "bg_gradient_pct": 32.3489,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.3491,
+                -0.1739,
+                -0.2722
+              ],
+              "chroma_diff_pct": 0.523
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -1.1197,
+                -1.1239,
+                -1.1226
+              ],
+              "chroma_diff_pct": 0.0042
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -2.6879,
+                -2.7,
+                -2.7026
+              ],
+              "chroma_diff_pct": 0.0121
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.4281,
+                -0.3585,
+                -0.2837
+              ],
+              "chroma_diff_pct": 0.0748
+            }
+          },
+          "neb_excess_rgb": [
+            0.04717,
+            0.0545,
+            0.07166
+          ],
+          "neb_rg_bg": [
+            0.866,
+            1.315
+          ],
+          "bg_p20_01": 0.02556,
+          "bg_med_01": 0.042,
+          "black_lt_001_pct": 7.665,
+          "black_zero_pct": 4.5921,
+          "clip99_pct": 0.0
+        },
+        {
+          "stage": "recomposed_01",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.027746,
+            0.027904,
+            0.027849
+          ],
+          "sky_std_hi_norm_pct": 0.42776,
+          "mottle_lo_lum_norm_pct": 0.53374,
+          "mottle_lo_chroma_norm_pct": 0.69376,
+          "delta_e_sky": 7.0489,
+          "bg_gradient_pct": 31.4564,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.3376,
+                -0.1831,
+                -0.2725
+              ],
+              "chroma_diff_pct": 0.5207
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -1.1426,
+                -1.1417,
+                -1.1378
+              ],
+              "chroma_diff_pct": 0.0039
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -2.1599,
+                -2.7904,
+                -2.7849
+              ],
+              "chroma_diff_pct": 0.6305
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.4542,
+                -0.3853,
+                -0.3132
+              ],
+              "chroma_diff_pct": 0.0721
+            }
+          },
+          "neb_excess_rgb": [
+            0.05198,
+            0.0624,
+            0.07858
+          ],
+          "neb_rg_bg": [
+            0.833,
+            1.259
+          ],
+          "bg_p20_01": 0.02643,
+          "bg_med_01": 0.04385,
+          "black_lt_001_pct": 7.2733,
+          "black_zero_pct": 4.3068,
+          "clip99_pct": 0.00976
+        },
+        {
+          "stage": "final_exported_01",
+          "shape": [
+            1665,
+            800,
+            3
+          ],
+          "nan_pct": 0.0,
+          "sky_med_rgb": [
+            0.027451,
+            0.027451,
+            0.027451
+          ],
+          "sky_std_hi_norm_pct": 0.41112,
+          "mottle_lo_lum_norm_pct": 0.54843,
+          "mottle_lo_chroma_norm_pct": 0.68292,
+          "delta_e_sky": 7.4049,
+          "bg_gradient_pct": 32.6389,
+          "edges": {
+            "top48": {
+              "d_rgb_pct_dyn": [
+                0.3922,
+                -0.3922,
+                -0.3922
+              ],
+              "chroma_diff_pct": 0.7844
+            },
+            "bot48": {
+              "d_rgb_pct_dyn": [
+                -1.1765,
+                -1.1765,
+                -1.1765
+              ],
+              "chroma_diff_pct": 0.0
+            },
+            "left48": {
+              "d_rgb_pct_dyn": [
+                -2.3529,
+                -2.7451,
+                -2.7451
+              ],
+              "chroma_diff_pct": 0.3922
+            },
+            "right48": {
+              "d_rgb_pct_dyn": [
+                -0.3922,
+                -0.3922,
+                -0.3922
+              ],
+              "chroma_diff_pct": 0.0
+            }
+          },
+          "neb_excess_rgb": [
+            0.05098,
+            0.06275,
+            0.07843
+          ],
+          "neb_rg_bg": [
+            0.812,
+            1.25
+          ],
+          "bg_p20_01": 0.02381,
+          "bg_med_01": 0.0423,
+          "black_lt_001_pct": 8.1446,
+          "black_zero_pct": 4.4351,
+          "clip99_pct": 0.01419
+        }
+      ]
+    }
+  ]
+}

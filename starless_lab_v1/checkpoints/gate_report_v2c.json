@@ -1,0 +1,30 @@
+{
+  "tag": "v2c",
+  "best_epoch": 12,
+  "onnx_path": "D:\\tapcode\\starless_lab_v1\\checkpoints\\nafnet_starless_v2c.onnx",
+  "n_params": 2877243,
+  "patch_size": 384,
+  "in_channels": 6,
+  "peak_vram_gb": 2.943,
+  "gates": {
+    "passed": false,
+    "energy_err": 0.0,
+    "psnr_db": 50.76017339204678,
+    "non_star_psnr_db": 69.151041921547,
+    "ssim": 0.9956942345031256,
+    "star_suppression": 0.9450116172574224,
+    "star_supp_core_apron": 0.9568788335469055,
+    "star_supp_sat_donut": 0.9198751865128417,
+    "sky_mae": 0.00011785784928568839,
+    "hard_neg_retention": 0.9983050655965572,
+    "chroma_scar": 0.003920117686946122,
+    "onnx_cuda_parity": 7.748603820800781e-07,
+    "throughput_4k_s": 3.1394262000003437,
+    "seam_512_adu": 0.33856049412861466,
+    "failures": [
+      "G4 star_suppression_core_apron=0.9569 < 0.985",
+      "G4_sat_donut=0.9199 < 0.96",
+      "G10 seam_512=0.3386 > 0.10 ADU"
+    ]
+  }
+}

@@ -1,8 +1,0 @@
-requires 1.2.6
-cd "D:/tapcode/AstroStack/bench_siril/work"
-link ngc
-register ngc -2pass
-cd "D:/tapcode/AstroStack/bench_siril/work"
-seqapplyreg ngc
-cd "D:/tapcode/AstroStack/bench_siril/work"
-stack r_ngc rej 3 3 -norm=addscale -out=stacked

@@ -59,6 +59,8 @@ Full rules: `reports/research_20261106/26_clean_code_doctrine.md` (+ Red correct
 
 - **Temp/scratch mặc định = ổ D (2026-11-23 user directive)**: mọi temp của session trỏ `D:/tmp` — truyền `TEMP=D:/tmp TMP=D:/tmp TMPDIR=D:/tmp` vào mọi lệnh chạy tool/probe (`tempfile.gettempdir()` của product đi theo env này, không cần sửa code). Không ghi temp ra `C:` (ổ C sắp tràn). Probe scratch vào `AstroStack/.zzscratch/` như cũ, file tạm lớn (bản copy frame, output A/B) vào `D:/tmp`.
 
+- **Chỉ giữ data lần chạy gần nhất, tự động xóa phần cũ (2026-12-06 user directive)**: mọi lần chạy probe/eval/lab tạo thư mục hoặc file kết quả tạm (`D:/tmp/*`, `AstroStack/.zzscratch/`, `*_lab_*/outputs/` khi sinh lượt mới) phải tự động dọn/ghi đè output của các lần chạy cũ trước đó, chỉ giữ lại đúng dữ liệu của lần chạy gần nhất (cùng các file input tham chiếu đang dùng trực tiếp như `D:/tmp/audit_5objects/after_fix/C34_LP_work.fits`). Không tích trữ dump lỗi hay thư mục `_MEI*`/updater cũ trên `AppData\Local`.
+
 - **Atomic write là chuẩn bắt buộc (2026-11-18):** mọi script ghi đè file phải ghi ra file tạm rồi `os.replace` — truncate-on-open đã gây 2 sự cố (S32: Roadmap 0 byte 17-11; `src/zephyr/drizzle.py` 0 byte 18-11, cứu được nhờ git dangling blob). Tuyệt đối không `open(path, "w").write(...)` trong script một-lần-chạy.
 
 - `detect_cfa_pattern` must only classify as Bayer when `BAYERPAT`/`XBAYROFF`/`YBAYROFF` present; mono frames default to None.

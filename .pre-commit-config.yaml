@@ -1,0 +1,9 @@
+repos:
+  - repo: local
+    hooks:
+      - id: astrostack-code-ratchet
+        name: AstroStack Code Ratchet (LOC & except Exception)
+        entry: python AstroStack/scripts/check_code_ratchet.py
+        language: system
+        pass_filenames: false
+        files: ^(AstroStack/(src|rust/astrostack_core_rs/src)/|AstroStack/scripts/(check_code_ratchet\.py|code_ratchet_baseline\.json)$)

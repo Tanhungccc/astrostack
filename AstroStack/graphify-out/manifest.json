@@ -1,0 +1,1274 @@
+{
+  "rust/astrostack_core_rs/Cargo.toml": {
+    "mtime": 1796557872.4007638,
+    "seen": 1797217517.749801,
+    "ast_hash": "ed16a9e8defa07000425755a1c2367dc",
+    "semantic_hash": "ed16a9e8defa07000425755a1c2367dc"
+  },
+  "rust/astrostack_core_rs/build.rs": {
+    "mtime": 1796151316.336099,
+    "seen": 1797217517.7498093,
+    "ast_hash": "838d8b229154ea4c4883c59e9dfb03b3",
+    "semantic_hash": "838d8b229154ea4c4883c59e9dfb03b3"
+  },
+  "rust/astrostack_core_rs/python/astrostack_core_rs/__init__.py": {
+    "mtime": 1796557343.0845964,
+    "seen": 1797217517.7498121,
+    "ast_hash": "ef8d89b0676ded95a9cb16c0476613b5",
+    "semantic_hash": "ef8d89b0676ded95a9cb16c0476613b5"
+  },
+  "rust/astrostack_core_rs/recorded-from.json": {
+    "mtime": 1796152369.159549,
+    "seen": 1797217517.749814,
+    "ast_hash": "43d6685ff7ac95544d817033da016e72",
+    "semantic_hash": "43d6685ff7ac95544d817033da016e72"
+  },
+  "rust/astrostack_core_rs/rust-anything.json": {
+    "mtime": 1796152367.296805,
+    "seen": 1797217517.7498155,
+    "ast_hash": "e4b1c7722db02e0695ada5b181747bb1",
+    "semantic_hash": "e4b1c7722db02e0695ada5b181747bb1"
+  },
+  "rust/astrostack_core_rs/src/deconv.rs": {
+    "mtime": 1796558302.658672,
+    "seen": 1797217517.7498171,
+    "ast_hash": "67f03b1d6facc5d18edb24b177ad1dbd",
+    "semantic_hash": "67f03b1d6facc5d18edb24b177ad1dbd"
+  },
+  "rust/astrostack_core_rs/src/finish.rs": {
+    "mtime": 1796535040.0357063,
+    "seen": 1797217517.7498186,
+    "ast_hash": "7da30b6e86a6e5509d21a9b96fb820bb",
+    "semantic_hash": "7da30b6e86a6e5509d21a9b96fb820bb"
+  },
+  "rust/astrostack_core_rs/src/fits_meta.rs": {
+    "mtime": 1796151640.4222376,
+    "seen": 1797217517.7498205,
+    "ast_hash": "b9bbec707b18a7564b82ff09d7dd01c7",
+    "semantic_hash": "b9bbec707b18a7564b82ff09d7dd01c7"
+  },
+  "rust/astrostack_core_rs/src/js.rs": {
+    "mtime": 1796151316.370061,
+    "seen": 1797217517.7498217,
+    "ast_hash": "42fbc28a2ac3e9acd0e99be8afe8625a",
+    "semantic_hash": "42fbc28a2ac3e9acd0e99be8afe8625a"
+  },
+  "rust/astrostack_core_rs/src/lib.rs": {
+    "mtime": 1796557343.0117283,
+    "seen": 1797217517.7498236,
+    "ast_hash": "90566cc6f548e3e96ae364bf18a75d19",
+    "semantic_hash": "90566cc6f548e3e96ae364bf18a75d19"
+  },
+  "rust/astrostack_core_rs/src/port.rs": {
+    "mtime": 1796151640.433391,
+    "seen": 1797217517.7498248,
+    "ast_hash": "d56e21dcdd0475bbc6ddf3a2634124d8",
+    "semantic_hash": "d56e21dcdd0475bbc6ddf3a2634124d8"
+  },
+  "rust/astrostack_core_rs/src/pyconv.rs": {
+    "mtime": 1796151528.6351964,
+    "seen": 1797217517.7498262,
+    "ast_hash": "e4bd7c2d01e9da0e3642c79333639716",
+    "semantic_hash": "e4bd7c2d01e9da0e3642c79333639716"
+  },
+  "rust/astrostack_core_rs/src/pynum.rs": {
+    "mtime": 1796151316.3922648,
+    "seen": 1797217517.7498276,
+    "ast_hash": "9d0b50d19f65ec5de8a33443fc4894d4",
+    "semantic_hash": "9d0b50d19f65ec5de8a33443fc4894d4"
+  },
+  "rust/astrostack_core_rs/src/quality.rs": {
+    "mtime": 1796219965.8485157,
+    "seen": 1797217517.749829,
+    "ast_hash": "22b250ac6215d0ffc27d49e63fbe0a12",
+    "semantic_hash": "22b250ac6215d0ffc27d49e63fbe0a12"
+  },
+  "rust/astrostack_core_rs/src/registration.rs": {
+    "mtime": 1796283088.088365,
+    "seen": 1797217517.7498305,
+    "ast_hash": "64b27931d6a1ca00c505d6adc5caf62e",
+    "semantic_hash": "64b27931d6a1ca00c505d6adc5caf62e"
+  },
+  "rust/astrostack_core_rs/src/star_detect.rs": {
+    "mtime": 1796205041.8277411,
+    "seen": 1797217517.7498317,
+    "ast_hash": "a40ca4ab4d4ceca2d2dcb94316c970d0",
+    "semantic_hash": "a40ca4ab4d4ceca2d2dcb94316c970d0"
+  },
+  "rust/astrostack_core_rs/src/wcs.rs": {
+    "mtime": 1796222018.9866016,
+    "seen": 1797217517.7498329,
+    "ast_hash": "60dc37ca0b7db1c44a8d7da97759287a",
+    "semantic_hash": "60dc37ca0b7db1c44a8d7da97759287a"
+  },
+  "src/astrostack/__init__.py": {
+    "mtime": 1796200737.9010587,
+    "seen": 1797217517.7498345,
+    "ast_hash": "9a445da6591099d5f4088acb8b0fe4fb",
+    "semantic_hash": "9a445da6591099d5f4088acb8b0fe4fb"
+  },
+  "src/astrostack/ai/agent.py": {
+    "mtime": 1796558474.336621,
+    "seen": 1797217517.7498357,
+    "ast_hash": "a121ad4f2fa0098fe08069618f49bdf0",
+    "semantic_hash": "a121ad4f2fa0098fe08069618f49bdf0"
+  },
+  "src/astrostack/ai/alcyone.py": {
+    "mtime": 1794245844.3364615,
+    "seen": 1797217517.7498374,
+    "ast_hash": "6269c27c5bd666d5473af9c872ca1623",
+    "semantic_hash": "6269c27c5bd666d5473af9c872ca1623"
+  },
+  "src/astrostack/ai/alcyone_v10.py": {
+    "mtime": 1796374618.6454654,
+    "seen": 1797217517.7498386,
+    "ast_hash": "4764f06e2c63eb302e105d5ed12a496a",
+    "semantic_hash": "4764f06e2c63eb302e105d5ed12a496a"
+  },
+  "src/astrostack/ai/battery_report.py": {
+    "mtime": 1794234882.8440583,
+    "seen": 1797217517.7498398,
+    "ast_hash": "37bf69796e3eea0f843abfe6a8020117",
+    "semantic_hash": "37bf69796e3eea0f843abfe6a8020117"
+  },
+  "src/astrostack/ai/local_bayes.py": {
+    "mtime": 1795285496.0784066,
+    "seen": 1797217517.749842,
+    "ast_hash": "a7caccbedcc5d72b0d7bd94bcc4731aa",
+    "semantic_hash": "a7caccbedcc5d72b0d7bd94bcc4731aa"
+  },
+  "src/astrostack/ai/local_bayes_gpu.py": {
+    "mtime": 1795019858.79927,
+    "seen": 1797217517.7498434,
+    "ast_hash": "811117517f7231e663d8a1d165f7629d",
+    "semantic_hash": "811117517f7231e663d8a1d165f7629d"
+  },
+  "src/astrostack/ai/model_manager.py": {
+    "mtime": 1793031336.1296859,
+    "seen": 1797217517.7498448,
+    "ast_hash": "5298bb63363675c58a62278bbffaeb65",
+    "semantic_hash": "5298bb63363675c58a62278bbffaeb65"
+  },
+  "src/astrostack/ai/n2v.py": {
+    "mtime": 1794590953.8572702,
+    "seen": 1797217517.7498465,
+    "ast_hash": "f5f6d018ff23c89ff4a64c51924470d8",
+    "semantic_hash": "f5f6d018ff23c89ff4a64c51924470d8"
+  },
+  "src/astrostack/ai/nafnet_starless.py": {
+    "mtime": 1796558460.78612,
+    "seen": 1797217517.7498481,
+    "ast_hash": "5d5ecf1b6098e35e8750a867476a2d92",
+    "semantic_hash": "5d5ecf1b6098e35e8750a867476a2d92"
+  },
+  "src/astrostack/ai/onnx_denoise.py": {
+    "mtime": 1796149561.9771185,
+    "seen": 1797217517.7498496,
+    "ast_hash": "ab2a1f74cc013a39c3a597b37d325e5d",
+    "semantic_hash": "ab2a1f74cc013a39c3a597b37d325e5d"
+  },
+  "src/astrostack/ai/real_holdout.py": {
+    "mtime": 1794297808.2352867,
+    "seen": 1797217517.749851,
+    "ast_hash": "02fb49ed591b205adf73ae9413761438",
+    "semantic_hash": "02fb49ed591b205adf73ae9413761438"
+  },
+  "src/astrostack/ai/spatial_deconv.py": {
+    "mtime": 1796568476.2716665,
+    "seen": 1797217517.7498524,
+    "ast_hash": "0623bdcd15322bf49e38b81a75608503",
+    "semantic_hash": "0623bdcd15322bf49e38b81a75608503"
+  },
+  "src/astrostack/ai/spatial_deconv_gpu.py": {
+    "mtime": 1796570219.4112527,
+    "seen": 1797217517.7498536,
+    "ast_hash": "9aeaf8de6d0fd05fdc242d65564267f8",
+    "semantic_hash": "9aeaf8de6d0fd05fdc242d65564267f8"
+  },
+  "src/astrostack/ai/synth_noise.py": {
+    "mtime": 1794590953.8585663,
+    "seen": 1797217517.749855,
+    "ast_hash": "21dd4c97bb74e86e729fea99d2578ef3",
+    "semantic_hash": "21dd4c97bb74e86e729fea99d2578ef3"
+  },
+  "src/astrostack/ai/train_guard.py": {
+    "mtime": 1794241666.8888404,
+    "seen": 1797217517.7498567,
+    "ast_hash": "0001c9970042e182edce84ca5d24f659",
+    "semantic_hash": "0001c9970042e182edce84ca5d24f659"
+  },
+  "src/astrostack/algorithms/fast_kernels.py": {
+    "mtime": 1793932053.4722826,
+    "seen": 1797217517.749858,
+    "ast_hash": "ec13a315ac33482738434d3d82ee1576",
+    "semantic_hash": "ec13a315ac33482738434d3d82ee1576"
+  },
+  "src/astrostack/algorithms/statistics.py": {
+    "mtime": 1793892341.2962592,
+    "seen": 1797217517.7498593,
+    "ast_hash": "c4fd5eadf655b6720fc3bc147e373744",
+    "semantic_hash": "c4fd5eadf655b6720fc3bc147e373744"
+  },
+  "src/astrostack/annotation.py": {
+    "mtime": 1794557454.9945128,
+    "seen": 1797217517.7498605,
+    "ast_hash": "965164c826340310848e4f799210fc4f",
+    "semantic_hash": "965164c826340310848e4f799210fc4f"
+  },
+  "src/astrostack/artifacts/__init__.py": {
+    "mtime": 1793730836.593807,
+    "seen": 1797217517.749862,
+    "ast_hash": "d9e8ac2131ca8784ef755f458db47279",
+    "semantic_hash": "d9e8ac2131ca8784ef755f458db47279"
+  },
+  "src/astrostack/artifacts/deepghost.py": {
+    "mtime": 1793730836.593807,
+    "seen": 1797217517.7498631,
+    "ast_hash": "c0108ece7341173fc3fd881847395688",
+    "semantic_hash": "c0108ece7341173fc3fd881847395688"
+  },
+  "src/astrostack/artifacts/transient.py": {
+    "mtime": 1793778632.7944853,
+    "seen": 1797217517.7498643,
+    "ast_hash": "ae90ca75c1ff2deb6e892f33899e29b3",
+    "semantic_hash": "ae90ca75c1ff2deb6e892f33899e29b3"
+  },
+  "src/astrostack/atomic_memmap.py": {
+    "mtime": 1794560444.702489,
+    "seen": 1797217517.749866,
+    "ast_hash": "67c3756af79e62b3e43ffb5c1fa18477",
+    "semantic_hash": "67c3756af79e62b3e43ffb5c1fa18477"
+  },
+  "src/astrostack/auto_optimize.py": {
+    "mtime": 1793821039.3415575,
+    "seen": 1797217517.7498672,
+    "ast_hash": "5884bd5a20b3fab5ebc4c7f843a8c3ef",
+    "semantic_hash": "5884bd5a20b3fab5ebc4c7f843a8c3ef"
+  },
+  "src/astrostack/backends.py": {
+    "mtime": 1796217231.8562245,
+    "seen": 1797217517.7498686,
+    "ast_hash": "196bd07a46d450d6e169d4d84792743f",
+    "semantic_hash": "196bd07a46d450d6e169d4d84792743f"
+  },
+  "src/astrostack/background.py": {
+    "mtime": 1796267953.9205585,
+    "seen": 1797217517.7498696,
+    "ast_hash": "727c1769156f77623aecc44d8c8cd5fa",
+    "semantic_hash": "727c1769156f77623aecc44d8c8cd5fa"
+  },
+  "src/astrostack/calibration.py": {
+    "mtime": 1794557980.5143492,
+    "seen": 1797217517.749872,
+    "ast_hash": "9c09e4107cf68d4fe0cfd03eadbc046f",
+    "semantic_hash": "9c09e4107cf68d4fe0cfd03eadbc046f"
+  },
+  "src/astrostack/calibration_library.py": {
+    "mtime": 1793766595.8666356,
+    "seen": 1797217517.7498734,
+    "ast_hash": "0a95edd8d77139cb7443c0cab498fbdd",
+    "semantic_hash": "0a95edd8d77139cb7443c0cab498fbdd"
+  },
+  "src/astrostack/celestial/__init__.py": {
+    "mtime": 1793730836.5979104,
+    "seen": 1797217517.7498746,
+    "ast_hash": "b2351bc42e55bbed5fdf840804b16849",
+    "semantic_hash": "b2351bc42e55bbed5fdf840804b16849"
+  },
+  "src/astrostack/celestial/astrometry_net.py": {
+    "mtime": 1793730836.5979104,
+    "seen": 1797217517.7498763,
+    "ast_hash": "2e3b7b7e9e0ce43e91361ebbeb6174ea",
+    "semantic_hash": "2e3b7b7e9e0ce43e91361ebbeb6174ea"
+  },
+  "src/astrostack/celestial/calib/__init__.py": {
+    "mtime": 1794747888.0358367,
+    "seen": 1797217517.7498775,
+    "ast_hash": "891cf804270e38a8a5a34f97de44d61d",
+    "semantic_hash": "891cf804270e38a8a5a34f97de44d61d"
+  },
+  "src/astrostack/celestial/calib/auto_pcc.py": {
+    "mtime": 1796151122.4596603,
+    "seen": 1797217517.7498786,
+    "ast_hash": "cddc693dad0184dbd7dadffc0f3a8446",
+    "semantic_hash": "cddc693dad0184dbd7dadffc0f3a8446"
+  },
+  "src/astrostack/celestial/calib/gaia_bprp.py": {
+    "mtime": 1796267007.2358005,
+    "seen": 1797217517.7498798,
+    "ast_hash": "4945b9037c33050ebd17f11bc5be82bc",
+    "semantic_hash": "4945b9037c33050ebd17f11bc5be82bc"
+  },
+  "src/astrostack/celestial/calib/pcc_v2.py": {
+    "mtime": 1796280151.0387552,
+    "seen": 1797217517.749881,
+    "ast_hash": "9c31706b373d163a6bd1fc853199ba1d",
+    "semantic_hash": "9c31706b373d163a6bd1fc853199ba1d"
+  },
+  "src/astrostack/celestial/calib/profiles/generic_osc_uvir.json": {
+    "mtime": 1794747906.8689363,
+    "seen": 1797217517.7498825,
+    "ast_hash": "9dbcb532209114a9321ebfea9861a2c2",
+    "semantic_hash": "9dbcb532209114a9321ebfea9861a2c2"
+  },
+  "src/astrostack/celestial/calib/psf_photometry.py": {
+    "mtime": 1796280298.188517,
+    "seen": 1797217517.7498837,
+    "ast_hash": "db19b198106e5d7dac742a7f24dbebe9",
+    "semantic_hash": "db19b198106e5d7dac742a7f24dbebe9"
+  },
+  "src/astrostack/celestial/calib/star_integrity.py": {
+    "mtime": 1794805835.0013602,
+    "seen": 1797217517.7498848,
+    "ast_hash": "c1075022168a90d89be9441d6c23994c",
+    "semantic_hash": "c1075022168a90d89be9441d6c23994c"
+  },
+  "src/astrostack/celestial/calib/synphot.py": {
+    "mtime": 1795710109.7963448,
+    "seen": 1797217517.7498863,
+    "ast_hash": "9fbeaa458e6b6f4d62dbac3b050c434c",
+    "semantic_hash": "9fbeaa458e6b6f4d62dbac3b050c434c"
+  },
+  "src/astrostack/celestial/catalog_provider.py": {
+    "mtime": 1794733165.0135608,
+    "seen": 1797217517.7498877,
+    "ast_hash": "4d687274319742e18b5024a1c0fa4481",
+    "semantic_hash": "4d687274319742e18b5024a1c0fa4481"
+  },
+  "src/astrostack/celestial/catalogs/__init__.py": {
+    "mtime": 1793098483.514434,
+    "seen": 1797217517.7498891,
+    "ast_hash": "ef8e5386a582a5a77ca04fb96cd95d04",
+    "semantic_hash": "ef8e5386a582a5a77ca04fb96cd95d04"
+  },
+  "src/astrostack/celestial/catalogs/gaia_patch.py": {
+    "mtime": 1794645086.3946135,
+    "seen": 1797217517.7498903,
+    "ast_hash": "c3858b07b955cac46890f2d283b4bc1e",
+    "semantic_hash": "c3858b07b955cac46890f2d283b4bc1e"
+  },
+  "src/astrostack/celestial/catalogs/loader.py": {
+    "mtime": 1793730836.5979104,
+    "seen": 1797217517.7498913,
+    "ast_hash": "5c1bfa45420f763b404b2b70245d2e48",
+    "semantic_hash": "5c1bfa45420f763b404b2b70245d2e48"
+  },
+  "src/astrostack/celestial/catalogs/openngc_importer.py": {
+    "mtime": 1793730836.5979104,
+    "seen": 1797217517.749893,
+    "ast_hash": "1df165f6535d2cbe582d7ad4c690bcc3",
+    "semantic_hash": "1df165f6535d2cbe582d7ad4c690bcc3"
+  },
+  "src/astrostack/celestial/catalogs/query.py": {
+    "mtime": 1793098470.2676828,
+    "seen": 1797217517.7498941,
+    "ast_hash": "c9521fabbd7877de72a0277f767203b8",
+    "semantic_hash": "c9521fabbd7877de72a0277f767203b8"
+  },
+  "src/astrostack/celestial/catalogs/siril_pack.py": {
+    "mtime": 1794733211.4704561,
+    "seen": 1797217517.7498956,
+    "ast_hash": "fa58949ebfe0efa04111b5604ee6dd5f",
+    "semantic_hash": "fa58949ebfe0efa04111b5604ee6dd5f"
+  },
+  "src/astrostack/celestial/pcc.py": {
+    "mtime": 1794703094.3684216,
+    "seen": 1797217517.749897,
+    "ast_hash": "999fb89cc258f9bd1652ccf01b961f44",
+    "semantic_hash": "999fb89cc258f9bd1652ccf01b961f44"
+  },
+  "src/astrostack/celestial/plate_solving/__init__.py": {
+    "mtime": 1796267003.8756125,
+    "seen": 1797217517.7498982,
+    "ast_hash": "f3122b92194ecc6773d86f97b21953aa",
+    "semantic_hash": "f3122b92194ecc6773d86f97b21953aa"
+  },
+  "src/astrostack/celestial/plate_solving/memmap_index.py": {
+    "mtime": 1796267000.6666658,
+    "seen": 1797217517.7498999,
+    "ast_hash": "e428331ca7e910a6896c1efdd75fca01",
+    "semantic_hash": "e428331ca7e910a6896c1efdd75fca01"
+  },
+  "src/astrostack/celestial/plate_solving/quads.py": {
+    "mtime": 1794069898.0360239,
+    "seen": 1797217517.749901,
+    "ast_hash": "c3a9118ad970e64739c7fdf7a8bc93ef",
+    "semantic_hash": "c3a9118ad970e64739c7fdf7a8bc93ef"
+  },
+  "src/astrostack/celestial/plate_solving/solver.py": {
+    "mtime": 1796152813.029083,
+    "seen": 1797217517.749902,
+    "ast_hash": "bbfd167639829dd4a3da7f46007588c3",
+    "semantic_hash": "bbfd167639829dd4a3da7f46007588c3"
+  },
+  "src/astrostack/celestial/plate_solving/triangle.py": {
+    "mtime": 1795841899.1146004,
+    "seen": 1797217517.7499034,
+    "ast_hash": "431132eb94a1b16a95699db6ca1e3866",
+    "semantic_hash": "431132eb94a1b16a95699db6ca1e3866"
+  },
+  "src/astrostack/celestial/plate_solving/triangle_match.py": {
+    "mtime": 1794743232.9658227,
+    "seen": 1797217517.7499046,
+    "ast_hash": "65a2e4f1d906345615ee34e87287f18b",
+    "semantic_hash": "65a2e4f1d906345615ee34e87287f18b"
+  },
+  "src/astrostack/celestial/storage.py": {
+    "mtime": 1793730836.5979104,
+    "seen": 1797217517.7499058,
+    "ast_hash": "6d853f065f3a36ab3f2be3a585b8ab58",
+    "semantic_hash": "6d853f065f3a36ab3f2be3a585b8ab58"
+  },
+  "src/astrostack/celestial/wcs_check.py": {
+    "mtime": 1796152308.1647658,
+    "seen": 1797217517.7499073,
+    "ast_hash": "aad8dd75b8b41d8f566d4af06a881a28",
+    "semantic_hash": "aad8dd75b8b41d8f566d4af06a881a28"
+  },
+  "src/astrostack/cfa.py": {
+    "mtime": 1794802536.4118361,
+    "seen": 1797217517.7499084,
+    "ast_hash": "ca8876cca7a492c68713c6c3df666ffe",
+    "semantic_hash": "ca8876cca7a492c68713c6c3df666ffe"
+  },
+  "src/astrostack/cli.py": {
+    "mtime": 1796152872.6224205,
+    "seen": 1797217517.7499094,
+    "ast_hash": "42c443a3277e401fbdcb50108b6440c7",
+    "semantic_hash": "42c443a3277e401fbdcb50108b6440c7"
+  },
+  "src/astrostack/cli_advanced.py": {
+    "mtime": 1796568498.64579,
+    "seen": 1797217517.7499108,
+    "ast_hash": "a5249b0d026814df0470d5d8018963ab",
+    "semantic_hash": "a5249b0d026814df0470d5d8018963ab"
+  },
+  "src/astrostack/color_calib.py": {
+    "mtime": 1796269192.7662356,
+    "seen": 1797217517.749912,
+    "ast_hash": "bcc3f34b8534bead20c9522ad4bc100b",
+    "semantic_hash": "bcc3f34b8534bead20c9522ad4bc100b"
+  },
+  "src/astrostack/cosmetic.py": {
+    "mtime": 1796217169.021026,
+    "seen": 1797217517.7499137,
+    "ast_hash": "3e21dfc36fb414428aeb7b5d581ad9ac",
+    "semantic_hash": "3e21dfc36fb414428aeb7b5d581ad9ac"
+  },
+  "src/astrostack/deblending/__init__.py": {
+    "mtime": 1793730836.5979104,
+    "seen": 1797217517.749915,
+    "ast_hash": "1ea47d7b2bcc07a16d8e09554b3d8cc2",
+    "semantic_hash": "1ea47d7b2bcc07a16d8e09554b3d8cc2"
+  },
+  "src/astrostack/deblending/pais.py": {
+    "mtime": 1795424704.9542916,
+    "seen": 1797217517.749916,
+    "ast_hash": "a24f6463d4e570f2bfeb240530bef49f",
+    "semantic_hash": "a24f6463d4e570f2bfeb240530bef49f"
+  },
+  "src/astrostack/deconvolution/__init__.py": {
+    "mtime": 1794076809.0440612,
+    "seen": 1797217517.7499173,
+    "ast_hash": "46c34e8fbe2be69537d8c7209358d381",
+    "semantic_hash": "46c34e8fbe2be69537d8c7209358d381"
+  },
+  "src/astrostack/deconvolution/rl_deconv.py": {
+    "mtime": 1794077736.6952608,
+    "seen": 1797217517.749919,
+    "ast_hash": "00c26bed5343dfce4301b28568065293",
+    "semantic_hash": "00c26bed5343dfce4301b28568065293"
+  },
+  "src/astrostack/deconvolution/wiener.py": {
+    "mtime": 1794076803.9050057,
+    "seen": 1797217517.7499206,
+    "ast_hash": "4655cdf4d10297ecc7d3a76eb3e74a52",
+    "semantic_hash": "4655cdf4d10297ecc7d3a76eb3e74a52"
+  },
+  "src/astrostack/denoise/__init__.py": {
+    "mtime": 1794145557.2687206,
+    "seen": 1797217517.7499218,
+    "ast_hash": "d3a4247cb376347948aac030fe2dc086",
+    "semantic_hash": "d3a4247cb376347948aac030fe2dc086"
+  },
+  "src/astrostack/denoise/bm3d.py": {
+    "mtime": 1794145553.6087983,
+    "seen": 1797217517.7499228,
+    "ast_hash": "e0a8995721c7518a0c08225d3251b3d8",
+    "semantic_hash": "e0a8995721c7518a0c08225d3251b3d8"
+  },
+  "src/astrostack/denoise/lucky_imaging.py": {
+    "mtime": 1793730836.5979104,
+    "seen": 1797217517.7499242,
+    "ast_hash": "cad4c0b3b7c42b2f9ae0923466ab02b9",
+    "semantic_hash": "cad4c0b3b7c42b2f9ae0923466ab02b9"
+  },
+  "src/astrostack/denoise/star_mask.py": {
+    "mtime": 1796053007.932157,
+    "seen": 1797217517.7499254,
+    "ast_hash": "37d3def25b2a6ad1246d1f750e40dc59",
+    "semantic_hash": "37d3def25b2a6ad1246d1f750e40dc59"
+  },
+  "src/astrostack/detection/__init__.py": {
+    "mtime": 1793730836.5979104,
+    "seen": 1797217517.7499266,
+    "ast_hash": "a29ad207d0637de93dbd126bece3a884",
+    "semantic_hash": "a29ad207d0637de93dbd126bece3a884"
+  },
+  "src/astrostack/detection/source_extraction.py": {
+    "mtime": 1793730836.6084292,
+    "seen": 1797217517.7499292,
+    "ast_hash": "e94587c334c290a996d65299d552ba7b",
+    "semantic_hash": "e94587c334c290a996d65299d552ba7b"
+  },
+  "src/astrostack/device.py": {
+    "mtime": 1795344920.2434769,
+    "seen": 1797217517.7499309,
+    "ast_hash": "a6a3ee32fc0a6318d50c5ff5cb4599de",
+    "semantic_hash": "a6a3ee32fc0a6318d50c5ff5cb4599de"
+  },
+  "src/astrostack/errors.py": {
+    "mtime": 1794069359.0846803,
+    "seen": 1797217517.749932,
+    "ast_hash": "10f201dfa7d449a92a17d1525a126c4f",
+    "semantic_hash": "10f201dfa7d449a92a17d1525a126c4f"
+  },
+  "src/astrostack/export.py": {
+    "mtime": 1796459131.9898844,
+    "seen": 1797217517.7499332,
+    "ast_hash": "4fed880e35106358aa02b7635e995255",
+    "semantic_hash": "4fed880e35106358aa02b7635e995255"
+  },
+  "src/astrostack/faint_detection.py": {
+    "mtime": 1793863957.291013,
+    "seen": 1797217517.749935,
+    "ast_hash": "648e753e263cf16b75e4762386186935",
+    "semantic_hash": "648e753e263cf16b75e4762386186935"
+  },
+  "src/astrostack/finish_guided.py": {
+    "mtime": 1796283097.8236194,
+    "seen": 1797217517.749936,
+    "ast_hash": "bc305c66ef129dfa18155dbafbea12ac",
+    "semantic_hash": "bc305c66ef129dfa18155dbafbea12ac"
+  },
+  "src/astrostack/fits_io.py": {
+    "mtime": 1796049052.1204004,
+    "seen": 1797217517.7499378,
+    "ast_hash": "2de47dba90a4d3e4f3f0d1d164f99188",
+    "semantic_hash": "2de47dba90a4d3e4f3f0d1d164f99188"
+  },
+  "src/astrostack/fits_meta.py": {
+    "mtime": 1796208763.2011127,
+    "seen": 1797217517.749939,
+    "ast_hash": "298a8502de7696a66e919b348195e835",
+    "semantic_hash": "298a8502de7696a66e919b348195e835"
+  },
+  "src/astrostack/fits_stack.py": {
+    "mtime": 1796283311.6849365,
+    "seen": 1797217517.7499404,
+    "ast_hash": "4ee86304ee8e73ebdb93d1f957ffc35f",
+    "semantic_hash": "4ee86304ee8e73ebdb93d1f957ffc35f"
+  },
+  "src/astrostack/gpu/__init__.py": {
+    "mtime": 1796217215.018463,
+    "seen": 1797217517.7499416,
+    "ast_hash": "1d71e9383ec3ae519aea92a8a237b6b5",
+    "semantic_hash": "1d71e9383ec3ae519aea92a8a237b6b5"
+  },
+  "src/astrostack/gpu/cosmetic_kernels.py": {
+    "mtime": 1794851344.1100624,
+    "seen": 1797217517.7499428,
+    "ast_hash": "139ccfb9edd090539acad1c256ba21b9",
+    "semantic_hash": "139ccfb9edd090539acad1c256ba21b9"
+  },
+  "src/astrostack/gpu/debayer_gpu.py": {
+    "mtime": 1793179344.5133734,
+    "seen": 1797217517.7499442,
+    "ast_hash": "412ceae80318ff73b49aaee972f279a0",
+    "semantic_hash": "412ceae80318ff73b49aaee972f279a0"
+  },
+  "src/astrostack/gpu/kernel_verify.py": {
+    "mtime": 1796153670.8444388,
+    "seen": 1797217517.7499456,
+    "ast_hash": "44444f57288aa9a46a77fa1f40e2c24e",
+    "semantic_hash": "44444f57288aa9a46a77fa1f40e2c24e"
+  },
+  "src/astrostack/gpu/quality_gpu.py": {
+    "mtime": 1796199067.3908937,
+    "seen": 1797217517.7499468,
+    "ast_hash": "75c59f5a7bd8db11ccd28af34f505906",
+    "semantic_hash": "75c59f5a7bd8db11ccd28af34f505906"
+  },
+  "src/astrostack/gpu/registration_gpu.py": {
+    "mtime": 1795198988.237929,
+    "seen": 1797217517.7499483,
+    "ast_hash": "edcba0ac9b385946511bfee3d7e69430",
+    "semantic_hash": "edcba0ac9b385946511bfee3d7e69430"
+  },
+  "src/astrostack/gpu/select_kernels.py": {
+    "mtime": 1794420468.408335,
+    "seen": 1797217517.7499497,
+    "ast_hash": "63d2b98938e3f854a64b620f9d26c6cf",
+    "semantic_hash": "63d2b98938e3f854a64b620f9d26c6cf"
+  },
+  "src/astrostack/gpu/stacking_gpu.py": {
+    "mtime": 1793902457.1993692,
+    "seen": 1797217517.7499506,
+    "ast_hash": "90c298ee9961ea72826dca0345886bc5",
+    "semantic_hash": "90c298ee9961ea72826dca0345886bc5"
+  },
+  "src/astrostack/gpu/staging.py": {
+    "mtime": 1795702818.5936928,
+    "seen": 1797217517.7499523,
+    "ast_hash": "44905b38d4b17d7f6b78e5c73a8db0ed",
+    "semantic_hash": "44905b38d4b17d7f6b78e5c73a8db0ed"
+  },
+  "src/astrostack/gpu/warp_kernels.py": {
+    "mtime": 1795674999.636204,
+    "seen": 1797217517.7499537,
+    "ast_hash": "f5428caecb3aab01206c21ff09aa5b35",
+    "semantic_hash": "f5428caecb3aab01206c21ff09aa5b35"
+  },
+  "src/astrostack/guards.py": {
+    "mtime": 1793729815.2551713,
+    "seen": 1797217517.7499552,
+    "ast_hash": "b60444704b42d445fa19b3bb386911e1",
+    "semantic_hash": "b60444704b42d445fa19b3bb386911e1"
+  },
+  "src/astrostack/gui/ai_tweaks.py": {
+    "mtime": 1793793546.9843867,
+    "seen": 1797217517.7499566,
+    "ast_hash": "7634916d25439efbbf4635c2cf87fb7f",
+    "semantic_hash": "7634916d25439efbbf4635c2cf87fb7f"
+  },
+  "src/astrostack/gui/main_window.py": {
+    "mtime": 1796568498.6477883,
+    "seen": 1797217517.749958,
+    "ast_hash": "2431701d9402c7b25ea3928e3df813fe",
+    "semantic_hash": "2431701d9402c7b25ea3928e3df813fe"
+  },
+  "src/astrostack/gui/post_worker.py": {
+    "mtime": 1794135804.9561355,
+    "seen": 1797217517.7499597,
+    "ast_hash": "978d20c18e826de1e7e794c2609f2d13",
+    "semantic_hash": "978d20c18e826de1e7e794c2609f2d13"
+  },
+  "src/astrostack/gui/rules_panel.py": {
+    "mtime": 1796057382.1147795,
+    "seen": 1797217517.7499611,
+    "ast_hash": "863bcaa9dd012201f047f80e982f54d8",
+    "semantic_hash": "863bcaa9dd012201f047f80e982f54d8"
+  },
+  "src/astrostack/gui/session_state.py": {
+    "mtime": 1796558474.3381314,
+    "seen": 1797217517.7499623,
+    "ast_hash": "e9f3ca41ece16f235352d80123c4289f",
+    "semantic_hash": "e9f3ca41ece16f235352d80123c4289f"
+  },
+  "src/astrostack/gui/settings_dialog.py": {
+    "mtime": 1793730836.618641,
+    "seen": 1797217517.7499635,
+    "ast_hash": "d28a606e2d24756e2f3189ac68de6609",
+    "semantic_hash": "d28a606e2d24756e2f3189ac68de6609"
+  },
+  "src/astrostack/gui/workflow_panel.py": {
+    "mtime": 1793802263.1862245,
+    "seen": 1797217517.7499647,
+    "ast_hash": "0dabc959f48fa7028f37af0af6b44e99",
+    "semantic_hash": "0dabc959f48fa7028f37af0af6b44e99"
+  },
+  "src/astrostack/hdr_wavelet.py": {
+    "mtime": 1796374617.1055584,
+    "seen": 1797217517.7499664,
+    "ast_hash": "baeadadba640157a2591bb3fb02af6cd",
+    "semantic_hash": "baeadadba640157a2591bb3fb02af6cd"
+  },
+  "src/astrostack/integration/__init__.py": {
+    "mtime": 1793045381.8784285,
+    "seen": 1797217517.7499676,
+    "ast_hash": "7217cd4b7ee2e7964fbe197c94d0aa5e",
+    "semantic_hash": "7217cd4b7ee2e7964fbe197c94d0aa5e"
+  },
+  "src/astrostack/integration/pipeline.py": {
+    "mtime": 1796283336.5885918,
+    "seen": 1797217517.7499695,
+    "ast_hash": "bf25b6da167dc91b820f8fa7fc52df1e",
+    "semantic_hash": "bf25b6da167dc91b820f8fa7fc52df1e"
+  },
+  "src/astrostack/integration/services.py": {
+    "mtime": 1796568498.6431792,
+    "seen": 1797217517.7499707,
+    "ast_hash": "abba4f51077950235df050e8c26bcfdd",
+    "semantic_hash": "abba4f51077950235df050e8c26bcfdd"
+  },
+  "src/astrostack/models/alcyone_v10.json": {
+    "mtime": 1796149503.5348394,
+    "seen": 1797217517.749972,
+    "ast_hash": "341788951356a9c88f6bca6ca9748b23",
+    "semantic_hash": "341788951356a9c88f6bca6ca9748b23"
+  },
+  "src/astrostack/models/ap40_regime_mlp16.json": {
+    "mtime": 1796533656.7470088,
+    "seen": 1797217517.7499738,
+    "ast_hash": "f5fa3125c2c0e47077216596b23b7b90",
+    "semantic_hash": "f5fa3125c2c0e47077216596b23b7b90"
+  },
+  "src/astrostack/narrowband.py": {
+    "mtime": 1793730836.618641,
+    "seen": 1797217517.7499752,
+    "ast_hash": "af1cbb48bb3fc7adae8b1bd38d514ee3",
+    "semantic_hash": "af1cbb48bb3fc7adae8b1bd38d514ee3"
+  },
+  "src/astrostack/perf/__init__.py": {
+    "mtime": 1794069403.730543,
+    "seen": 1797217517.7499769,
+    "ast_hash": "550ee5a981c1fdc057ff7ea9c7c2de91",
+    "semantic_hash": "550ee5a981c1fdc057ff7ea9c7c2de91"
+  },
+  "src/astrostack/perf/capability.py": {
+    "mtime": 1794069140.630811,
+    "seen": 1797217517.749978,
+    "ast_hash": "50ae31ad88de9b0a8a6182dbece1be1e",
+    "semantic_hash": "50ae31ad88de9b0a8a6182dbece1be1e"
+  },
+  "src/astrostack/perf/cost_model.py": {
+    "mtime": 1794069283.1297276,
+    "seen": 1797217517.7499795,
+    "ast_hash": "80dbd920555844bef72ab98bbbe9e58e",
+    "semantic_hash": "80dbd920555844bef72ab98bbbe9e58e"
+  },
+  "src/astrostack/perf/microbench.py": {
+    "mtime": 1794069324.1195421,
+    "seen": 1797217517.7499807,
+    "ast_hash": "bc81cf64e20ff540397271d9afd05693",
+    "semantic_hash": "bc81cf64e20ff540397271d9afd05693"
+  },
+  "src/astrostack/perf/planner.py": {
+    "mtime": 1793990687.487321,
+    "seen": 1797217517.7499819,
+    "ast_hash": "194c8a52f5fa0ef87365a61889de22d7",
+    "semantic_hash": "194c8a52f5fa0ef87365a61889de22d7"
+  },
+  "src/astrostack/perf/policy.py": {
+    "mtime": 1794069352.0858305,
+    "seen": 1797217517.7499833,
+    "ast_hash": "5f737078859fafdf175bb7c49ff4edae",
+    "semantic_hash": "5f737078859fafdf175bb7c49ff4edae"
+  },
+  "src/astrostack/perf/registry.py": {
+    "mtime": 1794069397.643129,
+    "seen": 1797217517.7499845,
+    "ast_hash": "117a82ce26458367537db64f80410411",
+    "semantic_hash": "117a82ce26458367537db64f80410411"
+  },
+  "src/astrostack/photometric_calib.py": {
+    "mtime": 1794747893.5889614,
+    "seen": 1797217517.7499857,
+    "ast_hash": "483b8b0b0f97f48488fdf8f2a9a5157f",
+    "semantic_hash": "483b8b0b0f97f48488fdf8f2a9a5157f"
+  },
+  "src/astrostack/photometry.py": {
+    "mtime": 1794642794.5744555,
+    "seen": 1797217517.7499871,
+    "ast_hash": "b23de9393ba5f98261ce91e2525f4a97",
+    "semantic_hash": "b23de9393ba5f98261ce91e2525f4a97"
+  },
+  "src/astrostack/pilot/__init__.py": {
+    "mtime": 1794825530.6405058,
+    "seen": 1797217517.7499883,
+    "ast_hash": "e03a9fa598f3768742533bfd5f203b5e",
+    "semantic_hash": "e03a9fa598f3768742533bfd5f203b5e"
+  },
+  "src/astrostack/pilot/estimate.py": {
+    "mtime": 1795707767.0172944,
+    "seen": 1797217517.7499897,
+    "ast_hash": "abf952ac288f03e7ee8c6cdb98a6dd49",
+    "semantic_hash": "abf952ac288f03e7ee8c6cdb98a6dd49"
+  },
+  "src/astrostack/pilot/plan.py": {
+    "mtime": 1796199087.1275802,
+    "seen": 1797217517.749991,
+    "ast_hash": "10678b301b439c40249cc1bbe3166a53",
+    "semantic_hash": "10678b301b439c40249cc1bbe3166a53"
+  },
+  "src/astrostack/pilot/regime.py": {
+    "mtime": 1795709166.8459256,
+    "seen": 1797217517.7499921,
+    "ast_hash": "ce0d3b414552ffa14b05e3b251aa384e",
+    "semantic_hash": "ce0d3b414552ffa14b05e3b251aa384e"
+  },
+  "src/astrostack/pilot/run.py": {
+    "mtime": 1796568498.6447823,
+    "seen": 1797217517.7499936,
+    "ast_hash": "3833d425cb9b3b5d1d2f825aa64f6877",
+    "semantic_hash": "3833d425cb9b3b5d1d2f825aa64f6877"
+  },
+  "src/astrostack/pilot/scene_classifier.py": {
+    "mtime": 1796535026.2963984,
+    "seen": 1797217517.7499948,
+    "ast_hash": "320c3eaa5761308283f80a19667b5022",
+    "semantic_hash": "320c3eaa5761308283f80a19667b5022"
+  },
+  "src/astrostack/pipeline.py": {
+    "mtime": 1793902390.39079,
+    "seen": 1797217517.7499962,
+    "ast_hash": "ad7d9c2ece77ee56b39db51a2eb008cc",
+    "semantic_hash": "ad7d9c2ece77ee56b39db51a2eb008cc"
+  },
+  "src/astrostack/plate_solve.py": {
+    "mtime": 1793960736.8064582,
+    "seen": 1797217517.7499976,
+    "ast_hash": "3f461252abfc469449c12e97c35782b8",
+    "semantic_hash": "3f461252abfc469449c12e97c35782b8"
+  },
+  "src/astrostack/postprocess.py": {
+    "mtime": 1796269444.8411317,
+    "seen": 1797217517.7499988,
+    "ast_hash": "4a511bd51344724a180eb6c9ac60927b",
+    "semantic_hash": "4a511bd51344724a180eb6c9ac60927b"
+  },
+  "src/astrostack/preview.py": {
+    "mtime": 1796058297.6186633,
+    "seen": 1797217517.7500005,
+    "ast_hash": "d78c3c5cdc78cb86d49d3cc7e2f86389",
+    "semantic_hash": "d78c3c5cdc78cb86d49d3cc7e2f86389"
+  },
+  "src/astrostack/qc/__init__.py": {
+    "mtime": 1794822296.3075855,
+    "seen": 1797217517.7500017,
+    "ast_hash": "966542fe1a113f689b659c4f13e3496f",
+    "semantic_hash": "966542fe1a113f689b659c4f13e3496f"
+  },
+  "src/astrostack/qc/beauty_metrics.py": {
+    "mtime": 1795019950.962034,
+    "seen": 1797217517.7500029,
+    "ast_hash": "4a84aeb81103c5a843fc8d13e1824e9e",
+    "semantic_hash": "4a84aeb81103c5a843fc8d13e1824e9e"
+  },
+  "src/astrostack/qc/self_check.py": {
+    "mtime": 1795279546.7345693,
+    "seen": 1797217517.7500043,
+    "ast_hash": "fef5fd6711af51e724ba80c04994105f",
+    "semantic_hash": "fef5fd6711af51e724ba80c04994105f"
+  },
+  "src/astrostack/qc/stage_trace.py": {
+    "mtime": 1795498432.4186656,
+    "seen": 1797217517.7500057,
+    "ast_hash": "fa7391ce42fd4274a3cf94c61583b55e",
+    "semantic_hash": "fa7391ce42fd4274a3cf94c61583b55e"
+  },
+  "src/astrostack/quality/__init__.py": {
+    "mtime": 1793730836.618641,
+    "seen": 1797217517.7500072,
+    "ast_hash": "6775423cf48a1447073fe6ded16119bb",
+    "semantic_hash": "6775423cf48a1447073fe6ded16119bb"
+  },
+  "src/astrostack/quality/aberration.py": {
+    "mtime": 1793730836.618641,
+    "seen": 1797217517.7500083,
+    "ast_hash": "e062c3edbcc2b0376d28944dd562251c",
+    "semantic_hash": "e062c3edbcc2b0376d28944dd562251c"
+  },
+  "src/astrostack/quality/analyzer.py": {
+    "mtime": 1795340597.7552662,
+    "seen": 1797217517.7500095,
+    "ast_hash": "ac54a94b5c64692c97ff14dac174b13b",
+    "semantic_hash": "ac54a94b5c64692c97ff14dac174b13b"
+  },
+  "src/astrostack/quality/auto_exclusion.py": {
+    "mtime": 1796219704.3071697,
+    "seen": 1797217517.750011,
+    "ast_hash": "b97041d6c08f1eebb25c3e6e9a5fa82e",
+    "semantic_hash": "b97041d6c08f1eebb25c3e6e9a5fa82e"
+  },
+  "src/astrostack/quality/dark_optimization.py": {
+    "mtime": 1794076852.174813,
+    "seen": 1797217517.7500122,
+    "ast_hash": "72d5eb84d4b3e4f529227ac76561fb53",
+    "semantic_hash": "72d5eb84d4b3e4f529227ac76561fb53"
+  },
+  "src/astrostack/quality/eccentricity.py": {
+    "mtime": 1793730836.618641,
+    "seen": 1797217517.7500134,
+    "ast_hash": "ad54cb32278675a63bd1911b589616eb",
+    "semantic_hash": "ad54cb32278675a63bd1911b589616eb"
+  },
+  "src/astrostack/quality/fwhm.py": {
+    "mtime": 1796055215.7465384,
+    "seen": 1797217517.7500148,
+    "ast_hash": "6b3ce71e8d0c5f5acd7c429f57f09d2e",
+    "semantic_hash": "6b3ce71e8d0c5f5acd7c429f57f09d2e"
+  },
+  "src/astrostack/quality/optics_qa.py": {
+    "mtime": 1793730836.62571,
+    "seen": 1797217517.750016,
+    "ast_hash": "cd591c8fc56075ce40d003e7b8717833",
+    "semantic_hash": "cd591c8fc56075ce40d003e7b8717833"
+  },
+  "src/astrostack/quality/psf.py": {
+    "mtime": 1793730836.62571,
+    "seen": 1797217517.7500172,
+    "ast_hash": "3b69512df77b961bd2ee0b7ec3b19460",
+    "semantic_hash": "3b69512df77b961bd2ee0b7ec3b19460"
+  },
+  "src/astrostack/quality/quality_score.py": {
+    "mtime": 1796203622.495878,
+    "seen": 1797217517.7500186,
+    "ast_hash": "28f5ad2da3fa6c4f4786d75f83c1fad7",
+    "semantic_hash": "28f5ad2da3fa6c4f4786d75f83c1fad7"
+  },
+  "src/astrostack/quality/satellite.py": {
+    "mtime": 1796152932.8973274,
+    "seen": 1797217517.75002,
+    "ast_hash": "9568077630fa91cbea27cea9d1ec576c",
+    "semantic_hash": "9568077630fa91cbea27cea9d1ec576c"
+  },
+  "src/astrostack/quality/star_detection.py": {
+    "mtime": 1796204591.1656468,
+    "seen": 1797217517.7500212,
+    "ast_hash": "164b7463ec43506b6d51a81d418347a6",
+    "semantic_hash": "164b7463ec43506b6d51a81d418347a6"
+  },
+  "src/astrostack/quality/tilt.py": {
+    "mtime": 1794555226.6610582,
+    "seen": 1797217517.7500224,
+    "ast_hash": "87bebe0e4640e0d9dbbb583db005ba0e",
+    "semantic_hash": "87bebe0e4640e0d9dbbb583db005ba0e"
+  },
+  "src/astrostack/quality_eval/__init__.py": {
+    "mtime": 1793730836.62571,
+    "seen": 1797217517.7500236,
+    "ast_hash": "ebb628a34cc451ef94a42fe5a1294d65",
+    "semantic_hash": "ebb628a34cc451ef94a42fe5a1294d65"
+  },
+  "src/astrostack/quality_eval/patch_mae.py": {
+    "mtime": 1793730836.62571,
+    "seen": 1797217517.7500253,
+    "ast_hash": "5c15c2749cb3bdcb4b61d986a575fbb1",
+    "semantic_hash": "5c15c2749cb3bdcb4b61d986a575fbb1"
+  },
+  "src/astrostack/raw_frame_pool.py": {
+    "mtime": 1796218119.2246733,
+    "seen": 1797217517.7500265,
+    "ast_hash": "bd485196b24a00019a9c99d7aadf79fd",
+    "semantic_hash": "bd485196b24a00019a9c99d7aadf79fd"
+  },
+  "src/astrostack/rcd.py": {
+    "mtime": 1793730836.62571,
+    "seen": 1797217517.750028,
+    "ast_hash": "096d6db4edb58ecd4b3f1d0a7db72d39",
+    "semantic_hash": "096d6db4edb58ecd4b3f1d0a7db72d39"
+  },
+  "src/astrostack/registration/__init__.py": {
+    "mtime": 1795186930.0609684,
+    "seen": 1797217517.750029,
+    "ast_hash": "3009053ec624681acc0d56987e767719",
+    "semantic_hash": "3009053ec624681acc0d56987e767719"
+  },
+  "src/astrostack/registration/distortion.py": {
+    "mtime": 1793045526.9759963,
+    "seen": 1797217517.7500303,
+    "ast_hash": "f1f8cab8165e10116e35a71881b4dd0f",
+    "semantic_hash": "f1f8cab8165e10116e35a71881b4dd0f"
+  },
+  "src/astrostack/registration/homography.py": {
+    "mtime": 1796283084.938083,
+    "seen": 1797217517.7500317,
+    "ast_hash": "df9bda13b3d555ac26726b5fef4a4ee6",
+    "semantic_hash": "df9bda13b3d555ac26726b5fef4a4ee6"
+  },
+  "src/astrostack/registration/lattice.py": {
+    "mtime": 1794307186.1458926,
+    "seen": 1797217517.750033,
+    "ast_hash": "520670027d0dc5726322e8294e0e9c97",
+    "semantic_hash": "520670027d0dc5726322e8294e0e9c97"
+  },
+  "src/astrostack/registration/model.py": {
+    "mtime": 1795721016.1581895,
+    "seen": 1797217517.7500343,
+    "ast_hash": "f05dca5ad379b49f6f7625efd6f92df4",
+    "semantic_hash": "f05dca5ad379b49f6f7625efd6f92df4"
+  },
+  "src/astrostack/registration/phase.py": {
+    "mtime": 1794854167.144342,
+    "seen": 1797217517.7500358,
+    "ast_hash": "226455b47707085350ea181bacd9a08e",
+    "semantic_hash": "226455b47707085350ea181bacd9a08e"
+  },
+  "src/astrostack/registration/pipeline.py": {
+    "mtime": 1796283096.0665026,
+    "seen": 1797217517.750037,
+    "ast_hash": "068d3d210bde896d1d19f132ca9591e4",
+    "semantic_hash": "068d3d210bde896d1d19f132ca9591e4"
+  },
+  "src/astrostack/registration/star_alignment.py": {
+    "mtime": 1796283086.4138663,
+    "seen": 1797217517.7500384,
+    "ast_hash": "1dbdf402f7fbef6205c61f75f46f1f57",
+    "semantic_hash": "1dbdf402f7fbef6205c61f75f46f1f57"
+  },
+  "src/astrostack/registration/support.py": {
+    "mtime": 1794819727.2355268,
+    "seen": 1797217517.7500396,
+    "ast_hash": "343b1640b3686b170f6171492b80b821",
+    "semantic_hash": "343b1640b3686b170f6171492b80b821"
+  },
+  "src/astrostack/registration/wcs_bootstrap.py": {
+    "mtime": 1794731384.1638212,
+    "seen": 1797217517.7500408,
+    "ast_hash": "8dd2328d6f2f67e7de94baf365bfc64c",
+    "semantic_hash": "8dd2328d6f2f67e7de94baf365bfc64c"
+  },
+  "src/astrostack/repair.py": {
+    "mtime": 1794076824.6993988,
+    "seen": 1797217517.7500422,
+    "ast_hash": "c85ad8386d56effcf0dd8ea525b09f78",
+    "semantic_hash": "c85ad8386d56effcf0dd8ea525b09f78"
+  },
+  "src/astrostack/representation.py": {
+    "mtime": 1793730836.6317985,
+    "seen": 1797217517.750061,
+    "ast_hash": "7a329b36533ceb0713e0e63ec0d60f37",
+    "semantic_hash": "7a329b36533ceb0713e0e63ec0d60f37"
+  },
+  "src/astrostack/sentinel.py": {
+    "mtime": 1794590953.8662581,
+    "seen": 1797217517.7500622,
+    "ast_hash": "ca6ddd34939a31dca3b2426400dc1e0e",
+    "semantic_hash": "ca6ddd34939a31dca3b2426400dc1e0e"
+  },
+  "src/astrostack/stacking/__init__.py": {
+    "mtime": 1793045667.7609127,
+    "seen": 1797217517.750064,
+    "ast_hash": "46ddbfbac1df63583ba703d33212e567",
+    "semantic_hash": "46ddbfbac1df63583ba703d33212e567"
+  },
+  "src/astrostack/stacking/drizzle.py": {
+    "mtime": 1794590953.8674724,
+    "seen": 1797217517.7500648,
+    "ast_hash": "9917c3251522c6998890d4d30ee91f43",
+    "semantic_hash": "9917c3251522c6998890d4d30ee91f43"
+  },
+  "src/astrostack/stacking/drizzle_core.py": {
+    "mtime": 1794373644.9154408,
+    "seen": 1797217517.7500663,
+    "ast_hash": "34c146f4b36d4aa3a35d2b3e26566604",
+    "semantic_hash": "34c146f4b36d4aa3a35d2b3e26566604"
+  },
+  "src/astrostack/stacking/drizzle_core_gpu.py": {
+    "mtime": 1794374180.479869,
+    "seen": 1797217517.7500677,
+    "ast_hash": "8e6e02c80531b92dc943f15c68eb1cf8",
+    "semantic_hash": "8e6e02c80531b92dc943f15c68eb1cf8"
+  },
+  "src/astrostack/stacking/drizzle_core_numba.py": {
+    "mtime": 1794373799.7076015,
+    "seen": 1797217517.750069,
+    "ast_hash": "199108f5981c826733cabf81002be514",
+    "semantic_hash": "199108f5981c826733cabf81002be514"
+  },
+  "src/astrostack/stacking/drizzle_io.py": {
+    "mtime": 1795855846.2333772,
+    "seen": 1797217517.7500703,
+    "ast_hash": "4b3917f615f75d135bee2ff5078c6263",
+    "semantic_hash": "4b3917f615f75d135bee2ff5078c6263"
+  },
+  "src/astrostack/stacking/drizzle_rgb.py": {
+    "mtime": 1794363040.9384282,
+    "seen": 1797217517.7500715,
+    "ast_hash": "defd92f2d8ab5b30459bb23836053894",
+    "semantic_hash": "defd92f2d8ab5b30459bb23836053894"
+  },
+  "src/astrostack/stacking/drizzle_v2_stack.py": {
+    "mtime": 1795855848.5115933,
+    "seen": 1797217517.7500727,
+    "ast_hash": "222bbba7ad3365f3caff9ba0aaac6e2c",
+    "semantic_hash": "222bbba7ad3365f3caff9ba0aaac6e2c"
+  },
+  "src/astrostack/stacking/fused_gpu.py": {
+    "mtime": 1795517493.9123101,
+    "seen": 1797217517.750076,
+    "ast_hash": "46f374f9474bd6cd8e700a6aa979ee04",
+    "semantic_hash": "46f374f9474bd6cd8e700a6aa979ee04"
+  },
+  "src/astrostack/stacking/linear_fit_rejection.py": {
+    "mtime": 1793730836.6317985,
+    "seen": 1797217517.7500775,
+    "ast_hash": "a95669d374e5598bf17b3f89770ff233",
+    "semantic_hash": "a95669d374e5598bf17b3f89770ff233"
+  },
+  "src/astrostack/stacking/median.py": {
+    "mtime": 1793730836.6317985,
+    "seen": 1797217517.7500787,
+    "ast_hash": "c6fa2892cd9304ac5af0d49197cee5fe",
+    "semantic_hash": "c6fa2892cd9304ac5af0d49197cee5fe"
+  },
+  "src/astrostack/stacking/mosaic.py": {
+    "mtime": 1796153784.2364538,
+    "seen": 1797217517.75008,
+    "ast_hash": "e6f6375a671486e7d5138f220fa01ce1",
+    "semantic_hash": "e6f6375a671486e7d5138f220fa01ce1"
+  },
+  "src/astrostack/stacking/pipeline.py": {
+    "mtime": 1793766597.3047614,
+    "seen": 1797217517.750081,
+    "ast_hash": "843d4545f3199d81bc20bb1b84a029c2",
+    "semantic_hash": "843d4545f3199d81bc20bb1b84a029c2"
+  },
+  "src/astrostack/stacking/sigma_rejection.py": {
+    "mtime": 1793888955.1357758,
+    "seen": 1797217517.7500823,
+    "ast_hash": "36f1b71c4abf33d262ae5ad8c6e53d76",
+    "semantic_hash": "36f1b71c4abf33d262ae5ad8c6e53d76"
+  },
+  "src/astrostack/stacking/weighted.py": {
+    "mtime": 1793045516.8715935,
+    "seen": 1797217517.7500837,
+    "ast_hash": "068d3816e3b73d0c12d929373058ae7f",
+    "semantic_hash": "068d3816e3b73d0c12d929373058ae7f"
+  },
+  "src/astrostack/stacking/winsorized.py": {
+    "mtime": 1794547606.1483927,
+    "seen": 1797217517.7500849,
+    "ast_hash": "2ab208dad53abf325eb9cf1bb173025a",
+    "semantic_hash": "2ab208dad53abf325eb9cf1bb173025a"
+  },
+  "src/astrostack/star_recovery.py": {
+    "mtime": 1794590953.8674724,
+    "seen": 1797217517.750086,
+    "ast_hash": "84bc1389808ead6748c98c8c7023bfdf",
+    "semantic_hash": "84bc1389808ead6748c98c8c7023bfdf"
+  },
+  "src/astrostack/star_removal.py": {
+    "mtime": 1793793781.6553187,
+    "seen": 1797217517.7500875,
+    "ast_hash": "d63403ba4c84c1f97aaa17c4777eeda8",
+    "semantic_hash": "d63403ba4c84c1f97aaa17c4777eeda8"
+  },
+  "src/astrostack/stats_memo.py": {
+    "mtime": 1795285452.7293775,
+    "seen": 1797217517.7500887,
+    "ast_hash": "2ad839a7708558125864c40bab372b03",
+    "semantic_hash": "2ad839a7708558125864c40bab372b03"
+  },
+  "src/astrostack/stretch.py": {
+    "mtime": 1796280300.4756794,
+    "seen": 1797217517.75009,
+    "ast_hash": "c8aca6b59276c58f80af076cbd1a80bd",
+    "semantic_hash": "c8aca6b59276c58f80af076cbd1a80bd"
+  },
+  "src/astrostack/wavelets.py": {
+    "mtime": 1796267862.7610567,
+    "seen": 1797217517.7500913,
+    "ast_hash": "bbf3e412c4bf697a4e3ecaa0bb67a0ba",
+    "semantic_hash": "bbf3e412c4bf697a4e3ecaa0bb67a0ba"
+  },
+  "src/zephyr/__init__.py": {
+    "mtime": 1794855120.6485465,
+    "seen": 1797217517.7500925,
+    "ast_hash": "ecc3a023ceb4adba5a306e41dd556a1e",
+    "semantic_hash": "ecc3a023ceb4adba5a306e41dd556a1e"
+  },
+  "src/zephyr/__main__.py": {
+    "mtime": 1794858790.8822913,
+    "seen": 1797217517.750094,
+    "ast_hash": "252602ecfecaf76c9ada3377b54ce420",
+    "semantic_hash": "252602ecfecaf76c9ada3377b54ce420"
+  },
+  "src/zephyr/bench.py": {
+    "mtime": 1794891674.663582,
+    "seen": 1797217517.7500951,
+    "ast_hash": "0327958bdb776c8a67d6f18ad6780ec7",
+    "semantic_hash": "0327958bdb776c8a67d6f18ad6780ec7"
+  },
+  "src/zephyr/blot.py": {
+    "mtime": 1795028760.5950456,
+    "seen": 1797217517.7500963,
+    "ast_hash": "4ad4c76c64bf6fd2d4ad429b4c5e9644",
+    "semantic_hash": "4ad4c76c64bf6fd2d4ad429b4c5e9644"
+  },
+  "src/zephyr/blot_numba.py": {
+    "mtime": 1795028711.083424,
+    "seen": 1797217517.7500978,
+    "ast_hash": "c2c1bb4c023a93f6b0ab7eea5bf1f344",
+    "semantic_hash": "c2c1bb4c023a93f6b0ab7eea5bf1f344"
+  },
+  "src/zephyr/cli.py": {
+    "mtime": 1794953560.9412675,
+    "seen": 1797217517.7500992,
+    "ast_hash": "f6ca871af2aeba41232d466b781cdd9f",
+    "semantic_hash": "f6ca871af2aeba41232d466b781cdd9f"
+  },
+  "src/zephyr/competitors.py": {
+    "mtime": 1794891276.251665,
+    "seen": 1797217517.7501004,
+    "ast_hash": "5a6c2182c25bf10f52ca66ac80a34c56",
+    "semantic_hash": "5a6c2182c25bf10f52ca66ac80a34c56"
+  },
+  "src/zephyr/drizzle.py": {
+    "mtime": 1795025844.579292,
+    "seen": 1797217517.750102,
+    "ast_hash": "a90cdc4659836a75b3594f38c112feea",
+    "semantic_hash": "a90cdc4659836a75b3594f38c112feea"
+  },
+  "src/zephyr/drizzle_numba.py": {
+    "mtime": 1795025810.876965,
+    "seen": 1797217517.750103,
+    "ast_hash": "bc4fc43d784e01732829540b56cffbeb",
+    "semantic_hash": "bc4fc43d784e01732829540b56cffbeb"
+  },
+  "src/zephyr/fits.py": {
+    "mtime": 1794953509.9669545,
+    "seen": 1797217517.7501044,
+    "ast_hash": "026701a695bff8751154975bf3f96eb1",
+    "semantic_hash": "026701a695bff8751154975bf3f96eb1"
+  },
+  "src/zephyr/geometry.py": {
+    "mtime": 1794891774.4910474,
+    "seen": 1797217517.7501056,
+    "ast_hash": "68010f980d0722573e8d22275461aaa2",
+    "semantic_hash": "68010f980d0722573e8d22275461aaa2"
+  },
+  "src/zephyr/post.py": {
+    "mtime": 1794890856.4847724,
+    "seen": 1797217517.7501068,
+    "ast_hash": "042a748bc48e13a1ee533180ef9627d0",
+    "semantic_hash": "042a748bc48e13a1ee533180ef9627d0"
+  },
+  "src/zephyr/psf_qa.py": {
+    "mtime": 1795018642.0303905,
+    "seen": 1797217517.7501082,
+    "ast_hash": "4b30a0618ead4b0eed5af32aecea81a8",
+    "semantic_hash": "4b30a0618ead4b0eed5af32aecea81a8"
+  },
+  "src/zephyr/rivals.py": {
+    "mtime": 1794859275.133255,
+    "seen": 1797217517.7501092,
+    "ast_hash": "1f7ae3d2e92c37f005cbf25de2572ec7",
+    "semantic_hash": "1f7ae3d2e92c37f005cbf25de2572ec7"
+  },
+  "src/zephyr/steering.py": {
+    "mtime": 1794891394.339039,
+    "seen": 1797217517.7501106,
+    "ast_hash": "1168de53a2157bdde60091a841cee9c6",
+    "semantic_hash": "1168de53a2157bdde60091a841cee9c6"
+  },
+  "src/zephyr/types.py": {
+    "mtime": 1795025844.5822372,
+    "seen": 1797217517.750112,
+    "ast_hash": "af9d1147b6224dc4fa195878ecc275cb",
+    "semantic_hash": "af9d1147b6224dc4fa195878ecc275cb"
+  },
+  "src/zephyr/weno.py": {
+    "mtime": 1795021358.3866534,
+    "seen": 1797217517.7501132,
+    "ast_hash": "2e654ed7239b31dbd4191160d6a4c456",
+    "semantic_hash": "2e654ed7239b31dbd4191160d6a4c456"
+  },
+  "src/zephyr/weno_numba.py": {
+    "mtime": 1795021441.666253,
+    "seen": 1797217517.7501144,
+    "ast_hash": "c50f887bd70a50fa2903f9b0a4d7d41b",
+    "semantic_hash": "c50f887bd70a50fa2903f9b0a4d7d41b"
+  }
+}

@@ -1,0 +1,36 @@
+name: Code Ratchet
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "AstroStack/src/**"
+      - "AstroStack/rust/astrostack_core_rs/src/**"
+      - "AstroStack/scripts/check_code_ratchet.py"
+      - "AstroStack/scripts/code_ratchet_baseline.json"
+      - ".github/workflows/code-ratchet.yml"
+  pull_request:
+    branches: [master, main]
+    paths:
+      - "AstroStack/src/**"
+      - "AstroStack/rust/astrostack_core_rs/src/**"
+      - "AstroStack/scripts/check_code_ratchet.py"
+      - "AstroStack/scripts/code_ratchet_baseline.json"
+      - ".github/workflows/code-ratchet.yml"
+  workflow_dispatch:
+
+jobs:
+  ratchet:
+    name: Enforce LOC & except Exception Ratchet
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run code ratchet check
+        run: python AstroStack/scripts/check_code_ratchet.py
